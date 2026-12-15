@@ -2,12 +2,12 @@
 import csv
 import io
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from .pipeline import write_once
 from .store import WORK
-from .text import EMAIL, LABELLED, same_text
+from .text import EMAIL, same_text
 
 META_FIELDS = {'source', 'domain', 'primary_language', 'token_count', 'type', 'public_date',
                'url', 'author', 'vuln_related', 'is_truncated', 'cleaning_status'}
@@ -24,14 +24,15 @@ def sample(row, text):
 
 
 def readback(path, counter, expected=None):
-    bodies, ids, rows = [], set(), []
+    bodies, ids, rows = defaultdict(list), set(), []
     with Path(path).open(encoding='utf-8', newline='') as stream:
         for line_no, line in enumerate(stream, 1):
             obj = json.loads(line)
-            if set(obj) != {'id', 'text', 'meta'} or not isinstance(obj['id'], str):
+            if (not isinstance(obj, dict) or set(obj) != {'id', 'text', 'meta'}
+                    or not isinstance(obj['id'], str) or not obj['id'].strip()):
                 raise ValueError(f'Bad top-level fields at line {line_no}')
             text, meta = obj['text'], obj['meta']
-            if not isinstance(text, str) or not text.strip() or set(meta) != META_FIELDS:
+            if not isinstance(text, str) or not text.strip() or not isinstance(meta, dict) or set(meta) != META_FIELDS:
                 raise ValueError(f'Bad text/meta at line {line_no}')
             for field in ('source', 'domain', 'primary_language', 'type'):
                 if not isinstance(meta[field], str) or not meta[field]:
@@ -43,9 +44,10 @@ def readback(path, counter, expected=None):
                 raise ValueError(f'Incorrect preview check claims at line {line_no}')
             if meta['public_date'] is not None or meta['author'] is not None or meta['vuln_related'] is not None:
                 raise ValueError(f'Unverified optional metadata at line {line_no}')
-            if not isinstance(meta['url'], str):
+            if not isinstance(meta['url'], str) or not meta['url'].strip():
                 raise ValueError('Missing source URL')
-            if obj['id'] in ids or any(same_text(text, body) for body in bodies):
+            group = bodies[len(text.encode('utf-8')), text.count('\n')]
+            if obj['id'] in ids or any(same_text(text, body) for body in group):
                 raise ValueError(f'Duplicate ID/body at line {line_no}')
             if counter.count(text) != meta['token_count']:
                 raise ValueError(f'Token count differs at line {line_no}')
@@ -55,8 +57,10 @@ def readback(path, counter, expected=None):
             if expected is not None and (line_no > len(expected) or obj != expected[line_no - 1]):
                 raise ValueError(f'Export/source mismatch at line {line_no}')
             ids.add(obj['id'])
-            bodies.append(text)
+            group.append(text)
             rows.append(obj)
+    if not rows:
+        raise ValueError('Empty preview cannot be verified')
     if expected is not None and len(rows) != len(expected):
         raise ValueError('Missing rows in preview')
     counts = [r['meta']['token_count'] for r in rows]
@@ -66,6 +70,52 @@ def readback(path, counter, expected=None):
                   'exact_duplicate_excess': 0, 'exact_duplicate_rate': 0 if rows else None}
 
 
+def metadata(rows, stats):
+    output = io.StringIO(newline='')
+    writer = csv.writer(output)
+    writer.writerow(['dimension', 'category', 'metric', 'value', 'unit', 'note'])
+    for key, value in stats.items():
+        unit = 'tokens' if key.endswith('tokens') else 'items'
+        unit = {'file_bytes': 'bytes', 'exact_duplicate_rate': 'ratio'}.get(key, unit)
+        writer.writerow(['duplicate' if key.startswith('exact_duplicate') else 'overall',
+                         'preview', key, value, unit, 'Internal preview only'])
+    dimensions = {
+        'language': [r['meta']['primary_language'] for r in rows],
+        'domain': [r['meta']['domain'] for r in rows],
+        'source': [r['meta']['source'].partition(' / ')[0] for r in rows],
+        'project': [r['meta']['source'] for r in rows],
+    }
+    for dimension, values in dimensions.items():
+        for category, count in sorted(Counter(values).items()):
+            writer.writerow([dimension, category, 'count', count, 'items', 'From decoded JSONL'])
+            writer.writerow([dimension, category, 'share', count / len(rows), 'ratio', 'From decoded JSONL'])
+    writer.writerow(['privacy', 'email_and_labelled_identifiers', 'strategy', 'consistent in-item aliases', '',
+                     'Unlabelled identifiers, source-account privacy and attribution require manual review'])
+    writer.writerow(['duplicate', 'near_duplicate', 'result', 'not_checked', '', 'Exact equality alone is insufficient'])
+    return output.getvalue()
+
+
+def verify(directory, counter):
+    """Check the complete single-part preview, even without a running database."""
+    directory = Path(directory)
+    data = directory / 'data'
+    if list(data.glob('*.jsonl')) != [data / 'part-000001.jsonl']:
+        raise ValueError('Missing or unexpected JSONL part in single-part preview')
+    rows, stats = readback(data / 'part-000001.jsonl', counter)
+    if stats != json.loads((directory / 'readback.json').read_text(encoding='utf-8')):
+        raise ValueError('Actual JSONL totals differ from the original readback')
+    with (directory / 'metadata.csv').open(encoding='utf-8', newline='') as stream:
+        if list(csv.reader(stream)) != list(csv.reader(io.StringIO(metadata(rows, stats)))):
+            raise ValueError('metadata.csv differs from the decoded preview')
+    report = (directory / '质检抽检报告.md').read_text(encoding='utf-8')
+    if not (directory / 'README.md').read_text(encoding='utf-8').strip():
+        raise ValueError('Empty preview README')
+    for n, row in enumerate(rows, 1):
+        if f'| {row["id"]} | data/part-000001.jsonl | {n} |' not in report:
+            raise ValueError(f'Preview report missing ID or line number at row {n}')
+    return stats
+
+
 def export(store, ids, counter, directory):
     directory = Path(directory).resolve()
     if not directory.is_relative_to(WORK.resolve()) or directory == WORK.resolve():
@@ -73,37 +123,27 @@ def export(store, ids, counter, directory):
     if store.query("SELECT GET_LOCK('datacollect-final-text',30) AS acquired")[0]['acquired'] != 1:
         raise ValueError('Final text comparison lock busy')
     try:
-        selected = [r for r in store.items(ids) if r['status'] == 'pending_review']
+        selected = [r for r in store.items(ids) if r['status'] == 'pending_review' and r['sample_group'] != 'test']
         # Recheck all current pending candidates across batches, including simultaneous workers.
-        all_candidates = [r for r in store.items() if r['status'] == 'pending_review']
-        unique = []
+        all_candidates = [r for r in store.items() if r['status'] == 'pending_review' and r['sample_group'] != 'test']
+        groups = defaultdict(list)
+        keep = set()
         for row in all_candidates:
             text = Path(row['text_location']).read_bytes().decode('utf-8')
-            if not any(same_text(text, old_text) for _, old_text in unique):
-                unique.append((row['item_id'], text))
-        keep = {item_id for item_id, _ in unique}
+            group = groups[len(text.encode('utf-8')), text.count('\n')]
+            if not any(same_text(text, old_text) for old_text in group):
+                group.append(text)
+                keep.add(row['item_id'])
         selected = [r for r in selected if r['item_id'] in keep]
+        if not selected:
+            raise ValueError('No pending samples to preview')
         objects = [sample(r, Path(r['text_location']).read_bytes().decode('utf-8')) for r in selected]
         data_path = directory / 'data' / 'part-000001.jsonl'
         data = ''.join(json.dumps(obj, ensure_ascii=False, separators=(',', ':')) + '\n' for obj in objects)
         write_once(data_path, data.encode('utf-8'))
         rows, stats = readback(data_path, counter, objects)
         write_once(directory / 'readback.json', (json.dumps(stats, ensure_ascii=False, indent=2) + '\n').encode())
-        output = io.StringIO(newline='')
-        writer = csv.writer(output)
-        writer.writerow(['dimension', 'category', 'metric', 'value', 'unit', 'note'])
-        for key, value in stats.items():
-            writer.writerow(['overall' if not key.startswith('exact_duplicate') else 'duplicate', 'preview',
-                             key, value, 'bytes' if key == 'file_bytes' else 'count_or_ratio',
-                             'Internal preview, not accepted delivery; null means undefined'])
-        for dimension, key in [('language', 'primary_language'), ('domain', 'domain'), ('source', 'source')]:
-            for category, count in sorted(Counter(r['meta'][key] for r in rows).items()):
-                writer.writerow([dimension, category, 'count', count, 'items', 'From decoded JSONL'])
-                writer.writerow([dimension, category, 'share', count / len(rows), 'ratio', 'From decoded JSONL'])
-        writer.writerow(['privacy', 'email_and_labelled_identifiers', 'strategy', 'consistent in-item aliases', '',
-                         'Unlabelled identifiers, source-account privacy and attribution require manual review'])
-        writer.writerow(['duplicate', 'near_duplicate', 'result', 'not_checked', '', 'Exact equality alone is insufficient'])
-        write_once(directory / 'metadata.csv', output.getvalue().encode('utf-8'))
+        write_once(directory / 'metadata.csv', metadata(rows, stats).encode('utf-8'))
         stage_counts = dict(Counter(r['status'] for r in store.items(ids)))
         report = f'''# 内部预览质检记录
 

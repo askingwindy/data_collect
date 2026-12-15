@@ -18,10 +18,8 @@ class Store:
         if any(not os.environ.get(n) for n in names):
             raise ValueError('Explicit DATACOLLECT_DB_SOCKET, DATACOLLECT_DB_USER and DATACOLLECT_DB_NAME required')
         socket = Path(os.environ[names[0]])
-        if not socket.is_absolute() or socket.resolve() != (WORK / 'mysql.sock').resolve():
-            raise ValueError('Only the project work/mysql.sock trial instance is allowed')
-        if os.environ[names[1]] != 'root' or os.environ[names[2]] != 'datacollect_trial':
-            raise ValueError('Only root / datacollect_trial is allowed in this pilot')
+        if not socket.is_absolute():
+            raise ValueError('Use an absolute path for DATACOLLECT_DB_SOCKET')
         self.conn = pymysql.connect(
             unix_socket=str(socket), user=os.environ[names[1]], database=os.environ[names[2]],
             password=os.environ.get('DATACOLLECT_DB_PASSWORD', ''), charset='utf8mb4',
@@ -80,7 +78,18 @@ class Store:
             self.conn.rollback()
             raise
 
+    def lookup(self, row):
+        keys = ('channel', 'project', 'kind', 'native_key')
+        result = self.query('SELECT item_id FROM item JOIN source USING (source_id) '
+                            'WHERE channel=%s AND project=%s AND kind=%s AND native_key=%s',
+                            tuple(row[k].encode('utf-8') for k in keys))
+        if not result:
+            raise ValueError(f'Object not registered: {row["native_key"]}')
+        return result[0]['item_id']
+
     def items(self, ids=None):
+        if ids is not None:
+            ids = list(ids)
         where = '' if ids is None else ' WHERE item_id IN (' + ','.join(['%s'] * len(ids)) + ')'
         if ids == []:
             return []
@@ -101,9 +110,9 @@ class Store:
             self.execute("UPDATE item SET status='working',worker=%s,attempts=attempts+1,reason=NULL WHERE item_id=%s",
                          (worker, item_id))
             attempt_id = self.execute('INSERT INTO attempt(item_id,worker) VALUES(%s,%s)', (item_id, worker))
-            self.conn.commit()
             row = self.items([item_id])[0]
             row['attempt_id'] = attempt_id
+            self.conn.commit()
             return row
         except BaseException:
             self.conn.rollback()
@@ -120,8 +129,11 @@ class Store:
             raise ValueError('Unknown item fields')
         self.conn.begin()
         try:
-            current = self.query('SELECT status,worker FROM item WHERE item_id=%s FOR UPDATE', (row['item_id'],))[0]
-            if current != {'status': 'working', 'worker': row['worker']}:
+            current = self.query(
+                "SELECT i.status,i.worker FROM item i JOIN attempt a USING(item_id) "
+                "WHERE i.item_id=%s AND a.attempt_id=%s AND a.outcome='working' FOR UPDATE",
+                (row['item_id'], row['attempt_id']))
+            if not current or current[0] != {'status': 'working', 'worker': row['worker']}:
                 raise ValueError('Task no longer owned by this worker')
             assignments = ','.join(f'{key}=%s' for key in fields)
             if assignments:

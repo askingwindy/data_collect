@@ -23,9 +23,17 @@ def length_status(count):
     return 'pending_review'
 
 
-EMAIL = re.compile(r'(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w.-])')
+EMAIL = re.compile(r'(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w-]|\.[A-Za-z0-9])')
 # Context is required for number-like privacy candidates; ordinary code constants stay intact.
-LABELLED = re.compile(r'(?i)(?P<label>\b(?:phone|mobile|telephone|id_card|bank_card|social_account)\b\s*[:=]\s*[\'\"]?)(?P<value>\+?[\w@. -]{5,40})')
+LABELLED = re.compile(
+    r"""(?i)(?P<label>\b(?:phone|mobile|telephone|id_card|bank_card)\b[ \t]*"""
+    r"""(?:[:=][ \t]*['"]|:[ \t]*|=[ \t]*(?=\+?[0-9]{7,19}X?[ \t]*(?:[\n,#]|$))))"""
+    r"""(?P<value>\+?[0-9][0-9 ()-]{4,35}[0-9X])(?![\w-])"""
+)
+SOCIAL_LITERAL = re.compile(
+    r"""(?i)(?P<label>\bsocial_account[ \t]*(?:[:=][ \t]*['"]|:[ \t]*(?=@)))"""
+    r"""(?P<value>@?[\w.-]{3,40})(?![\w@.-])"""
+)
 
 
 def clean(raw):
@@ -44,8 +52,9 @@ def clean(raw):
             replacements[key] = f'ANON_{category.upper()}_{counts[category]}'
         return replacements[key]
 
+    for pattern in (LABELLED, SOCIAL_LITERAL):
+        text = pattern.sub(lambda m: m['label'] + replace(m['value'], 'labelled_identifier'), text)
     text = EMAIL.sub(lambda m: replace(m.group(), 'email'), text)
-    text = LABELLED.sub(lambda m: m['label'] + replace(m['value'], 'labelled_identifier'), text)
     return text, {'normalization': 'UTF-8, BOM removed, CRLF/CR to LF; indentation preserved',
                   'denoising': 'raw file: no navigation extraction; reject HTML/LFS/binary',
                   'anonymized_unique_values': dict(counts),

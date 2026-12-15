@@ -94,7 +94,7 @@ def fetch(store, row):
             final_row = dict(row, url=response.url)
             validate_origin(final_row)
             # Preserve bytes already received on interrupted downloads, never as a complete original.
-            partial = target.with_suffix('.partial')
+            partial = target.with_suffix(f'.{row["attempt_id"]}.partial')
             partial.parent.mkdir(parents=True, exist_ok=True)
             size = 0
             with partial.open('wb') as stream:
@@ -110,16 +110,18 @@ def fetch(store, row):
             partial.unlink()
             evidence.update(received_bytes=size, content_length=length, final_url=response.url,
                             retrieval='full HTTP 200; expected source bytes match')
-    store.execute('UPDATE item SET raw_location=%s,boundary_note=%s WHERE item_id=%s AND worker=%s',
-                  (str(target), json.dumps(evidence, ensure_ascii=False), row['item_id'], row['worker']))
+    store.execute("UPDATE item SET raw_location=%s,boundary_note=%s WHERE item_id=%s AND worker=%s "
+                  "AND status='working' AND attempts=%s",
+                  (str(target), json.dumps(evidence, ensure_ascii=False), row['item_id'], row['worker'], row['attempts']))
     return raw, target, evidence
 
 
-def exact_matches(store, text, item_id):
+def exact_matches(store, text, item_id, sample_group):
     data = text.encode('utf-8')
+    scope = " AND sample_group='test'" if sample_group == 'test' else " AND sample_group<>'test'"
     candidates = store.query('SELECT item_id,text_location,token_count,status FROM item '
                              'WHERE text_bytes=%s AND line_breaks=%s AND text_location IS NOT NULL '
-                             'AND item_id<>%s ORDER BY item_id', (len(data), text.count('\n'), item_id))
+                             'AND item_id<>%s' + scope + ' ORDER BY item_id', (len(data), text.count('\n'), item_id))
     return [r for r in candidates if same_text(Path(r['text_location']).read_bytes(), data)]
 
 
@@ -132,7 +134,7 @@ def process(store, row, counter):
     if store.query("SELECT GET_LOCK('datacollect-final-text',30) AS acquired")[0]['acquired'] != 1:
         raise ValueError('Final text comparison lock busy; retry the same object')
     try:
-        matches = exact_matches(store, text, row['item_id'])
+        matches = exact_matches(store, text, row['item_id'], row['sample_group'])
         reusable = [r for r in matches if r['token_count'] is not None]
         count = reusable[0]['token_count'] if reusable else counter.count(text)
         status = length_status(count)

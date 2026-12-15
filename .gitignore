@@ -1,0 +1,22 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# 本机设置及运行产物
+.DS_Store
+.env
+.env.*
+!.env.example
+*.local.toml
+*.local.cnf
+*.log
+/work/
+/data/
+/delivery/
+/output/
+/tmp/

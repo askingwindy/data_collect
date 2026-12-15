@@ -1,0 +1,62 @@
+CREATE TABLE IF NOT EXISTS source (
+ source_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ channel VARBINARY(64) NOT NULL,
+ project VARBINARY(512) NOT NULL,
+ UNIQUE KEY origin (channel, project)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS item (
+ item_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ source_id BIGINT UNSIGNED NOT NULL,
+ kind VARBINARY(64) NOT NULL,
+ native_key VARBINARY(2048) NOT NULL,
+ url TEXT NOT NULL,
+ rights_url TEXT NOT NULL,
+ domain VARCHAR(255) NOT NULL,
+ primary_language VARCHAR(128) NOT NULL,
+ type VARCHAR(128) NOT NULL,
+ expected_bytes BIGINT UNSIGNED NOT NULL,
+ sample_group VARCHAR(32) NOT NULL DEFAULT 'pilot',
+ status VARCHAR(32) NOT NULL DEFAULT 'queued',
+ worker VARCHAR(255),
+ reason TEXT,
+ attempts INT NOT NULL DEFAULT 0,
+ raw_location TEXT,
+ text_location TEXT,
+ boundary_note JSON,
+ processing_note JSON,
+ text_bytes BIGINT UNSIGNED,
+ line_breaks BIGINT UNSIGNED,
+ token_count BIGINT UNSIGNED,
+ duplicate_of BIGINT UNSIGNED,
+ created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+ updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+ UNIQUE KEY native_object (source_id, kind, native_key),
+ KEY queue (status, item_id),
+ KEY text_candidates (text_bytes, line_breaks),
+ FOREIGN KEY (source_id) REFERENCES source(source_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS attempt (
+ attempt_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ item_id BIGINT UNSIGNED NOT NULL,
+ worker VARCHAR(255) NOT NULL,
+ started_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+ ended_at DATETIME(6),
+ outcome VARCHAR(32) NOT NULL DEFAULT 'working',
+ reason TEXT,
+ requests INT NOT NULL DEFAULT 0,
+ bytes_in BIGINT UNSIGNED NOT NULL DEFAULT 0,
+ FOREIGN KEY (item_id) REFERENCES item(item_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS review (
+ review_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ item_id BIGINT UNSIGNED NOT NULL,
+ related_item_id BIGINT UNSIGNED,
+ check_name VARCHAR(64) NOT NULL,
+ result VARCHAR(32) NOT NULL,
+ reason TEXT NOT NULL,
+ checked_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+ FOREIGN KEY (item_id) REFERENCES item(item_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

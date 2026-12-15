@@ -1,0 +1,9 @@
+channel,project,kind,native_key,url,rights_url,domain,primary_language,type,expected_bytes
+GitHub,pandas-dev/pandas,code,pandas/core/frame.py,https://raw.githubusercontent.com/pandas-dev/pandas/main/pandas/core/frame.py,https://github.com/pandas-dev/pandas/blob/main/LICENSE,Data Analysis,Python,完整源码,740097
+GitHub,pandas-dev/pandas,code,pandas/core/series.py,https://raw.githubusercontent.com/pandas-dev/pandas/main/pandas/core/series.py,https://github.com/pandas-dev/pandas/blob/main/LICENSE,Data Analysis,Python,完整源码,349073
+GitHub,pandas-dev/pandas,code,pandas/core/groupby/groupby.py,https://raw.githubusercontent.com/pandas-dev/pandas/main/pandas/core/groupby/groupby.py,https://github.com/pandas-dev/pandas/blob/main/LICENSE,Data Analysis,Python,完整源码,195318
+GitHub,pandas-dev/pandas,code,pandas/__init__.py,https://raw.githubusercontent.com/pandas-dev/pandas/main/pandas/__init__.py,https://github.com/pandas-dev/pandas/blob/main/LICENSE,Data Analysis,Python,完整源码,8376
+GitHub,numpy/numpy,code,numpy/ma/core.py,https://raw.githubusercontent.com/numpy/numpy/main/numpy/ma/core.py,https://github.com/numpy/numpy/blob/main/LICENSE.txt,Scientific Computing,Python,完整源码,302260
+GitHub,numpy/numpy,code,numpy/lib/_function_base_impl.py,https://raw.githubusercontent.com/numpy/numpy/main/numpy/lib/_function_base_impl.py,https://github.com/numpy/numpy/blob/main/LICENSE.txt,Scientific Computing,Python,完整源码,198053
+GitHub,numpy/numpy,code,numpy/_core/fromnumeric.py,https://raw.githubusercontent.com/numpy/numpy/main/numpy/_core/fromnumeric.py,https://github.com/numpy/numpy/blob/main/LICENSE.txt,Scientific Computing,Python,完整源码,153710
+GitHub,numpy/numpy,code,numpy/__init__.py,https://raw.githubusercontent.com/numpy/numpy/main/numpy/__init__.py,https://github.com/numpy/numpy/blob/main/LICENSE.txt,Scientific Computing,Python,完整源码,25251

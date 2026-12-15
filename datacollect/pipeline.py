@@ -1,0 +1,170 @@
+import csv
+import json
+import os
+import tempfile
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from .store import ROOT, WORK
+from .text import clean, length_status, same_text
+
+FIELDS = ['channel', 'project', 'kind', 'native_key', 'url', 'rights_url', 'domain',
+          'primary_language', 'type', 'expected_bytes']
+
+
+def manifest(path):
+    with Path(path).open(newline='', encoding='utf-8') as stream:
+        reader = csv.DictReader(stream)
+        if reader.fieldnames != FIELDS:
+            raise ValueError('Manifest header must match the documented pilot columns')
+        rows = list(reader)
+    for row in rows:
+        if None in row or any(not row.get(k) for k in FIELDS) or int(row['expected_bytes']) <= 0:
+            raise ValueError('Incomplete manifest row')
+        validate_origin(row)
+    return rows
+
+
+def validate_origin(row):
+    url = urlsplit(row['url'])
+    prefix = '/' + row['project'] + '/'
+    suffix = '/' + row['native_key']
+    path = unquote(url.path)
+    if (row['channel'] != 'GitHub' or row['kind'] != 'code' or url.scheme != 'https'
+            or url.netloc != 'raw.githubusercontent.com' or url.query or url.fragment
+            or not path.startswith(prefix) or not path.endswith(suffix)
+            or len(path) <= len(prefix) + len(suffix)):
+        raise ValueError('Pilot accepts original GitHub raw native code files only')
+    rights = urlsplit(row['rights_url'])
+    if rights.scheme != 'https' or rights.netloc != 'github.com' or not rights.path.startswith(prefix):
+        raise ValueError('Rights reference must point into the original project')
+
+
+class RawRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        if target.scheme != 'https' or target.netloc != 'raw.githubusercontent.com':
+            raise ValueError('Redirect is not a GitHub raw origin')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def write_once(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Publish only a fully flushed file; interruption cannot leave a final half-file.
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.writing-', delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            if not same_text(path.read_bytes(), data):
+                raise ValueError(f'Existing file differs; preserve it and review: {path}')
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def fetch(store, row):
+    validate_origin(row)
+    target = WORK / 'raw' / f'{row["item_id"]}.txt'
+    evidence = {'url': row['url'], 'native_key': row['native_key'],
+                'expected_bytes': row['expected_bytes'], 'scope': 'HTTP transport and single-file boundary only',
+                'semantic_completeness': 'pending_review'}
+    if target.exists():
+        raw = target.read_bytes()
+        if len(raw) != row['expected_bytes']:
+            raise ValueError('Stored raw bytes do not match registered original size')
+        evidence['retrieval'] = 'reuse saved full original; no network request'
+    else:
+        store.execute('UPDATE attempt SET requests=requests+1 WHERE attempt_id=%s', (row['attempt_id'],))
+        request = Request(row['url'], headers={'User-Agent': 'DataCollect-internal-pilot',
+                                               'Accept-Encoding': 'identity'})
+        with build_opener(RawRedirect()).open(request, timeout=45) as response:
+            if response.status != 200 or response.headers.get('Content-Range'):
+                raise ValueError('Not a full HTTP 200 response')
+            if response.headers.get('Content-Encoding', 'identity') != 'identity':
+                raise ValueError('Unexpected encoded response')
+            if response.headers.get_content_type() not in ('text/plain', 'application/octet-stream'):
+                raise ValueError('Not a raw text response')
+            final_row = dict(row, url=response.url)
+            validate_origin(final_row)
+            # Preserve bytes already received on interrupted downloads, never as a complete original.
+            partial = target.with_suffix('.partial')
+            partial.parent.mkdir(parents=True, exist_ok=True)
+            size = 0
+            with partial.open('wb') as stream:
+                while chunk := response.read(65536):
+                    stream.write(chunk)
+                    size += len(chunk)
+                    store.execute('UPDATE attempt SET bytes_in=%s WHERE attempt_id=%s', (size, row['attempt_id']))
+            length = response.headers.get('Content-Length')
+            if size != row['expected_bytes'] or (length is not None and size != int(length)):
+                raise ValueError(f'Incomplete/changed original: received {size}, expected {row["expected_bytes"]}')
+            raw = partial.read_bytes()
+            write_once(target, raw)
+            partial.unlink()
+            evidence.update(received_bytes=size, content_length=length, final_url=response.url,
+                            retrieval='full HTTP 200; expected source bytes match')
+    store.execute('UPDATE item SET raw_location=%s,boundary_note=%s WHERE item_id=%s AND worker=%s',
+                  (str(target), json.dumps(evidence, ensure_ascii=False), row['item_id'], row['worker']))
+    return raw, target, evidence
+
+
+def exact_matches(store, text, item_id):
+    data = text.encode('utf-8')
+    candidates = store.query('SELECT item_id,text_location,token_count,status FROM item '
+                             'WHERE text_bytes=%s AND line_breaks=%s AND text_location IS NOT NULL '
+                             'AND item_id<>%s ORDER BY item_id', (len(data), text.count('\n'), item_id))
+    return [r for r in candidates if same_text(Path(r['text_location']).read_bytes(), data)]
+
+
+def process(store, row, counter):
+    raw, raw_path, boundary = fetch(store, row)
+    text, note = clean(raw)
+    text_path = WORK / 'text' / f'{row["item_id"]}.txt'
+    write_once(text_path, text.encode('utf-8'))
+    # Serialize final selection across workers; byte/line groups locate candidates, full bodies decide.
+    if store.query("SELECT GET_LOCK('datacollect-final-text',30) AS acquired")[0]['acquired'] != 1:
+        raise ValueError('Final text comparison lock busy; retry the same object')
+    try:
+        matches = exact_matches(store, text, row['item_id'])
+        reusable = [r for r in matches if r['token_count'] is not None]
+        count = reusable[0]['token_count'] if reusable else counter.count(text)
+        status = length_status(count)
+        representative = next((r for r in matches if r['status'] == 'pending_review'), None)
+        reason = {'rejected': 'Final body below 32000 tokens',
+                  'boundary': '32000–32767 tokens: counting boundary requires confirmation',
+                  'pending_review': 'Length passed; rights, privacy, prohibited content, depth and near duplicates pending'}[status]
+        duplicate_of = None
+        if status == 'pending_review' and representative:
+            status, duplicate_of = 'duplicate', representative['item_id']
+            reason = 'Final UTF-8 body directly equals pending independent candidate; representative not yet accepted'
+        note['token_count_reused_from'] = reusable[0]['item_id'] if reusable else None
+        store.finish(row, status, reason, raw_location=str(raw_path), text_location=str(text_path),
+                     boundary_note=json.dumps(boundary, ensure_ascii=False),
+                     processing_note=json.dumps(note, ensure_ascii=False), text_bytes=len(text.encode('utf-8')),
+                     line_breaks=text.count('\n'), token_count=count, duplicate_of=duplicate_of)
+    finally:
+        store.query("SELECT RELEASE_LOCK('datacollect-final-text')")
+
+
+def run(store, ids, worker, counter):
+    results = []
+    while row := store.claim(ids, worker):
+        try:
+            process(store, row, counter)
+        except KeyboardInterrupt:
+            store.finish(row, 'interrupted', 'Operator interrupt; retry original item explicitly')
+            break
+        except Exception as exc:
+            # Avoid copying URLs or personal text from an exception into distributable reports.
+            store.finish(row, 'failed', f'{type(exc).__name__}: {str(exc)[:500]}')
+        result = store.items([row['item_id']])[0]
+        results.append({'item_id': result['item_id'], 'status': result['status'], 'token_count': result['token_count']})
+        print(json.dumps(results[-1], ensure_ascii=False), flush=True)
+    return results

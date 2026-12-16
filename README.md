@@ -1,5 +1,7 @@
 # DataCollect · 原生代码长文
 
+GitHub 仓库为 [askingwindy/data_collect](https://github.com/askingwindy/data_collect)，项目标识为 `dataCollectFor2612`。
+
 **12 月 16 日进度**　[甲方技术评审稿](docs/原生代码长文采集与交付方案.html)可离线打开。[五个 Maven 工程全模块实采](docs/Maven全模块实采与118份复核.md)检查 25,551 份源码类文件，40 份达长，扣除同源等问题后新增 3 份生产实现和 3 份测试值得复审。既有 94 份和上一轮新增 24 份已逐件复核，108 份附条件推荐，10 份暂缓。独立质审通过、正式入选与客户验收均为 0。详见[工程进度](docs/项目进度.md)和[采购规范](request/03_文本-原生代码长文_技术规范书.pdf)。
 
 | 阅读顺序 | 用途 |

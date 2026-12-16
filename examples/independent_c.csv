@@ -1,0 +1,19 @@
+channel,project,kind,native_key,url,rights_url,domain,primary_language,type,expected_bytes
+GitHub,git/git,code,diff.c,https://raw.githubusercontent.com/git/git/v2.50.0/diff.c,https://github.com/git/git/blob/v2.50.0/COPYING,Software Engineering,C,完整源码,210187
+GitHub,git/git,code,sequencer.c,https://raw.githubusercontent.com/git/git/v2.50.0/sequencer.c,https://github.com/git/git/blob/v2.50.0/COPYING,Software Engineering,C,完整源码,192847
+GitHub,git/git,code,merge-ort.c,https://raw.githubusercontent.com/git/git/v2.50.0/merge-ort.c,https://github.com/git/git/blob/v2.50.0/COPYING,Software Engineering,C,完整源码,179478
+GitHub,git/git,code,apply.c,https://raw.githubusercontent.com/git/git/v2.50.0/apply.c,https://github.com/git/git/blob/v2.50.0/COPYING,Software Engineering,C,完整源码,137895
+GitHub,git/git,code,revision.c,https://raw.githubusercontent.com/git/git/v2.50.0/revision.c,https://github.com/git/git/blob/v2.50.0/COPYING,Software Engineering,C,完整源码,128645
+GitHub,git/git,code,dir.c,https://raw.githubusercontent.com/git/git/v2.50.0/dir.c,https://github.com/git/git/blob/v2.50.0/COPYING,Software Engineering,C,完整源码,113526
+GitHub,git/git,code,read-cache.c,https://raw.githubusercontent.com/git/git/v2.50.0/read-cache.c,https://github.com/git/git/blob/v2.50.0/COPYING,Software Engineering,C,完整源码,111589
+GitHub,git/git,code,graph.c,https://raw.githubusercontent.com/git/git/v2.50.0/graph.c,https://github.com/git/git/blob/v2.50.0/COPYING,Software Engineering,C,完整源码,41331
+GitHub,git/git,code,bisect.c,https://raw.githubusercontent.com/git/git/v2.50.0/bisect.c,https://github.com/git/git/blob/v2.50.0/COPYING,Software Engineering,C,完整源码,31915
+GitHub,curl/curl,code,lib/http.c,https://raw.githubusercontent.com/curl/curl/curl-8_14_1/lib/http.c,https://github.com/curl/curl/blob/curl-8_14_1/COPYING,Network Protocol,C,完整源码,150109
+GitHub,curl/curl,code,lib/ftp.c,https://raw.githubusercontent.com/curl/curl/curl-8_14_1/lib/ftp.c,https://github.com/curl/curl/blob/curl-8_14_1/COPYING,Network Protocol,C,完整源码,141906
+GitHub,curl/curl,code,lib/url.c,https://raw.githubusercontent.com/curl/curl/curl-8_14_1/lib/url.c,https://github.com/curl/curl/blob/curl-8_14_1/COPYING,Network Protocol,C,完整源码,123682
+GitHub,curl/curl,code,lib/multi.c,https://raw.githubusercontent.com/curl/curl/curl-8_14_1/lib/multi.c,https://github.com/curl/curl/blob/curl-8_14_1/COPYING,Network Protocol,C,完整源码,117683
+GitHub,curl/curl,code,lib/http2.c,https://raw.githubusercontent.com/curl/curl/curl-8_14_1/lib/http2.c,https://github.com/curl/curl/blob/curl-8_14_1/COPYING,Network Protocol,C,完整源码,98278
+GitHub,curl/curl,code,lib/setopt.c,https://raw.githubusercontent.com/curl/curl/curl-8_14_1/lib/setopt.c,https://github.com/curl/curl/blob/curl-8_14_1/COPYING,Network Protocol,C,完整源码,89566
+GitHub,curl/curl,code,lib/mime.c,https://raw.githubusercontent.com/curl/curl/curl-8_14_1/lib/mime.c,https://github.com/curl/curl/blob/curl-8_14_1/COPYING,Network Protocol,C,完整源码,63286
+GitHub,curl/curl,code,lib/easy.c,https://raw.githubusercontent.com/curl/curl/curl-8_14_1/lib/easy.c,https://github.com/curl/curl/blob/curl-8_14_1/COPYING,Network Protocol,C,完整源码,38061
+GitHub,curl/curl,code,lib/transfer.c,https://raw.githubusercontent.com/curl/curl/curl-8_14_1/lib/transfer.c,https://github.com/curl/curl/blob/curl-8_14_1/COPYING,Network Protocol,C,完整源码,31421

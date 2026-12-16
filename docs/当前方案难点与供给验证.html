@@ -17,7 +17,7 @@
 <aside aria-label="报告书签">
 <div class="wordmark">工程技术简报 / 供给验证</div>
 <nav aria-label="章节目录">
-<a href="#judgment">01 当前判断</a><a href="#mechanisms">02 难点机制</a><a href="#lineage">03 正文与同源</a><a href="#field">04 新上游实采</a><a href="#scale">05 规模反推</a><a href="#decisions">06 下一轮决策</a>
+<a href="#judgment">01 当前判断</a><a href="#mechanisms">02 四项核心难点</a><a href="#lineage">03 正文与同源</a><a href="#field">04 新上游实采</a><a href="#scale">05 规模反推</a><a href="#production">06 量产验证</a><a href="#decisions">07 下一轮决策</a>
 </nav>
 <p class="aside-note">2026 年 12 月 16 日<br>双方技术评审稿<br><br>先看候选能留下多少，<br>再看新仓库能贡献多少。</p>
 </aside>
@@ -25,7 +25,7 @@
 <header>
 <p class="eyebrow">供给验证工程简报 · 2026-12-16</p>
 <h1>当前方案难点<br>与供给验证</h1>
-<p class="lead">从 114 份预筛候选中，已有 112 份通过内部回读。要回答能否交付 1,600 万条，还得从未筛选的上游开始，逐个核实独立原件数量、许可范围和复核成本。</p>
+<p class="lead">从 114 份预筛候选中，已有 112 份通过内部回读。要判断能否交付 1,600 万条，还要验证独立原件有多少、近重复能否识别、质量检查能否自动化，以及每天究竟能稳定交付多少条。</p>
 <div class="meta"><span>原生代码长文</span><span>采购与工程联合评审</span><span>按完整单文件试算</span></div>
 </header>
 <section id="judgment">
@@ -49,7 +49,17 @@
 </tbody></table>
 </section>
 <section id="mechanisms">
-<h2><span class="index">02 / 难点机制</span>达长之后，仍有四道会改变净留存的判断</h2>
+<h2><span class="index">02 / 四项核心难点</span>哪些问题决定了交付规模和工期？</h2>
+<table class="responsive">
+<caption>从采集到交付，需要分别验证四件事</caption>
+<thead><tr><th scope="col">核心难点</th><th scope="col">今天的观察</th><th scope="col">下一步判断依据</th></tr></thead>
+<tbody>
+<tr><td data-label="核心难点">数据供给</td><td data-label="今天的观察">629 份新达长文件中有 212 份优先复核，分布在 61 个项目。</td><td data-label="判断依据">把零产和未测项目纳入统计，核实剩余独立上游及平均净产。</td></tr>
+<tr><td data-label="核心难点">近重复识别</td><td data-label="今天的观察">改名后的同源实现可能漏检，共用许可和模板可能误报。</td><td data-label="判断依据">复读重复段与关键差异，抽查未命中对象，分开报告误判和漏检。</td></tr>
+<tr><td data-label="核心难点">质量自动化</td><td data-label="今天的观察">程序能测量长度并定位生成标记。正文深度、测试语义与适用许可仍需结合上下文。</td><td data-label="判断依据">分层核对误收、误拒、复核工时及积压，确定人工检查范围。</td></tr>
+<tr><td data-label="核心难点">量产</td><td data-label="今天的观察">单机处理和隔离环境恢复已测。持续净日产与单位成本尚未测得。</td><td data-label="判断依据"><a href="#production">单机与双机对照</a>，验证并发正确性、断机恢复和净新增收益。</td></tr>
+</tbody></table>
+<h3>哪些材料即使达长也要再看？</h3>
 <ol class="rail">
 <li><div><b>模块边界要先于长度确定</b><p>此前发现 48 个模块没有达长单件，但每个模块的主源码分别计数后相加都超过门槛。例如 RocketMQ 存储模块的 153 份主源码合计 370,613 Token，按单文件计算仍是 0 条。在双方确认目录、依赖和连续性之前，保留原件，不拼接计量。</p></div></li>
 <li><div><b>高 Token 可能来自低有效信息密度</b><p>数值表、嵌入资源、声明、配置访问器、生成模板和测试数据都可撑长。C/C++ 实采中的 CRC 表和图片 / 证书字节表尤其明显。不能把分词成功当成实现深度通过。下一步按全文主体和可追踪调用 / 分支逐件复读。</p></div></li>
@@ -139,10 +149,20 @@
 </div>
 <p>本次查询 <a href="https://crates.io/api/v1/crates?page=1&amp;per_page=1">crates.io 目录</a>时返回 412,353 个包名。即使把每个包都当成一个独立来源，要单靠该目录达到目标，平均每个包也要贡献约 38.8 条合格原件。多个包可能来自同一上游，一个项目也可能被不同渠道重复收录。</p><p>再看 <a href="https://deb.debian.org/debian/dists/stable/main/source/">Debian stable 的源码包目录</a>，本次留存的目录有 37,591 个源码包名，其中 3,091 个以 rust- 开头。这一组只提取到 1,303 个不同的非空主页地址。主页也可能缺失或被多个项目共用。因此两个目录不能直接相加，必须核实真实上游和每个上游的净贡献。</p>
 </section>
+<section id="production">
+<h2><span class="index">06 / 量产验证</span>双机每天能多交付多少条？</h2>
+<p>当前程序按清单在单机运行，处理完便退出。三次离线试验每次使用 50 个合成对象，四进程速度达到单进程的 1.77～1.86 倍。试验没有包含真实网络、人工复核和持续出包，不能据此推算双机产量。</p>
+<div class="split">
+<div class="example"><span class="case-label">第一步 / 单机基准</span><h3>找出哪一步开始积压</h3><p>从同一来源清单开始，逐步记录取回、清洗、分词、重合复核、质量放行和写片回读。把失败、零产、重试、复核工时和存储峰值一起登记。</p></div>
+<div class="example"><span class="case-label">第二步 / 双机对照</span><h3>确认两台机器不会多交或漏交</h3><p>计划让两台机器共用任务库、原件和历史判重记录，统一出包。测试同时领取、跨来源同文、同长异文、断机接续和写片中断，逐行核对恢复结果。</p></div>
+</div>
+<div class="note amber"><p><strong>量产按实际结果计数。</strong>每日记录首次进入正式分片并回读一致的合格、唯一原件，另记撤回和整改。客户验收单列。若下载加快，待复核队列却持续增长，应先处理复核积压。只有净新增和单位成本支持扩容，才据实估算机器数量。</p></div>
+<p class="caption">按本轮内部预览 112 行共 27,726,621 字节的均值推算，1,600 万行 JSONL 约 3.96 TB。原件、数据库、清洗正文、备份和整改空间另计。实际容量取决于最终样本分布。</p>
+</section>
 <section id="decisions">
-<h2><span class="index">06 / 下一轮决策</span>哪些结果会改变扩量计划？</h2>
+<h2><span class="index">07 / 下一轮决策</span>哪些结果会改变扩量计划？</h2>
 <table class="responsive">
-<caption>下一轮应当改变哪一个不确定性</caption>
+<caption>下一轮最需要确认的验收与供给问题</caption>
 <thead><tr><th scope="col">决策问题</th><th scope="col">下一步与证据</th><th scope="col">做完才能回答</th></tr></thead>
 <tbody>
 <tr><td data-label="决策问题">从陌生项目起步，实际净留存多少？</td><td data-label="下一步与证据">固定来源分层清单，补 422 件预算未测与 12 件失败处置。把已测、未测、失败及零产全部保留。</td><td data-label="才能回答">观察范围内的逐项目净件分布、成本和淘汰原因。仍不能外推未知总体。</td></tr>

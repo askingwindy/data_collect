@@ -32,6 +32,17 @@ def token_band(count):
     return TOKEN_BANDS[0] if count < 32000 else TOKEN_BANDS[1] if count < 32768 else TOKEN_BANDS[2]
 
 
+def prior_clean_failures(boundary, received, completed):
+    # fetch() publishes the complete original *before* clean(). Only the explicit
+    # post-download failure is evidence here. A full-length HTTP failure isn't.
+    if boundary.get('retrieval') != 'reuse saved full original; no network request':
+        return []
+    return [a['attempt_id'] for a in received
+            if a['outcome'] == 'failed' and a.get('clean_failed_after_fetch')
+            and any(b['attempt_id'] > a['attempt_id'] and b['requests'] == 0 and b['bytes_in'] == 0
+                    for b in completed)]
+
+
 def summary(objects):
     counted = [r for r in objects if r.get('recomputed_tokens') is not None]
     tokens = [r['recomputed_tokens'] for r in counted]
@@ -46,6 +57,7 @@ def summary(objects):
                   historical_received_bytes=sum(r['received_bytes'] for r in objects),
                   completed_attempts_without_new_request=sum(a['requests'] == 0 and a['outcome'] in ('pending_review', 'rejected', 'boundary', 'duplicate') for r in objects for a in r['attempts']),
                   corrected_originals_reused_without_redownload=sum(bool(r.get('retrieval_evidence', {}).get('corrected_prior_partial_equal_raw_attempt_ids')) for r in objects),
+                  originals_reused_after_clean_failure=sum(bool(r.get('retrieval_evidence', {}).get('prior_clean_failure_attempt_ids')) for r in objects),
                   complete_original_bytes=sum(r.get('raw_bytes', 0) for r in objects),
                   item_ids=[r['item_id'] for r in objects])
     return result
@@ -80,7 +92,9 @@ def audit(store, paths, model_path, preview_path=None):
     store.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
     try:
         all_items = store.items()
-        attempts = store.query('SELECT attempt_id,item_id,outcome,requests,bytes_in FROM attempt ORDER BY attempt_id')
+        attempts = store.query('SELECT attempt_id,item_id,outcome,requests,bytes_in,'
+                               'reason=%s AS clean_failed_after_fetch FROM attempt ORDER BY attempt_id',
+                               ('ValueError: Empty, binary or replacement-character text',))
         corrections = store.query("SELECT item_id,reason FROM review WHERE check_name='origin_size_reconcile' AND result='corrected' ORDER BY review_id")
     finally:
         store.conn.rollback()
@@ -137,6 +151,7 @@ def audit(store, paths, model_path, preview_path=None):
             completed = [a for a in history if a['outcome'] in ('pending_review', 'rejected', 'boundary', 'duplicate')]
             received = [a for a in history if a['requests'] > 0 and a['bytes_in'] == len(raw)]
             direct = [a['attempt_id'] for a in received if a in completed]
+            clean_reuses = prior_clean_failures(boundary, received, completed)
             reused = []
             for note in corrections_by_id[item_id]:
                 evidence = json.loads(note)
@@ -149,9 +164,10 @@ def audit(store, paths, model_path, preview_path=None):
             result['retrieval_evidence'] = dict(full_received_attempt_ids=[a['attempt_id'] for a in received],
                                                 completed_attempt_ids=[a['attempt_id'] for a in completed],
                                                 direct_completed_download_attempt_ids=direct,
+                                                prior_clean_failure_attempt_ids=clean_reuses,
                                                 corrected_prior_partial_equal_raw_attempt_ids=reused)
-            if not completed or not (direct or reused):
-                result['errors'].append('No full received-attempt evidence, or no directly equal corrected partial supporting reuse')
+            if not completed or not (direct or reused or clean_reuses):
+                result['errors'].append('No completed download or supported reuse of a retained original')
             text, _ = clean(raw)
             count = counter.count(text)
             recomputed[item_id] = text

@@ -1,0 +1,4 @@
+channel,project,url,domain,selection_reason
+GNU official release,glibc,https://ftp.gnu.org/gnu/glibc/glibc-2.41.tar.xz,Programming Language Runtime,Native allocator loader and runtime implementations
+GNU official release,emacs,https://ftp.gnu.org/gnu/emacs/emacs-30.1.tar.xz,Editor and Language Runtime,Native C and Lisp editor and interpreter implementations
+Apache official release,hadoop,https://archive.apache.org/dist/hadoop/common/hadoop-3.4.1/hadoop-3.4.1-src.tar.gz,Distributed Systems,Native Java storage scheduling and distributed processing implementations

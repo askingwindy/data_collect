@@ -31,19 +31,39 @@ CONTACT = re.compile(
     r'_dot_(?P<tld>[a-z]{2,})(?![\w-])', re.I | re.ASCII
 )
 SPACED_CONTACT = re.compile(
-    r'(?P<label><[ \t]*)(?P<user>[a-z0-9._%+-]+)[ \t]+at[ \t]+'
+    r'(?P<label>(?:(?P<bracket><)|\be-?mail:)[ \t]*)(?P<user>[a-z0-9._%+-]+)[ \t]+at[ \t]+'
     r'(?P<domain>[a-z0-9.-]+(?:[ \t]+dot[ \t]+[a-z0-9-]+)*)'
-    r'[ \t]+dot[ \t]+(?P<tld>[a-z]{2,})(?=[ \t]*>)', re.I | re.ASCII
+    r'[ \t]+dot[ \t]+(?P<tld>[a-z]{2,})(?(bracket)(?=[ \t]*>)|(?![\w-]))', re.I | re.ASCII
 )
 # A literal dot is common in addresses quoted from mailing-list archives.
 # Require enclosing brackets or an attributed archive quote, since phrases
 # such as "documentation at example.org" are ordinary references.
 DOTTED_CONTACT = re.compile(
-    r'(?P<label><[ \t]*|^[^\n]*?/pipermail/[^\n]*\n[^\n]*?\b)'
+    r'(?P<label><[ \t]*|(?P<paren>\()[ \t]*|^[^\n]*?/pipermail/[^\n]*\n[^\n]*?\b)'
     r'(?P<user>[a-z0-9._%+-]+)[ \t]+at[ \t]+(?P<domain>[a-z0-9.-]+)'
-    r'\.(?P<tld>[a-z]{2,})(?![\w.-])', re.I | re.ASCII | re.M
+    r'\.(?P<tld>[a-z]{2,})(?![\w.-])(?(paren)(?=[ \t]*\)))', re.I | re.ASCII | re.M
 )
 UNICODE_EXAMPLE = re.compile(r"""\bU\+FFFD[ \t]+(['"])\ufffd\1""", re.I)
+DECODE_EXPECTATION = re.compile(r'\[errors\.UndecodableBytesDefect\](?:\s*\*\s*(\d+))?,')
+
+
+def unexplained_replacement(text):
+    # Count only unexplained characters. The source and its byte offsets stay intact.
+    if '\ufffd' not in text:
+        return False
+    lines = UNICODE_EXAMPLE.sub('', text).split('\n')
+    for i, line in enumerate(lines):
+        if '\ufffd' not in line:
+            continue
+        # An email parser test can deliberately show the expected decoded value
+        # after the expected error count and the same escaped Unicode values.
+        defect = DECODE_EXPECTATION.fullmatch(lines[i - 1].strip()) if i else None
+        value = line.strip()
+        if (not defect or value[0] not in "\"'" or not value.endswith(value[0] + ',')
+                or line.count('\ufffd') != int(defect[1] or '1')
+                or sum(s.lower().count(r'\ufffd') for s in lines[max(0, i-6):i-1]) < line.count('\ufffd')):
+            return True
+    return False
 
 
 def has_email(value):
@@ -64,9 +84,7 @@ SOCIAL_LITERAL = re.compile(
 
 def clean(raw):
     text = raw.decode('utf-8-sig', errors='strict').replace('\r\n', '\n').replace('\r', '\n')
-    # The Go manual prints the literal replacement character beside its code
-    # point. Only exempt that explicit notation, leaving the original untouched.
-    if not text.strip() or '\x00' in text or ('\ufffd' in text and '\ufffd' in UNICODE_EXAMPLE.sub('', text)):
+    if not text.strip() or '\x00' in text or unexplained_replacement(text):
         raise ValueError('Empty, binary or replacement-character text')
     if text.lstrip().lower().startswith(('<!doctype html', '<html', 'version https://git-lfs.github.com/spec/')):
         raise ValueError('HTML or Git LFS pointer, not the native raw file')

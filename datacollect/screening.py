@@ -65,11 +65,31 @@ def physical_lines(text, keepends=False):
 
 def inspect_quality(candidate):
     lines = physical_lines(candidate.text, keepends=True)
+    python_class = re.compile(r'^\s*class\s+[^\W\d]\w*(?=\s*[:\[(])')
+    python_def = re.compile(r'^\s*(?:async\s+)?def\s+[^\W\d]\w*(?=\s*[\[(])')
+    mapping_start = re.compile(r'^\s*(?:[^\W\d]\w*(?:\.[^\W\d]\w*)*(?:\s*:\s*[^=]+)?\s*=\s*)?\{')
+    mapping_key = re.compile(r'''(?:^|[,{])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*:''')
+    class_lines, def_lines, mapping_lines = [], [], []
+    mapping_key_markers = mapping_bytes = longest_line_bytes = 0
     numeric_lines, hex_lines, generated, tests, registrations, functions = [], [], [], [], [], []
     literal_count = literal_chars = dense_bytes = 0
     hex_runs = hex_chars = hex_bytes = 0
     possible_hex_digits = {}
     for number, line in enumerate(lines, 1):
+        line_bytes = len(line.encode('utf-8'))
+        longest_line_bytes = max(longest_line_bytes, line_bytes)
+        if python_class.search(line):
+            class_lines.append(number)
+        if python_def.search(line):
+            def_lines.append(number)
+        # Only scan quoted-key delimiters on an actual long literal-mapping line.
+        # No AST, evaluation, key strings or values are retained in the evidence.
+        if line_bytes >= 64000 and mapping_start.search(line) and line.rstrip().rstrip(';').endswith('}'):
+            key_count = sum(1 for _ in mapping_key.finditer(line))
+            if key_count >= 1000:
+                mapping_lines.append(number)
+                mapping_key_markers += key_count
+                mapping_bytes += line_bytes
         literals = list(NUMBER.finditer(line))
         chars = sum(len(m.group()) for m in literals)
         literal_count += len(literals)
@@ -117,7 +137,11 @@ def inspect_quality(candidate):
                   long_hex_runs=hex_runs, long_hex_characters=hex_chars, long_hex_dense_lines=len(hex_lines),
                   long_hex_region_bytes=hex_bytes, long_hex_byte_share=hex_bytes / size if size else 0,
                   test_marker_lines=len(tests), documentation_registration_calls=len(registrations),
-                  explicit_generated_marker_lines=len(generated), python_go_function_declarations=len(functions))
+                  explicit_generated_marker_lines=len(generated), python_go_function_declarations=len(functions),
+                  python_class_declarations=len(class_lines), python_function_declarations=len(def_lines),
+                  longest_physical_line_bytes=longest_line_bytes,
+                  long_mapping_lines=len(mapping_lines), long_mapping_quoted_key_markers=mapping_key_markers,
+                  long_mapping_line_bytes=mapping_bytes, long_mapping_byte_share=mapping_bytes / size if size else 0)
     findings = []
 
     def add(rule, evidence, reason):
@@ -139,6 +163,12 @@ def inspect_quality(candidate):
     if len(registrations) >= 20:
         add('documentation_registration', registrations,
             'At least 20 direct documentation registration calls; assess as documentation/template material rather than assume algorithm implementation')
+    if len(class_lines) >= 100 and not def_lines:
+        add('many_class_declarations_without_def', class_lines,
+            'At least 100 Python-style class declaration lines and zero lexical def/async def declarations; inspect model/schema registration versus implementation depth, runtime methods are not inferred')
+    if mapping_lines and mapping_bytes * 2 >= size:
+        add('single_line_mapping_data', mapping_lines,
+            'Each indicated literal-mapping line is >=64000 UTF-8 bytes with >=1000 quoted key-colon markers; together they cover >=50% of body bytes. Counts are lexical, not AST parsing; inspect dictionary/data versus technical implementation, never auto-reject')
     return dict(ref=candidate.ref, source=candidate.source, token_count=candidate.tokens,
                 token_count_provenance='input_record_or_local_tokenizer', status=candidate.status,
                 counts=counts, findings=findings, result='manual_review_suggested' if findings else 'no_rule_hit_not_quality_pass')

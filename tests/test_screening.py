@@ -10,6 +10,48 @@ from scripts.screen_candidates import cohort_statistics, document_candidates, my
 
 
 class ScreeningTests(unittest.TestCase):
+    def test_many_classes_without_def_suggests_review_with_counts_only(self):
+        text = '\n'.join(f'class Schema{n}(BaseModel):\n    field_{n}: str' for n in range(120))
+        result = inspect_quality(Candidate('unrelated-id', text))
+        finding = next(f for f in result['findings'] if f['rule'] == 'many_class_declarations_without_def')
+        self.assertEqual(result['counts']['python_class_declarations'], 120)
+        self.assertEqual(result['counts']['python_function_declarations'], 0)
+        self.assertEqual(finding['line_ranges'][0], [1, 1])
+        self.assertEqual(finding['line_ranges'][-1], [239, 239])
+        self.assertEqual(finding['action'], 'manual_review_suggested')
+        self.assertNotIn('Schema119', json.dumps(result))
+        changed_ref = inspect_quality(Candidate('item:1', text))
+        self.assertEqual(result['findings'], changed_ref['findings'])
+
+    def test_class_rule_preserves_method_and_small_class_controls(self):
+        classes = '\n'.join(f'class Type{n}:\n    pass' for n in range(120))
+        for text in (classes + '\n    def compute(self):\n        return 1',
+                     classes + '\nasync def calculate():\n    return 1',
+                     '\n'.join(f'class Small{n}:\n    pass' for n in range(99)),
+                     '\n'.join(f'class LikeJava{n} {{ int value; }}' for n in range(120))):
+            self.assertNotIn('many_class_declarations_without_def',
+                             {f['rule'] for f in inspect_quality(Candidate('control', text))['findings']})
+
+    def test_single_line_mapping_data_counts_quoted_keys_without_content(self):
+        text = 'records = {' + ', '.join(f'"entry_{n:05d}": {n}' for n in range(6000)) + '}\n'
+        result = inspect_quality(Candidate('mapping', text))
+        finding = next(f for f in result['findings'] if f['rule'] == 'single_line_mapping_data')
+        self.assertEqual(result['counts']['long_mapping_quoted_key_markers'], 6000)
+        self.assertEqual(result['counts']['long_mapping_line_bytes'], len(text.encode()))
+        self.assertEqual(result['counts']['long_mapping_byte_share'], 1)
+        self.assertEqual(finding['line_ranges'], [[1, 1]])
+        self.assertEqual(finding['action'], 'manual_review_suggested')
+        self.assertNotIn('entry_00000', json.dumps(result))
+
+    def test_mapping_rule_excludes_strings_calls_small_maps_and_minor_data(self):
+        mapping = '{' + ', '.join(f'"entry_{n:05d}": {n}' for n in range(6000)) + '}'
+        controls = ['payload = ' + repr(mapping), 'result = combine(' + ', '.join('"argument"' for _ in range(9000)) + ')',
+                    'tiny = {"a": 1}', 'values = ' + mapping + '\n' + ('def calculate():\n    return original_algorithm()\n' * 10000)]
+        for text in controls:
+            with self.subTest(length=len(text)):
+                result = inspect_quality(Candidate('control', text))
+                self.assertNotIn('single_line_mapping_data', {f['rule'] for f in result['findings']})
+
     def test_form_feed_does_not_create_a_physical_line(self):
         text = 'first\n\fpage header\nlast\n'
         self.assertEqual(physical_lines(text), ['first', '\fpage header', 'last'])

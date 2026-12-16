@@ -13,6 +13,17 @@ from datacollect.text import clean, has_email
 
 
 class ReviewTests(unittest.TestCase):
+    def test_audit_distinguishes_clean_failure_from_partial_transport(self):
+        from scripts.audit_survey import prior_clean_failures
+        boundary = {'retrieval': 'reuse saved full original; no network request'}
+        failed = dict(attempt_id=9, outcome='failed', clean_failed_after_fetch=True)
+        done = dict(attempt_id=10, requests=0, bytes_in=0)
+        self.assertEqual(prior_clean_failures(boundary, [failed], [done]), [9])
+        self.assertEqual(prior_clean_failures(boundary, [dict(failed, clean_failed_after_fetch=False)], [done]), [])
+        self.assertEqual(prior_clean_failures({}, [failed], [done]), [])
+        for bad in (dict(done, attempt_id=8), dict(done, requests=1), dict(done, bytes_in=8)):
+            self.assertEqual(prior_clean_failures(boundary, [failed], [bad]), [])
+
     def test_spaced_contact_in_attribution(self):
         raw = (b'/* Copyright (C) Example <writer at sub dot example dot org> */\n'
                b'# writer@sub.example.org\n# Look at the dot product\n')
@@ -31,6 +42,16 @@ class ReviewTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 clean(malformed)
 
+    def test_parenthesized_and_explicitly_labelled_author_contacts(self):
+        raw = (b'# writer (dev at example.org)\n# E-mail: dev AT example DOT org\n'
+               b'# Email: dev AT sub DOT example DOT org\n# (look at item.value before return)\n')
+        body, note = clean(raw)
+        self.assertTrue(has_email(raw.decode()))
+        self.assertFalse(has_email(body))
+        self.assertEqual(note['anonymized_unique_values'], {'email': 2})
+        self.assertEqual(body.count('ANON_EMAIL_1'), 2)
+        self.assertIn('look at item.value before return', body)
+
     def test_dotted_contact_preserves_plain_reference(self):
         source = (b'/* Example <dev at example.org> */\n'
                   b'// https://example.org/pipermail/list/thread\n'
@@ -41,6 +62,14 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('available at example.org and at 0x00', body)
         self.assertTrue(has_email(source.decode()))
         self.assertFalse(has_email(body))
+
+    def test_expected_unicode_errors_are_not_transport_damage(self):
+        source = "'a\\uFFFDb',\n[errors.UndecodableBytesDefect],\n'a\ufffdb',"
+        self.assertEqual(clean(source.encode())[0], source)
+        for damaged in (source + '\n# unreadable \ufffd', source.replace(r'\uFFFD', 'x'),
+                        source.replace('],', ']*2,'), source.replace('Defect', 'Other')):
+            with self.assertRaises(ValueError):
+                clean(damaged.encode())
 
     def test_generated_file_header_and_ordinary_documentation(self):
         from datacollect.screening import GENERATED

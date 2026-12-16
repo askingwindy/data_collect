@@ -1,0 +1,321 @@
+"""Readable evidence only. No body excerpts, automatic rejection or acceptance."""
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from itertools import combinations
+
+
+@dataclass
+class Candidate:
+    ref: str
+    text: str = field(repr=False)
+    source: dict = field(default_factory=dict)
+    tokens: int | None = None
+    status: str | None = None
+
+
+NUMBER = re.compile(r'(?<![\w.])[-+]?(?:0[xX][0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?(?:[pP][-+]?\d+)?|(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?)[fFdDlLuU]*(?![\w.])')
+LONG_HEX = re.compile(r'(?i)(?<![\w.])(?:0x[0-9a-f]{24,}|(?=[0-9a-f]*[a-f])[0-9a-f]{24,})(?![\w.]|[-+]\d)')
+DECIMAL_DUMP_ROW = re.compile(r'^\s*(?P<value>[0-9]{24,})\s*[,;]?\s*$')
+GENERATED = re.compile(
+    r'(?i)\b(?:code generated.*do not edit|automatically generated (?:file|code)\b|'
+    r'(?:file|code) (?:was |is )?automatically generated|'
+    r'this (?:file|code) (?:was |is )?generated|generated (?:file|code).*do not edit|'
+    r'do not edit.*generated)\b|^[\s/*#!-]*(?:file\s+(?:auto[- ]?)?generated\s+(?:by|from)\b|'
+    r'automatically generated(?=\s+(?:by|from)\b|[.!,\s*/-]*$))'
+)
+TEST_DRIVER = re.compile(r'\b(?:func\s+Test\w*\s*\(|def\s+test_\w*\s*\(|testing\.T\b|@Test\b|void\s+test\w*\s*\()')
+DOC_REGISTRATION = re.compile(r'^\s*(?:add_newdoc(?:_ufunc)?\s*\(|PyDoc_STRVAR\s*\()')
+FUNCTION = re.compile(r'^\s*(?:def\s+\w+\s*\(|(?:func\s+(?:\([^)]*\)\s*)?\w+\s*\())')
+
+
+def ranges(positions):
+    result = []
+    for position in sorted(set(positions)):
+        if result and position == result[-1][1] + 1:
+            result[-1][1] = position
+        else:
+            result.append([position, position])
+    return result
+
+
+def complement(total, intervals):
+    result, end = [], 0
+    for start, stop in intervals:
+        if start > end + 1:
+            result.append([end + 1, start - 1])
+        end = max(end, stop)
+    if end < total:
+        result.append([end + 1, total])
+    return result
+
+
+def physical_lines(text, keepends=False):
+    """Use physical LF lines; RFC form feeds remain characters, not extra line numbers."""
+    if not text:
+        return []
+    result = text.split('\n')
+    trailing = text.endswith('\n')
+    if trailing:
+        result.pop()
+    if keepends:
+        return [line + ('\n' if n < len(result) - 1 or trailing else '') for n, line in enumerate(result)]
+    return result
+
+
+def inspect_quality(candidate):
+    lines = physical_lines(candidate.text, keepends=True)
+    numeric_lines, hex_lines, generated, tests, registrations, functions = [], [], [], [], [], []
+    literal_count = literal_chars = dense_bytes = 0
+    hex_runs = hex_chars = hex_bytes = 0
+    possible_hex_digits = {}
+    for number, line in enumerate(lines, 1):
+        literals = list(NUMBER.finditer(line))
+        chars = sum(len(m.group()) for m in literals)
+        literal_count += len(literals)
+        literal_chars += chars
+        pure_numeric_row = bool(literals) and not NUMBER.sub('', line).strip(' \t\r\n,;{}[]()+-')
+        if pure_numeric_row or (len(literals) >= 2 and chars >= 20 and chars >= len(line.strip()) * 0.45):
+            numeric_lines.append(number)
+            dense_bytes += len(line.encode('utf-8'))
+        runs = list(LONG_HEX.finditer(line))
+        run_chars = sum(len(m.group()) for m in runs)
+        hex_runs += len(runs)
+        hex_chars += run_chars
+        if run_chars >= 24 and run_chars >= len(line.strip()) * 0.45:
+            hex_lines.append(number)
+            hex_bytes += len(line.encode('utf-8'))
+        elif pure_digits := DECIMAL_DUMP_ROW.fullmatch(line):
+            possible_hex_digits[number] = (len(pure_digits['value']), len(line.encode('utf-8')))
+        if GENERATED.search(line):
+            generated.append(number)
+        if TEST_DRIVER.search(line):
+            tests.append(number)
+        if DOC_REGISTRATION.search(line):
+            registrations.append(number)
+        if FUNCTION.search(line):
+            functions.append(number)
+    # All-digit dump rows are ambiguous alone. Include them only in a contiguous region
+    # anchored by explicit/pure hex-letter evidence; decimal fractions never enter this path.
+    pending, included = list(hex_lines), set(hex_lines)
+    while pending:
+        position = pending.pop()
+        for neighbor in (position - 1, position + 1):
+            if neighbor in possible_hex_digits and neighbor not in included:
+                chars, line_bytes = possible_hex_digits[neighbor]
+                included.add(neighbor)
+                pending.append(neighbor)
+                hex_lines.append(neighbor)
+                hex_runs += 1
+                hex_chars += chars
+                hex_bytes += line_bytes
+    size = len(candidate.text.encode('utf-8'))
+    share = dense_bytes / size if size else 0
+    counts = dict(lines=len(lines), utf8_bytes=size, numeric_literals=literal_count,
+                  numeric_literal_characters=literal_chars, numeric_dense_lines=len(numeric_lines),
+                  numeric_dense_line_bytes=dense_bytes, numeric_dense_byte_share=share,
+                  long_hex_runs=hex_runs, long_hex_characters=hex_chars, long_hex_dense_lines=len(hex_lines),
+                  long_hex_region_bytes=hex_bytes, long_hex_byte_share=hex_bytes / size if size else 0,
+                  test_marker_lines=len(tests), documentation_registration_calls=len(registrations),
+                  explicit_generated_marker_lines=len(generated), python_go_function_declarations=len(functions))
+    findings = []
+
+    def add(rule, evidence, reason):
+        findings.append(dict(rule=rule, line_ranges=ranges(evidence), reason=reason,
+                             action='manual_review_suggested'))
+
+    if literal_count >= 100 and share >= 0.35:
+        add('numeric_table_dominance', numeric_lines,
+            'At least 100 numeric literals and numeric-dense lines account for >=35% of final UTF-8 bytes; includes pure single-number rows, inspect table/logic balance, not a rejection rule')
+        if tests:
+            add('test_driver_with_dense_data', numeric_lines + tests,
+                'Test-driver markers coexist with dominant numeric lines; distinguish test fixture volume from implementation depth')
+    if len(hex_lines) >= 8 and hex_chars >= 512:
+        add('long_hex_constant_region', hex_lines,
+            'At least 8 hex-dense lines and 512 characters in literal hexadecimal runs of >=24 characters; adjacent all-digit dump rows need hex-region context, byte share includes complete matching lines, inspect dictionary/table versus explanatory content, do not remove automatically')
+    if generated:
+        add('explicit_generated_marker', generated,
+            'Explicit generation wording found; verify whether it describes this original or a quoted example')
+    if len(registrations) >= 20:
+        add('documentation_registration', registrations,
+            'At least 20 direct documentation registration calls; assess as documentation/template material rather than assume algorithm implementation')
+    return dict(ref=candidate.ref, source=candidate.source, token_count=candidate.tokens,
+                token_count_provenance='input_record_or_local_tokenizer', status=candidate.status,
+                counts=counts, findings=findings, result='manual_review_suggested' if findings else 'no_rule_hit_not_quality_pass')
+
+
+def _blocks(left, right, seeds, min_lines, min_chars):
+    diagonals = defaultdict(list)
+    result = []
+    for a, b in sorted(seeds):
+        offset = b - a
+        if any(start <= a <= stop for start, stop in diagonals[offset]):
+            continue
+        start_a, start_b = a, b
+        while start_a and start_b and left[start_a - 1] == right[start_b - 1]:
+            start_a -= 1
+            start_b -= 1
+        stop_a, stop_b = a, b
+        while stop_a + 1 < len(left) and stop_b + 1 < len(right) and left[stop_a + 1] == right[stop_b + 1]:
+            stop_a += 1
+            stop_b += 1
+        diagonals[offset].append((start_a, stop_a))
+        common = left[start_a:stop_a + 1]
+        chars = sum(len(line) for line in common)
+        if len(common) >= min_lines and chars >= min_chars and sum(bool(line.strip()) for line in common) >= 3:
+            result.append(dict(left=[start_a + 1, stop_a + 1], right=[start_b + 1, stop_b + 1],
+                               lines=len(common), characters=chars))
+    return sorted(result, key=lambda r: (r['left'], r['right']))
+
+
+def compare_candidates(candidates, min_anchor_chars=24, min_block_lines=4, min_block_chars=160,
+                       max_anchor_documents=8, max_anchor_occurrences=64):
+    """Index actual raw lines; expand exact runs only for pairs sharing useful original lines.
+
+    High-fanout original lines become shared-context groups instead of all-pairs expansion.
+    All omissions are counted. Connected evidence groups do not imply duplicate equivalence.
+    """
+    if min_anchor_chars < 1 or min_block_lines < 1 or min_block_chars < 1 or max_anchor_documents < 2 or max_anchor_occurrences < 2:
+        raise ValueError('Positive line/block limits and at least two anchor documents/occurrences required')
+    if len({c.ref for c in candidates}) != len(candidates):
+        raise ValueError('Candidate references must be unique')
+    lines = [physical_lines(c.text) for c in candidates]
+    body_groups = defaultdict(list)
+    index = defaultdict(lambda: defaultdict(list))
+    for n, candidate in enumerate(candidates):
+        # Full original strings are keys, never summaries or derived comparison values.
+        body_groups[candidate.text].append(n)
+        for position, line in enumerate(lines[n]):
+            if len(line.strip()) >= min_anchor_chars:
+                index[line][n].append(position)
+    exact = [dict(members=[candidates[n].ref for n in members], size=len(members),
+                  relation='full_text_identical', lines=len(lines[members[0]]),
+                  utf8_bytes=len(candidates[members[0]].text.encode('utf-8')))
+             for members in body_groups.values() if len(members) > 1]
+    exact_group = {n: members[0] for members in body_groups.values() for n in members}
+    seeds = defaultdict(set)
+    shared_groups = {}
+    suppressed_lines = suppressed_occurrences = 0
+    for postings in index.values():
+        if len(postings) < 2:
+            continue
+        occurrences = sum(map(len, postings.values()))
+        if len(postings) > max_anchor_documents or occurrences > max_anchor_occurrences:
+            suppressed_lines += 1
+            suppressed_occurrences += occurrences
+            members = tuple(sorted(postings))
+            group = shared_groups.setdefault(members, dict(raw_line_values=0, positions=defaultdict(set)))
+            group['raw_line_values'] += 1
+            for n, positions in postings.items():
+                group['positions'][n].update(p + 1 for p in positions)
+            continue
+        for a, b in combinations(sorted(postings), 2):
+            if exact_group[a] == exact_group[b]:
+                continue
+            seeds[a, b].update((p, q) for p in postings[a] for q in postings[b])
+    pairs = []
+    edges = []
+    for (a, b), positions in sorted(seeds.items()):
+        blocks = _blocks(lines[a], lines[b], positions, min_block_lines, min_block_chars)
+        if not blocks:
+            continue
+        left_ranges = ranges(n for block in blocks for n in range(block['left'][0], block['left'][1] + 1))
+        right_ranges = ranges(n for block in blocks for n in range(block['right'][0], block['right'][1] + 1))
+        matched_a = sum(stop - start + 1 for start, stop in left_ranges)
+        matched_b = sum(stop - start + 1 for start, stop in right_ranges)
+        large = ((matched_a >= 100 and matched_a * 2 >= len(lines[a])) or
+                 (matched_b >= 100 and matched_b * 2 >= len(lines[b])))
+        relation = 'suspected_large_shared_body' if large else 'local_shared_content'
+        if left_ranges == right_ranges and len(left_ranges) == 1 and left_ranges[0][0] == 1 and left_ranges[0][1] <= 80:
+            relation = 'shared_header_context'
+        pairs.append(dict(left=candidates[a].ref, right=candidates[b].ref, relation=relation,
+                          left_source=candidates[a].source, right_source=candidates[b].source,
+                          blocks=blocks, left_lines=len(lines[a]), right_lines=len(lines[b]),
+                          matched_left_lines=matched_a, matched_right_lines=matched_b,
+                          left_same_ranges=left_ranges, right_same_ranges=right_ranges,
+                          left_difference_ranges=complement(len(lines[a]), left_ranges),
+                          right_difference_ranges=complement(len(lines[b]), right_ranges),
+                          action='inspect_context_and_differences_not_auto_reject'))
+        edges.append((a, b))
+    adjacency = defaultdict(set)
+    for a, b in edges:
+        adjacency[a].add(b)
+        adjacency[b].add(a)
+    groups, visited = [], set()
+    for start in sorted(adjacency):
+        if start in visited:
+            continue
+        pending, members = [start], set()
+        while pending:
+            n = pending.pop()
+            if n in members:
+                continue
+            members.add(n)
+            pending.extend(adjacency[n] - members)
+        visited.update(members)
+        groups.append(dict(members=[candidates[n].ref for n in sorted(members)], size=len(members),
+                           relation='connected_evidence_only_not_duplicate_equivalence'))
+    common = []
+    for members, group in shared_groups.items():
+        covered = {candidates[n].ref: len(positions) for n, positions in group['positions'].items()}
+        large = any(len(positions) >= 100 and len(positions) * 2 >= len(lines[n])
+                    for n, positions in group['positions'].items())
+        common.append(dict(members=[candidates[n].ref for n in members], size=len(members),
+                           distinct_shared_original_lines=group['raw_line_values'],
+                           covered_lines=covered,
+                           line_ranges={candidates[n].ref: ranges(p) for n, p in group['positions'].items()},
+                           difference_ranges={candidates[n].ref: complement(len(lines[n]), ranges(p))
+                                              for n, p in group['positions'].items()},
+                           large_shared_content_evidence=large, continuous_alignment_verified=False,
+                           relation='frequent_large_shared_content_requires_group_review' if large else
+                                    'frequent_or_repeated_raw_lines_not_expanded_all_pairs'))
+    return dict(exact_groups=exact, pairs=pairs, evidence_groups=groups, common_context_groups=common,
+                statistics=dict(objects=len(candidates), indexed_distinct_original_lines=len(index),
+                                candidate_pairs=len(seeds), compared_pairs=len(seeds), reported_pairs=len(pairs),
+                                possible_pairs=len(candidates) * (len(candidates) - 1) // 2,
+                                suppressed_high_fanout_line_values=suppressed_lines,
+                                suppressed_high_fanout_occurrences=suppressed_occurrences,
+                                maximum_evidence_group=max((g['size'] for g in groups + exact + common), default=0)),
+                parameters=dict(min_anchor_characters=min_anchor_chars, min_block_lines=min_block_lines,
+                                min_block_characters=min_block_chars, max_anchor_documents=max_anchor_documents,
+                                max_anchor_occurrences=max_anchor_occurrences),
+                limitations=['No renamed-line or paraphrase comparison: extensive renaming can be missed',
+                             'Changed wrapping or indentation can break literal runs',
+                             'Short shared material below anchor/block thresholds is not reported',
+                             'Frequent/repeated raw-line groups are listed without all-pairs expansion',
+                             'Counts and line coverage explain evidence; they do not establish procurement similarity or acceptance'])
+
+
+def known_case_validation():
+    """Fixed semantic controls, with an intentional measured miss for extensive renaming."""
+    base = [f'    output_{n:03d} = source_{n:03d} * factor_{n:03d} + adjustment_{n:03d}' for n in range(140)]
+    cases = [
+        ('full_equal', base, base, True),
+        ('changed_comment', base[:70] + ['# original calculation comment'] + base[70:],
+         base[:70] + ['# revised explanatory comment'] + base[70:], True),
+        ('repost_added_removed_edges', ['# original title'] + base + ['# original footer'],
+         ['# republished preface', '# additional context'] + base + ['# new footer'], True),
+        ('few_variable_changes', base, base[:70] + [base[70].replace('source_', 'input_')] + base[71:], True),
+        ('extensive_renaming', base, [line.replace('output_', 'result_').replace('source_', 'input_')
+                                      .replace('factor_', 'weight_').replace('adjustment_', 'offset_') for line in base], True),
+        ('template_only_independent_logic', ['# Shared library license paragraph number %02d' % n for n in range(16)] + base,
+         ['# Shared library license paragraph number %02d' % n for n in range(16)] +
+         [f'    independent_{n:03d} = validate_record_{n:03d}(configuration_{n:03d})' for n in range(140)], False),
+        ('long_template_independent_logic', ['# Shared license/template explanatory sentence number %03d' % n for n in range(140)] + base,
+         ['# Shared license/template explanatory sentence number %03d' % n for n in range(140)] +
+         [f'    independent_{n:03d} = validate_record_{n:03d}(configuration_{n:03d})' for n in range(140)], False),
+        ('independent', base, [f'    other_{n:03d} = parse_message_{n:03d}(network_buffer_{n:03d})' for n in range(140)], False),
+    ]
+    result = []
+    for name, left, right, expected in cases:
+        comparison = compare_candidates([Candidate('left', '\n'.join(left)), Candidate('right', '\n'.join(right))])
+        actual = bool(comparison['exact_groups'] or any(p['relation'] == 'suspected_large_shared_body' for p in comparison['pairs']))
+        result.append(dict(case=name, expected_near_review=expected, actual_near_review=actual,
+                           shared_content_found=bool(comparison['exact_groups'] or comparison['pairs']),
+                           false_positive=actual and not expected, missed=expected and not actual,
+                           relations=[p['relation'] for p in comparison['pairs']] +
+                           [g['relation'] for g in comparison['exact_groups']]))
+    return dict(cases=result, actual_hits=sum(c['actual_near_review'] for c in result),
+                true_positive_hits=sum(c['actual_near_review'] and c['expected_near_review'] for c in result),
+                false_positives=sum(c['false_positive'] for c in result), misses=sum(c['missed'] for c in result),
+                note='Synthetic controls test literal evidence discovery; not an estimate of corpus error rate. Large templates can trigger a review false positive; extensive renaming can be missed.')

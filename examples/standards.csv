@@ -1,0 +1,13 @@
+source,native_key,category,url,rights_url,start_marker,end_marker
+RFC Editor,rfc8259,data_format,https://www.rfc-editor.org/rfc/rfc8259.txt,https://trustee.ietf.org/license-info,Request for Comments: 8259,Author's Address
+RFC Editor,rfc8949,data_format,https://www.rfc-editor.org/rfc/rfc8949.txt,https://trustee.ietf.org/license-info,Request for Comments: 8949,Authors' Addresses
+RFC Editor,rfc8610,data_description,https://www.rfc-editor.org/rfc/rfc8610.txt,https://trustee.ietf.org/license-info,Request for Comments: 8610,Authors' Addresses
+RFC Editor,rfc3987,internationalization,https://www.rfc-editor.org/rfc/rfc3987.txt,https://trustee.ietf.org/license-info,Request for Comments: 3987,Authors' Addresses
+RFC Editor,rfc5890,internationalization,https://www.rfc-editor.org/rfc/rfc5890.txt,https://trustee.ietf.org/license-info,Request for Comments: 5890,Author's Address
+RFC Editor,rfc3629,internationalization,https://www.rfc-editor.org/rfc/rfc3629.txt,https://trustee.ietf.org/license-info,Request for Comments: 3629,Author's Address
+RFC Editor,rfc1951,compression,https://www.rfc-editor.org/rfc/rfc1951.txt,https://trustee.ietf.org/license-info,Request for Comments: 1951,Security Considerations
+RFC Editor,rfc7932,compression,https://www.rfc-editor.org/rfc/rfc7932.txt,https://trustee.ietf.org/license-info,Request for Comments: 7932,Authors' Addresses
+Go,spec,language_specification,https://go.dev/ref/spec,https://go.dev/LICENSE,The Go Programming Language Specification,unify per the element matching mode.
+Go,mem,memory_model,https://go.dev/ref/mem,https://go.dev/LICENSE,The Go Memory Model,don't be clever.
+Go,effective_go,development_guide,https://go.dev/doc/effective_go,https://go.dev/LICENSE,Effective Go,Go is powerful enough to make a lot happen in a few lines.
+Go,asm,assembler_guide,https://go.dev/doc/asm,https://go.dev/LICENSE,A Quick Guide to Go's Assembler,BYTE $0x0F; BYTE $0x77

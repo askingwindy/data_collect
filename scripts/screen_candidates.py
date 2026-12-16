@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Read-only final-body quality and literal-overlap evidence, never acceptance decisions."""
+import argparse
+import json
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from datacollect.screening import Candidate, compare_candidates, inspect_quality, known_case_validation
+from datacollect.store import ROOT, WORK, Store
+from datacollect.text import CounterTokens
+
+
+# Labels from the reviewed development set, used only AFTER content screening.
+# The screening module receives no IDs or filenames as classification features.
+DEVELOPMENT = {
+    'numeric_tables': {'ids': [233, 260], 'expected_rule': 'numeric_table_dominance'},
+    'dense_data_with_logic_or_tests': {'ids': [261, 262], 'expected_rule': 'numeric_table_dominance'},
+    'documentation_registration': {'ids': [194, 196], 'expected_rule': 'documentation_registration'},
+    'general_engineering_control': {'ids': [1, 2, 3, 5, 6, 7, 122, 123, 124, 125, 126, 127, 128, 129,
+                                           130, 131, 132, 195, 197, 234, 284, 285, 286, 287, 288, 293, 294],
+                                    'expected_rule': None},
+}
+
+
+def mysql_candidates():
+    # Use the same explicit connection as the collector, including read-only accounts.
+    store = Store()
+    try:
+        if store.simulation:
+            raise ValueError('Screening real sources cannot use the isolated engine test database')
+        store.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+        store.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
+        rows = store.query('SELECT item_id,source_id,channel,token_count,status,text_location,text_bytes,line_breaks '
+                           'FROM item JOIN source USING(source_id) WHERE sample_group<>%s AND channel<>%s '
+                           'AND kind=%s AND token_count>=32768 AND text_location IS NOT NULL ORDER BY item_id',
+                           ('test', b'Test', b'code'))
+    finally:
+        store.conn.rollback()
+        store.close()
+    result, errors = [], []
+    for row in rows:
+        ref = f'item:{row["item_id"]}'
+        try:
+            data = Path(row['text_location']).read_bytes()
+            text = data.decode('utf-8', errors='strict')
+            if not text.strip():
+                raise ValueError('empty')
+            # Reports intentionally omit URLs, project/account names, paths, authors and text excerpts.
+            result.append(Candidate(ref, text, dict(kind='mysql_code', source_id=row['source_id'], channel=row['channel']),
+                                    row['token_count'], row['status']))
+            if len(data) != row['text_bytes'] or text.count('\n') != row['line_breaks']:
+                errors.append(dict(ref=ref, reason='stored_byte_or_LF_count_differs_from_current_final_file'))
+        except (OSError, UnicodeError, ValueError) as exc:
+            errors.append(dict(ref=ref, reason='final_body_read_failed', error_type=type(exc).__name__))
+    return result, errors, len(rows)
+
+
+def document_candidates(directories, tokenizer):
+    result, errors, inputs = [], [], []
+    counter = None
+    seen = set()
+    for directory_no, directory in enumerate(directories, 1):
+        directory = directory.resolve()
+        files = sorted(directory.rglob('*.clean.txt')) if directory.is_dir() else []
+        inputs.append(dict(directory_index=directory_no, exists=directory.is_dir(), matching_files=len(files)))
+        if not directory.is_dir():
+            errors.append(dict(directory_index=directory_no, reason='optional_document_directory_missing'))
+        for file_no, path in enumerate(files, 1):
+            ref = f'document:{directory_no}:{file_no}'
+            if path.resolve() in seen:
+                continue
+            seen.add(path.resolve())
+            try:
+                text = path.read_bytes().decode('utf-8', errors='strict')
+                if not text.strip():
+                    raise ValueError('empty')
+                if counter is None:
+                    counter = CounterTokens(tokenizer)
+                result.append(Candidate(ref, text,
+                                        dict(kind='local_document', directory_index=directory_no, sorted_file_index=file_no,
+                                             relative_file=(path.relative_to(ROOT) if path.is_relative_to(ROOT)
+                                                            else path.relative_to(directory)).as_posix()),
+                                        counter.count(text), 'external_document_not_registered'))
+            except (OSError, UnicodeError, ValueError) as exc:
+                errors.append(dict(ref=ref, reason='document_read_or_count_failed', error_type=type(exc).__name__))
+    return result, errors, inputs
+
+
+def development_validation(quality, overlap):
+    by_ref = {r['ref']: r for r in quality}
+    groups = {}
+    for name, definition in DEVELOPMENT.items():
+        present = [i for i in definition['ids'] if f'item:{i}' in by_ref]
+        hits = [i for i in present if by_ref[f'item:{i}']['findings']]
+        expected = definition['expected_rule']
+        expected_hits = [i for i in present if expected and any(f['rule'] == expected for f in by_ref[f'item:{i}']['findings'])]
+        groups[name] = dict(expected_items=len(definition['ids']), present_ids=present,
+                           missing_ids=[i for i in definition['ids'] if i not in present], any_rule_hit_ids=hits,
+                           expected_rule=expected, expected_rule_hit_ids=expected_hits,
+                           expected_rule_missed_ids=[i for i in present if expected and i not in expected_hits])
+    known_local = []
+    for a, b, left_range, right_range in [(1, 2, [15189, 15208], [5397, 5416]), (293, 294, [1, 26], [1, 26])]:
+        pair = next((p for p in overlap['pairs'] if p['left'] == f'item:{a}' and p['right'] == f'item:{b}'), None)
+        matching = [] if pair is None else [block for block in pair['blocks']
+                    if block['left'][0] <= left_range[0] and block['left'][1] >= left_range[1]
+                    and block['right'][0] <= right_range[0] and block['right'][1] >= right_range[1]
+                    and block['right'][0] - block['left'][0] == right_range[0] - left_range[0]]
+        known_local.append(dict(items=[a, b], expected_known_run_lines=left_range[1] - left_range[0] + 1,
+                                expected_left_range=left_range, expected_right_range=right_range,
+                                found=bool(matching),
+                                actual_relation=pair['relation'] if pair else None,
+                                whole_text_claimed=False,
+                                matching_blocks=matching))
+    return dict(groups=groups, known_local_shared_cases=known_local,
+                note='Development annotations are review suggestions; engineering-control hits require inspection, not automatic false-positive/rejection labels')
+
+
+def cohort_statistics(quality):
+    development_ids = {i for group in DEVELOPMENT.values() for i in group['ids']}
+    groups = {}
+    for row in quality:
+        if row['ref'].startswith('document:'):
+            cohort = 'external_documents'
+        else:
+            item_id = int(row['ref'].split(':')[1])
+            cohort = ('initial_33_development' if item_id in development_ids else
+                      'new_code_after_301_unlabelled' if item_id > 301 else 'other_historical_code_unlabelled')
+        group = groups.setdefault(cohort, dict(objects=0, objects_with_suggestions=0, rule_counts=Counter(), refs=[]))
+        group['objects'] += 1
+        group['objects_with_suggestions'] += bool(row['findings'])
+        group['rule_counts'].update(f['rule'] for f in row['findings'])
+        group['refs'].append(row['ref'])
+    return groups
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=WORK / 'validation/screening-dev')
+    parser.add_argument('--documents', action='append', type=Path, help='Repeatable directories of *.clean.txt; default standards and validation/documents')
+    parser.add_argument('--tokenizer', type=Path, default=WORK / 'models/qwen2.5.json')
+    args = parser.parse_args()
+    started = time.perf_counter()
+    candidates, errors, mysql_selected = mysql_candidates()
+    documents, document_errors, document_inputs = document_candidates(
+        args.documents if args.documents is not None else [WORK / 'standards', WORK / 'validation/documents'], args.tokenizer)
+    candidates.extend(documents)
+    errors.extend(document_errors)
+    quality = [inspect_quality(candidate) for candidate in candidates]
+    overlap = compare_candidates(candidates)
+    controls = known_case_validation()
+    development = development_validation(quality, overlap)
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    summary = dict(scope='read_only_internal_screening_suggestions', mysql_rows_selected=mysql_selected,
+                   mysql_bodies_read=len(candidates) - len(documents), local_documents_read=len(documents),
+                   document_inputs=document_inputs, objects_screened=len(candidates),
+                   objects_with_quality_suggestions=sum(bool(r['findings']) for r in quality),
+                   rule_counts=dict(Counter(f['rule'] for r in quality for f in r['findings'])),
+                   cohorts=cohort_statistics(quality),
+                   exact_groups=len(overlap['exact_groups']), reported_overlap_pairs=len(overlap['pairs']),
+                   suspected_large_shared_pairs=sum(p['relation'] == 'suspected_large_shared_body' for p in overlap['pairs']),
+                   frequent_large_shared_groups=sum(g['large_shared_content_evidence'] for g in overlap['common_context_groups']),
+                   overlap_statistics=overlap['statistics'], known_case_hits=controls['actual_hits'],
+                   known_case_true_positive_hits=controls['true_positive_hits'],
+                   known_case_false_positives=controls['false_positives'], known_case_misses=controls['misses'],
+                   errors=errors, elapsed_s=time.perf_counter() - started,
+                   database_writes=0, network_requests=0, originals_executed=False,
+                   automatically_rejected=0, quality_accepted=0,
+                   privacy='No original body, snippets, URLs, project/account names, author names or absolute filesystem paths are written to reports; local documents use relative file locators',
+                   token_counts='MySQL source counts inherited, document final texts freshly counted with local tokenizer; not acceptance',
+                   source_locator='item:N maps to MySQL item_id/source_id; document:D:F includes its relative_file path, directory input D and sorted file position F')
+    write_json(output / 'quality.json', quality)
+    write_json(output / 'overlap.json', overlap)
+    write_json(output / 'validation.json', dict(development=development, synthetic=controls))
+    write_json(output / 'summary.json', summary)
+    readme = ['# 只读质量与近重复筛查\n\n',
+              '全部结果仅建议人工复核，不自动拒收、不标质检通过，不改原文或数据库。报告不附正文、账户、网址或个人信息。\n\n',
+              f'实际读取源码 {summary["mysql_bodies_read"]} 条、外部文档 {len(documents)} 条；质量规则命中 {summary["objects_with_quality_suggestions"]} 条。\n',
+              f'全文相同组 {summary["exact_groups"]}，连续原文重合对 {summary["reported_overlap_pairs"]}，疑似大段同文对 {summary["suspected_large_shared_pairs"]}。\n',
+              'quality.json 提供规则、原始计数和行号；overlap.json 提供双方相同行段、其余差异行段、来源编号及组规模。差异区间是未被所报连续块覆盖的行段，不能推断每行均无其他重合。\n',
+              '公共/多次出现的原文行单列组，不展开组内全部两两比对；连接组不代表重复等价类。无规则命中不表示质量通过。\n\n',
+              f'合成对照共提示 {controls["actual_hits"]}，其中应复核关联命中 {controls["true_positive_hits"]}、误报 {controls["false_positives"]}；另漏检 {controls["misses"]}。详见 validation.json，不能估计全库误差率。\n',
+              '大面积改名、改写、换行/缩进变化可能漏检；较长模板可误触发大段同文复核提示；没有任何自动整篇判重或拒收。当前行段规则不是采购方相似度算法，也未完成近重复验收。\n\n',
+              '开发集分组仅供核对，算法不按编号、文件名、来源或长度分组决定近重复。源码从所有非test达32768记录读取，含历史状态。\n',
+              'item:N 定位数据库原件；document:D:F 同时保留 relative_file 相对文件路径，以便新增文件改变排序后仍可定位原件。不输出绝对路径或含个人账户的原始出处字段。\n',
+              '脚本：scripts/screen_candidates.py；指定数据库环境后可用 --documents 多次增加目录、--output 写入其他 work/ 子目录。\n',
+              f'读取失败或目录缺失 {len(errors)} 项在 summary.json 保留，其他独立对象继续。耗时 {summary["elapsed_s"]:.3f} 秒。\n']
+    readme.append('\n## 开发对照及新对象分开统计\n\n')
+    for name, group in development['groups'].items():
+        readme.append(f'{name}：实际 {len(group["present_ids"])} 条，任意规则命中 {len(group["any_rule_hit_ids"])} 条；'
+                      f'指定规则 {group["expected_rule"]} 命中 {len(group["expected_rule_hit_ids"])} 条，'
+                      f'缺失编号 {len(group["missing_ids"])}。\n')
+    for name, group in summary['cohorts'].items():
+        readme.append(f'{name}：{group["objects"]} 条，建议复核 {group["objects_with_suggestions"]} 条。\n')
+    for case in development['known_local_shared_cases']:
+        readme.append(f'已知局部共享 {case["items"]}：指定 {case["expected_left_range"]}/{case["expected_right_range"]} '
+                      f'行段命中={case["found"]}，类型={case["actual_relation"]}，不作全文相同结论。\n')
+    for row in quality:
+        if any(f['rule'] == 'long_hex_constant_region' for f in row['findings']):
+            counts = row['counts']
+            readme.append(f'长十六进制区 {row["ref"]}：匹配行段 {counts["long_hex_region_bytes"]} / '
+                          f'{counts["utf8_bytes"]} UTF-8 字节，{counts["long_hex_byte_share"]:.2%}；'
+                          '这是完整匹配行的占比，不表示全部附录或可删内容。\n')
+    (output / 'README.md').write_text(''.join(readme), encoding='utf-8')
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    main()

@@ -13,6 +13,17 @@ from datacollect.text import clean, has_email
 
 
 class ReviewTests(unittest.TestCase):
+    def test_mixed_literal_and_spelled_attribution_domain(self):
+        source = b' * @author Example (user@sub dot example.org)\n// user@sub.example.org\n'
+        self.assertTrue(has_email(source.decode().splitlines()[0]))
+        body, note = clean(source)
+        self.assertEqual(body, ' * @author Example (ANON_EMAIL_1)\n// ANON_EMAIL_1\n')
+        self.assertEqual(note['anonymized_unique_values'], {'email': 1})
+        self.assertFalse(has_email(body))
+        code = 'if (item@sub dot expr.value + another) return address;'
+        self.assertFalse(has_email(code))
+        self.assertEqual(clean(code.encode())[0], code)
+
     def test_audit_distinguishes_clean_failure_from_partial_transport(self):
         from scripts.audit_survey import prior_clean_failures
         boundary = {'retrieval': 'reuse saved full original; no network request'}

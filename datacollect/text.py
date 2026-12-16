@@ -40,7 +40,8 @@ SPACED_CONTACT = re.compile(
 # such as "documentation at example.org" are ordinary references.
 DOTTED_CONTACT = re.compile(
     r'(?P<label>(?P<angle><)[ \t]*|(?P<paren>\()[ \t]*|^[^\n]*?/pipermail/[^\n]*\n[^\n]*?\b)'
-    r'(?P<user>[a-z0-9._%+-]+)[ \t]+at[ \t]+(?P<domain>[a-z0-9.-]+)'
+    r'(?P<user>[a-z0-9._%+-]+)(?:[ \t]+at[ \t]+|@(?=[a-z0-9.-]+[ \t]+dot[ \t]+))'
+    r'(?P<domain>[a-z0-9.-]+(?:[ \t]+dot[ \t]+[a-z0-9-]+)*)'
     r'\.(?P<tld>[a-z]{2,})(?![\w.-])(?(angle)(?=[ \t]*>))(?(paren)(?=[ \t]*\)))',
     re.I | re.ASCII | re.M
 )

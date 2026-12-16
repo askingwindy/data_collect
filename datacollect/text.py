@@ -39,9 +39,10 @@ SPACED_CONTACT = re.compile(
 # Require enclosing brackets or an attributed archive quote, since phrases
 # such as "documentation at example.org" are ordinary references.
 DOTTED_CONTACT = re.compile(
-    r'(?P<label><[ \t]*|(?P<paren>\()[ \t]*|^[^\n]*?/pipermail/[^\n]*\n[^\n]*?\b)'
+    r'(?P<label>(?P<angle><)[ \t]*|(?P<paren>\()[ \t]*|^[^\n]*?/pipermail/[^\n]*\n[^\n]*?\b)'
     r'(?P<user>[a-z0-9._%+-]+)[ \t]+at[ \t]+(?P<domain>[a-z0-9.-]+)'
-    r'\.(?P<tld>[a-z]{2,})(?![\w.-])(?(paren)(?=[ \t]*\)))', re.I | re.ASCII | re.M
+    r'\.(?P<tld>[a-z]{2,})(?![\w.-])(?(angle)(?=[ \t]*>))(?(paren)(?=[ \t]*\)))',
+    re.I | re.ASCII | re.M
 )
 UNICODE_EXAMPLE = re.compile(r"""\bU\+FFFD[ \t]+(['"])\ufffd\1""", re.I)
 DECODE_EXPECTATION = re.compile(r'\[errors\.UndecodableBytesDefect\](?:\s*\*\s*(\d+))?,')

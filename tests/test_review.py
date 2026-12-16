@@ -63,6 +63,12 @@ class ReviewTests(unittest.TestCase):
         self.assertTrue(has_email(source.decode()))
         self.assertFalse(has_email(body))
 
+    def test_address_comparison_in_technical_comment_is_not_an_email(self):
+        comparison = '// < 0x0000 at func1.Entry\t=\t0x0000'
+        self.assertFalse(has_email(comparison))
+        source = comparison + '\n// Author < dev at example.org >\n'
+        self.assertEqual(clean(source.encode())[0], comparison + '\n// Author < ANON_EMAIL_1 >\n')
+
     def test_expected_unicode_errors_are_not_transport_damage(self):
         source = "'a\\uFFFDb',\n[errors.UndecodableBytesDefect],\n'a\ufffdb',"
         self.assertEqual(clean(source.encode())[0], source)

@@ -1,11 +1,17 @@
 """Small InnoDB task store, connected only through the explicit trial socket."""
 import os
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pymysql
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / 'work'
+
+
+def runtime_work():
+    return Path(os.environ.get('DATACOLLECT_WORK_ROOT', str(WORK))).resolve()
 
 
 def decode(row):
@@ -20,6 +26,11 @@ class Store:
         socket = Path(os.environ[names[0]])
         if not socket.is_absolute():
             raise ValueError('Use an absolute path for DATACOLLECT_DB_SOCKET')
+        self.database = os.environ[names[2]]
+        self.work = runtime_work()
+        self.simulation = self.database == 'datacollect_engine_test'
+        if self.simulation and not self.work.is_relative_to(WORK / 'engine-test'):
+            raise ValueError('Engine test database requires DATACOLLECT_WORK_ROOT under work/engine-test')
         self.conn = pymysql.connect(
             unix_socket=str(socket), user=os.environ[names[1]], database=os.environ[names[2]],
             password=os.environ.get('DATACOLLECT_DB_PASSWORD', ''), charset='utf8mb4',
@@ -28,6 +39,27 @@ class Store:
 
     def close(self):
         self.conn.close()
+
+    @contextmanager
+    def group_lock(self, text_bytes, line_breaks, sample_group):
+        scope = 'test' if sample_group == 'test' else 'real'
+        name = f'dc:{self.database}:{scope}:{text_bytes}:{line_breaks}'
+        start = time.perf_counter()
+        result = self.query('SELECT GET_LOCK(%s,30) AS acquired', (name,))[0]['acquired']
+        if result != 1:
+            raise ValueError('Text candidate group busy; retry original item')
+        metrics = {'group_wait_s': time.perf_counter() - start}
+        try:
+            yield metrics
+        finally:
+            self.query('SELECT RELEASE_LOCK(%s)', (name,))
+
+    def iter_items(self, ids):
+        for item_id in sorted(set(ids)):
+            rows = self.items([item_id])
+            if not rows:
+                raise ValueError(f'Unknown object {item_id}')
+            yield rows[0]
 
     def query(self, sql, args=()):
         with self.conn.cursor() as cur:

@@ -2,6 +2,7 @@ import csv
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -71,7 +72,7 @@ def write_once(path, data):
 
 def fetch(store, row):
     validate_origin(row)
-    target = WORK / 'raw' / f'{row["item_id"]}.txt'
+    target = store.work / 'raw' / f'{row["item_id"]}.txt'
     evidence = {'url': row['url'], 'native_key': row['native_key'],
                 'expected_bytes': row['expected_bytes'], 'scope': 'HTTP transport and single-file boundary only',
                 'semantic_completeness': 'pending_review'}
@@ -128,17 +129,18 @@ def exact_matches(store, text, item_id, sample_group):
 def process(store, row, counter):
     raw, raw_path, boundary = fetch(store, row)
     text, note = clean(raw)
-    text_path = WORK / 'text' / f'{row["item_id"]}.txt'
+    text_path = store.work / 'text' / f'{row["item_id"]}.txt'
     write_once(text_path, text.encode('utf-8'))
-    # Serialize final selection across workers; byte/line groups locate candidates, full bodies decide.
-    if store.query("SELECT GET_LOCK('datacollect-final-text',30) AS acquired")[0]['acquired'] != 1:
-        raise ValueError('Final text comparison lock busy; retry the same object')
-    try:
+    # Expensive tokenization is outside the group lock. Recheck final equality while publishing.
+    started = time.perf_counter()
+    matches = exact_matches(store, text, row['item_id'], row['sample_group'])
+    reusable = [r for r in matches if r['token_count'] is not None]
+    count = reusable[0]['token_count'] if reusable else counter.count(text)
+    note['count_s'] = time.perf_counter() - started
+    with store.group_lock(len(text.encode('utf-8')), text.count('\n'), row['sample_group']) as metrics:
         matches = exact_matches(store, text, row['item_id'], row['sample_group'])
-        reusable = [r for r in matches if r['token_count'] is not None]
-        count = reusable[0]['token_count'] if reusable else counter.count(text)
         status = length_status(count)
-        representative = next((r for r in matches if r['status'] == 'pending_review'), None)
+        representative = next((r for r in matches if r['status'] in ('pending_review', 'selected')), None)
         reason = {'rejected': 'Final body below 32000 tokens',
                   'boundary': '32000–32767 tokens: counting boundary requires confirmation',
                   'pending_review': 'Length passed; rights, privacy, prohibited content, depth and near duplicates pending'}[status]
@@ -147,12 +149,11 @@ def process(store, row, counter):
             status, duplicate_of = 'duplicate', representative['item_id']
             reason = 'Final UTF-8 body directly equals pending independent candidate; representative not yet accepted'
         note['token_count_reused_from'] = reusable[0]['item_id'] if reusable else None
+        note.update(metrics)
         store.finish(row, status, reason, raw_location=str(raw_path), text_location=str(text_path),
                      boundary_note=json.dumps(boundary, ensure_ascii=False),
                      processing_note=json.dumps(note, ensure_ascii=False), text_bytes=len(text.encode('utf-8')),
                      line_breaks=text.count('\n'), token_count=count, duplicate_of=duplicate_of)
-    finally:
-        store.query("SELECT RELEASE_LOCK('datacollect-final-text')")
 
 
 def run(store, ids, worker, counter):

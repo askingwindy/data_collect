@@ -5,7 +5,7 @@ from pathlib import Path
 
 from datacollect.pipeline import validate_origin, write_once
 from datacollect.preview import readback, sample
-from datacollect.store import WORK
+from datacollect.store import WORK, runtime_work
 from datacollect.text import CounterTokens, clean, length_status, same_text
 
 
@@ -49,7 +49,7 @@ class TextTests(unittest.TestCase):
 
     def test_files_are_not_overwritten(self):
         WORK.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=WORK) as directory:
+        with tempfile.TemporaryDirectory(dir=runtime_work()) as directory:
             path = Path(directory) / 'body.txt'
             write_once(path, b'abc')
             write_once(path, b'abc')
@@ -73,7 +73,7 @@ class TextTests(unittest.TestCase):
         row = dict(item_id=1, channel='GitHub', project='example/project', domain='Testing',
                    primary_language='Python', token_count=32768, type='code', url='https://github.com/example/project')
         obj = sample(row, 'a\n"b"\\')
-        with tempfile.TemporaryDirectory(dir=WORK) as directory:
+        with tempfile.TemporaryDirectory(dir=runtime_work()) as directory:
             path = Path(directory) / 'data.jsonl'
             path.write_text(json.dumps(obj) + '\n', encoding='utf-8')
             _, stats = readback(path, FixedCounter(), [obj])

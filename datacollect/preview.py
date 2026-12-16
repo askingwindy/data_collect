@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .pipeline import write_once
 from .store import WORK
-from .text import EMAIL, same_text
+from .text import has_email, same_text
 
 META_FIELDS = {'source', 'domain', 'primary_language', 'token_count', 'type', 'public_date',
                'url', 'author', 'vuln_related', 'is_truncated', 'cleaning_status'}
@@ -51,7 +51,9 @@ def readback(path, counter, expected=None):
                 raise ValueError(f'Duplicate ID/body at line {line_no}')
             if counter.count(text) != meta['token_count']:
                 raise ValueError(f'Token count differs at line {line_no}')
-            if EMAIL.search(json.dumps(obj, ensure_ascii=False)):
+            # In encoded JSON a newline before @dataclasses.dataclass becomes a
+            # literal n followed by @. Check the decoded field boundaries instead.
+            if any(has_email(v) for v in (obj['id'], text, *meta.values()) if isinstance(v, str)):
                 raise ValueError(f'Residual email at line {line_no}')
             # Compare actual decoded final text and metadata against selection, never JSON spellings.
             if expected is not None and (line_no > len(expected) or obj != expected[line_no - 1]):
@@ -120,32 +122,29 @@ def export(store, ids, counter, directory):
     directory = Path(directory).resolve()
     if not directory.is_relative_to(WORK.resolve()) or directory == WORK.resolve():
         raise ValueError('Internal previews must be in a subdirectory of project work/')
-    if store.query("SELECT GET_LOCK('datacollect-final-text',30) AS acquired")[0]['acquired'] != 1:
-        raise ValueError('Final text comparison lock busy')
-    try:
-        selected = [r for r in store.items(ids) if r['status'] == 'pending_review' and r['sample_group'] != 'test']
-        # Recheck all current pending candidates across batches, including simultaneous workers.
-        all_candidates = [r for r in store.items() if r['status'] == 'pending_review' and r['sample_group'] != 'test']
-        groups = defaultdict(list)
-        keep = set()
-        for row in all_candidates:
-            text = Path(row['text_location']).read_bytes().decode('utf-8')
-            group = groups[len(text.encode('utf-8')), text.count('\n')]
-            if not any(same_text(text, old_text) for old_text in group):
-                group.append(text)
-                keep.add(row['item_id'])
-        selected = [r for r in selected if r['item_id'] in keep]
-        if not selected:
-            raise ValueError('No pending samples to preview')
-        objects = [sample(r, Path(r['text_location']).read_bytes().decode('utf-8')) for r in selected]
-        data_path = directory / 'data' / 'part-000001.jsonl'
-        data = ''.join(json.dumps(obj, ensure_ascii=False, separators=(',', ':')) + '\n' for obj in objects)
-        write_once(data_path, data.encode('utf-8'))
-        rows, stats = readback(data_path, counter, objects)
-        write_once(directory / 'readback.json', (json.dumps(stats, ensure_ascii=False, indent=2) + '\n').encode())
-        write_once(directory / 'metadata.csv', metadata(rows, stats).encode('utf-8'))
-        stage_counts = dict(Counter(r['status'] for r in store.items(ids)))
-        report = f'''# 内部预览质检记录
+    selected = [r for r in store.items(ids) if r['status'] == 'pending_review' and r['sample_group'] != 'test']
+    # Recheck all current pending candidates across batches, including simultaneous workers.
+    all_candidates = [r for r in store.items() if r['status'] == 'pending_review' and r['sample_group'] != 'test']
+    groups = defaultdict(list)
+    keep = set()
+    for row in all_candidates:
+        text = Path(row['text_location']).read_bytes().decode('utf-8')
+        group = groups[len(text.encode('utf-8')), text.count('\n')]
+        if not any(same_text(text, old_text) for old_text in group):
+            group.append(text)
+            keep.add(row['item_id'])
+    selected = [r for r in selected if r['item_id'] in keep]
+    if not selected:
+        raise ValueError('No pending samples to preview')
+    objects = [sample(r, Path(r['text_location']).read_bytes().decode('utf-8')) for r in selected]
+    data_path = directory / 'data' / 'part-000001.jsonl'
+    data = ''.join(json.dumps(obj, ensure_ascii=False, separators=(',', ':')) + '\n' for obj in objects)
+    write_once(data_path, data.encode('utf-8'))
+    rows, stats = readback(data_path, counter, objects)
+    write_once(directory / 'readback.json', (json.dumps(stats, ensure_ascii=False, indent=2) + '\n').encode())
+    write_once(directory / 'metadata.csv', metadata(rows, stats).encode('utf-8'))
+    stage_counts = dict(Counter(r['status'] for r in store.items(ids)))
+    report = f'''# 内部预览质检记录
 
 本包未经人工审核，不得对外发布，不计有效交付量。采购方验收：未开展。
 
@@ -161,28 +160,28 @@ cleaning_status.deduplicated 和 denoised 保持 false；不是全局去重或�
 | 样本编号 | 分片 | 行号 | 内部状态 |
 | --- | --- | --- | --- |
 '''
-        for number, obj in enumerate(rows, 1):
-            report += f'| {obj["id"]} | data/part-000001.jsonl | {number} | 待人工复核 |\n'
-        write_once(directory / '质检抽检报告.md', report.encode('utf-8'))
-        readme = '''# 未审核内部预览
+    for number, obj in enumerate(rows, 1):
+        report += f'| {obj["id"]} | data/part-000001.jsonl | {number} | 待人工复核 |\n'
+    write_once(directory / '质检抽检报告.md', report.encode('utf-8'))
+    languages = '、'.join(sorted({r['meta']['primary_language'] for r in rows}))
+    projects = len({r['meta']['source'] for r in rows})
+    readme = f'''# 未审核内部预览
 
 仅用于验证本地小样流程，禁止对外发布，所有记录均待复核，已验收量为 0。
-每条对应 GitHub 原站一个原生单文件；不拼接、不拆分、不生成补写。
+每条对应 GitHub 原站一个原生单文件，不拼接、不拆分、不生成补写。
 只做抽取、换行规范化、初步匿名化和标注，没有生成新增正文。
 来源在 meta.source / meta.url，许可依据保留于内部 MySQL item.rights_url，尚未人工确认。
 计数用本地 Qwen2.5 tokenizer.json，全文编码，不加特殊符号、不截断、不填充。
 长度 <32000 剔除，32000–32767 单列，>=32768 仅通过长度检查。
-正文去重直接比较最终 UTF-8 全文；字节数及 LF 数只找候选；近重复未检查。
-邮箱及有明确标签的标识按同条一致代称处理；隐私、署名与代码语义未全部复核。
-顶层 id 为数据库顺序号 dc- 加十二位十进制，text 为完整最终正文，meta 为来源、领域、语言、计数、类型与状态；未知可选项为 null。
-清洗状态 deduplicated/denoised 为 false，format_normalized 为 true；is_truncated=false 只表示已完整取回原生文件，不证明语义上下文充分。
-文件：data/part-000001.jsonl、metadata.csv、质检抽检报告.md、readback.json。
-metadata.csv 的 file_bytes 是 JSONL 数据字节，不含配套文件；其余数字从回读正文重算。
-读取：Python 逐物理行 json.loads(line)，每行一个对象。
-重新验证：.venv/bin/python -m datacollect verify --directory work/preview
-来源仅两个项目且均为 Python，不能据此推断生产分布或持续合格供给。
+正文去重直接比较最终 UTF-8 全文，字节数及 LF 数只找候选。近重复尚未核准。
+邮箱及有明确标签的标识按同条一致代称处理。隐私、署名与代码语义未全部复核。
+顶层 id 为数据库顺序号 dc- 加十二位十进制，text 为完整最终正文，meta 为来源、领域、语言、计数、类型与状态。未知可选项为 null。
+清洗状态 deduplicated/denoised 为 false，format_normalized 为 true。is_truncated=false 只表示已完整取回原生文件，不证明语义上下文充分。
+本包包含 data/part-000001.jsonl、metadata.csv、质检抽检报告.md、readback.json。
+metadata.csv 的 file_bytes 是 JSONL 数据字节，不含配套文件。其余数字从回读正文重算。
+使用 Python 逐行 json.loads(line) 读取，每行一个对象。
+从项目根目录复验时使用 `.venv/bin/python -m datacollect verify --directory "{directory.relative_to(WORK.resolve().parent)}"`。
+实读 {projects} 个项目，涉及 {languages}。不能据此推断生产分布或持续合格供给。
 '''
-        write_once(directory / 'README.md', readme.encode('utf-8'))
-        return stats
-    finally:
-        store.query("SELECT RELEASE_LOCK('datacollect-final-text')")
+    write_once(directory / 'README.md', readme.encode('utf-8'))
+    return stats

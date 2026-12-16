@@ -11,14 +11,24 @@ from .text import CounterTokens
 
 def main():
     parser = argparse.ArgumentParser(description='DataCollect 未审核内部小样 CLI')
-    parser.add_argument('command', choices=['init', 'register', 'run', 'status', 'retry', 'recover', 'export', 'verify'])
+    parser.add_argument('command', choices=['init', 'register', 'run', 'status', 'retry', 'recover',
+                                           'export', 'verify', 'quality', 'delivery', 'delivery-verify'])
     parser.add_argument('--manifest', default=str(ROOT / 'examples/pilot.csv'))
     parser.add_argument('--tokenizer', default=str(WORK / 'models/qwen2.5.json'))
-    parser.add_argument('--directory', default=str(WORK / 'preview'))
+    parser.add_argument('--directory', help='Preview directory, or a separate directory for a delivery batch')
     parser.add_argument('--worker')
     parser.add_argument('--item', type=int)
     parser.add_argument('--reason')
+    parser.add_argument('--decision', choices=['passed', 'rejected'])
+    parser.add_argument('--reviewer')
+    parser.add_argument('--batch')
+    parser.add_argument('--rows-per-part', type=int, default=1000)
+    parser.add_argument('--ids-file', help='JSON array of already registered item IDs; limits delivery scope')
     args = parser.parse_args()
+    if args.command == 'delivery' and not args.directory:
+        parser.error('delivery requires a separate --directory for this batch')
+    if args.command in ('export', 'verify') and not args.directory:
+        args.directory = str(WORK / 'preview')
     if args.command == 'verify':
         stats = verify(args.directory, CounterTokens(args.tokenizer))
         print(json.dumps(stats, ensure_ascii=False))
@@ -28,6 +38,31 @@ def main():
         if args.command == 'init':
             store.init()
             print('Trial InnoDB tables ready; existing records preserved')
+            return
+        if args.command == 'quality':
+            from .selection import record_quality
+            if args.item is None or not args.decision or not args.reviewer or not args.reason:
+                parser.error('quality requires --item --decision --reviewer --reason')
+            print(json.dumps(record_quality(store, args.item, args.decision, args.reviewer, args.reason,
+                                             CounterTokens(args.tokenizer)), ensure_ascii=False))
+            return
+        if args.command in ('delivery', 'delivery-verify'):
+            from pathlib import Path
+            from .delivery import export_delivery, verify_delivery
+            if not args.batch:
+                parser.error('delivery/delivery-verify requires --batch')
+            counter = CounterTokens(args.tokenizer)
+            if args.command == 'delivery-verify':
+                result = verify_delivery(store, args.batch, counter)
+            else:
+                if args.ids_file:
+                    ids = json.loads(Path(args.ids_file).read_text(encoding='utf-8'))
+                    if not isinstance(ids, list) or any(type(i) is not int or i < 1 for i in ids):
+                        parser.error('--ids-file must contain a JSON array of positive integer IDs')
+                else:
+                    ids = [store.lookup(row) for row in manifest(args.manifest)]
+                result = export_delivery(store, args.batch, ids, args.directory, args.rows_per_part, counter)
+            print(json.dumps(result, ensure_ascii=False))
             return
         if args.command in ('retry', 'recover'):
             if args.item is None or not args.reason or (args.command == 'recover' and not args.worker):

@@ -80,7 +80,7 @@ class MySQLTests(unittest.TestCase):
         bodies = [b'word ' * 33000, b'word ' * 33000, b'code ' * 33000]
         for item_id, body in zip(ids, bodies):
             row = self.store.claim([item_id], 'test-body')
-            path = WORK / 'tests' / f'{item_id}.raw'
+            path = self.store.work / 'tests' / f'{item_id}.raw'
             write_once(path, body)
             with patch('datacollect.pipeline.fetch', return_value=(body, path, {'fixture': True})):
                 process(self.store, row, counter)

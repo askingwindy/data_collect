@@ -60,3 +60,49 @@ CREATE TABLE IF NOT EXISTS review (
  checked_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
  FOREIGN KEY (item_id) REFERENCES item(item_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS selection (
+ item_id BIGINT UNSIGNED PRIMARY KEY,
+ review_id BIGINT UNSIGNED NOT NULL,
+ status VARCHAR(32) NOT NULL,
+ selected_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+ FOREIGN KEY (item_id) REFERENCES item(item_id),
+ FOREIGN KEY (review_id) REFERENCES review(review_id),
+ KEY inventory (status,item_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS delivery_batch (
+ batch_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ name VARBINARY(128) NOT NULL UNIQUE,
+ directory VARBINARY(2048) NOT NULL UNIQUE,
+ scope VARCHAR(32) NOT NULL,
+ status VARCHAR(32) NOT NULL DEFAULT 'writing',
+ rows_per_part INT UNSIGNED NOT NULL,
+ requested_ids JSON NOT NULL,
+ external_status VARCHAR(32) NOT NULL DEFAULT 'not_submitted',
+ reason TEXT,
+ created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS delivery_item (
+ item_id BIGINT UNSIGNED PRIMARY KEY,
+ batch_id BIGINT UNSIGNED NOT NULL,
+ review_id BIGINT UNSIGNED NOT NULL,
+ part_no INT UNSIGNED NOT NULL,
+ line_no INT UNSIGNED NOT NULL,
+ UNIQUE KEY position (batch_id,part_no,line_no),
+ FOREIGN KEY (item_id) REFERENCES item(item_id),
+ FOREIGN KEY (batch_id) REFERENCES delivery_batch(batch_id),
+ FOREIGN KEY (review_id) REFERENCES review(review_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS delivery_part (
+ batch_id BIGINT UNSIGNED NOT NULL,
+ part_no INT UNSIGNED NOT NULL,
+ status VARCHAR(32) NOT NULL DEFAULT 'writing',
+ row_count BIGINT UNSIGNED,
+ file_bytes BIGINT UNSIGNED,
+ total_tokens BIGINT UNSIGNED,
+ PRIMARY KEY (batch_id,part_no),
+ FOREIGN KEY (batch_id) REFERENCES delivery_batch(batch_id)
+) ENGINE=InnoDB;

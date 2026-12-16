@@ -24,6 +24,18 @@ def length_status(count):
 
 
 EMAIL = re.compile(r'(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w-]|\.[A-Za-z0-9])')
+# Require contact context. A bare foo_at_bar_dot_baz can be a source identifier.
+CONTACT = re.compile(
+    r'(?P<label>(?<!\w)\(|\b(?:contact|e-?mail):[ \t]*)'
+    r'(?P<user>[a-z0-9._%+-]+?)_at_(?P<domain>[a-z0-9.-]+(?:_dot_[a-z0-9-]+)*)'
+    r'_dot_(?P<tld>[a-z]{2,})(?![\w-])', re.I | re.ASCII
+)
+
+
+def has_email(value):
+    return bool(EMAIL.search(value) or CONTACT.search(value))
+
+
 # Context is required for number-like privacy candidates; ordinary code constants stay intact.
 LABELLED = re.compile(
     r"""(?i)(?P<label>\b(?:phone|mobile|telephone|id_card|bank_card)\b[ \t]*"""
@@ -54,6 +66,12 @@ def clean(raw):
 
     for pattern in (LABELLED, SOCIAL_LITERAL):
         text = pattern.sub(lambda m: m['label'] + replace(m['value'], 'labelled_identifier'), text)
+    def contact_alias(match):
+        domain = re.sub(r'_dot_', '.', match['domain'], flags=re.I)
+        address = f"{match['user']}@{domain}.{match['tld']}"
+        return match['label'] + replace(address, 'email')
+
+    text = CONTACT.sub(contact_alias, text)
     text = EMAIL.sub(lambda m: replace(m.group(), 'email'), text)
     return text, {'normalization': 'UTF-8, BOM removed, CRLF/CR to LF; indentation preserved',
                   'denoising': 'raw file: no navigation extraction; reject HTML/LFS/binary',

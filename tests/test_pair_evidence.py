@@ -130,6 +130,22 @@ class PythonPairLexingTests(unittest.TestCase):
         self.assertFalse(self.compare(lhs, rhs.replace('{renamed}', '{renamed + 1}', 1))
                          ['consistent_rename_evidence'])
 
+    def test_trailing_comment_edits_do_not_inflate_rename_evidence(self):
+        lhs = 'out = name + 1\n' + 'z = n  # comment a\n' * 105
+        rhs = 'result = renamed + 1\n' + 'z = n  # comment b\n' * 105
+        result = self.compare(lhs, rhs)
+        self.assertEqual(len(result['identifier_occurrences']), 2)
+        self.assertFalse(result['consistent_rename_evidence'])
+
+    def test_multiline_string_body_difference_without_any_rename_is_reported(self):
+        lhs = 'data = """fixed start\nold body\nfixed end"""\n'
+        rhs = lhs.replace('old body', 'new body')
+        result = self.compare(lhs, rhs)
+        self.assertEqual(result['identifier_occurrences'], [])
+        self.assertTrue(any(diff['kind'] == 'changed_token_sequence' and
+                            diff['left'] == [1, 3] and diff['right'] == [1, 3]
+                            for diff in result['key_differences']))
+
     def test_unknown_python_lexing_cannot_assert_a_rename(self):
         lhs = ('out = name + 1\n' * 105) + '"""unclosed'
         rhs = ('result = renamed + 1\n' * 105) + '"""unclosed'

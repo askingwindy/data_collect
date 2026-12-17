@@ -481,8 +481,6 @@ def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair'
             if lp is None and left_roles[x] != 'logic_or_unclassified' and right_roles[y] != 'logic_or_unclassified':
                 differences.append(dict(kind='context_change', left=[x + 1, x + 1], right=[y + 1, y + 1]))
                 continue
-            if 'logic_or_unclassified' in (left_roles[x], right_roles[y]):
-                changed_logic_lines.add(x + 1)
             lt, rt = _pair_atoms(left_lines[x], x, lp), _pair_atoms(right_lines[y], y, rp)
             if [t[2] for t in lt] != [t[2] for t in rt]:
                 differences.append(dict(kind='changed_token_sequence', left=[x + 1, x + 1], right=[y + 1, y + 1],
@@ -505,18 +503,25 @@ def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair'
                         conflicts.append(location)
                     else:
                         mappings[lv], reverse[rv] = rv, lv
+                        if 'logic_or_unclassified' in (left_roles[x], right_roles[y]):
+                            changed_logic_lines.add(x + 1)
                     occurrences.append(location)
                 else:
                     differences.append(dict(kind='number_string_operator_or_keyword_change', **location))
-    # Unchanged names constrain proposed mappings too; no cross-file canonical form is created.
-    if mappings:
+    # An equal physical line can start a changed multiline token. Check its
+    # full token even without a name map; unchanged names also constrain maps.
+    if lp is not None or mappings:
         for a, b, c, d in equal_runs:
             for x, y in zip(range(a, b), range(c, d)):
                 if lp is None and left_roles[x] != 'logic_or_unclassified' and right_roles[y] != 'logic_or_unclassified':
                     continue
                 lt, rt = _pair_atoms(left_lines[x], x, lp), _pair_atoms(right_lines[y], y, rp)
                 if lp is not None and [(v, k) for v, _, k in lt] != [(v, k) for v, _, k in rt]:
-                    differences.append(dict(kind='changed_token_sequence', left=[x + 1, x + 1], right=[y + 1, y + 1]))
+                    differences.append(dict(kind='changed_token_sequence',
+                                            left=[x + 1, x + 1 + max((v.count('\n') for v, _, _ in lt), default=0)],
+                                            right=[y + 1, y + 1 + max((v.count('\n') for v, _, _ in rt), default=0)]))
+                    continue
+                if not mappings:
                     continue
                 for word, _, kind in lt:
                     if _renameable(word, kind) and (mappings.get(word, word) != word or reverse.get(word, word) != word):

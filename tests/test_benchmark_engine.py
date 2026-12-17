@@ -3,7 +3,7 @@ import os
 import time
 import unittest
 from datacollect.store import Store
-from scripts.benchmark_engine import fixtures, replay, verify_counts
+from scripts.benchmark_engine import fixtures, measure_delivery, replay, verify_counts
 
 
 class BenchmarkCountTests(unittest.TestCase):
@@ -36,6 +36,12 @@ class MixedBenchmarkTests(unittest.TestCase):
             self.assertIn(metric, result['stage_metrics_sum'])
         self.assertGreater(result['stage_metrics_sum']['tokenization_calls'], 0)
         self.assertGreater(result['stage_metrics_sum']['candidate_body_read_bytes'], 0)
+        export = measure_delivery(db, ids, 'test-export-' + str(time.time_ns()), 2)
+        self.assertEqual(export['stats']['rows'], 4)
+        self.assertEqual(export['stats']['parts'], 2)
+        self.assertEqual(export['stats']['exact_duplicate_excess'], 0)
+        self.assertGreater(export['export_with_builtin_readback_s'], 0)
+        self.assertGreater(export['independent_readback_s'], 0)
 
 
 if __name__ == '__main__':

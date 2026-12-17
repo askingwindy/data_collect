@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline 1/4-process replay in the isolated engine DB. Never performs a download."""
+"""Offline single-machine benchmark with separate, identically seeded engine databases."""
 import argparse
 import json
 import os
@@ -14,6 +14,8 @@ import resource
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from datacollect.delivery import export_delivery, verify_delivery
+from datacollect.selection import record_quality
 from datacollect.pipeline import process, write_once
 from datacollect.local_sources import register_cached, fetch_cached
 from datacollect.store import Store, WORK
@@ -178,35 +180,99 @@ def verify_counts(expected, actual):
         raise AssertionError('Final per-item token counts differ from independent fixture counts')
 
 
+def measure_delivery(db, ids, run, rows_per_part):
+    """Only synthetic representatives enter the real export/readback code paths."""
+    counter = CounterTokens(WORK / 'models/qwen2.5.json')
+    selected = [r['item_id'] for r in db.items(ids) if r['status'] == 'pending_review']
+    start = time.perf_counter()
+    for item_id in selected:
+        decision = record_quality(db, item_id, 'passed', 'offline-fixture',
+                                  'Synthetic benchmark only; not procurement acceptance', counter)
+        if decision['selected_item_id'] != item_id:
+            raise AssertionError('Wrong simulation delivery representative')
+    review_s = time.perf_counter() - start
+    folder = db.work / 'benchmark' / run / 'package'
+    name = f'offline-benchmark-{run}'
+    start = time.perf_counter()
+    stats = export_delivery(db, name, selected, folder, rows_per_part, counter)
+    export_s = time.perf_counter() - start
+    start = time.perf_counter()
+    readback = verify_delivery(db, name, counter)
+    readback_s = time.perf_counter() - start
+    if stats != readback or stats['rows'] != len(selected) or stats['exact_duplicate_excess'] != 0:
+        raise AssertionError('Simulation export/readback disagrees with selected unique bodies')
+    return dict(simulated_review_s=review_s, export_with_builtin_readback_s=export_s,
+                independent_readback_s=readback_s, package=str(folder), stats=stats)
+
+
+def compare_runs(first_path, second_path):
+    first, second = (json.loads(Path(p).read_text()) for p in (first_path, second_path))
+    if (first['result']['workers'], second['result']['workers']) != (1, 4):
+        raise ValueError('Provide the one-worker report first and the four-worker report second')
+    for field in ('cohort', 'seed_rows', 'pairs', 'rows_per_part', 'cache_policy'):
+        if first[field] != second[field]:
+            raise ValueError(f'Incompatible benchmark inputs: {field}')
+    left, right = first['result'], second['result']
+    for field in ('initial_history_buckets', 'final_token_counts', 'status', 'actual_attempts', 'requests'):
+        if left[field] != right[field]:
+            raise ValueError(f'Benchmark runs disagree: {field}')
+
+    def delivered_bodies(report):
+        folder = Path(report['delivery']['package'])
+        return sorted(json.loads(line)['text'] for part in sorted((folder / 'data').glob('part-*.jsonl'))
+                      for line in part.read_text().splitlines())
+
+    bodies = delivered_bodies(first)
+    if not bodies or bodies != delivered_bodies(second) or len(bodies) != first['delivery']['stats']['rows']:
+        raise ValueError('Simulation packages do not contain the same final bodies')
+    for field in ('rows', 'parts', 'total_tokens', 'exact_duplicate_excess'):
+        if first['delivery']['stats'][field] != second['delivery']['stats'][field]:
+            raise ValueError(f'Simulation package totals disagree: {field}')
+    return dict(comparable=True, same_final_bodies=len(bodies), elapsed_s_1=first['end_to_end_s'],
+                elapsed_s_4=second['end_to_end_s'], elapsed_ratio_1_over_4=first['end_to_end_s'] / second['end_to_end_s'],
+                limitation='One warmed offline synthetic comparison; neither real throughput nor customer acceptance.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pairs', type=int, default=12)
+    parser.add_argument('--workers', type=int, choices=(1, 4))
+    parser.add_argument('--rows-per-part', type=int, default=8)
+    parser.add_argument('--compare', nargs=2, metavar=('ONE_WORKER_JSON', 'FOUR_WORKER_JSON'))
     args = parser.parse_args()
-    if args.pairs < 2 or os.environ.get('DATACOLLECT_DB_NAME') != 'datacollect_engine_test':
-        parser.error('Use >=2 pairs and the explicit datacollect_engine_test database')
+    if args.compare:
+        print(json.dumps(compare_runs(*args.compare), ensure_ascii=False, indent=2))
+        return
+    if not args.workers or args.pairs < 2 or args.rows_per_part < 1:
+        parser.error('Specify --workers 1 or 4, >=2 pairs and positive rows per part')
+    if os.environ.get('DATACOLLECT_DB_NAME') != 'datacollect_engine_test':
+        parser.error('Use an explicit fresh datacollect_engine_test database for each run')
     db = Store()
     try:
         db.init()
-        run = str(time.time_ns())
-        results = []
-        counts = []
-        for workers in (1, 4):
-            ids, tokens = fixtures(db, run, workers, args.pairs)
-            counts.append(tokens)
-            result = replay(db, ids, workers)
-            verify_counts(tokens, result['final_token_counts'])
-            result['independent_expected_token_counts'] = tokens
-            result['all_final_counts_match_independent_counts'] = True
-            results.append(result)
-        if counts[0] != counts[1]:
-            raise AssertionError('1/4 worker loads have different real final token counts')
-        report = {'scope': 'synthetic offline replay; not real production capacity', 'run': run,
-                  'raw_executed': False, 'network_requests': 0, 'results': results,
-                  'load': 'Mixed GitHub retained originals and actual crates archive reads; same body sizes, duplicate pairs and real token counts; lane 1/4 header separates retained trial records',
-                  'comparison_limitation': 'Sequential lanes retain all earlier test history; initial candidate counts differ. Elapsed ratio is descriptive, not a causal speedup claim.',
-                  'elapsed_ratio_1_over_4': results[0]['elapsed_s'] / results[1]['elapsed_s'],
-                  'includes': 'worker startup, MySQL claims, file reads, clean, tokenize, group compare, finish and injected recovery',
-                  'excludes': 'fixture preparation, network and human review'}
+        if db.query('SELECT item_id FROM item LIMIT 1'):
+            parser.error('Engine database already contains objects; use a separate fresh isolated instance')
+        seed_ids, seed_tokens = fixtures(db, 'h-offline', 1, args.pairs)
+        seed = replay(db, seed_ids, 1)
+        verify_counts(seed_tokens, seed['final_token_counts'])
+        run = 'b-offline'
+        ids, tokens = fixtures(db, run, 1, args.pairs)
+        # Pre-read identical local material on both lanes; worker startup is measured.
+        for p in (db.work / 'benchmark' / run / 'lane-1').iterdir():
+            p.read_bytes()
+        (WORK / 'models/qwen2.5.json').read_bytes()
+        result = replay(db, ids, args.workers)
+        verify_counts(tokens, result['final_token_counts'])
+        if not all(b['historical_candidates'] > 0 for b in result['initial_history_buckets']):
+            raise AssertionError('Missing seeded same-bucket history')
+        delivery = measure_delivery(db, ids, run, args.rows_per_part)
+        total = result['elapsed_s'] + sum(delivery[k] for k in (
+            'simulated_review_s', 'export_with_builtin_readback_s', 'independent_readback_s'))
+        report = dict(scope='synthetic offline comparison; zero formal output', cohort=run,
+                      seed_rows=seed['processed'], pairs=args.pairs, rows_per_part=args.rows_per_part,
+                      network_requests=0, cache_policy='pre-read trial files and tokenizer in both lanes',
+                      result=result, delivery=delivery, end_to_end_s=total,
+                      excludes='fixture preparation, history seeding, network and human review')
         folder = db.work / 'benchmark' / run
         write_once(folder / 'results.json', (json.dumps(report, ensure_ascii=False, indent=2) + '\n').encode())
         print(json.dumps(report, ensure_ascii=False, indent=2))

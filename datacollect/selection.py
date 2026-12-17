@@ -1,5 +1,6 @@
 """Independent quality decisions and qualified full-text representative selection."""
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 from .pipeline import exact_matches
@@ -108,7 +109,16 @@ def latest_quality(store, item_id):
     return rows[0] if rows else None
 
 
-def eligible(store, row, require_fresh_quality=True):
+@dataclass(frozen=True)
+class EligibilityReplay:
+    raw: bytes
+    language: str | None
+    text: str
+    note: dict
+
+
+def check_eligibility(store, row, require_fresh_quality=True, *, replay=None):
+    """Reuse only the cleanup computation for the same bytes and language."""
     if row['sample_group'] == 'test' and not store.simulation:
         raise ValueError('Synthetic tests cannot enter real selection')
     if row['status'] not in ('pending_review', 'duplicate', 'selected', 'quality_rejected'):
@@ -120,13 +130,25 @@ def eligible(store, row, require_fresh_quality=True):
     if not raw.is_file() or raw.stat().st_size != row['expected_bytes']:
         raise ValueError('Original not saved completely')
     # Even a one-character substitution can leave the byte, LF and token counts unchanged.
-    original_text, note = clean(raw.read_bytes(), language=row.get('primary_language'))
+    body = raw.read_bytes()
+    language = row.get('primary_language')
+    if len(body) != row['expected_bytes']:
+        raise ValueError('Original not saved completely')
+    if replay is None:
+        text, note = clean(body, language=language)
+        replay = EligibilityReplay(body, language, text, note)
+    elif body != replay.raw or language != replay.language:
+        raise ValueError('Original or cleaning language changed during reservation; recheck this object')
     data = Path(row['text_location']).read_bytes()
-    if (data != original_text.encode('utf-8') or len(data) != row['text_bytes']
-            or original_text.count('\n') != row['line_breaks']):
+    if (data != replay.text.encode('utf-8') or len(data) != row['text_bytes']
+            or replay.text.count('\n') != row['line_breaks']):
         raise ValueError('Final body differs from the cleaned original; reprocess before selection or delivery')
-    require_resolved(store, row, note, require_fresh_quality)
-    return original_text
+    require_resolved(store, row, replay.note, require_fresh_quality)
+    return replay
+
+
+def eligible(store, row, require_fresh_quality=True):
+    return check_eligibility(store, row, require_fresh_quality).text
 
 
 def record_quality(store, item_id, decision, reviewer, basis, counter):

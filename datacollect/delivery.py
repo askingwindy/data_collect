@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .pipeline import write_once
 from .preview import sample, validate_sample
-from .selection import eligible, latest_quality
+from .selection import check_eligibility, eligible, latest_quality
 
 
 def batch_row(store, name):
@@ -76,7 +76,8 @@ def reserve(store, batch, ids):
         if not selection:
             continue
         try:
-            row['_verified_text'] = eligible(store, row)
+            replay = check_eligibility(store, row)
+            row['_verified_text'] = replay.text
         except (ValueError, OSError) as error:
             unassigned_failure(store, row['item_id'], 'eligibility', error)
             continue
@@ -88,7 +89,8 @@ def reserve(store, batch, ids):
                         'Delivery metadata/privacy validation failed; explicit review required')
             unassigned_failure(store, row['item_id'], 'metadata_or_final_body', error)
             continue
-        with store.group_lock(row['text_bytes'], row['line_breaks'], row['sample_group']):
+        group = (row['text_bytes'], row['line_breaks'], row['sample_group'])
+        with store.group_lock(*group):
             store.conn.begin()
             try:
                 store.query('SELECT item_id FROM item WHERE item_id=%s FOR UPDATE', (row['item_id'],))
@@ -98,7 +100,9 @@ def reserve(store, batch, ids):
                     continue
                 fresh = store.items([row['item_id']])[0]
                 try:
-                    fresh['_verified_text'] = eligible(store, fresh)
+                    if (fresh['text_bytes'], fresh['line_breaks'], fresh['sample_group']) != group:
+                        raise ValueError('Object changed comparison bucket during reservation')
+                    fresh['_verified_text'] = check_eligibility(store, fresh, replay=replay).text
                     fresh['_quality_verified'] = True
                     formal_sample(fresh)
                 except (ValueError, OSError) as error:

@@ -320,6 +320,49 @@ class DeliveryReviewTests(unittest.TestCase):
         records=self.store.query("SELECT reason FROM review WHERE item_id=%s AND check_name='delivery_validation'",(held,))
         self.assertEqual(json.loads(records[-1]['reason'])['stage'],'locked_eligibility_or_metadata')
 
+    def test_reserve_reuses_clean_only_and_independent_readback_recleans(self):
+        from datacollect import selection
+        item = self.fixture()
+        with patch.object(selection, 'clean', wraps=selection.clean) as clean_call:
+            self.assertEqual(self.export(item)['rows'], 1)
+            self.assertEqual(clean_call.call_count, 3)
+            verify_delivery(self.store, self.batch_name('delivery'), self.counter)
+            self.assertEqual(clean_call.call_count, 4)
+
+    def test_equal_length_original_or_final_change_after_preflight_is_skipped(self):
+        for changed_path in ('raw_location', 'text_location'):
+            with self.subTest(changed_path=changed_path):
+                bad = self.fixture('bad-race-' + changed_path + '.py')
+                good = self.fixture('good-race-' + changed_path + '.py')
+                target = Path(self.store.items([bad])[0][changed_path])
+                original = self.store.group_lock
+                read = Path.read_bytes
+                locked = False
+
+                @contextmanager
+                def locked_group(*args):
+                    nonlocal locked
+                    with original(*args) as metrics:
+                        locked = True
+                        try:
+                            yield metrics
+                        finally:
+                            locked = False
+
+                def change_only_in_lock(path):
+                    data = read(path)
+                    if path == target and locked:
+                        return data.replace(b'"alpha"', b'"bravo"')
+                    return data
+
+                with patch.object(self.store, 'group_lock', side_effect=locked_group):
+                    with patch.object(Path, 'read_bytes', change_only_in_lock):
+                        self.assertEqual(self.export(good, suffix=changed_path, ids=[bad, good])['rows'], 1)
+                self.assertEqual(self.assignments(bad), [])
+                self.assertEqual(len(self.assignments(good)), 1)
+                rows = self.store.query("SELECT reason FROM review WHERE item_id=%s AND check_name='delivery_validation'", (bad,))
+                self.assertEqual(json.loads(rows[-1]['reason'])['stage'], 'locked_eligibility_or_metadata')
+
     def test_existing_assigned_anomaly_preserves_old_part_and_allows_new_object(self):
         old=self.fixture('assigned.py')
         self.export(old,suffix='assigned')

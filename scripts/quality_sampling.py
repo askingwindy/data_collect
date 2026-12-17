@@ -12,6 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from datacollect.pipeline import write_once
+from datacollect.text import CounterTokens, clean, find_pii_candidates, length_status
 
 SEED = 20261216
 DIVERTED = {'near_or_quality_review', 'source_path_review', 'additional_material_review'}
@@ -199,6 +200,45 @@ def run(retention, panel, supply, output, labels=(), seed=SEED, postgres_count=1
     return summary
 
 
+def triage(candidates, counter):
+    """Replay source-to-body evidence without generating review labels."""
+    items = []
+    for row in sorted(candidates, key=business_key):
+        source, project, path = business_key(row)
+        result = dict(source=source, project=project, path=path,
+                      priority='routine_review', reasons=[], events=[], actual_tokens=None)
+        reasons = result['reasons']
+        try:
+            raw = Path(row['raw_path']).read_bytes()
+            retained = Path(row['clean_path']).read_bytes().decode('utf-8')
+            text, note = clean(raw, row.get('primary_language'))
+            result['events'] = note['anonymization_events']
+            count = result['actual_tokens'] = counter.count(retained)
+            result['length_status'] = length_status(count)
+            if text != retained:
+                reasons.append('retained_body_differs_from_recleaned_original')
+            if count != int(row['tokens']):
+                reasons.append('retained_token_count_differs')
+            if find_pii_candidates(retained):
+                reasons.append('recognized_contact_remains')
+        except (OSError, UnicodeError, KeyError, ValueError) as exc:
+            reasons.append('evidence_unavailable_or_invalid')
+            result['error_category'] = type(exc).__name__
+        if reasons:
+            result['priority'] = 'evidence_conflict'
+        elif note.get('semantic_change_review_required'):
+            result['priority'] = 'semantic_review'
+            reasons.append('redaction_requires_semantic_review')
+        elif result['length_status'] != 'pending_review':
+            result['priority'] = 'length_review'
+            reasons.append(result['length_status'])
+        items.append(result)
+    order = {'evidence_conflict': 0, 'semantic_review': 1, 'length_review': 2, 'routine_review': 3}
+    items.sort(key=lambda r: (order[r['priority']], business_key(r)))
+    return dict(scope='evidence_only_no_human_labels_or_admission',
+                total=len(items), priorities=dict(Counter(r['priority'] for r in items)), items=items)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--retention',default='work/field/validation/retention/retention.csv')
@@ -206,8 +246,16 @@ def main():
     parser.add_argument('--supply',default='work/field/supply/screen/items.csv')
     parser.add_argument('--output',required=True)
     parser.add_argument('--labels')
+    parser.add_argument('--triage', action='store_true', help='Replay only the supplied candidate CSV')
+    parser.add_argument('--tokenizer', default='work/models/qwen2.5.json')
     parser.add_argument('--seed',type=int,default=SEED)
     args=parser.parse_args()
+    if args.triage:
+        report = triage(rows(args.supply), CounterTokens(args.tokenizer))
+        write_once(Path(args.output) / 'triage.json',
+                   (json.dumps(report, ensure_ascii=False, indent=2) + chr(10)).encode())
+        print(json.dumps({k:v for k,v in report.items() if k != 'items'}, ensure_ascii=False))
+        return
     summary=run(rows(args.retention),rows(args.panel),rows(args.supply),args.output,
                 rows(args.labels) if args.labels else (),args.seed)
     print(json.dumps(dict(selected=summary['selected'],by_batch=summary['by_batch']),ensure_ascii=False))

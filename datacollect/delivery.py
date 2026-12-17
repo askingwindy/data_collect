@@ -265,29 +265,34 @@ metadata.csv、质检抽检报告.md、readback.json 均依据实际分片回读
     write_once(directory / 'README.md', readme.encode('utf-8'))
 
 
+def verify_documents(store, batch, stats, dimensions):
+    """Validate companion files against the completed on-disk data scan."""
+    directory = Path(batch['directory'])
+    if stats != json.loads((directory / 'readback.json').read_text(encoding='utf-8')):
+        raise ValueError('Readback totals changed')
+    with (directory / 'metadata.csv').open(encoding='utf-8', newline='') as stream:
+        if list(csv.reader(stream)) != list(csv.reader(io.StringIO(metadata(stats, dimensions)))):
+            raise ValueError('Metadata differs from actual registered parts')
+    report_path = directory / '质检抽检报告.md'
+    if not report_path.exists():
+        readme = (directory / 'README.md').read_text(encoding='utf-8')
+        if 'metadata.csv、质检报告.md、readback.json' not in readme:
+            raise ValueError('Missing registered quality report')
+        report_path = directory / '质检报告.md'
+    report = report_path.read_text(encoding='utf-8')
+    if report != quality_report(store, batch, stats):
+        raise ValueError('Report differs from assigned objects, positions or reviews')
+    if not (directory / 'README.md').read_text(encoding='utf-8').strip():
+        raise ValueError('Missing dataset README')
+
+
 def verify_delivery(store, name, counter, check_documents=True):
     batch = batch_row(store, name)
     if batch['status'] == 'correction_required':
         raise ValueError('Batch has an outstanding quality correction')
     stats, dimensions = scan(store, batch, counter)
     if check_documents:
-        directory = Path(batch['directory'])
-        if stats != json.loads((directory / 'readback.json').read_text(encoding='utf-8')):
-            raise ValueError('Readback totals changed')
-        with (directory / 'metadata.csv').open(encoding='utf-8', newline='') as stream:
-            if list(csv.reader(stream)) != list(csv.reader(io.StringIO(metadata(stats, dimensions)))):
-                raise ValueError('Metadata differs from actual registered parts')
-        report_path = directory / '质检抽检报告.md'
-        if not report_path.exists():
-            readme = (directory / 'README.md').read_text(encoding='utf-8')
-            if 'metadata.csv、质检报告.md、readback.json' not in readme:
-                raise ValueError('Missing registered quality report')
-            report_path = directory / '质检报告.md'
-        report = report_path.read_text(encoding='utf-8')
-        if report != quality_report(store, batch, stats):
-            raise ValueError('Report differs from assigned objects, positions or reviews')
-        if not (directory / 'README.md').read_text(encoding='utf-8').strip():
-            raise ValueError('Missing dataset README')
+        verify_documents(store, batch, stats, dimensions)
     return stats
 
 
@@ -348,7 +353,10 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
         part_totals = []
         stats, dimensions = scan(store, batch, counter, part_totals)
         documents(store, batch, stats, dimensions)
-        verify_delivery(store, name, counter)
+        # scan() has already re-read the actual JSONL and original bodies.
+        # Recheck generated companion files without cleaning the whole batch again.
+        # Independent delivery-verify still performs a fresh complete scan.
+        verify_documents(store, batch, stats, dimensions)
         for part_no, count, file_bytes, total in part_totals:
             store.execute("UPDATE delivery_part SET status='complete',row_count=%s,file_bytes=%s,total_tokens=%s "
                           'WHERE batch_id=%s AND part_no=%s',

@@ -15,6 +15,8 @@ class Candidate:
     source: dict = field(default_factory=dict)
     tokens: int | None = None
     status: str | None = None
+    native_path: str | None = field(default=None, repr=False)
+    verified_upstream: str | None = field(default=None, repr=False)
 
 
 NUMBER = re.compile(r'(?<![\w.])[-+]?(?:0[xX][0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?(?:[pP][-+]?\d+)?|(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?)[fFdDlLuU]*(?![\w.])')
@@ -507,3 +509,56 @@ def evaluation_counts(cases):
                 precision=tp / (tp + fp) if tp + fp else None,
                 recall=tp / (tp + fn) if tp + fn else None,
                 scope='Eight synthetic development pairs only; not corpus performance or procurement acceptance')
+
+
+def retrieve_source_pairs(candidates, *, max_bucket=12, max_pairs=200):
+    """Use intact repository paths or evidenced upstream+path tails to propose pairs.
+
+    Bounded discovery only; path agreement is not near-duplicate evidence.
+    Report references and positions, never repository names or source snippets.
+    """
+    if max_bucket < 2 or max_pairs < 1:
+        raise ValueError('Require max_bucket >= 2 and max_pairs >= 1')
+    buckets = defaultdict(list)
+    for item in candidates:
+        path = item.native_path
+        if not isinstance(path, str):
+            continue
+        parts = tuple(path.split('/'))
+        if len(parts) < 3 or any(part in ('', '.', '..') for part in parts):
+            continue
+        buckets[('same_original_path', parts)].append(item)
+        upstream = item.verified_upstream
+        if isinstance(upstream, str) and upstream:
+            buckets[('same_verified_upstream_path_tail', (upstream, *parts[-3:]))].append(item)
+    proposed = {}
+    oversized = 0
+    for (reason, _), members in sorted(buckets.items()):
+        if len(members) > max_bucket:
+            oversized += 1
+            continue
+        for left, right in combinations(sorted(members, key=lambda x: x.ref), 2):
+            if left.ref == right.ref:
+                continue
+            key = (left.ref, right.ref)
+            if key not in proposed and len(proposed) >= max_pairs:
+                continue
+            pair = proposed.setdefault(key, (left, right, set()))
+            pair[2].add(reason)
+    results = []
+    for left, right, reasons in proposed.values():
+        pair = compare_candidate_pair(left, right, '+'.join(sorted(reasons)))
+        results.append(dict(
+            left=left.ref, right=right.ref, reasons=sorted(reasons),
+            literal_body_evidence=bool(pair['literal_evidence']['exact_groups'] or
+                any(p['context_evidence']['large_logic_overlap'] for p in pair['literal_evidence']['pairs'])),
+            consistent_rename_evidence=pair['consistent_rename_evidence'],
+            mapping_conflicts=len(pair['mapping_conflicts']),
+            differing_regions=[dict(kind=d['kind'], left=d.get('left', d.get('left_line')),
+                                    right=d.get('right', d.get('right_line'))) for d in pair['key_differences']],
+            action='review_only' if pair['body_relationship_evidence'] else 'path_only_no_body_evidence',
+        ))
+    return dict(pairs=results, assessed_pairs=len(results), oversized_buckets=oversized,
+                pair_budget_reached=len(results) == max_pairs,
+                mapped_review_suggestions=sum(r['consistent_rename_evidence'] for r in results),
+                limitation='Path candidates only; unrelated paths and over-budget groups are not covered.')

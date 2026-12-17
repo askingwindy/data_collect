@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from datacollect.screening import Candidate, compare_candidates, inspect_quality, known_case_validation
+from datacollect.screening import Candidate, compare_candidates, inspect_quality, known_case_validation, retrieve_source_pairs
 from datacollect.store import ROOT, WORK, Store
 from datacollect.text import CounterTokens
 
@@ -34,7 +34,7 @@ def mysql_candidates():
             raise ValueError('Screening real sources cannot use the isolated engine test database')
         store.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
         store.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
-        rows = store.query('SELECT item_id,source_id,channel,token_count,status,text_location,text_bytes,line_breaks '
+        rows = store.query('SELECT item_id,source_id,channel,native_key,primary_language,token_count,status,text_location,text_bytes,line_breaks '
                            'FROM item JOIN source USING(source_id) WHERE sample_group<>%s AND channel<>%s '
                            'AND kind=%s AND token_count>=32768 AND text_location IS NOT NULL ORDER BY item_id',
                            ('test', b'Test', b'code'))
@@ -50,8 +50,12 @@ def mysql_candidates():
             if not text.strip():
                 raise ValueError('empty')
             # Reports intentionally omit URLs, project/account names, paths, authors and text excerpts.
-            result.append(Candidate(ref, text, dict(kind='mysql_code', source_id=row['source_id'], channel=row['channel']),
-                                    row['token_count'], row['status']))
+            path = row['native_key']
+            if isinstance(path, bytes):
+                path = path.decode('utf-8', errors='strict')
+            result.append(Candidate(ref, text, dict(kind='mysql_code', source_id=row['source_id'], channel=row['channel'],
+                                                    primary_language=row['primary_language']),
+                                    row['token_count'], row['status'], native_path=path))
             if len(data) != row['text_bytes'] or text.count('\n') != row['line_breaks']:
                 errors.append(dict(ref=ref, reason='stored_byte_or_LF_count_differs_from_current_final_file'))
         except (OSError, UnicodeError, ValueError) as exc:
@@ -155,6 +159,7 @@ def main():
     errors.extend(document_errors)
     quality = [inspect_quality(candidate) for candidate in candidates]
     overlap = compare_candidates(candidates, separate_context=True)
+    mapped = retrieve_source_pairs(candidates)
     controls = known_case_validation()
     development = development_validation(quality, overlap)
     output = args.output.resolve()
@@ -168,6 +173,7 @@ def main():
                    exact_groups=len(overlap['exact_groups']), reported_overlap_pairs=len(overlap['pairs']),
                    suspected_large_shared_pairs=sum(p['relation'] == 'suspected_large_shared_body' for p in overlap['pairs']),
                    frequent_large_shared_groups=sum(g['large_shared_content_evidence'] for g in overlap['common_context_groups']),
+                   source_pairs_assessed=mapped['assessed_pairs'], source_pairs_mapped=mapped['mapped_review_suggestions'],
                    overlap_statistics=overlap['statistics'], known_case_hits=controls['actual_hits'],
                    known_case_true_positive_hits=controls['true_positive_hits'],
                    known_case_false_positives=controls['false_positives'], known_case_misses=controls['misses'],
@@ -179,6 +185,7 @@ def main():
                    source_locator='item:N maps to MySQL item_id/source_id; document:D:F includes its relative_file path, directory input D and sorted file position F')
     write_json(output / 'quality.json', quality)
     write_json(output / 'overlap.json', overlap)
+    write_json(output / 'source-pairs.json', mapped)
     write_json(output / 'validation.json', dict(development=development, synthetic=controls))
     write_json(output / 'summary.json', summary)
     readme = ['# 只读质量与近重复筛查\n\n',
@@ -193,6 +200,7 @@ def main():
               'item:N 定位数据库原件；document:D:F 同时保留 relative_file 相对文件路径，以便新增文件改变排序后仍可定位原件。不输出绝对路径或含个人账户的原始出处字段。\n',
               '脚本：scripts/screen_candidates.py；指定数据库环境后可用 --documents 多次增加目录、--output 写入其他 work/ 子目录。\n',
               f'读取失败或目录缺失 {len(errors)} 项在 summary.json 保留，其他独立对象继续。耗时 {summary["elapsed_s"]:.3f} 秒。\n']
+    readme.append('source-pairs.json 将原路径候选与最后的原文、改名证据分开；仅路径相同不能判重。\n')
     readme.append('\n## 开发对照及新对象分开统计\n\n')
     for name, group in development['groups'].items():
         readme.append(f'{name}：实际 {len(group["present_ids"])} 条，任意规则命中 {len(group["any_rule_hit_ids"])} 条；'

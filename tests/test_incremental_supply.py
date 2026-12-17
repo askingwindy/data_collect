@@ -53,3 +53,24 @@ class IncrementalSupplyTests(unittest.TestCase):
             (work/'native/summary.json').unlink()
             with self.assertRaises(ValueError):run(work,root/'out')
             self.assertEqual(before,{p.name:p.read_bytes() for p in (root/'out').iterdir()})
+
+    def test_resumed_measurement_closes_gap_but_preserves_first_observation(self):
+        from scripts.incremental_supply import resolve_gap_observations, gap_actions
+        first = object_row(self.row(status='failed', raw_bytes='4', tokens=''), True)
+        current = dict(first, status='counted', tokens='2', failure='')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.assertEqual(resolve_gap_observations([first], [current], [], root), ({}, 0))
+            for item in ('raw/A', 'clean/A'):
+                p = root/item
+                p.parent.mkdir(exist_ok=True)
+                p.write_bytes(b'abc\n')
+            self.assertEqual(resolve_gap_observations([first], [dict(current, url='https://example.invalid')], [], root),
+                             ({}, 0))
+            resolved, added = resolve_gap_observations([first], [current], [], root)
+            self.assertEqual(added, 1)
+            self.assertEqual(resolve_gap_observations([first], [current], [current], root), (resolved, 0))
+            self.assertEqual(first['status'], 'failed')
+            actions = gap_actions([dict(channel='GitHub', project='apache/fixture',
+                                        directory_incomplete=True, tail_unverified=True)], [])
+            self.assertEqual({r['action'] for r in actions}, {'complete_directory', 'verify_archive_tail'})

@@ -100,12 +100,49 @@ def reconcile(incoming, previous):
     return list(records.values()), added, conflicts
 
 
+def resolve_gap_observations(first_rows, incoming, previous, evidence_root):
+    """Keep first observations; resolve pending measurements only with retained evidence."""
+    first = {key(r): r for r in first_rows}
+    resolutions = {key(r): r for r in previous}
+    added = 0
+    for row in incoming:
+        identity = key(row)
+        initial = first[identity]
+        if (identity in resolutions or initial['status'] not in {'failed', 'not_measured_budget'}
+                or row['status'] != 'counted' or initial['raw_bytes'] != row['raw_bytes']
+                or initial['url'] != row['url'] or not row['url']):
+            continue
+        paths = [row.get('raw_path'), row.get('clean_path')]
+        if not all(paths):
+            continue
+        raw, clean = (evidence_root / v for v in paths)
+        if (raw.is_file() and clean.is_file() and raw.stat().st_size == int(row['raw_bytes'])
+                and clean.stat().st_size > 0):
+            resolutions[identity] = dict(row)
+            added += 1
+    return resolutions, added
+
+
+def gap_actions(projects, pending):
+    actions = []
+    for row in pending:
+        actions.append({**{k: row[k] for k in KEY}, 'action': 'retry_failed' if row['status'] == 'failed'
+                        else 'measure_budget_deferred', 'reason': row['failure']})
+    for project in projects:
+        for flag, action in [('directory_incomplete', 'complete_directory'),
+                             ('tail_unverified', 'verify_archive_tail')]:
+            if project[flag]:
+                actions.append(dict(channel=project['channel'], project=project['project'], kind='',
+                                    native_key='', action=action, reason=flag))
+    return sorted(actions, key=lambda x: (x['channel'], x['project'], x['action'], x['native_key']))
+
+
 def table(path, rows, fields):
     with path.open('w',newline='',encoding='utf-8') as stream:
         writer=csv.DictWriter(stream,fields);writer.writeheader();writer.writerows(rows)
 
 
-def run(work, output):
+def run(work, output, evidence_root=ROOT):
     incoming, projects = inventory(work)
     output.mkdir(parents=True,exist_ok=True)
     previous=read_csv(output/'items.csv')
@@ -129,10 +166,16 @@ def run(work, output):
     current_keys={(p['channel'],p['project']) for p in projects}
     if set(old_projects)-current_keys:
         raise ValueError('Input project denominator omits historical projects; preserve previous outputs')
+    resolutions, newly_resolved = resolve_gap_observations(rows, incoming, read_csv(output/'resolved.csv'),
+                                                           evidence_root)
+    effective = [resolutions.get(key(r), r) for r in rows]
     table(output/'items.csv',rows,FIELDS)
+    table(output/'resolved.csv',resolutions.values(),FIELDS)
     table(output/'projects.csv',projects,list(projects[0]) if projects else ['project'])
-    pending=[r for r in rows if r['status'] in {'failed','not_measured_budget'}]
+    pending=[r for r in effective if r['status'] in {'failed','not_measured_budget'}]
     table(output/'pending.csv',pending,FIELDS)
+    actions = gap_actions(projects, pending)
+    table(output/'actions.csv',actions,[*KEY, 'action', 'reason'])
     with (output/'conflicts.jsonl').open('a',encoding='utf-8') as stream:
         for record in conflicts: stream.write(json.dumps(record,ensure_ascii=False)+'\n')
     summary=dict(observed_objects=len(incoming),registered_objects=len(rows),new_inventory_records=len(added),
@@ -140,12 +183,16 @@ def run(work, output):
                  historical_only_records=len({key(r) for r in rows}-{key(r) for r in incoming}),
                  conflicts=len(conflicts),projects=len(projects),
                  object_status=dict(Counter(r['status'] for r in rows)),
+                 effective_object_status=dict(Counter(r['status'] for r in effective)),
                  project_flags={f:sum(bool(p[f]) for p in projects) for f in
                                 ['directory_incomplete','tail_unverified','complete_tail_unverified','no_measured','measured_zero_long']},
+                 resolved_measurement_gaps=len(resolutions), newly_resolved_measurement_gaps=newly_resolved,
+                 next_action_counts=dict(Counter(r['action'] for r in actions)),
                  new_qualified_supply=0,formal_selected=0,submitted=0,customer_accepted=0,
                  limitations=['Existing retained originals are inventory, never new qualified supply',
                               'Zero measured long objects is not a complete small-file census',
                               'Directory and compressed-tail gaps are separate overlapping flags',
+                              'First observations stay in items/projects; resolved and effective counts are separate',
                               'No source refresh, tokenization, rights review or global deduplication performed'])
     with (output/'runs.jsonl').open('a',encoding='utf-8') as stream:
         stream.write(json.dumps(dict(summary=summary,projects=projects),ensure_ascii=False)+'\n')
@@ -157,4 +204,7 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work',type=Path,default=ROOT/'work/field')
     parser.add_argument('--output',type=Path,default=ROOT/'work/supply')
-    args=parser.parse_args();print(json.dumps(run(args.work,args.output),ensure_ascii=False,indent=2))
+    parser.add_argument('--evidence-root',type=Path,default=ROOT,
+                        help='Base directory for relative retained raw/body paths in input inventories')
+    args=parser.parse_args()
+    print(json.dumps(run(args.work,args.output,args.evidence_root),ensure_ascii=False,indent=2))

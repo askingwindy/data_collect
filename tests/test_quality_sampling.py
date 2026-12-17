@@ -3,10 +3,31 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.quality_sampling import allocate, evaluate, plan, run
+from scripts.quality_sampling import allocate, evaluate, plan, run, triage
 
 
 class QualitySamplingTests(unittest.TestCase):
+    def test_triage_preserves_labels_and_keeps_processing_after_bad_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            raw, body = d/'raw', d/'body'
+            raw.write_text('value = "contact@example.invalid"')
+            body.write_text('value = "ANON_EMAIL_1"')
+            record = dict(source='GitHub', project='example', path='test.py',
+                          raw_path=str(raw), clean_path=str(body), primary_language='Python', tokens='33000')
+            class Fixed:
+                def count(self, text):
+                    return 33000
+            result = triage([record, dict(record, path='missing.py', raw_path=str(d/'missing'))], Fixed())
+            self.assertEqual(result['priorities'], {'evidence_conflict': 1, 'semantic_review': 1})
+            self.assertEqual(result['items'][1]['events'][0]['context'], 'string')
+            self.assertNotIn('contact@example.invalid', str(result))
+            self.assertNotIn('reference_result', result['items'][1])
+            body.write_text('value = "contact@example.invalid"')
+            bad = triage([dict(record, tokens='1')], Fixed())['items'][0]
+            self.assertEqual(set(bad['reasons']), {'retained_body_differs_from_recleaned_original',
+                             'retained_token_count_differs', 'recognized_contact_remains'})
+
     def fixture(self):
         panel=[];retention=[];supply=[]
         for n in range(12):

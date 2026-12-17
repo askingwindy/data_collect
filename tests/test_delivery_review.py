@@ -164,6 +164,15 @@ class DeliveryReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_delivery(self.store, self.batch_name('delivery'), self.counter)
 
+    def test_export_reuses_one_disk_scan_but_independent_verify_scans_again(self):
+        from datacollect import delivery
+        item = self.fixture()
+        with patch.object(delivery, 'scan', wraps=delivery.scan) as scan:
+            self.assertEqual(self.export(item)['rows'], 1)
+            self.assertEqual(scan.call_count, 1)
+            self.assertEqual(verify_delivery(self.store, self.batch_name('delivery'), self.counter)['rows'], 1)
+            self.assertEqual(scan.call_count, 2)
+
     def test_forged_extra_report_detail_is_detected(self):
         item_id = self.fixture()
         self.export(item_id)

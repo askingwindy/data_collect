@@ -79,5 +79,32 @@ class PairEvidenceTests(unittest.TestCase):
         self.assertFalse(result['exact_groups'])
 
 
+class SourcePairTests(unittest.TestCase):
+    def test_fully_renamed_path_candidate_and_lookalike(self):
+        from datacollect.screening import retrieve_source_pairs
+        path = dict(source={'primary_language': 'Python'}, native_path='src/core/worker.py')
+        left = '\n'.join(f'output_{n} = source_{n} * factor_{n} + 10' for n in range(140))
+        right = '\n'.join(f'result_{n} = input_{n} * weight_{n} + 10' for n in range(140))
+        other = right.replace('weight_70 + 10', 'weight_70 - 11')
+        rows = retrieve_source_pairs([Candidate('a', left, **path), Candidate('b', right, **path),
+                                      Candidate('c', other, **path)])['pairs']
+        by_ref = {(r['left'], r['right']): r for r in rows}
+        self.assertTrue(by_ref['a', 'b']['consistent_rename_evidence'])
+        self.assertFalse(by_ref['a', 'b']['literal_body_evidence'])
+        self.assertFalse(by_ref['a', 'c']['consistent_rename_evidence'])
+        self.assertEqual(by_ref['a', 'c']['action'], 'path_only_no_body_evidence')
+        self.assertNotIn('worker.py', str(rows))
+        self.assertNotIn('weight_70', str(rows))
+
+    def test_fanout_bounded_and_shallow_paths_ignored(self):
+        from datacollect.screening import retrieve_source_pairs
+        candidates = [Candidate(str(n), 'x', native_path='a/b/c') for n in range(3)]
+        report = retrieve_source_pairs(candidates, max_bucket=2)
+        self.assertEqual((report['oversized_buckets'], report['assessed_pairs']), (1, 0))
+        for candidate in candidates:
+            candidate.native_path = 'c'
+        self.assertEqual(retrieve_source_pairs(candidates)['assessed_pairs'], 0)
+
+
 if __name__ == '__main__':
     unittest.main()

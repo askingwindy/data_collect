@@ -105,6 +105,39 @@ class SourcePairTests(unittest.TestCase):
             candidate.native_path = 'c'
         self.assertEqual(retrieve_source_pairs(candidates)['assessed_pairs'], 0)
 
+class PythonPairLexingTests(unittest.TestCase):
+    @staticmethod
+    def compare(left, right):
+        lang = {'primary_language': 'Python'}
+        return compare_candidate_pair(Candidate('left', left, lang), Candidate('right', right, lang))
+
+    def test_multiline_string_is_not_an_unchanged_name_reference(self):
+        lhs = ''.join(f'out = name + {n}\n' for n in range(105))
+        rhs = ''.join(f'result = renamed + {n}\n' for n in range(105))
+        tail = 'evidence = """table.name=orders\nname in literal\n"""\n'
+        r = self.compare(lhs + tail, rhs + tail)
+        self.assertTrue(r['consistent_rename_evidence'])
+        self.assertEqual(r['mapping_conflicts'], [])
+        self.assertFalse(self.compare(lhs + tail, rhs + tail.replace('orders', 'items'))
+                         ['consistent_rename_evidence'])
+
+    @unittest.skipUnless(hasattr(__import__('tokenize'), 'FSTRING_START'), 'Requires split f-string tokens')
+    def test_fstring_expression_names_align_and_literal_segments_do_not(self):
+        lhs = ''.join(f'out = f"value {n} {{name}}"\n' for n in range(105))
+        rhs = ''.join(f'result = f"value {n} {{renamed}}"\n' for n in range(105))
+        self.assertTrue(self.compare(lhs, rhs)['consistent_rename_evidence'])
+        self.assertFalse(self.compare(lhs, rhs.replace('value 70', 'other 70'))['consistent_rename_evidence'])
+        self.assertFalse(self.compare(lhs, rhs.replace('{renamed}', '{renamed + 1}', 1))
+                         ['consistent_rename_evidence'])
+
+    def test_unknown_python_lexing_cannot_assert_a_rename(self):
+        lhs = ('out = name + 1\n' * 105) + '"""unclosed'
+        rhs = ('result = renamed + 1\n' * 105) + '"""unclosed'
+        r = self.compare(lhs, rhs)
+        self.assertEqual(r['lexical_mode'], 'python_unresolved')
+        self.assertFalse(r['consistent_rename_evidence'])
+
+
 
 if __name__ == '__main__':
     unittest.main()

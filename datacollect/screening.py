@@ -2,6 +2,8 @@
 import re
 import difflib
 import keyword
+import io
+import tokenize
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import combinations
@@ -429,12 +431,42 @@ PAIR_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_$][\w$]
 RESERVED = set(keyword.kwlist) | set('public private protected static final class interface struct const void int long double float boolean return if else while for switch case null true false new try catch throw throws package import using include'.split())
 
 
+def _python_atoms(text):
+    """Index actual Python tokens by starting line, retaining source columns."""
+    by_line = defaultdict(list)
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.ERRORTOKEN:
+                return None
+            if tok.type not in (tokenize.ENDMARKER, tokenize.NEWLINE, tokenize.NL):
+                by_line[tok.start[0] - 1].append((tok.string, tok.start[1], tok.type))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+    return by_line
+
+
+def _pair_atoms(line, index, python):
+    if python is None:
+        return [(t.group(), t.start(), None) for t in PAIR_TOKEN.finditer(line)]
+    return python.get(index, ())
+
+
+def _renameable(value, kind):
+    if kind is None:
+        return value.isidentifier() and value not in RESERVED
+    return kind == tokenize.NAME and not (keyword.iskeyword(value) or keyword.issoftkeyword(value))
+
+
 def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair'):
     """Explain a supplied original pair; never generate normalized retrieval keys or similarity scores."""
     report = compare_candidates([left, right])
     left_lines, right_lines = physical_lines(left.text), physical_lines(right.text)
     left_roles = line_roles(left.text, left.source.get('primary_language'))
     right_roles = line_roles(right.text, right.source.get('primary_language'))
+    python_pair = left.source.get('primary_language') == right.source.get('primary_language') == 'Python'
+    lp, rp = (_python_atoms(left.text), _python_atoms(right.text)) if python_pair else (None, None)
+    if lp is None or rp is None:
+        lp, rp = None, None
     mappings, reverse, conflicts, differences, occurrences = {}, {}, [], [], []
     changed_logic_lines, unchanged_names, equal_runs = set(), [], []
     for tag, a, b, c, d in difflib.SequenceMatcher(None, left_lines, right_lines, autojunk=False).get_opcodes():
@@ -446,24 +478,29 @@ def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair'
                                     right=[c + 1, d] if c < d else None))
             continue
         for x, y in zip(range(a, b), range(c, d)):
-            if left_roles[x] != 'logic_or_unclassified' and right_roles[y] != 'logic_or_unclassified':
+            if lp is None and left_roles[x] != 'logic_or_unclassified' and right_roles[y] != 'logic_or_unclassified':
                 differences.append(dict(kind='context_change', left=[x + 1, x + 1], right=[y + 1, y + 1]))
                 continue
-            changed_logic_lines.add(x + 1)
-            lt, rt = list(PAIR_TOKEN.finditer(left_lines[x])), list(PAIR_TOKEN.finditer(right_lines[y]))
-            if len(lt) != len(rt):
+            if 'logic_or_unclassified' in (left_roles[x], right_roles[y]):
+                changed_logic_lines.add(x + 1)
+            lt, rt = _pair_atoms(left_lines[x], x, lp), _pair_atoms(right_lines[y], y, rp)
+            if [t[2] for t in lt] != [t[2] for t in rt]:
                 differences.append(dict(kind='changed_token_sequence', left=[x + 1, x + 1], right=[y + 1, y + 1],
                                         left_original=left_lines[x], right_original=right_lines[y]))
                 continue
-            for u, v in zip(lt, rt):
-                lv, rv = u.group(), v.group()
+            for (lv, lcol, kind), (rv, rcol, _) in zip(lt, rt):
+                # Changed comments are context only, including inline comments.
+                if kind == tokenize.COMMENT:
+                    if lv != rv:
+                        differences.append(dict(kind='context_change', left=[x + 1, x + 1], right=[y + 1, y + 1]))
+                    continue
                 if lv == rv:
-                    if lv.isidentifier():
+                    if _renameable(lv, kind):
                         unchanged_names.append(dict(left_original=lv, right_original=rv, left_line=x + 1, right_line=y + 1))
                     continue
-                location = dict(left_line=x + 1, right_line=y + 1, left_column=u.start() + 1,
-                                right_column=v.start() + 1, left_original=lv, right_original=rv)
-                if lv.isidentifier() and rv.isidentifier() and lv not in RESERVED and rv not in RESERVED:
+                location = dict(left_line=x + 1, right_line=y + 1, left_column=lcol + 1,
+                                right_column=rcol + 1, left_original=lv, right_original=rv)
+                if _renameable(lv, kind) and _renameable(rv, kind):
                     if (lv in mappings and mappings[lv] != rv) or (rv in reverse and reverse[rv] != lv):
                         conflicts.append(location)
                     else:
@@ -475,11 +512,14 @@ def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair'
     if mappings:
         for a, b, c, d in equal_runs:
             for x, y in zip(range(a, b), range(c, d)):
-                if left_roles[x] != 'logic_or_unclassified' and right_roles[y] != 'logic_or_unclassified':
+                if lp is None and left_roles[x] != 'logic_or_unclassified' and right_roles[y] != 'logic_or_unclassified':
                     continue
-                for match in PAIR_TOKEN.finditer(left_lines[x]):
-                    word = match.group()
-                    if mappings.get(word, word) != word or reverse.get(word, word) != word:
+                lt, rt = _pair_atoms(left_lines[x], x, lp), _pair_atoms(right_lines[y], y, rp)
+                if lp is not None and [(v, k) for v, _, k in lt] != [(v, k) for v, _, k in rt]:
+                    differences.append(dict(kind='changed_token_sequence', left=[x + 1, x + 1], right=[y + 1, y + 1]))
+                    continue
+                for word, _, kind in lt:
+                    if _renameable(word, kind) and (mappings.get(word, word) != word or reverse.get(word, word) != word):
                         conflicts.append(dict(left_original=word, right_original=word,
                                               left_line=x + 1, right_line=y + 1,
                                               kind='unchanged_name_conflicts_with_mapping'))
@@ -487,17 +527,18 @@ def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair'
         word = location['left_original']
         if word in mappings and mappings[word] != word or word in reverse and reverse[word] != word:
             conflicts.append(dict(location, kind='unchanged_name_conflicts_with_mapping'))
-    renamed = bool(occurrences and not conflicts and not any(d['kind'] != 'context_change' for d in differences) and len(changed_logic_lines) >= 100)
+    renamed = bool((not python_pair or lp is not None) and occurrences and not conflicts and not any(d['kind'] != 'context_change' for d in differences) and len(changed_logic_lines) >= 100)
     literal = bool(report['exact_groups'] or any(p['context_evidence']['large_logic_overlap'] for p in report['pairs']))
     return dict(left=left.ref, right=right.ref, candidate_basis=candidate_basis,
                 identifier_correspondences=[dict(left_original=k, right_original=v) for k, v in mappings.items()],
                 identifier_occurrences=occurrences, mapping_conflicts=conflicts,
                 key_differences=differences, consistent_rename_evidence=renamed,
+                lexical_mode=('python_whole_file' if lp is not None else 'python_unresolved' if python_pair else 'line_lexical'),
                 body_relationship_evidence=literal or renamed, literal_evidence=report,
                 action='manual_context_review_required_not_auto_reject',
                 limitations=['Only explicitly supplied pairs are aligned; this does not improve automatic rename retrieval',
                              'Equal-length replacement runs align by line position; reordered or wrapped code remains unresolved',
-                             'Lexical identifier correspondence is not semantic equivalence; actual number/operator differences remain explicit'])
+                             'Lexical identifier correspondence is not semantic equivalence: API and binding name changes may alter behavior; non-name differences stay explicit'])
 
 
 def evaluation_counts(cases):

@@ -100,6 +100,22 @@ class PrivacyContextTests(unittest.TestCase):
     def test_alias_prefix_in_real_email_is_still_detected(self):
         self.assertEqual(find_pii_candidates('ANON_person@example.org'), {'email'})
 
+    def test_fast_privacy_checks_keep_case_encoded_and_archive_matches(self):
+        from datacollect.text import has_email
+        cases = [
+            ('<ALICE AT EXAMPLE DOT ORG>', True, {'email'}),
+            ('archive /PIPERMAIL/group/index.html\nalice AT example.org wrote:', True, {'email'}),
+            ('ordinary documentation at example.org', False, set()),
+            ('alice%40example.org', False, {'encoded_email'}),
+            ('\u624b\u673a\u53f7\uff1a13800138000', False, {'labelled_identifier'}),
+            ('<alice\tat\texample.org>', True, {'email'}),
+            ('value = 20 % 3; alpha_at_beta_dot_org', False, set()),
+        ]
+        for value, direct, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(has_email(value), direct)
+                self.assertEqual(find_pii_candidates(value), expected)
+
     def test_adjacent_comments_do_not_swallow_code(self):
         raw = '// first comment\nString x = "alice@example.org"; // second comment\n'
         final, note = clean(raw.encode(), 'Java')

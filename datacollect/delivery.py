@@ -29,15 +29,14 @@ def mappings(store, batch_id, part_no=None):
     return store.query('SELECT * FROM delivery_item WHERE batch_id=%s' + clause + ' ORDER BY part_no,line_no', args)
 
 
-def formal_sample(row):
-    obj = sample(row, Path(row['text_location']).read_bytes().decode('utf-8'))
-    verified = row.get('_quality_verified', False)
-    matches = row.get('_verified_text') == obj['text']
+def formal_sample(row, *, previous=None):
+    # Eligibility has already compared the actual saved body with its original.
+    obj = sample(row, row['_verified_text'])
     obj['meta']['cleaning_status'] = dict(
-        deduplicated=verified and row['status'] == 'selected',
-        denoised=verified and matches,
-        format_normalized=matches)
-    return validate_sample(obj, formal=True)
+        deduplicated=row['_quality_verified'] and row['status'] == 'selected',
+        denoised=row['_quality_verified'],
+        format_normalized=True)
+    return validate_sample(obj, formal=True, check_privacy=previous != obj)
 
 
 def current_qualified(store, mapping):
@@ -83,7 +82,7 @@ def reserve(store, batch, ids):
             continue
         row['_quality_verified'] = True
         try:
-            formal_sample(row)
+            validated = formal_sample(row)
         except (ValueError, OSError) as error:
             store.event(row['item_id'], 'metadata', 'hold',
                         'Delivery metadata/privacy validation failed; explicit review required')
@@ -104,7 +103,7 @@ def reserve(store, batch, ids):
                         raise ValueError('Object changed comparison bucket during reservation')
                     fresh['_verified_text'] = check_eligibility(store, fresh, replay=replay).text
                     fresh['_quality_verified'] = True
-                    formal_sample(fresh)
+                    formal_sample(fresh, previous=validated)
                 except (ValueError, OSError) as error:
                     unassigned_failure(store, row['item_id'], 'locked_eligibility_or_metadata', error)
                     store.conn.commit()
@@ -179,8 +178,11 @@ def scan(store, batch, counter, part_totals=None):
                 if (row['sample_group'] == 'test') != (batch['scope'] == 'simulation'):
                     raise ValueError('Assigned object differs from batch scope')
                 obj = json.loads(line)
-                validate_sample(obj, formal=True)
-                if obj != formal_sample(row):
+                expected = formal_sample(row)
+                # Equality alone equates bool/int and int/float. Keep field
+                # type checks on the actual JSON without scanning its text twice.
+                validate_sample(obj, formal=True, check_privacy=False)
+                if obj != expected:
                     raise ValueError(f'Wrong ID/body/meta at {path.name}:{line_no}')
                 text = obj['text']
                 actual = counter.count(text)

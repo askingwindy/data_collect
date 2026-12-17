@@ -42,7 +42,8 @@ def register_cached(store, records):
 
 def validate_cached(row,record):
     if row['channel']=='GitHub':
-        validate_origin(row)
+        if validate_origin(row) != 'github_raw':
+            raise ValueError('Cached GitHub inputs must be original raw files, not source archives')
         if not record.get('raw_path'): raise ValueError('Missing local GitHub original')
     elif row['channel']=='crates.io':
         parsed=urlsplit(row['url'])

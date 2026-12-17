@@ -48,6 +48,11 @@ DOTTED_CONTACT = re.compile(
     r'\.(?P<tld>[a-z]{2,})(?![\w.-])(?(angle)(?=[ \t]*>))(?(paren)(?=[ \t]*\)))',
     re.I | re.ASCII | re.M
 )
+# The archive branch cannot match without its literal path marker.
+DOTTED_LOCAL_CONTACT = re.compile(
+    DOTTED_CONTACT.pattern.replace(r'|^[^\n]*?/pipermail/[^\n]*\n[^\n]*?\b', ''),
+    DOTTED_CONTACT.flags,
+)
 UNICODE_EXAMPLE = re.compile(r"""\bU\+FFFD[ \t]+(['"])\ufffd\1""", re.I)
 DECODE_EXPECTATION = re.compile(r'\[errors\.UndecodableBytesDefect\](?:\s*\*\s*(\d+))?,')
 
@@ -72,7 +77,9 @@ def unexplained_replacement(text):
 
 
 def has_email(value):
-    return any(pattern.search(value) for pattern in (EMAIL, CONTACT, SPACED_CONTACT, DOTTED_CONTACT))
+    lowered = value.lower()
+    return any(active.search(value) for pattern in (EMAIL, CONTACT, SPACED_CONTACT, DOTTED_CONTACT)
+               if (active := _contact_pattern(pattern, value, lowered)) is not None)
 
 
 # Context is required for number-like privacy candidates; ordinary code constants stay intact.
@@ -88,6 +95,8 @@ SOCIAL_LITERAL = re.compile(
 
 def _decoded_view(value):
     """Decode percent escapes with sparse conversion offsets, without copying ordinary positions."""
+    if '%' not in value:
+        return value, []
     matches = list(re.finditer(r'(?:%[0-9a-fA-F]{2})+', value))
     if not matches:
         return value, []
@@ -126,16 +135,34 @@ def _original_offset(position, segments):
     return position + delta
 
 
+def _contact_pattern(pattern, value, lowered):
+    if pattern is EMAIL and '@' not in value:
+        return None
+    if pattern is CONTACT and not ('_at_' in lowered and '_dot_' in lowered):
+        return None
+    if pattern is SPACED_CONTACT and ('dot' not in lowered or not (' ' in value or '\t' in value)):
+        return None
+    if pattern is DOTTED_CONTACT:
+        if '.' not in value or not ('at' in lowered or ('@' in value and 'dot' in lowered)):
+            return None
+        if '/pipermail/' not in lowered:
+            return DOTTED_LOCAL_CONTACT if '<' in value or '(' in value else None
+    if pattern in (LABELLED, SOCIAL_LITERAL) and not any(mark in value for mark in ':=：'):
+        return None
+    return pattern
+
+
 def _pii_spans(value):
     decoded, original = _decoded_view(value)
     found = []
+    lowered = decoded.lower()
     for pattern, category in ((LABELLED, 'labelled_identifier'), (SOCIAL_LITERAL, 'labelled_identifier'),
                               (CONTACT, 'email'), (SPACED_CONTACT, 'email'), (DOTTED_CONTACT, 'email'),
                               (EMAIL, 'email')):
         if pattern is EMAIL:
             # Recognizable original addresses take precedence over decoded suffixes.
             # Consume connected @ components so one pass cannot leave another address.
-            for raw_match in EMAIL.finditer(value):
+            for raw_match in (EMAIL.finditer(value) if '@' in value else ()):
                 left, right = raw_match.span()
                 while right < len(value) and value[right] == '@':
                     right += 1
@@ -144,7 +171,12 @@ def _pii_spans(value):
                     break
                 if not any(left < y and right > x for x, y, *_ in found):
                     found.append((left, right, 'email', value[left:right], '%' in value[left:right]))
-        for match in pattern.finditer(decoded):
+            if decoded == value:
+                continue
+        active = _contact_pattern(pattern, decoded, lowered)
+        if active is None:
+            continue
+        for match in active.finditer(decoded):
             if 'value' in match.groupdict():
                 a, b = match.span('value')
                 identity = match['value']

@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .origins import archive_source, check_rfc, path_parts, read_archive_members, reused_boundary, rfc_source
 from .store import ROOT, WORK, TaskOwnershipError
 from .text import clean, length_status, same_text
 
@@ -29,6 +30,12 @@ def manifest(path):
 
 def validate_origin(row):
     url = urlsplit(row['url'])
+    if row['channel'] == 'RFC Editor':
+        rfc_source(row)
+        return 'rfc'
+    if url.netloc == 'codeload.github.com':
+        archive_source(row)
+        return 'archive'
     prefix = '/' + row['project'] + '/'
     suffix = '/' + row['native_key']
     path = unquote(url.path)
@@ -37,9 +44,13 @@ def validate_origin(row):
             or not path.startswith(prefix) or not path.endswith(suffix)
             or len(path) <= len(prefix) + len(suffix)):
         raise ValueError('Pilot accepts original GitHub raw native code files only')
+    path_parts(path[1:])
     rights = urlsplit(row['rights_url'])
-    if rights.scheme != 'https' or rights.netloc != 'github.com' or not rights.path.startswith(prefix):
+    rights_path = unquote(rights.path)
+    if rights.scheme != 'https' or rights.netloc != 'github.com' or not rights_path.startswith(prefix):
         raise ValueError('Rights reference must point into the original project')
+    path_parts(rights_path[1:])
+    return 'github_raw'
 
 
 class RawRedirect(HTTPRedirectHandler):
@@ -48,6 +59,70 @@ class RawRedirect(HTTPRedirectHandler):
         if target.scheme != 'https' or target.netloc != 'raw.githubusercontent.com':
             raise ValueError('Redirect is not a GitHub raw origin')
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class ExactOriginRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError('Redirect is not the registered native source URL')
+
+
+def open_native(url, redirect):
+    headers = {'User-Agent': 'DataCollect-internal-pilot', 'Accept-Encoding': 'identity'}
+    return build_opener(redirect).open(Request(url, headers=headers), timeout=45)
+
+
+def check_response(response, content_types):
+    if response.status != 200 or response.headers.get('Content-Range'):
+        raise ValueError('Not a full HTTP 200 response')
+    if response.headers.get('Content-Encoding', 'identity') != 'identity':
+        raise ValueError('Unexpected encoded response')
+    if response.headers.get_content_type() not in content_types:
+        raise ValueError('Unexpected native response content type')
+
+
+def record_request(store, row):
+    store.execute('UPDATE attempt SET requests=requests+1 WHERE attempt_id=%s', (row['attempt_id'],))
+
+
+def record_bytes(store, row, size):
+    store.execute('UPDATE attempt SET bytes_in=%s WHERE attempt_id=%s', (size, row['attempt_id']))
+
+
+def fetch_archive(store, row, target):
+    url, key, witness = archive_source(row)
+    rights_path = store.work / 'raw' / 'rights' / f'{row["item_id"]}.txt'
+    if target.exists() and row.get('raw_location'):
+        note = reused_boundary(row, 'archive')
+        raw = target.read_bytes()
+        if (len(raw) != row['expected_bytes'] or note.get('rights_url') != row['rights_url']
+                or note.get('rights_member') != witness or not rights_path.is_file()
+                or rights_path.stat().st_size != note.get('rights_bytes')):
+            raise ValueError('Retained archive member or accompanying licence evidence is incomplete')
+        note['retrieval'] = 'reuse checked archive member and rights witness; no network request'
+    else:
+        archive_root = row['project'].split('/')[1] + '-' + url.rsplit('/', 1)[1]
+        record_request(store, row)
+        with open_native(url, ExactOriginRedirect()) as response:
+            check_response(response, ('application/x-gzip', 'application/gzip', 'application/octet-stream'))
+            if response.url != url:
+                raise ValueError('Unexpected final archive source URL')
+            raw, rights, compressed_bytes = read_archive_members(
+                response, key, witness, row['expected_bytes'], archive_root,
+                on_read=lambda n: record_bytes(store, row, n))
+            length = response.headers.get('Content-Length')
+            if length is not None and int(length) != compressed_bytes:
+                raise ValueError('Incomplete archive transfer')
+        store.publish(row, rights_path, rights)
+        note = dict(origin='archive', url=row['url'], final_url=url, native_key=key,
+                    expected_bytes=row['expected_bytes'], received_bytes=len(raw),
+                    compressed_bytes=compressed_bytes, content_length=length, archive_root=archive_root,
+                    scope='whole archive transport checked; one complete native member retained',
+                    semantic_completeness='pending_review', rights_url=row['rights_url'],
+                    rights_member=witness, rights_location=str(rights_path.relative_to(store.work)),
+                    rights_bytes=len(rights), rights_status='candidate_unreviewed',
+                    retrieval='full HTTP 200 and verified gzip/tar end, source and rights members')
+    store.publish(row, target, raw, boundary=note)
+    return raw, target, note
 
 
 def write_once(path, data):
@@ -71,29 +146,30 @@ def write_once(path, data):
 
 
 def fetch(store, row):
-    validate_origin(row)
+    origin = validate_origin(row)
     target = Path(row['raw_location']) if row.get('raw_location') else store.work / 'raw' / f'{row["item_id"]}.txt'
-    evidence = {'url': row['url'], 'native_key': row['native_key'],
+    if origin == 'archive':
+        return fetch_archive(store, row, target)
+    evidence = {'origin': origin, 'url': row['url'], 'native_key': row['native_key'],
                 'expected_bytes': row['expected_bytes'], 'scope': 'HTTP transport and single-file boundary only',
                 'semantic_completeness': 'pending_review'}
-    if target.exists():
+    if target.exists() and (origin != 'rfc' or row.get('raw_location')):
         raw = target.read_bytes()
         if len(raw) != row['expected_bytes']:
             raise ValueError('Stored raw bytes do not match registered original size')
+        if origin == 'rfc':
+            evidence = reused_boundary(row, origin)
+            evidence.update(check_rfc(raw, rfc_source(row)))
         evidence['retrieval'] = 'reuse saved full original; no network request'
     else:
-        store.execute('UPDATE attempt SET requests=requests+1 WHERE attempt_id=%s', (row['attempt_id'],))
-        request = Request(row['url'], headers={'User-Agent': 'DataCollect-internal-pilot',
-                                               'Accept-Encoding': 'identity'})
-        with build_opener(RawRedirect()).open(request, timeout=45) as response:
-            if response.status != 200 or response.headers.get('Content-Range'):
-                raise ValueError('Not a full HTTP 200 response')
-            if response.headers.get('Content-Encoding', 'identity') != 'identity':
-                raise ValueError('Unexpected encoded response')
-            if response.headers.get_content_type() not in ('text/plain', 'application/octet-stream'):
-                raise ValueError('Not a raw text response')
+        record_request(store, row)
+        redirect = ExactOriginRedirect() if origin == 'rfc' else RawRedirect()
+        with open_native(row['url'], redirect) as response:
+            content_types = ('text/plain',) if origin == 'rfc' else ('text/plain', 'application/octet-stream')
+            check_response(response, content_types)
             final_row = dict(row, url=response.url)
-            validate_origin(final_row)
+            if validate_origin(final_row) != origin:
+                raise ValueError('Unexpected final native source type')
             # Preserve bytes already received on interrupted downloads, never as a complete original.
             partial = target.with_suffix(f'.{row["attempt_id"]}.partial')
             partial.parent.mkdir(parents=True, exist_ok=True)
@@ -102,11 +178,16 @@ def fetch(store, row):
                 while chunk := response.read(65536):
                     stream.write(chunk)
                     size += len(chunk)
-                    store.execute('UPDATE attempt SET bytes_in=%s WHERE attempt_id=%s', (size, row['attempt_id']))
+                    record_bytes(store, row, size)
+                    if size > row['expected_bytes']:
+                        raise ValueError('Received more bytes than the registered original')
             length = response.headers.get('Content-Length')
             if size != row['expected_bytes'] or (length is not None and size != int(length)):
                 raise ValueError(f'Incomplete/changed original: received {size}, expected {row["expected_bytes"]}')
             raw = partial.read_bytes()
+            if origin == 'rfc':
+                evidence.update(check_rfc(raw, rfc_source(row)), rights_url=row['rights_url'],
+                                rights_status='candidate_unreviewed')
             evidence.update(received_bytes=size, content_length=length, final_url=response.url,
                             retrieval='full HTTP 200; expected source bytes match')
             store.publish(row, target, raw, boundary=evidence)

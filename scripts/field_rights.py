@@ -16,11 +16,11 @@ import sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from datacollect import text as text_rules
+from datacollect.license_evidence import RIGHTS_NAME, member_scope
 from concurrent.futures import ThreadPoolExecutor
 
 NOTICE = re.compile(r'copyright|licen[cs]e|@author|written by|contributed by|copied from|adapted from|ported from|derived from|\bfrom https?://', re.I)
 EMAIL = re.compile(r'[\w.+-]+@[\w.-]+\.[a-z]{2,}',re.I)
-RIGHTS_NAME = re.compile(r'^(?:licen[cs]e(?:s|[_-].*)?|copying(?:\..*)?|copyright|notice(?:[-_.].*)?|patents|thirdpartynoticetext)(?:\.[^.]+)?$',re.I)
 
 
 def contact_scan(text):
@@ -53,11 +53,9 @@ def member_name(entries, native, prefix):
 
 def materials_for(entries, member):
     """Root and ancestor declarations only; siblings are not attributed by name."""
-    p=Path(member); ancestors={str(a) for a in p.parents}
     result=[]
     for name,data in entries.items():
-        q=Path(name)
-        if (str(q.parent) in ancestors or str(q.parent)=='META-INF') and RIGHTS_NAME.match(q.name):
+        if RIGHTS_NAME.fullmatch(name.rsplit('/', 1)[-1]) and member_scope(member, name, meta_inf=True):
             result.append((name,data))
     return sorted(result)
 

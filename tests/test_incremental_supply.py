@@ -74,3 +74,27 @@ class IncrementalSupplyTests(unittest.TestCase):
             actions = gap_actions([dict(channel='GitHub', project='apache/fixture',
                                         directory_incomplete=True, tail_unverified=True)], [])
             self.assertEqual({r['action'] for r in actions}, {'complete_directory', 'verify_archive_tail'})
+
+    def test_queue_manifest_matches_exact_item_source_and_bytes_without_enqueue(self):
+        from datacollect.pipeline import FIELDS as manifest_fields, manifest
+        from scripts.incremental_supply import queue_manifest
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fp = '0123456789abcdef0123456789abcdef01234567'
+            sources = []
+            gaps = []
+            for native in ('same.py', 'moved.py', 'size.py', 'other.py'):
+                url = f'https://raw.githubusercontent.com/apache/fixture/{fp}/{native}'
+                sources.append(dict(channel='GitHub', project='apache/fixture', kind='code',
+                    native_key=native, url=url, rights_url=f'https://github.com/apache/fixture/blob/{fp}/LICENSE',
+                    domain='Test', primary_language='Python', type='code', expected_bytes=4))
+                gaps.append(object_row(self.row(path=native, status='not_measured_budget',
+                    url=url, raw_bytes='4', tokens=''), True))
+            gaps[1]['url'] = gaps[1]['url'].replace(fp, 'older-ref')
+            gaps[2]['raw_bytes'] = '5'
+            table(root/'pending.csv', gaps[:3], FIELDS)
+            table(root/'manifest.csv', sources, manifest_fields)
+            args = (root/'pending.csv', root/'manifest.csv', root/'queue.csv')
+            self.assertEqual(queue_manifest(*args)['unmatched'], 2)
+            self.assertEqual([row['native_key'] for row in manifest(args[2])], ['same.py'])
+            self.assertEqual(queue_manifest(*args)['ready_manifest_rows'], 1)

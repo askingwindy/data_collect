@@ -200,11 +200,49 @@ def run(work, output, evidence_root=ROOT):
     return summary
 
 
+def queue_manifest(pending_path, candidate_path, output):
+    """Join item gaps to an explicit main-engine manifest; never retry or mutate the queue."""
+    import io
+    from datacollect.pipeline import FIELDS as manifest_fields, manifest, write_once
+
+    if not pending_path.is_file():
+        raise ValueError('Missing pending inventory')
+    pending = {}
+    for row in read_csv(pending_path):
+        identity = key(row)
+        if row['status'] not in {'failed', 'not_measured_budget'} or identity in pending:
+            raise ValueError('Expected distinct pending item gaps, not a project action ledger')
+        pending[identity] = row
+    candidates, matched = set(), []
+    for row in manifest(candidate_path):
+        identity = key(row)
+        if identity in candidates:
+            raise ValueError('Repeated business key in supplied main-engine manifest')
+        candidates.add(identity)
+        old = pending.get(identity)
+        if old and old['url'] == row['url'] and int(old['raw_bytes']) == int(row['expected_bytes']):
+            matched.append(row)
+    content = io.StringIO(newline='')
+    writer = csv.DictWriter(content, fieldnames=manifest_fields)
+    writer.writeheader()
+    writer.writerows(matched)
+    write_once(output, content.getvalue().encode('utf-8'))
+    return dict(pending=len(pending), ready_manifest_rows=len(matched),
+                unmatched=len(pending)-len(matched), scope='manifest_only_no_queue_changes')
+
+
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work',type=Path,default=ROOT/'work/field')
     parser.add_argument('--output',type=Path,default=ROOT/'work/supply')
     parser.add_argument('--evidence-root',type=Path,default=ROOT,
                         help='Base directory for relative retained raw/body paths in input inventories')
+    parser.add_argument('--queue-pending', type=Path, help='Select already recorded item gaps from pending.csv')
+    parser.add_argument('--frozen-manifest', type=Path, help='Existing fixed inventory of native URLs for this pilot')
+    parser.add_argument('--queue-output', type=Path, help='Separate output manifest for explicit main-engine use')
     args=parser.parse_args()
-    print(json.dumps(run(args.work,args.output,args.evidence_root),ensure_ascii=False,indent=2))
+    queue = (args.queue_pending, args.frozen_manifest, args.queue_output)
+    if any(queue) and not all(queue):
+        parser.error('--queue-pending, --frozen-manifest, --queue-output are required together')
+    result = queue_manifest(*queue) if all(queue) else run(args.work, args.output, args.evidence_root)
+    print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -320,6 +320,43 @@ class DeliveryReviewTests(unittest.TestCase):
         records=self.store.query("SELECT reason FROM review WHERE item_id=%s AND check_name='delivery_validation'",(held,))
         self.assertEqual(json.loads(records[-1]['reason'])['stage'],'locked_eligibility_or_metadata')
 
+    def test_quality_replays_unchanged_original_once_and_rejects_mid_review_change(self):
+        from datacollect import selection
+        one = self.fixture('quality-one.py', passed=False)
+        with patch.object(selection, 'clean', wraps=selection.clean) as clean_call:
+            self.assertEqual(self.quality(one, 'passed')['selected_item_id'], one)
+            self.assertEqual(clean_call.call_count, 1)
+        two = self.fixture('quality-two.py', passed=False)
+        raw = Path(self.store.items([two])[0]['raw_location'])
+        group_lock = self.store.group_lock
+
+        @contextmanager
+        def change_before_lock(*args):
+            raw.write_bytes(raw.read_bytes().replace(b'alpha', b'bravo'))
+            with group_lock(*args) as lock:
+                yield lock
+
+        with patch.object(self.store, 'group_lock', side_effect=change_before_lock):
+            with self.assertRaisesRegex(ValueError, 'Original or cleaning language changed'):
+                self.quality(two, 'passed')
+        self.assertIsNone(selection.latest_quality(self.store, two))
+        self.assertEqual(self.assignments(two), [])
+
+    def test_readback_rejects_equal_but_wrong_json_types(self):
+        item = self.fixture()
+        self.export(item)
+        part = self.directory / 'delivery' / 'data' / 'part-000001.jsonl'
+        original = part.read_text()
+        for key, value in [('token_count', 32768.0), ('is_truncated', 0)]:
+            with self.subTest(key=key):
+                obj = json.loads(original)
+                obj['meta'][key] = value
+                part.write_text(json.dumps(obj, ensure_ascii=False, separators=(',', ':')) + '\n')
+                with self.assertRaises(ValueError):
+                    verify_delivery(self.store, self.batch_name('delivery'), self.counter)
+        part.write_text(original)
+        self.assertEqual(verify_delivery(self.store, self.batch_name('delivery'), self.counter)['rows'], 1)
+
     def test_reserve_reuses_clean_only_and_independent_readback_recleans(self):
         from datacollect import selection
         item = self.fixture()

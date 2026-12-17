@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from datacollect.store import ROOT,WORK
+from datacollect.license_evidence import member_scope
 from datacollect.text import clean,EMAIL
 from datacollect.screening import physical_lines
 from scripts.review_evidence import context_scan,notices,privacy,change_evidence,LICENSES
@@ -71,16 +72,16 @@ def project_rights(channel,project,base,repository):
 def scoped_rights(channel,native,records):
     """Never apply an unrelated nested license to the whole archive."""
     parts=PurePosixPath(native).parts
-    parents=[PurePosixPath(*parts[:n]).as_posix() for n in range(len(parts)-1,0,-1)]+['.']
     eligible=[]
     unrelated=[]
     for source in records:
         row=dict(source)
         parent=PurePosixPath(row['native_path']).parent.as_posix()
+        scope = member_scope(native, row['native_path'], meta_inf=channel=='maven')
         if channel=='maven' and parent=='META-INF':
             row['scope']='archive_META-INF_declaration_pending_applicability'
             eligible.append(row)
-        elif parent in parents:
+        elif scope in ('root', 'ancestor'):
             row['scope']='archive_root_or_top_directory_candidate' if parent=='.' or (len(PurePosixPath(parent).parts)==1 and parts and parent==parts[0]) else 'ancestor_module_candidate'
             eligible.append(row)
         else:

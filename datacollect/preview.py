@@ -30,7 +30,7 @@ def optional_metadata(row):
     return dict(public_date=published, author=row.get('author'), vuln_related=vulnerability)
 
 
-def validate_sample(obj, formal=False):
+def validate_sample(obj, formal=False, *, check_privacy=True):
     if (not isinstance(obj, dict) or set(obj) != {'id', 'text', 'meta'}
             or not isinstance(obj['id'], str) or not obj['id'].strip()
             or not isinstance(obj['text'], str) or not obj['text'].strip()):
@@ -65,7 +65,8 @@ def validate_sample(obj, formal=False):
         elif isinstance(value, dict):
             for child in value.values():
                 check(child)
-    check(obj)
+    if check_privacy:
+        check(obj)
     return obj
 
 

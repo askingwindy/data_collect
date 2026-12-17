@@ -157,9 +157,10 @@ def record_quality(store, item_id, decision, reviewer, basis, counter):
     row = store.items([item_id])[0]
     if row['sample_group'] == 'test' and not store.simulation:
         raise ValueError('Synthetic tests cannot enter real quality selection')
-    text = None
+    text, replay = None, None
     if decision == 'passed':
-        text = eligible(store, row, require_fresh_quality=False)
+        replay = check_eligibility(store, row, require_fresh_quality=False)
+        text = replay.text
         if counter.count(text) != row['token_count']:
             raise ValueError('Final body count changed; reprocess original object before review')
     elif row['text_location']:
@@ -174,7 +175,10 @@ def record_quality(store, item_id, decision, reviewer, basis, counter):
         try:
             if decision == 'passed':
                 # Recheck within the transaction before recording a new pass.
-                eligible(store, store.items([item_id])[0], require_fresh_quality=False)
+                fresh = store.items([item_id])[0]
+                if fresh['token_count'] != row['token_count'] or fresh['sample_group'] != row['sample_group']:
+                    raise ValueError('Object count or review group changed; recheck this object')
+                check_eligibility(store, fresh, require_fresh_quality=False, replay=replay)
             review_id = store.execute("INSERT INTO review(item_id,check_name,result,reason) "
                                       "VALUES(%s,'independent_quality',%s,%s)", (item_id, decision, reason))
             if text is None:
@@ -188,7 +192,10 @@ def record_quality(store, item_id, decision, reviewer, basis, counter):
                 q = decisions[candidate['item_id']]
                 if q and q['result'] == 'passed':
                     try:
-                        eligible(store, candidate)
+                        if candidate['item_id'] == item_id:
+                            check_eligibility(store, candidate, replay=replay)
+                        else:
+                            eligible(store, candidate)
                     except (ValueError, OSError, UnicodeError):
                         if candidate['item_id'] == item_id and decision == 'passed':
                             raise

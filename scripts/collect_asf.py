@@ -11,7 +11,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, timezone
 import io
-import gzip
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -25,6 +24,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from datacollect.archive import StrictGzipReader
 from datacollect.text import CounterTokens, clean
 from scripts.collect_reactor import SOURCE, reconcile, owner
 
@@ -198,26 +198,6 @@ def native_path(name):
     if path.is_absolute() or '..' in path.parts or len(path.parts) < 2:
         raise ValueError('Unexpected archive member path')
     return '/'.join(path.parts[1:])
-
-
-class StrictGzipReader:
-    """Validate compressed EOF/CRC and conventional two-block tar terminator."""
-    def __init__(self, raw):
-        self.stream=gzip.GzipFile(fileobj=raw, mode='rb')
-        self.tail=b''
-        self.bytes=0
-
-    def read(self,n=-1):
-        body=self.stream.read(n)
-        self.bytes+=len(body)
-        self.tail=(self.tail+body)[-1024:]
-        return body
-
-    def finish(self):
-        while self.read(65536):
-            pass
-        if self.bytes<1024 or self.tail!=b'\0'*1024:
-            raise ValueError('Missing conventional complete tar end blocks')
 
 
 def stream_tree(reader, row, folder, counter, disk, per_project_disk):

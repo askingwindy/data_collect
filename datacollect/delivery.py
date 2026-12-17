@@ -7,9 +7,8 @@ from collections import Counter
 from pathlib import Path
 
 from .pipeline import write_once
-from .preview import sample
+from .preview import sample, validate_sample
 from .selection import eligible, latest_quality
-from .text import has_email
 
 
 def batch_row(store, name):
@@ -32,13 +31,18 @@ def mappings(store, batch_id, part_no=None):
 
 def formal_sample(row):
     obj = sample(row, Path(row['text_location']).read_bytes().decode('utf-8'))
-    obj['meta']['cleaning_status'] = dict(deduplicated=True, denoised=True, format_normalized=True)
-    return obj
+    verified = row.get('_quality_verified', False)
+    matches = row.get('_verified_text') == obj['text']
+    obj['meta']['cleaning_status'] = dict(
+        deduplicated=verified and row['status'] == 'selected',
+        denoised=verified and matches,
+        format_normalized=matches)
+    return validate_sample(obj, formal=True)
 
 
 def current_qualified(store, mapping):
     row = store.items([mapping['item_id']])[0]
-    eligible(store, row)
+    row['_verified_text'] = eligible(store, row)
     decision = latest_quality(store, row['item_id'])
     original_review = store.query("SELECT result FROM review WHERE review_id=%s AND item_id=%s "
                                   "AND check_name='independent_quality'", (mapping['review_id'], row['item_id']))
@@ -46,7 +50,16 @@ def current_qualified(store, mapping):
     if (not decision or decision['result'] != 'passed' or not original_review
             or original_review[0]['result'] != 'passed' or not selected or selected[0]['status'] != 'selected'):
         raise ValueError(f'Quality/selection changed for assigned object {row["item_id"]}; correction required')
+    row['_quality_verified'] = True
     return row
+
+
+def unassigned_failure(store, item_id, stage, error):
+    # Exception messages can contain source text or private paths. Keep only the
+    # observed validation stage and exception class, while retaining old reviews.
+    store.event(item_id, 'delivery_validation', 'failed',
+                json.dumps({'stage': stage, 'error': type(error).__name__,
+                            'reason': 'Unassigned object failed current delivery validation'}, ensure_ascii=False))
 
 
 def reserve(store, batch, ids):
@@ -57,26 +70,51 @@ def reserve(store, batch, ids):
     for row in store.iter_items(ids):
         if store.query('SELECT item_id FROM delivery_item WHERE item_id=%s', (row['item_id'],)):
             continue
-        if row['sample_group'] == 'test' and not store.simulation:
+        if (row['sample_group'] == 'test') != (batch['scope'] == 'simulation'):
             continue
         selection = store.query("SELECT * FROM selection WHERE item_id=%s AND status='selected'", (row['item_id'],))
         if not selection:
             continue
-        eligible(store, row)
+        try:
+            row['_verified_text'] = eligible(store, row)
+        except (ValueError, OSError) as error:
+            unassigned_failure(store, row['item_id'], 'eligibility', error)
+            continue
+        row['_quality_verified'] = True
+        try:
+            formal_sample(row)
+        except (ValueError, OSError) as error:
+            store.event(row['item_id'], 'metadata', 'hold',
+                        'Delivery metadata/privacy validation failed; explicit review required')
+            unassigned_failure(store, row['item_id'], 'metadata_or_final_body', error)
+            continue
         with store.group_lock(row['text_bytes'], row['line_breaks'], row['sample_group']):
             store.conn.begin()
             try:
+                store.query('SELECT item_id FROM item WHERE item_id=%s FOR UPDATE', (row['item_id'],))
                 selected = store.query("SELECT * FROM selection WHERE item_id=%s AND status='selected' FOR UPDATE", (row['item_id'],))
                 if not selected or store.query('SELECT item_id FROM delivery_item WHERE item_id=%s', (row['item_id'],)):
+                    store.conn.commit()
+                    continue
+                fresh = store.items([row['item_id']])[0]
+                try:
+                    fresh['_verified_text'] = eligible(store, fresh)
+                    fresh['_quality_verified'] = True
+                    formal_sample(fresh)
+                except (ValueError, OSError) as error:
+                    unassigned_failure(store, row['item_id'], 'locked_eligibility_or_metadata', error)
                     store.conn.commit()
                     continue
                 decision = latest_quality(store, row['item_id'])
                 if not decision or decision['result'] != 'passed' or decision['review_id'] != selected[0]['review_id']:
                     raise ValueError('Selection no longer matches independent quality decision')
-                text = Path(row['text_location']).read_bytes()
-                others = store.query('SELECT i.item_id,i.text_location FROM delivery_item d JOIN item i USING(item_id) '
-                                     'WHERE i.text_bytes=%s AND i.line_breaks=%s', (row['text_bytes'], row['line_breaks']))
-                if any(Path(r['text_location']).read_bytes() == text for r in others):
+                text = fresh['_verified_text'].encode('utf-8')
+                others = store.query('SELECT d.*,i.text_location FROM delivery_item d JOIN item i USING(item_id) '
+                                     'JOIN delivery_batch b USING(batch_id) '
+                                     "WHERE i.text_bytes=%s AND i.line_breaks=%s AND b.scope=%s AND "
+                                     "(i.sample_group='test')=%s",
+                                     (row['text_bytes'], row['line_breaks'], batch['scope'], row['sample_group']=='test'))
+                if any(assigned_body(store, r) == text.decode('utf-8') for r in others):
                     store.event(row['item_id'], 'delivery', 'already_represented', 'Same final full body already assigned')
                     store.conn.commit()
                     continue
@@ -112,7 +150,7 @@ def assigned_body(store, record):
     return Path(record['text_location']).read_bytes().decode('utf-8')
 
 
-def scan(store, batch, counter):
+def scan(store, batch, counter, part_totals=None):
     """Read one object at a time; candidate groups use DB indexes, not a body cache."""
     parts = store.query('SELECT * FROM delivery_part WHERE batch_id=%s ORDER BY part_no', (batch['batch_id'],))
     directory = Path(batch['directory'])
@@ -134,19 +172,22 @@ def scan(store, batch, counter):
                 if mapping['line_no'] != line_no:
                     raise ValueError('Noncontiguous registered line numbers')
                 row = current_qualified(store, mapping)
+                if (row['sample_group'] == 'test') != (batch['scope'] == 'simulation'):
+                    raise ValueError('Assigned object differs from batch scope')
                 obj = json.loads(line)
+                validate_sample(obj, formal=True)
                 if obj != formal_sample(row):
                     raise ValueError(f'Wrong ID/body/meta at {path.name}:{line_no}')
                 text = obj['text']
                 actual = counter.count(text)
                 if actual < 32768 or actual != row['token_count']:
                     raise ValueError('Final exported token count differs or is short')
-                for value in (text, *(v for v in obj['meta'].values() if isinstance(v, str))):
-                    if has_email(value):
-                        raise ValueError('Email remains in decoded delivery value')
                 candidates = store.query('SELECT d.*,i.text_location FROM delivery_item d JOIN item i USING(item_id) '
-                                         'WHERE i.text_bytes=%s AND i.line_breaks=%s AND d.item_id<>%s',
-                                         (len(text.encode('utf-8')), text.count('\n'), row['item_id']))
+                                         'JOIN delivery_batch b USING(batch_id) '
+                                         "WHERE i.text_bytes=%s AND i.line_breaks=%s AND d.item_id<>%s "
+                                         "AND b.scope=%s AND (i.sample_group='test')=%s",
+                                         (len(text.encode('utf-8')), text.count('\n'), row['item_id'],
+                                          batch['scope'], row['sample_group']=='test'))
                 if any(assigned_body(store, other) == text for other in candidates):
                     raise ValueError('Same full body repeated across parts or batches')
                 count += 1
@@ -159,6 +200,8 @@ def scan(store, batch, counter):
             raise ValueError(f'Missing/empty registered rows in {path.name}')
         if part['status'] == 'complete' and (part['row_count'], part['file_bytes'], part['total_tokens']) != (count, path.stat().st_size, tokens):
             raise ValueError('Completed part totals changed')
+        if part_totals is not None:
+            part_totals.append((part['part_no'], count, path.stat().st_size, tokens))
         stats['rows'] += count
         stats['file_bytes'] += path.stat().st_size
         stats['total_tokens'] += tokens
@@ -204,7 +247,7 @@ def documents(store, batch, stats, dimensions):
     directory = Path(batch['directory'])
     write_once(directory / 'metadata.csv', metadata(stats, dimensions).encode('utf-8'))
     write_once(directory / 'readback.json', (json.dumps(stats, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
-    write_once(directory / '质检报告.md', quality_report(store, batch, stats).encode('utf-8'))
+    write_once(directory / '质检抽检报告.md', quality_report(store, batch, stats).encode('utf-8'))
     readme = f'''# 已登记分片的内部核验包
 
 批次 {batch['batch_id']}，范围 {batch['scope']}。仅内部核验，不表示已提交客户或采购验收。
@@ -214,7 +257,7 @@ def documents(store, batch, stats, dimensions):
 Token 对完整最终正文以 Qwen2.5 tokenizer 编码，不加特殊符号、不截断、不填充，至少32768。
 全文直接比较去重，字节数与换行数仅找候选。独立质审承担来源、隐私、禁收、深度及近重复判断并留据。
 data/ 下分片按对象编号排列，每个物理行 json.loads(line) 得到一个完整对象。
-metadata.csv、质检报告.md、readback.json 均依据实际分片回读。file_bytes 只统计JSONL，配套件磁盘字节未计入。
+metadata.csv、质检抽检报告.md、readback.json 均依据实际分片回读。file_bytes 只统计JSONL，配套件磁盘字节未计入。
 原件与许可位置留在内部数据库，不把原件和排错日志放进本包。多样性与总规模仍需另行验收。
 同批恢复重写未完成临时片，已完成文件不可覆盖。每个对象只可分配一个批次、分片与行号。
 复验命令为 `.venv/bin/python -m datacollect delivery-verify --batch {batch['name']}`。
@@ -234,7 +277,13 @@ def verify_delivery(store, name, counter, check_documents=True):
         with (directory / 'metadata.csv').open(encoding='utf-8', newline='') as stream:
             if list(csv.reader(stream)) != list(csv.reader(io.StringIO(metadata(stats, dimensions)))):
                 raise ValueError('Metadata differs from actual registered parts')
-        report = (directory / '质检报告.md').read_text(encoding='utf-8')
+        report_path = directory / '质检抽检报告.md'
+        if not report_path.exists():
+            readme = (directory / 'README.md').read_text(encoding='utf-8')
+            if 'metadata.csv、质检报告.md、readback.json' not in readme:
+                raise ValueError('Missing registered quality report')
+            report_path = directory / '质检报告.md'
+        report = report_path.read_text(encoding='utf-8')
         if report != quality_report(store, batch, stats):
             raise ValueError('Report differs from assigned objects, positions or reviews')
         if not (directory / 'README.md').read_text(encoding='utf-8').strip():
@@ -296,16 +345,14 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
             # Mark complete only after all actual rows and identity/counts are checked below.
             if after_part:
                 after_part(part['part_no'])
-        stats, dimensions = scan(store, batch, counter)
+        part_totals = []
+        stats, dimensions = scan(store, batch, counter, part_totals)
         documents(store, batch, stats, dimensions)
         verify_delivery(store, name, counter)
-        for part in parts:
-            path = directory / 'data' / part_name(part['part_no'])
-            planned = mappings(store, batch['batch_id'], part['part_no'])
-            total = sum(store.items([r['item_id']])[0]['token_count'] for r in planned)
+        for part_no, count, file_bytes, total in part_totals:
             store.execute("UPDATE delivery_part SET status='complete',row_count=%s,file_bytes=%s,total_tokens=%s "
                           'WHERE batch_id=%s AND part_no=%s',
-                          (len(planned), path.stat().st_size, total, batch['batch_id'], part['part_no']))
+                          (count, file_bytes, total, batch['batch_id'], part_no))
         store.execute("UPDATE delivery_batch SET status='internal_verified',reason=NULL "
                       "WHERE batch_id=%s AND status='writing'", (batch['batch_id'],))
         if batch_row(store, name)['status'] != 'internal_verified':

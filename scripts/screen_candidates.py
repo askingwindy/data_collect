@@ -154,7 +154,7 @@ def main():
     candidates.extend(documents)
     errors.extend(document_errors)
     quality = [inspect_quality(candidate) for candidate in candidates]
-    overlap = compare_candidates(candidates)
+    overlap = compare_candidates(candidates, separate_context=True)
     controls = known_case_validation()
     development = development_validation(quality, overlap)
     output = args.output.resolve()

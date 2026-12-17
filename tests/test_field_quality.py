@@ -1,4 +1,5 @@
 import tempfile
+import json
 import unittest
 from pathlib import Path
 
@@ -34,12 +35,40 @@ class FieldQualityTests(unittest.TestCase):
             self.assertEqual(block['text'], common)
             self.assertEqual(block['left'], [2,41])
 
+    def fixture(self, folder):
+        raw, final, proof = [Path(folder)/name for name in ('raw','final','evidence.json')]
+        raw.write_text('def f(x):\n    return x + 1\n'); final.write_text(raw.read_text())
+        manifest = dict(clean_path=str(final), raw_path=str(raw), project='p', path='f.py')
+        class Counter:
+            def count(self, text): return len(text)
+        proof.write_text(json.dumps(observe(manifest, Counter())))
+        return manifest, dict(manifest, tokens=str(len(final.read_text())), quality='keep', reason='because', evidence=str(proof)+'；L1–2')
+
     def test_review_coverage_duplicate_and_missing_evidence(self):
-        row = dict(clean_path='a', project='p', path='f', tokens='32000', quality='keep', reason='because', evidence='L1')
-        self.assertEqual(validate_reviews([row],[row]), [])
-        self.assertTrue(validate_reviews([row],[row,row]))
-        self.assertTrue(validate_reviews([row,row],[row]))
-        self.assertTrue(validate_reviews([row],[dict(row, evidence='')]))
+        with tempfile.TemporaryDirectory() as folder:
+            manifest,row = self.fixture(folder)
+            self.assertEqual(validate_reviews([manifest],[row]), [])
+            self.assertTrue(validate_reviews([manifest],[row,row]))
+            self.assertTrue(validate_reviews([manifest,manifest],[row]))
+            self.assertTrue(validate_reviews([manifest],[dict(row, evidence='')]))
+
+    def test_wrong_object_tokens_source_and_invalid_json_evidence_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manifest,row = self.fixture(folder)
+            for field,value in [('project','other'),('path','other.py'),('tokens','99999'),
+                                ('evidence','missing.json；L1'),('evidence',row['evidence'].replace('L1–2','L99999'))]:
+                self.assertTrue(validate_reviews([manifest],[dict(row, **{field:value})]), field)
+            proof = Path(row['evidence'].split('；')[0])
+            for payload in ('[]','null'):
+                proof.write_text(payload)
+                self.assertTrue(validate_reviews([manifest],[row]))
+
+    def test_replaced_body_invalidates_reading_evidence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manifest,row = self.fixture(folder)
+            for field in ('raw_path','clean_path'):
+                p=Path(manifest[field]);p.write_text(p.read_text().replace('+ 1','+ 2'))
+            self.assertTrue(validate_reviews([manifest],[row]))
 
 
 if __name__ == '__main__':

@@ -2,21 +2,19 @@
 """Offline per-object observations. No quality/license decisions or retention claims."""
 import argparse
 import ast
-import bisect
 import csv
 import difflib
-import io
 import json
 import re
 import sys
 import time
-import tokenize
 import warnings
 from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from datacollect import text as text_rules
+from datacollect.text import context_scan, offsets, line_at
 from datacollect.screening import physical_lines, ranges
 from datacollect.store import ROOT, WORK
 
@@ -38,52 +36,12 @@ NOTICE = {
     'license_file_reference': r'\b(?:licen[cs]e|copying)(?:\.\w+)?\s+(?:file|agreement)\b|see\s+(?:the\s+)?licen[cs]e',
     'SPDX_marker': r'SPDX-License-Identifier\s*:',
 }
-C_TOKENS = re.compile(r'(?P<comment>/\*[\s\S]*?\*/|//[^\n]*)|(?P<string>"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\])*\'|`[^`]*`)')
 CALL = re.compile(r'\b([A-Za-z_$][\w$]*(?:\s*(?:\.|->|::)\s*[A-Za-z_$][\w$]*)*)\s*\(')
 CONTROLS = {'if', 'for', 'while', 'switch', 'catch', 'sizeof', 'typeof', 'alignof', 'return', 'with', 'select', 'func', 'function'}
 
 
 def load(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
-
-
-def offsets(text):
-    return [0] + [m.end() for m in re.finditer('\n', text)]
-
-
-def line_at(starts, position):
-    return bisect.bisect_right(starts, position)
-
-
-def context_scan(text, language):
-    """Mask comments/strings, preserve every LF and code offset; never evaluate tokens."""
-    starts = offsets(text)
-    regions, pieces, previous = [], [], 0
-    error = None
-    if language == 'Python':
-        tokens = []
-        try:
-            for token in tokenize.generate_tokens(io.StringIO(text).readline):
-                if token.type in (tokenize.COMMENT, tokenize.STRING):
-                    a = starts[token.start[0] - 1] + token.start[1]
-                    b = starts[token.end[0] - 1] + token.end[1]
-                    tokens.append((a, b, 'comment' if token.type == tokenize.COMMENT else 'string'))
-        except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
-            error = type(exc).__name__
-    else:
-        tokens = [(m.start(), m.end(), m.lastgroup) for m in C_TOKENS.finditer(text)]
-    for a, b, kind in tokens:
-        pieces.extend((text[previous:a], re.sub(r'[^\n]', ' ', text[a:b])))
-        region = dict(start=line_at(starts, a), end=line_at(starts, max(a, b - 1)), kind=kind,
-                      start_offset=a, end_offset=b)
-        if regions and kind == 'comment' and regions[-1]['kind'] == kind and region['start'] <= regions[-1]['end'] + 1:
-            regions[-1]['end'] = max(regions[-1]['end'], region['end'])
-            regions[-1]['end_offset'] = b
-        else:
-            regions.append(region)
-        previous = b
-    pieces.append(text[previous:])
-    return ''.join(pieces), regions, error
 
 
 def contexts_for(regions, start, end):

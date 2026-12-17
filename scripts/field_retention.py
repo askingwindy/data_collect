@@ -14,9 +14,10 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from datacollect.preview import metadata, readback, sample
+from datacollect.preview import metadata, readback, sample, validate_sample
 from datacollect.pipeline import write_once
 from datacollect.text import CounterTokens, clean
+from scripts.field_quality import validate_review
 
 
 def read_csv(path):
@@ -98,12 +99,13 @@ def compile_results(panel, quality, rights, overlap, counter):
                 problems.append('raw_bytes differs from panel')
             text = final_path.read_bytes().decode('utf-8')
             measured = counter.count(text)
-            replayed, _ = clean(raw)
+            replayed, _ = clean(raw, language=row.get('primary_language'))
             cleaned_equal = replayed == text
             if not cleaned_equal:
                 problems.append('clean(raw) differs from current final body')
             if measured != int(row['tokens']):
                 problems.append('measured final tokens differ from panel')
+            problems.extend('quality review: ' + error for error in validate_review(q, row, measured_tokens=measured))
             for label, review in (('quality', q), ('rights', r), ('overlap', o)):
                 if review.get('tokens') and measured != int(review['tokens']):
                     problems.append(f'measured final tokens differ from {label} review')
@@ -147,9 +149,10 @@ def compile_results(panel, quality, rights, overlap, counter):
                 obj['id'] = f'field-{number}'
                 # Apply the existing preview's field/PII validation to this item
                 # before selecting it, so one invalid object cannot stop others.
-                from datacollect.text import has_email
-                if any(has_email(v) for v in (obj['id'], text, *obj['meta'].values()) if isinstance(v, str)):
-                    problems.append('residual email in decoded preview fields')
+                try:
+                    validate_sample(obj)
+                except ValueError as exc:
+                    problems.append(f'invalid decoded preview fields: {exc}')
                     status, loss = exclusive_loss(q['quality'], r['rights'], o['overlap'], problems)
                 else:
                     kept_texts.append((number, text))

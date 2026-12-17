@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from .store import ROOT, WORK
+from .store import ROOT, WORK, TaskOwnershipError
 from .text import clean, length_status, same_text
 
 FIELDS = ['channel', 'project', 'kind', 'native_key', 'url', 'rights_url', 'domain',
@@ -72,7 +72,7 @@ def write_once(path, data):
 
 def fetch(store, row):
     validate_origin(row)
-    target = store.work / 'raw' / f'{row["item_id"]}.txt'
+    target = Path(row['raw_location']) if row.get('raw_location') else store.work / 'raw' / f'{row["item_id"]}.txt'
     evidence = {'url': row['url'], 'native_key': row['native_key'],
                 'expected_bytes': row['expected_bytes'], 'scope': 'HTTP transport and single-file boundary only',
                 'semantic_completeness': 'pending_review'}
@@ -107,38 +107,61 @@ def fetch(store, row):
             if size != row['expected_bytes'] or (length is not None and size != int(length)):
                 raise ValueError(f'Incomplete/changed original: received {size}, expected {row["expected_bytes"]}')
             raw = partial.read_bytes()
-            write_once(target, raw)
-            partial.unlink()
             evidence.update(received_bytes=size, content_length=length, final_url=response.url,
                             retrieval='full HTTP 200; expected source bytes match')
-    store.execute("UPDATE item SET raw_location=%s,boundary_note=%s WHERE item_id=%s AND worker=%s "
-                  "AND status='working' AND attempts=%s",
-                  (str(target), json.dumps(evidence, ensure_ascii=False), row['item_id'], row['worker'], row['attempts']))
+            store.publish(row, target, raw, boundary=evidence)
+            partial.unlink()
+    # Reused originals also require the current attempt before publishing location evidence.
+    if evidence['retrieval'].startswith('reuse'):
+        store.publish(row, target, raw, boundary=evidence)
     return raw, target, evidence
 
 
-def exact_matches(store, text, item_id, sample_group):
+def exact_matches(store, text, item_id, sample_group, metrics=None):
     data = text.encode('utf-8')
     scope = " AND sample_group='test'" if sample_group == 'test' else " AND sample_group<>'test'"
     candidates = store.query('SELECT item_id,text_location,token_count,status FROM item '
                              'WHERE text_bytes=%s AND line_breaks=%s AND text_location IS NOT NULL '
                              'AND item_id<>%s' + scope + ' ORDER BY item_id', (len(data), text.count('\n'), item_id))
-    return [r for r in candidates if same_text(Path(r['text_location']).read_bytes(), data)]
+    matches = []
+    for row in candidates:
+        body = Path(row['text_location']).read_bytes()
+        if metrics is not None:
+            metrics['candidate_body_reads'] += 1
+            metrics['candidate_body_read_bytes'] += len(body)
+        if same_text(body, data):
+            matches.append(row)
+    return matches
 
 
-def process(store, row, counter):
-    raw, raw_path, boundary = fetch(store, row)
-    text, note = clean(raw)
-    text_path = store.work / 'text' / f'{row["item_id"]}.txt'
-    write_once(text_path, text.encode('utf-8'))
+def process(store, row, counter, fetcher=None):
+    processing_start = time.perf_counter()
+    raw, raw_path, boundary = (fetcher or fetch)(store, row)
+    fetched = time.perf_counter()
+    text, note = clean(raw, row.get('primary_language'))
+    cleaned = time.perf_counter()
+    timing = {'fetch_s': fetched - processing_start, 'clean_s': cleaned - fetched,
+              'candidate_body_reads': 0, 'candidate_body_read_bytes': 0,
+              'tokenization_calls': 0, 'tokenize_s': 0.0, 'exact_lookup_s': 0.0}
+    text_path = Path(row['text_location']) if row.get('text_location') else store.work / 'text' / f'{row["item_id"]}.txt'
+    store.publish(row, text_path, text.encode('utf-8'))
+    timing['text_publish_s'] = time.perf_counter() - cleaned
     # Expensive tokenization is outside the group lock. Recheck final equality while publishing.
     started = time.perf_counter()
-    matches = exact_matches(store, text, row['item_id'], row['sample_group'])
+    lookup_start = time.perf_counter()
+    matches = exact_matches(store, text, row['item_id'], row['sample_group'], timing)
+    timing['exact_lookup_s'] += time.perf_counter() - lookup_start
     reusable = [r for r in matches if r['token_count'] is not None]
+    tokenize_start = time.perf_counter()
     count = reusable[0]['token_count'] if reusable else counter.count(text)
+    timing['tokenize_s'] = time.perf_counter() - tokenize_start if not reusable else 0.0
+    timing['tokenization_calls'] = int(not reusable)
+    timing['same_body_count_reused'] = bool(reusable)
     note['count_s'] = time.perf_counter() - started
     with store.group_lock(len(text.encode('utf-8')), text.count('\n'), row['sample_group']) as metrics:
-        matches = exact_matches(store, text, row['item_id'], row['sample_group'])
+        lookup_start = time.perf_counter()
+        matches = exact_matches(store, text, row['item_id'], row['sample_group'], timing)
+        timing['exact_lookup_s'] += time.perf_counter() - lookup_start
         status = length_status(count)
         representative = next((r for r in matches if r['status'] in ('pending_review', 'selected')), None)
         reason = {'rejected': 'Final body below 32000 tokens',
@@ -150,24 +173,39 @@ def process(store, row, counter):
             reason = 'Final UTF-8 body directly equals pending independent candidate; representative not yet accepted'
         note['token_count_reused_from'] = reusable[0]['item_id'] if reusable else None
         note.update(metrics)
+        timing['processing_before_finish_s'] = time.perf_counter() - processing_start
+        note['stage_metrics'] = timing
         store.finish(row, status, reason, raw_location=str(raw_path), text_location=str(text_path),
                      boundary_note=json.dumps(boundary, ensure_ascii=False),
                      processing_note=json.dumps(note, ensure_ascii=False), text_bytes=len(text.encode('utf-8')),
                      line_breaks=text.count('\n'), token_count=count, duplicate_of=duplicate_of)
 
 
-def run(store, ids, worker, counter):
+def run(store, ids, worker, counter, fetcher=None):
     results = []
     while row := store.claim(ids, worker):
+        superseded = False
         try:
-            process(store, row, counter)
+            if fetcher is None:
+                process(store, row, counter)
+            else:
+                process(store, row, counter, fetcher=fetcher)
+        except TaskOwnershipError:
+            superseded = True
         except KeyboardInterrupt:
-            store.finish(row, 'interrupted', 'Operator interrupt; retry original item explicitly')
+            try:
+                store.finish(row, 'interrupted', 'Operator interrupt; retry original item explicitly')
+            except TaskOwnershipError:
+                pass
             break
         except Exception as exc:
             # Avoid copying URLs or personal text from an exception into distributable reports.
-            store.finish(row, 'failed', f'{type(exc).__name__}: {str(exc)[:500]}')
+            try:
+                store.finish(row, 'failed', f'{type(exc).__name__}: {str(exc)[:500]}')
+            except TaskOwnershipError:
+                superseded = True
         result = store.items([row['item_id']])[0]
-        results.append({'item_id': result['item_id'], 'status': result['status'], 'token_count': result['token_count']})
+        results.append({'item_id': result['item_id'], 'status': 'superseded' if superseded else result['status'],
+                        'token_count': None if superseded else result['token_count']})
         print(json.dumps(results[-1], ensure_ascii=False), flush=True)
     return results

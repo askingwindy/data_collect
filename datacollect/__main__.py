@@ -12,7 +12,8 @@ from .text import CounterTokens
 def main():
     parser = argparse.ArgumentParser(description='DataCollect 未审核内部小样 CLI')
     parser.add_argument('command', choices=['init', 'register', 'run', 'status', 'retry', 'recover',
-                                           'export', 'verify', 'quality', 'delivery', 'delivery-verify'])
+                                           'export', 'verify', 'quality', 'holds', 'resolve-hold',
+                                           'semantic-review', 'delivery', 'delivery-verify'])
     parser.add_argument('--manifest', default=str(ROOT / 'examples/pilot.csv'))
     parser.add_argument('--tokenizer', default=str(WORK / 'models/qwen2.5.json'))
     parser.add_argument('--directory', help='Preview directory, or a separate directory for a delivery batch')
@@ -21,6 +22,7 @@ def main():
     parser.add_argument('--reason')
     parser.add_argument('--decision', choices=['passed', 'rejected'])
     parser.add_argument('--reviewer')
+    parser.add_argument('--review-id', type=int, help='Exact blocking review ID to resolve for --item')
     parser.add_argument('--batch')
     parser.add_argument('--rows-per-part', type=int, default=1000)
     parser.add_argument('--ids-file', help='JSON array of already registered item IDs; limits delivery scope')
@@ -45,6 +47,24 @@ def main():
                 parser.error('quality requires --item --decision --reviewer --reason')
             print(json.dumps(record_quality(store, args.item, args.decision, args.reviewer, args.reason,
                                              CounterTokens(args.tokenizer)), ensure_ascii=False))
+            return
+        if args.command in ('holds', 'resolve-hold', 'semantic-review'):
+            from .selection import review_state, resolve_hold, record_semantic_review
+            if args.item is None:
+                parser.error('holds/resolve-hold/semantic-review requires --item')
+            if args.command == 'holds':
+                _, holds, _ = review_state(store, args.item)
+                result = dict(item_id=args.item, unresolved=holds)
+            else:
+                if not args.reviewer or not args.reason:
+                    parser.error('resolve-hold/semantic-review requires --reviewer --reason')
+                if args.command == 'resolve-hold':
+                    if args.review_id is None:
+                        parser.error('resolve-hold requires --review-id')
+                    result = resolve_hold(store, args.item, args.review_id, args.reviewer, args.reason)
+                else:
+                    result = record_semantic_review(store, args.item, args.reviewer, args.reason)
+            print(json.dumps(result, ensure_ascii=False, default=str))
             return
         if args.command in ('delivery', 'delivery-verify'):
             from pathlib import Path

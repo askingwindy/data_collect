@@ -1,8 +1,11 @@
 """Readable evidence only. No body excerpts, automatic rejection or acceptance."""
 import re
+import difflib
+import keyword
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import combinations
+from datacollect.text import context_scan
 
 
 @dataclass
@@ -199,7 +202,7 @@ def _blocks(left, right, seeds, min_lines, min_chars):
 
 
 def compare_candidates(candidates, min_anchor_chars=24, min_block_lines=4, min_block_chars=160,
-                       max_anchor_documents=8, max_anchor_occurrences=64):
+                       max_anchor_documents=8, max_anchor_occurrences=64, separate_context=False):
     """Index actual raw lines; expand exact runs only for pairs sharing useful original lines.
 
     High-fanout original lines become shared-context groups instead of all-pairs expansion.
@@ -210,19 +213,25 @@ def compare_candidates(candidates, min_anchor_chars=24, min_block_lines=4, min_b
     if len({c.ref for c in candidates}) != len(candidates):
         raise ValueError('Candidate references must be unique')
     lines = [physical_lines(c.text) for c in candidates]
-    body_groups = defaultdict(list)
+    body_groups, body_buckets = [], defaultdict(list)
     index = defaultdict(lambda: defaultdict(list))
     for n, candidate in enumerate(candidates):
         # Full original strings are keys, never summaries or derived comparison values.
-        body_groups[candidate.text].append(n)
+        bucket = (len(candidate.text.encode('utf-8')), candidate.text.count('\n'))
+        members = next((g for g in body_buckets[bucket] if candidates[g[0]].text == candidate.text), None)
+        if members is None:
+            members = []
+            body_buckets[bucket].append(members)
+            body_groups.append(members)
+        members.append(n)
         for position, line in enumerate(lines[n]):
             if len(line.strip()) >= min_anchor_chars:
                 index[line][n].append(position)
     exact = [dict(members=[candidates[n].ref for n in members], size=len(members),
                   relation='full_text_identical', lines=len(lines[members[0]]),
                   utf8_bytes=len(candidates[members[0]].text.encode('utf-8')))
-             for members in body_groups.values() if len(members) > 1]
-    exact_group = {n: members[0] for members in body_groups.values() for n in members}
+             for members in body_groups if len(members) > 1]
+    exact_group = {n: members[0] for members in body_groups for n in members}
     seeds = defaultdict(set)
     shared_groups = {}
     suppressed_lines = suppressed_occurrences = 0
@@ -243,6 +252,7 @@ def compare_candidates(candidates, min_anchor_chars=24, min_block_lines=4, min_b
             if exact_group[a] == exact_group[b]:
                 continue
             seeds[a, b].update((p, q) for p in postings[a] for q in postings[b])
+    roles = [line_roles(c.text, c.source.get('primary_language')) for c in candidates]
     pairs = []
     edges = []
     for (a, b), positions in sorted(seeds.items()):
@@ -258,7 +268,11 @@ def compare_candidates(candidates, min_anchor_chars=24, min_block_lines=4, min_b
         relation = 'suspected_large_shared_body' if large else 'local_shared_content'
         if left_ranges == right_ranges and len(left_ranges) == 1 and left_ranges[0][0] == 1 and left_ranges[0][1] <= 80:
             relation = 'shared_header_context'
-        pairs.append(dict(left=candidates[a].ref, right=candidates[b].ref, relation=relation,
+        context = overlap_context(roles[a], roles[b], left_ranges, right_ranges)
+        baseline_relation = relation
+        if separate_context and large and not context['large_logic_overlap']:
+            relation = 'shared_comment_template_context' if context['relation'] == 'shared_context_only' else 'local_shared_content'
+        pairs.append(dict(baseline_relation=baseline_relation, context_evidence=context, left=candidates[a].ref, right=candidates[b].ref, relation=relation,
                           left_source=candidates[a].source, right_source=candidates[b].source,
                           blocks=blocks, left_lines=len(lines[a]), right_lines=len(lines[b]),
                           matched_left_lines=matched_a, matched_right_lines=matched_b,
@@ -290,7 +304,13 @@ def compare_candidates(candidates, min_anchor_chars=24, min_block_lines=4, min_b
         covered = {candidates[n].ref: len(positions) for n, positions in group['positions'].items()}
         large = any(len(positions) >= 100 and len(positions) * 2 >= len(lines[n])
                     for n, positions in group['positions'].items())
-        common.append(dict(members=[candidates[n].ref for n in members], size=len(members),
+        baseline_large = large
+        logic_large = any(len([p for p in positions if roles[n][p - 1] == 'logic_or_unclassified']) >= 100 and
+                          len([p for p in positions if roles[n][p - 1] == 'logic_or_unclassified']) * 2 >=
+                          roles[n].count('logic_or_unclassified') for n, positions in group['positions'].items())
+        if separate_context:
+            large = logic_large
+        common.append(dict(baseline_large_shared_content_evidence=baseline_large, large_logic_content_evidence=logic_large, members=[candidates[n].ref for n in members], size=len(members),
                            distinct_shared_original_lines=group['raw_line_values'],
                            covered_lines=covered,
                            line_ranges={candidates[n].ref: ranges(p) for n, p in group['positions'].items()},
@@ -345,7 +365,145 @@ def known_case_validation():
                            false_positive=actual and not expected, missed=expected and not actual,
                            relations=[p['relation'] for p in comparison['pairs']] +
                            [g['relation'] for g in comparison['exact_groups']]))
-    return dict(cases=result, actual_hits=sum(c['actual_near_review'] for c in result),
+    automatic = []
+    within_pair = []
+    for name, left, right, expected in cases:
+        a, b = Candidate('left', '\n'.join(left)), Candidate('right', '\n'.join(right))
+        report = compare_candidates([a, b])
+        hit = bool(report['exact_groups'] or any(p['context_evidence']['large_logic_overlap'] for p in report['pairs']))
+        automatic.append(dict(case=name, expected=expected, detected=hit))
+        pair = compare_candidate_pair(a, b)
+        within_pair.append(dict(case=name, expected=expected, detected=pair['body_relationship_evidence']))
+    return dict(automatic_retrieval=evaluation_counts(automatic),
+                supplied_pair_recognition=evaluation_counts(within_pair),
+                cases=result, actual_hits=sum(c['actual_near_review'] for c in result),
                 true_positive_hits=sum(c['actual_near_review'] and c['expected_near_review'] for c in result),
                 false_positives=sum(c['false_positive'] for c in result), misses=sum(c['missed'] for c in result),
                 note='Synthetic controls test literal evidence discovery; not an estimate of corpus error rate. Large templates can trigger a review false positive; extensive renaming can be missed.')
+
+
+def line_roles(text, language=None):
+    """Read-only lexical contexts. Unknown prose is unclassified, never discarded."""
+    masked, regions, error = context_scan(text, language)
+    lines, code = physical_lines(text), physical_lines(masked)
+    result = []
+    for n, (raw, visible) in enumerate(zip(lines, code), 1):
+        value = visible.strip()
+        if not raw.strip():
+            role = 'blank'
+        elif re.match(r'^(?:import|from|package|using)\b|^#\s*(?:include|pragma)\b', value):
+            role = 'declaration_context'
+        elif not value or (raw.lstrip().startswith('#') and not re.match(r'^#\s*(?:define|if|ifdef|ifndef|elif|else|endif|error)\b', raw.lstrip())):
+            role = 'comment_or_header'
+        elif not value.strip('{}[]();,:'):
+            role = 'delimiter'
+        else:
+            role = 'logic_or_unclassified'
+        result.append(role)
+    return result
+
+
+def overlap_context(left_roles, right_roles, left_ranges, right_ranges):
+    def side(roles, intervals):
+        matched = {n for a, b in intervals for n in range(a, b + 1)}
+        logic = {n for n, role in enumerate(roles, 1) if role == 'logic_or_unclassified'}
+        shared_logic = logic & matched
+        return dict(total_lines=len(roles), total_matched_lines=len(matched),
+                    total_logic_or_unclassified_lines=len(logic), logic_matched_lines=len(shared_logic),
+                    logic_same_ranges=ranges(shared_logic),
+                    context_same_ranges=ranges(matched - shared_logic),
+                    logic_uncovered_ranges=ranges(logic - matched))
+    left, right = side(left_roles, left_ranges), side(right_roles, right_ranges)
+    large = any(v['logic_matched_lines'] >= 100 and
+                v['logic_matched_lines'] * 2 >= v['total_logic_or_unclassified_lines'] for v in (left, right))
+    return dict(left=left, right=right, large_logic_overlap=large,
+                relation='large_literal_logic_evidence' if large else
+                         'shared_context_only' if not left['logic_matched_lines'] and not right['logic_matched_lines'] else
+                         'local_literal_logic_evidence',
+                limitation='Lexical roles only: shared test scaffolding, APIs and prose can remain unclassified; no automatic duplicate decision')
+
+
+PAIR_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_$][\w$]*|(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)|==|!=|<=|>=|->|::|[^\s]')
+RESERVED = set(keyword.kwlist) | set('public private protected static final class interface struct const void int long double float boolean return if else while for switch case null true false new try catch throw throws package import using include'.split())
+
+
+def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair'):
+    """Explain a supplied original pair; never generate normalized retrieval keys or similarity scores."""
+    report = compare_candidates([left, right])
+    left_lines, right_lines = physical_lines(left.text), physical_lines(right.text)
+    left_roles = line_roles(left.text, left.source.get('primary_language'))
+    right_roles = line_roles(right.text, right.source.get('primary_language'))
+    mappings, reverse, conflicts, differences, occurrences = {}, {}, [], [], []
+    changed_logic_lines, unchanged_names, equal_runs = set(), [], []
+    for tag, a, b, c, d in difflib.SequenceMatcher(None, left_lines, right_lines, autojunk=False).get_opcodes():
+        if tag == 'equal':
+            equal_runs.append((a, b, c, d))
+            continue
+        if tag != 'replace' or b - a != d - c:
+            differences.append(dict(kind='unpaired_original_lines', left=[a + 1, b] if a < b else None,
+                                    right=[c + 1, d] if c < d else None))
+            continue
+        for x, y in zip(range(a, b), range(c, d)):
+            if left_roles[x] != 'logic_or_unclassified' and right_roles[y] != 'logic_or_unclassified':
+                differences.append(dict(kind='context_change', left=[x + 1, x + 1], right=[y + 1, y + 1]))
+                continue
+            changed_logic_lines.add(x + 1)
+            lt, rt = list(PAIR_TOKEN.finditer(left_lines[x])), list(PAIR_TOKEN.finditer(right_lines[y]))
+            if len(lt) != len(rt):
+                differences.append(dict(kind='changed_token_sequence', left=[x + 1, x + 1], right=[y + 1, y + 1],
+                                        left_original=left_lines[x], right_original=right_lines[y]))
+                continue
+            for u, v in zip(lt, rt):
+                lv, rv = u.group(), v.group()
+                if lv == rv:
+                    if lv.isidentifier():
+                        unchanged_names.append(dict(left_original=lv, right_original=rv, left_line=x + 1, right_line=y + 1))
+                    continue
+                location = dict(left_line=x + 1, right_line=y + 1, left_column=u.start() + 1,
+                                right_column=v.start() + 1, left_original=lv, right_original=rv)
+                if lv.isidentifier() and rv.isidentifier() and lv not in RESERVED and rv not in RESERVED:
+                    if (lv in mappings and mappings[lv] != rv) or (rv in reverse and reverse[rv] != lv):
+                        conflicts.append(location)
+                    else:
+                        mappings[lv], reverse[rv] = rv, lv
+                    occurrences.append(location)
+                else:
+                    differences.append(dict(kind='number_string_operator_or_keyword_change', **location))
+    # Unchanged names constrain proposed mappings too; no cross-file canonical form is created.
+    if mappings:
+        for a, b, c, d in equal_runs:
+            for x, y in zip(range(a, b), range(c, d)):
+                if left_roles[x] != 'logic_or_unclassified' and right_roles[y] != 'logic_or_unclassified':
+                    continue
+                for match in PAIR_TOKEN.finditer(left_lines[x]):
+                    word = match.group()
+                    if mappings.get(word, word) != word or reverse.get(word, word) != word:
+                        conflicts.append(dict(left_original=word, right_original=word,
+                                              left_line=x + 1, right_line=y + 1,
+                                              kind='unchanged_name_conflicts_with_mapping'))
+    for location in unchanged_names:
+        word = location['left_original']
+        if word in mappings and mappings[word] != word or word in reverse and reverse[word] != word:
+            conflicts.append(dict(location, kind='unchanged_name_conflicts_with_mapping'))
+    renamed = bool(occurrences and not conflicts and not any(d['kind'] != 'context_change' for d in differences) and len(changed_logic_lines) >= 100)
+    literal = bool(report['exact_groups'] or any(p['context_evidence']['large_logic_overlap'] for p in report['pairs']))
+    return dict(left=left.ref, right=right.ref, candidate_basis=candidate_basis,
+                identifier_correspondences=[dict(left_original=k, right_original=v) for k, v in mappings.items()],
+                identifier_occurrences=occurrences, mapping_conflicts=conflicts,
+                key_differences=differences, consistent_rename_evidence=renamed,
+                body_relationship_evidence=literal or renamed, literal_evidence=report,
+                action='manual_context_review_required_not_auto_reject',
+                limitations=['Only explicitly supplied pairs are aligned; this does not improve automatic rename retrieval',
+                             'Equal-length replacement runs align by line position; reordered or wrapped code remains unresolved',
+                             'Lexical identifier correspondence is not semantic equivalence; actual number/operator differences remain explicit'])
+
+
+def evaluation_counts(cases):
+    tp = sum(c['detected'] and c['expected'] for c in cases)
+    fp = sum(c['detected'] and not c['expected'] for c in cases)
+    fn = sum(not c['detected'] and c['expected'] for c in cases)
+    tn = sum(not c['detected'] and not c['expected'] for c in cases)
+    return dict(cases=cases, true_positives=tp, false_positives=fp, false_negatives=fn, true_negatives=tn,
+                precision=tp / (tp + fp) if tp + fp else None,
+                recall=tp / (tp + fn) if tp + fn else None,
+                scope='Eight synthetic development pairs only; not corpus performance or procurement acceptance')

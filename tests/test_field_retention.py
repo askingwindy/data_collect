@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from scripts.field_retention import align, compile_results, run
+from scripts.field_quality import observe
 
 
 class ConstantCounter:
@@ -21,7 +22,10 @@ class FieldRetentionTests(unittest.TestCase):
         panel = dict(cohort='trial', item_id=str(number), channel='test', project='project', path=f'f{number}.txt',
                      raw_path=str(raw), clean_path=str(final), raw_bytes=str(len(body.encode())), tokens='33000',
                      url='https://example.org/source', domain='Software Engineering', primary_language='text', type='source')
-        quality = dict(clean_path=str(final), quality='keep', reason='independent technical review', tokens='33000')
+        proof = root/f'{number}.quality.json'
+        proof.write_text(json.dumps(observe(panel, ConstantCounter())))
+        quality = dict(clean_path=str(final), quality='keep', reason='independent technical review', tokens='33000',
+                       project=panel['project'], path=panel['path'], raw_path=str(raw), evidence=str(proof)+'；L1')
         rights = dict(clean_path=str(final), rights='ready', reason='reviewed conditions')
         overlap = dict(clean_path=str(final), overlap='keep', reason='selected representative')
         return panel, quality, rights, overlap
@@ -101,9 +105,27 @@ class FieldRetentionTests(unittest.TestCase):
             one,two=self.fixture(folder),self.fixture(folder,2)
             body=Path(one[0]['raw_path']).read_text()
             Path(two[0]['raw_path']).write_text(body);Path(two[0]['clean_path']).write_text(body)
+            Path(two[1]['evidence'].split('；')[0]).write_text(json.dumps(observe(two[0], ConstantCounter())))
             rows,objs=compile_results(*[[a[i]for a in (one,two)]for i in range(4)],ConstantCounter())
             self.assertEqual(len(objs),1)
             self.assertIn('exactly equals',rows[1]['anomalies'])
+
+    def test_missing_malformed_or_wrong_quality_evidence_isolates_one_object(self):
+        with tempfile.TemporaryDirectory() as folder:
+            one,two=self.fixture(folder),self.fixture(folder,2)
+            for bad in ('', 'missing.json；L1', two[1]['evidence']):
+                one[1]['evidence']=bad
+                rows,objs=compile_results(*[[a[i]for a in (one,two)]for i in range(4)],ConstantCounter())
+                self.assertEqual([r['retention']for r in rows],['hold','keep'])
+                self.assertEqual(len(objs),1)
+
+    def test_decoded_metadata_privacy_isolated_before_readback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            one,two=self.fixture(folder),self.fixture(folder,2)
+            one[0]['url']='https://example.org/?phone: 13800138000'
+            rows,objs=compile_results(*[[a[i]for a in (one,two)]for i in range(4)],ConstantCounter())
+            self.assertEqual([r['retention']for r in rows],['hold','keep'])
+            self.assertIn('labelled_identifier',rows[0]['anomalies'])
 
 
 if __name__ == '__main__':

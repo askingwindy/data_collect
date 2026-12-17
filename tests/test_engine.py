@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from datacollect.delivery import batch_row, export_delivery, formal_sample, mappings, scan, verify_delivery
+from datacollect.delivery import batch_row, export_delivery, formal_sample, current_qualified, mappings, scan, verify_delivery
 from datacollect.pipeline import process, write_once
 from datacollect.selection import record_quality
 from datacollect.store import Store, WORK
@@ -235,7 +235,7 @@ class EngineTests(unittest.TestCase):
                 self.db.execute('INSERT INTO delivery_item(item_id,batch_id,review_id,part_no,line_no) VALUES(%s,%s,%s,%s,1)', (item_id, batch_id, q, part))
                 batch = self.db.query('SELECT directory FROM delivery_batch WHERE batch_id=%s', (batch_id,))[0]
                 write_once(Path(batch['directory']) / 'data' / f'part-{part:06d}.jsonl',
-                           (json.dumps(formal_sample(self.db.items([item_id])[0])) + '\n').encode())
+                           (json.dumps(formal_sample(current_qualified(self.db, self.db.query('SELECT * FROM delivery_item WHERE item_id=%s', (item_id,))[0]))) + '\n').encode())
             with self.assertRaisesRegex(ValueError, 'Same full body'):
                 scan(self.db, batch_row(self.db, names[0]), self.counter)
 

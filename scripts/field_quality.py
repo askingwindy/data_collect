@@ -9,6 +9,7 @@ import argparse
 import csv
 import difflib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def observe(row, counter):
         windows.append(dict(function=example['function'], definition=[a, b],
                             spans=[dict(start=x, end=y, text='\n'.join(lines[x-1:y])) for x, y in spans],
                             calls=example['calls']))
-    return dict(**row, tokens=counter.count(final), lines=len(lines),
+    return dict(row, tokens=counter.count(final), lines=len(lines),
                 normalized_raw_equal=raw == final, changes=changed_ranges(raw, final),
                 privacy=privacy(final, regions), parse_observation=error,
                 function_count=logic['function_definition_count'],
@@ -76,8 +77,69 @@ def literal_overlaps(rows, minimum=30):
     return findings
 
 
-def validate_reviews(manifest, reviews):
-    expected = {str(Path(r['clean_path']).resolve()) for r in manifest}
+def validate_review(row, original, counter=None, measured_tokens=None):
+    """Bind the existing readable CSV opinion to its actual object and JSON evidence."""
+    errors = []
+    for field in ('project', 'path', 'tokens', 'reason', 'evidence'):
+        if not str(row.get(field, '')).strip():
+            errors.append(f'missing {field}')
+    if row.get('quality') not in {'keep', 'hold', 'exclude'}:
+        errors.append('invalid quality')
+    if not str(row.get('tokens', '')).isdigit():
+        errors.append('invalid tokens')
+    for field in ('project', 'path', 'item_id'):
+        if original.get(field) and row.get(field) and row[field] != original[field]:
+            errors.append(f'{field} differs from manifest')
+    for field in ('raw_path', 'clean_path'):
+        if original.get(field) and row.get(field) and Path(row[field]).resolve() != Path(original[field]).resolve():
+            errors.append(f'{field} differs from manifest')
+    if original.get('tokens') and str(original['tokens']) != str(row.get('tokens')):
+        errors.append('tokens differ from manifest')
+    # Historical CSVs combine a JSON path with Chinese prose and Lx–y references.
+    match = re.search(r'([^\s；;]+\.json)(?=$|[\s；;])', row.get('evidence', ''))
+    if not match:
+        errors.append('missing JSON evidence path')
+        return errors
+    try:
+        proof = json.loads(Path(match[1]).read_text(encoding='utf-8'))
+        if not isinstance(proof, dict):
+            raise ValueError('Evidence must be a JSON object')
+        for field in ('project', 'path'):
+            if proof.get(field) != original.get(field):
+                errors.append(f'evidence {field} differs from manifest')
+        for field in ('raw_path', 'clean_path'):
+            if not proof.get(field) or Path(proof[field]).resolve() != Path(original[field]).resolve():
+                errors.append(f'evidence {field} differs from manifest')
+        if str(proof.get('tokens')) != str(row.get('tokens')):
+            errors.append('evidence tokens differ from review')
+        final = Path(original['clean_path']).read_text(encoding='utf-8')
+        raw = Path(original['raw_path']).read_bytes().decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
+        lines = final.splitlines()
+        if proof.get('lines') != len(lines):
+            errors.append('evidence line count differs from final body')
+        if proof.get('normalized_raw_equal') != (raw == final) or proof.get('changes') != changed_ranges(raw, final):
+            errors.append('evidence cleaning differences changed')
+        if proof.get('head') != '\n'.join(lines[:12]) or proof.get('tail') != '\n'.join(lines[-8:]):
+            errors.append('evidence head/tail differs from final body')
+        for window in proof.get('reading_windows', []):
+            for span in window['spans']:
+                a, b = span['start'], span['end']
+                if not (1 <= a <= b <= len(lines)) or span['text'] != '\n'.join(lines[a-1:b]):
+                    errors.append('evidence reading window differs from final body')
+        refs = re.findall(r'\bL(\d+)(?:\s*[–—-]\s*(?:L)?(\d+))?', row.get('evidence', ''))
+        if not refs or any(not (1 <= int(a) <= int(b or a) <= len(lines)) for a,b in refs):
+            errors.append('missing or out-of-range reading line evidence')
+        measured = counter.count(final) if counter else measured_tokens
+        if measured is not None and measured != int(row['tokens']):
+            errors.append('measured final tokens differ from review')
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError, AttributeError) as exc:
+        errors.append(f'invalid evidence: {type(exc).__name__}: {exc}')
+    return errors
+
+
+def validate_reviews(manifest, reviews, counter=None):
+    by_path = {str(Path(r['clean_path']).resolve()): r for r in manifest}
+    expected = set(by_path)
     seen = set()
     errors = []
     if len(expected) != len(manifest):
@@ -87,13 +149,8 @@ def validate_reviews(manifest, reviews):
         if key in seen:
             errors.append(f'line {n}: duplicate clean_path')
         seen.add(key)
-        for field in ('project', 'path', 'tokens', 'reason', 'evidence'):
-            if not row.get(field, '').strip():
-                errors.append(f'line {n}: missing {field}')
-        if row.get('quality') not in {'keep', 'hold', 'exclude'}:
-            errors.append(f'line {n}: invalid quality')
-        if not row.get('tokens', '').isdigit():
-            errors.append(f'line {n}: invalid tokens')
+        if key in by_path:
+            errors.extend(f'line {n}: {error}' for error in validate_review(row, by_path[key], counter))
     if seen != expected:
         errors.append(f'coverage mismatch: missing {len(expected-seen)}, extra {len(seen-expected)}')
     return errors
@@ -108,7 +165,8 @@ def main():
     args = parser.parse_args()
     rows = read_rows(args.manifest)
     if args.reviews:
-        errors = validate_reviews(rows, read_rows(args.reviews))
+        counter = CounterTokens(args.tokenizer) if args.tokenizer else None
+        errors = validate_reviews(rows, read_rows(args.reviews), counter)
         print(json.dumps(dict(rows=len(rows), errors=errors), ensure_ascii=False))
         return int(bool(errors))
     if not args.tokenizer or not args.output:

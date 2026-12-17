@@ -1,0 +1,160 @@
+"""Offline inventory differences, preserving first facts; no network or task DB."""
+import argparse
+import csv
+import json
+from collections import Counter
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+FIELDS = ['channel','project','kind','native_key','status','raw_bytes','tokens','raw_path','clean_path','url','failure']
+KEY = ('channel','project','kind','native_key')
+
+
+def read_csv(path):
+    if not path.exists():
+        return []
+    with path.open(newline='', encoding='utf-8') as stream:
+        return list(csv.DictReader(stream))
+
+
+def key(row):
+    return tuple(row[k] for k in KEY)
+
+
+def object_row(row, apache=False):
+    project = row['project']
+    channel = 'GitHub'
+    if apache:
+        project = 'apache/' + project
+    elif project.startswith('crates.io/'):
+        channel, project = 'crates.io', project.removeprefix('crates.io/')
+    return dict(channel=channel, project=project, kind='code', native_key=row['path'],
+                status=row['status'], raw_bytes=str(row.get('raw_bytes','')), tokens=str(row.get('tokens','')),
+                raw_path=row.get('raw_path',''), clean_path=row.get('clean_path',''),
+                url=row.get('url',''), failure=row.get('failure',''))
+
+
+def inventory(work):
+    required=['asf/items.csv','asf/projects.csv','native/items.csv','native/summary.json']
+    for name in required:
+        if not (work/name).is_file(): raise ValueError('Missing input evidence: '+name)
+    objects, projects = [], []
+    for name, apache in [('asf',True),('native',False)]:
+        rows = read_csv(work/name/'items.csv')
+        objects.extend(object_row(r,apache) for r in rows)
+        if apache:
+            reports = read_csv(work/name/'projects.csv')
+        else:
+            path = work/name/'summary.json'
+            reports = json.loads(path.read_text())['projects'] if path.exists() else []
+        names=[r['repository_name'] if apache else r['project'] for r in reports]
+        if not names or len(names)!=len(set(names)):
+            raise ValueError('Missing or repeated project denominator: '+name)
+        if not {r['project'] for r in rows} <= set(names):
+            raise ValueError('Object outside project denominator: '+name)
+        for item in rows:
+            if item['status'] not in {'counted','failed','not_measured_budget'} or int(item['raw_bytes'])<=0:
+                raise ValueError('Invalid object state/size: '+name)
+            if item['status']=='counted' and (not item.get('tokens') or int(item['tokens'])<0):
+                raise ValueError('Counted object lacks token evidence')
+        for report in reports:
+            project = report['repository_name'] if apache else report['project']
+            own = [r for r in rows if r['project']==project]
+            counted = [r for r in own if r['status']=='counted']
+            for column,expected in ((('measured' if apache else 'counted'),len(counted)),
+                                    (('failed' if apache else 'failed_files'),sum(r['status']=='failed' for r in own))):
+                if column in report and int(report[column])!=expected:
+                    raise ValueError('Project/object measured denominator differs: '+project)
+            complete = str(report.get('inventory_complete') if apache else report.get('source_inventory_complete')).lower()=='true'
+            long = sum(int(r.get('tokens') or 0)>=32768 for r in counted)
+            projects.append(dict(channel='GitHub' if apache or not project.startswith('crates.io/') else 'crates.io',
+                                 project='apache/'+project if apache else project.removeprefix('crates.io/'),
+                                 inventory_complete=complete, directory_incomplete=not complete,
+                                 tail_unverified=apache and not bool(report.get('archive_integrity')),
+                                 complete_tail_unverified=apache and complete and not bool(report.get('archive_integrity')),
+                                 no_measured=not bool(counted),
+                                 measured=len(counted), measured_zero_long=bool(counted) and long==0,
+                                 long_candidates=long, not_measured_budget=sum(r['status']=='not_measured_budget' for r in own),
+                                 failures=sum(r['status']=='failed' for r in own),
+                                 scope='measured_subset_not_supply_or_acceptance'))
+    return objects, projects
+
+
+def reconcile(incoming, previous):
+    """First facts remain current; changed observations become explicit conflicts."""
+    records, conflicts, added = {}, [], []
+    for row in previous:
+        if key(row) in records:
+            raise ValueError('Repeated business key in previous inventory')
+        records[key(row)] = dict(row)
+    for row in incoming:
+        identity = key(row)
+        if identity not in records:
+            records[identity] = dict(row)
+            added.append(identity)
+        elif records[identity] != row:
+            conflicts.append(dict(business_key=list(identity), first=records[identity], observed=row))
+    return list(records.values()), added, conflicts
+
+
+def table(path, rows, fields):
+    with path.open('w',newline='',encoding='utf-8') as stream:
+        writer=csv.DictWriter(stream,fields);writer.writeheader();writer.writerows(rows)
+
+
+def run(work, output):
+    incoming, projects = inventory(work)
+    output.mkdir(parents=True,exist_ok=True)
+    previous=read_csv(output/'items.csv')
+    rows, added, conflicts = reconcile(incoming,previous)
+    # Preserve first directory/completeness observations; derive counts from retained objects.
+    previous_projects=read_csv(output/'projects.csv')
+    old_projects={(r['channel'],r['project']):r for r in previous_projects}
+    for project in projects:
+        old=old_projects.get((project['channel'],project['project']))
+        for field in ['inventory_complete','directory_incomplete','tail_unverified','complete_tail_unverified']:
+            if old and field in old and str(project[field]).lower()!=old[field].lower():
+                conflicts.append(dict(project=project['project'],field=field,first=old[field],observed=project[field]))
+                project[field]=old[field].lower()=='true'
+        own=[r for r in rows if (r['channel'],r['project'])==(project['channel'],project['project'])]
+        counted=[r for r in own if r['status']=='counted']
+        project.update(measured=len(counted),long_candidates=sum(int(r.get('tokens') or 0)>=32768 for r in counted),
+                       failures=sum(r['status']=='failed' for r in own),
+                       not_measured_budget=sum(r['status']=='not_measured_budget' for r in own),
+                       no_measured=not bool(counted),
+                       measured_zero_long=bool(counted) and not any(int(r.get('tokens') or 0)>=32768 for r in counted))
+    current_keys={(p['channel'],p['project']) for p in projects}
+    if set(old_projects)-current_keys:
+        raise ValueError('Input project denominator omits historical projects; preserve previous outputs')
+    table(output/'items.csv',rows,FIELDS)
+    table(output/'projects.csv',projects,list(projects[0]) if projects else ['project'])
+    pending=[r for r in rows if r['status'] in {'failed','not_measured_budget'}]
+    table(output/'pending.csv',pending,FIELDS)
+    with (output/'conflicts.jsonl').open('a',encoding='utf-8') as stream:
+        for record in conflicts: stream.write(json.dumps(record,ensure_ascii=False)+'\n')
+    summary=dict(observed_objects=len(incoming),registered_objects=len(rows),new_inventory_records=len(added),
+                 existing_records=len(incoming)-len(added),
+                 historical_only_records=len({key(r) for r in rows}-{key(r) for r in incoming}),
+                 conflicts=len(conflicts),projects=len(projects),
+                 object_status=dict(Counter(r['status'] for r in rows)),
+                 project_flags={f:sum(bool(p[f]) for p in projects) for f in
+                                ['directory_incomplete','tail_unverified','complete_tail_unverified','no_measured','measured_zero_long']},
+                 new_qualified_supply=0,formal_selected=0,submitted=0,customer_accepted=0,
+                 limitations=['Existing retained originals are inventory, never new qualified supply',
+                              'Zero measured long objects is not a complete small-file census',
+                              'Directory and compressed-tail gaps are separate overlapping flags',
+                              'No source refresh, tokenization, rights review or global deduplication performed'])
+    with (output/'runs.jsonl').open('a',encoding='utf-8') as stream:
+        stream.write(json.dumps(dict(summary=summary,projects=projects),ensure_ascii=False)+'\n')
+    (output/'summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2)+'\n')
+    return summary
+
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--work',type=Path,default=ROOT/'work/field')
+    parser.add_argument('--output',type=Path,default=ROOT/'work/supply')
+    args=parser.parse_args();print(json.dumps(run(args.work,args.output),ensure_ascii=False,indent=2))

@@ -1,5 +1,7 @@
 """Small InnoDB task store, connected only through the explicit trial socket."""
 import os
+import json
+from datetime import date
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -8,6 +10,10 @@ import pymysql
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / 'work'
+
+
+class TaskOwnershipError(ValueError):
+    """A superseded execution cannot publish files or change current item state."""
 
 
 def runtime_work():
@@ -75,6 +81,45 @@ class Store:
         for statement in Path(__file__).with_name('schema.sql').read_text().split(';'):
             if statement.strip():
                 self.execute(statement)
+        columns = {r['COLUMN_NAME'] for r in self.query(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=%s AND TABLE_NAME='item'",
+            (self.database,))}
+        for name, definition in (('public_date', 'DATE NULL'), ('author', 'VARCHAR(255) NULL'),
+                                 ('vuln_related', 'TINYINT(1) NULL'), ('metadata_note', 'JSON NULL')):
+            if name not in columns:
+                self.execute(f'ALTER TABLE item ADD COLUMN {name} {definition}')
+
+    def set_metadata(self, item_id, *, public_date=None, author=None, vuln_related=None, reviewer, basis):
+        """Record explicitly verified optional facts; never change assigned metadata."""
+        if not isinstance(reviewer, str) or not reviewer.strip() or not isinstance(basis, str) or not basis.strip():
+            raise ValueError('Metadata requires reviewer and verification basis')
+        if public_date is not None:
+            if not isinstance(public_date, str) or date.fromisoformat(public_date).isoformat() != public_date:
+                raise ValueError('Invalid public date')
+        if author is not None and (not isinstance(author, str) or not author.strip()):
+            raise ValueError('Invalid author')
+        if vuln_related is not None and type(vuln_related) is not bool:
+            raise ValueError('Invalid vulnerability boolean')
+        note = dict(reviewer=reviewer, basis=basis)
+        self.conn.begin()
+        try:
+            rows = self.query('SELECT * FROM item WHERE item_id=%s FOR UPDATE', (item_id,))
+            if not rows:
+                raise ValueError('Unknown metadata object')
+            if self.query('SELECT item_id FROM delivery_item WHERE item_id=%s', (item_id,)):
+                raise ValueError('Assigned object metadata cannot be changed; correction required')
+            # Validate optional values and their privacy without requiring a processed body.
+            from . import text as text_rules
+            for value in (author,):
+                if value and text_rules.find_pii_candidates(value):
+                    raise ValueError('Residual personal information in metadata')
+            self.execute('UPDATE item SET public_date=%s,author=%s,vuln_related=%s,metadata_note=%s WHERE item_id=%s',
+                         (public_date, author, vuln_related, json.dumps(note, ensure_ascii=False), item_id))
+            self.event(item_id, 'metadata', 'verified', json.dumps(note, ensure_ascii=False))
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
 
     def register(self, row, sample_group='pilot'):
         # Binary business keys preserve case and the entire supported native path.
@@ -154,6 +199,29 @@ class Store:
         self.execute('INSERT INTO review(item_id,check_name,result,reason,related_item_id) VALUES(%s,%s,%s,%s,%s)',
                      (item_id, check, result, reason, related))
 
+    def require_owner(self, row):
+        current = self.query("SELECT i.status,i.worker,i.attempts,a.outcome,a.worker AS attempt_worker "
+                             "FROM item i JOIN attempt a USING(item_id) WHERE i.item_id=%s AND a.attempt_id=%s FOR UPDATE",
+                             (row['item_id'], row['attempt_id']))
+        if not current or current[0] != dict(status='working', worker=row['worker'], attempts=row['attempts'],
+                                             outcome='working', attempt_worker=row['worker']):
+            raise TaskOwnershipError('Task no longer owned by this attempt')
+
+    def publish(self, row, path, data, boundary=None):
+        """Publish a complete file while recovery/claim is excluded by the item row lock."""
+        from .pipeline import write_once
+        self.conn.begin()
+        try:
+            self.require_owner(row)
+            write_once(Path(path), data)
+            if boundary is not None:
+                self.execute('UPDATE item SET raw_location=%s,boundary_note=%s WHERE item_id=%s',
+                             (str(path), json.dumps(boundary, ensure_ascii=False), row['item_id']))
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+
     def finish(self, row, status, reason, **fields):
         allowed = {'raw_location', 'text_location', 'boundary_note', 'processing_note', 'text_bytes',
                    'line_breaks', 'token_count', 'duplicate_of'}
@@ -161,12 +229,7 @@ class Store:
             raise ValueError('Unknown item fields')
         self.conn.begin()
         try:
-            current = self.query(
-                "SELECT i.status,i.worker FROM item i JOIN attempt a USING(item_id) "
-                "WHERE i.item_id=%s AND a.attempt_id=%s AND a.outcome='working' FOR UPDATE",
-                (row['item_id'], row['attempt_id']))
-            if not current or current[0] != {'status': 'working', 'worker': row['worker']}:
-                raise ValueError('Task no longer owned by this worker')
+            self.require_owner(row)
             assignments = ','.join(f'{key}=%s' for key in fields)
             if assignments:
                 assignments = ',' + assignments
@@ -175,6 +238,11 @@ class Store:
             self.execute('UPDATE attempt SET outcome=%s,reason=%s,ended_at=NOW(6) WHERE attempt_id=%s',
                          (status, reason, row['attempt_id']))
             self.event(row['item_id'], 'processing', status, reason, fields.get('duplicate_of'))
+            note = fields.get('processing_note')
+            note = json.loads(note) if isinstance(note, str) else note
+            if isinstance(note, dict) and note.get('semantic_change_review_required'):
+                self.event(row['item_id'], 'semantic_change', 'hold',
+                           json.dumps({'processing_note': note}, ensure_ascii=False))
             self.conn.commit()
         except BaseException:
             self.conn.rollback()

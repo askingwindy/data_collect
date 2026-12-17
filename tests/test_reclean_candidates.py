@@ -93,7 +93,7 @@ class FakeStore:
         self.events.append(dict(item_id=item_id, check_name=check, result=result, reason=reason))
 
 
-def corrected_clean(raw):
+def corrected_clean(raw, language=None):
     text = raw.decode().replace('sample at example dot org', 'ANON_EMAIL_1')
     return text, dict(anonymized_unique_values=dict(email=1))
 

@@ -15,7 +15,7 @@ if __package__ in (None, ''):
 
 from datacollect.pipeline import FIELDS, manifest, write_once
 from datacollect.store import ROOT, Store
-from datacollect.text import CounterTokens, clean, has_email, length_status
+from datacollect.text import CounterTokens, clean, find_pii_candidates, length_status
 
 CHECK = 'retained_original_reclean'
 ALLOWED = {'pending_review', 'rejected', 'boundary'}
@@ -81,7 +81,7 @@ def inspect(store, row, registered, counter, directory):
     before_count = counter.count(old_text)
     if (len(old), old_text.count('\n'), before_count) != (row['text_bytes'], row['line_breaks'], row['token_count']):
         raise Conflict('Old final-body metrics differ from ledger')
-    text, note = clean(raw)
+    text, note = clean(raw, row.get('primary_language'))
     new = text.encode('utf-8')
     after_count = counter.count(text)
     old_note = json.loads(row.get('processing_note') or '{}')
@@ -96,7 +96,7 @@ def inspect(store, row, registered, counter, directory):
         already = bool(previous and json.loads(previous[0]['reason']).get('new_text_location') == str(old_path.resolve()))
         return dict(result='already_corrected' if already else 'unchanged', **stats), None
     protected(store, row)
-    if has_email(text):
+    if find_pii_candidates(text):
         raise Conflict('Recognized contact information remains after cleaning')
     if matches(store, row, old):
         raise Conflict('Old body has another same-body object; representative correction needs explicit handling')
@@ -152,6 +152,9 @@ def correct_one(store, row, registered, counter, directory, reason):
                            result['after_tokens'], result['after_status'], json.dumps(plan['note'], ensure_ascii=False),
                            'Recleaned retained original; independent review remains pending', current['item_id']))
             store.event(current['item_id'], CHECK, 'corrected', json.dumps(evidence, ensure_ascii=False))
+            if plan['note'].get('semantic_change_review_required'):
+                store.event(current['item_id'], 'semantic_change', 'hold',
+                            json.dumps({'processing_note': plan['note']}, ensure_ascii=False))
             store.conn.commit()
             return dict(result, result='corrected')
         except BaseException:

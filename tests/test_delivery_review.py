@@ -74,7 +74,7 @@ class DeliveryReviewTests(unittest.TestCase):
         self.assertEqual(current['sample_group'], 'test')
         self.assertIn(current['status'], ('pending_review', 'duplicate'))
         self.assertEqual(Path(current['text_location']).read_text(), clean(raw)[0])
-        requests = self.store.query('SELECT requests FROM attempt WHERE item_id=%s', (item_id,))
+        requests = self.store.query('SELECT requests FROM data_collection_attempt WHERE item_id=%s', (item_id,))
         self.assertEqual([r['requests'] for r in requests], [0])
         if passed:
             self.quality(item_id, 'passed')
@@ -95,7 +95,7 @@ class DeliveryReviewTests(unittest.TestCase):
                                1, self.counter)
 
     def assignments(self, item_id):
-        return self.store.query('SELECT * FROM delivery_item WHERE item_id=%s', (item_id,))
+        return self.store.query('SELECT * FROM output_delivery_sample WHERE item_id=%s', (item_id,))
 
     def rewrite_same_size_body(self, item_id):
         row = self.store.items([item_id])[0]
@@ -143,7 +143,7 @@ class DeliveryReviewTests(unittest.TestCase):
         self.rewrite_same_size_body(item_id)
         with self.assertRaises(ValueError):
             self.quality(item_id, 'passed')
-        reviews = self.store.query("SELECT review_id FROM review WHERE item_id=%s "
+        reviews = self.store.query("SELECT review_id FROM data_review WHERE item_id=%s "
                                    "AND check_name='independent_quality' AND result='passed'", (item_id,))
         self.assertEqual(reviews, [])
         self.assertEqual(self.assignments(item_id), [])
@@ -157,7 +157,7 @@ class DeliveryReviewTests(unittest.TestCase):
         self.assertEqual(self.assignments(item_id), original_assignment)
         self.assertEqual(verify_delivery(self.store, self.batch_name('delivery'), self.counter)['rows'], 1)
         self.quality(item_id, 'rejected')
-        batch = self.store.query('SELECT status FROM delivery_batch WHERE name=%s',
+        batch = self.store.query('SELECT status FROM output_delivery_batch WHERE name=%s',
                                  (self.batch_name('delivery').encode(),))[0]
         self.assertEqual(batch['status'], 'correction_required')
         self.assertEqual(self.assignments(item_id), original_assignment)
@@ -228,7 +228,7 @@ class DeliveryReviewTests(unittest.TestCase):
         simulated = self.fixture('simulation.py', body=raw)
         self.export(simulated, suffix='simulation')
         real = self.fixture('real.py', passed=False, body=raw)
-        self.store.execute("UPDATE item SET sample_group='other',status='pending_review',duplicate_of=NULL WHERE item_id=%s", (real,))
+        self.store.execute("UPDATE data_candidate SET sample_group='other',status='pending_review',duplicate_of=NULL WHERE item_id=%s", (real,))
         self.store.simulation = False
         try:
             self.quality(real, 'passed')
@@ -242,20 +242,20 @@ class DeliveryReviewTests(unittest.TestCase):
     def test_real_groups_share_cross_batch_duplicate_scope(self):
         raw=f'# Real cross-group fixture {self.project}\nvalue = 42\n'.encode()
         first=self.fixture('first-real.py',passed=False,body=raw)
-        self.store.execute("UPDATE item SET sample_group='first' WHERE item_id=%s",(first,))
+        self.store.execute("UPDATE data_candidate SET sample_group='first' WHERE item_id=%s",(first,))
         self.store.simulation=False
         try:
             self.quality(first,'passed')
             self.export(first,suffix='first-real')
             self.store.simulation=True
             second=self.fixture('second-real.py',passed=False,body=raw)
-            self.store.execute("UPDATE item SET sample_group='second' WHERE item_id=%s",(second,))
+            self.store.execute("UPDATE data_candidate SET sample_group='second' WHERE item_id=%s",(second,))
             self.store.simulation=False
             self.quality(second,'passed')
             # Deliberately forge a second selected representative to exercise reserve,
             # independent of the selection layer's own duplicate protection.
-            self.store.execute("UPDATE item SET status='selected',duplicate_of=NULL WHERE item_id=%s",(second,))
-            self.store.execute("UPDATE selection SET status='selected' WHERE item_id=%s",(second,))
+            self.store.execute("UPDATE data_candidate SET status='selected',duplicate_of=NULL WHERE item_id=%s",(second,))
+            self.store.execute("UPDATE data_selection SET status='selected' WHERE item_id=%s",(second,))
             with self.assertRaises(ValueError):self.export(second,suffix='second-real')
             self.assertEqual(self.assignments(second),[])
             self.assertEqual(verify_delivery(self.store,self.batch_name('first-real'),self.counter)['rows'],1)
@@ -264,7 +264,7 @@ class DeliveryReviewTests(unittest.TestCase):
 
     def test_personal_information_url_blocked_before_part_publication(self):
         item_id = self.fixture()
-        self.store.execute('UPDATE item SET url=%s WHERE item_id=%s',
+        self.store.execute('UPDATE data_candidate SET url=%s WHERE item_id=%s',
                            ('https://example.org/?email=person@example.org', item_id))
         with self.assertRaises(ValueError):
             self.export(item_id)
@@ -293,7 +293,7 @@ class DeliveryReviewTests(unittest.TestCase):
                 with patch.object(Path,'read_bytes',damaged_read):
                     self.assertEqual(self.export(good,suffix=damage,ids=[bad,good])['rows'],1)
                     self.assertEqual(self.assignments(bad),[])
-                    reasons=self.store.query("SELECT reason FROM review WHERE item_id=%s AND check_name='delivery_validation'",(bad,))
+                    reasons=self.store.query("SELECT reason FROM data_review WHERE item_id=%s AND check_name='delivery_validation'",(bad,))
                     self.assertTrue(reasons)
                     proof=json.loads(reasons[-1]['reason'])
                     self.assertEqual(proof['stage'],'eligibility')
@@ -317,7 +317,7 @@ class DeliveryReviewTests(unittest.TestCase):
         with patch.object(self.store,'group_lock',side_effect=add_hold):
             self.assertEqual(self.export(good,ids=[held,good])['rows'],1)
         self.assertEqual(self.assignments(held),[])
-        records=self.store.query("SELECT reason FROM review WHERE item_id=%s AND check_name='delivery_validation'",(held,))
+        records=self.store.query("SELECT reason FROM data_review WHERE item_id=%s AND check_name='delivery_validation'",(held,))
         self.assertEqual(json.loads(records[-1]['reason'])['stage'],'locked_eligibility_or_metadata')
 
     def test_quality_replays_unchanged_original_once_and_rejects_mid_review_change(self):
@@ -397,7 +397,7 @@ class DeliveryReviewTests(unittest.TestCase):
                         self.assertEqual(self.export(good, suffix=changed_path, ids=[bad, good])['rows'], 1)
                 self.assertEqual(self.assignments(bad), [])
                 self.assertEqual(len(self.assignments(good)), 1)
-                rows = self.store.query("SELECT reason FROM review WHERE item_id=%s AND check_name='delivery_validation'", (bad,))
+                rows = self.store.query("SELECT reason FROM data_review WHERE item_id=%s AND check_name='delivery_validation'", (bad,))
                 self.assertEqual(json.loads(rows[-1]['reason'])['stage'], 'locked_eligibility_or_metadata')
 
     def test_existing_assigned_anomaly_preserves_old_part_and_allows_new_object(self):

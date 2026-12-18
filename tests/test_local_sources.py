@@ -57,7 +57,7 @@ class LocalSourceTests(unittest.TestCase):
         self.assertEqual(len(results),2)
         self.assertEqual([r['status'] for r in self.store.items(ids)],['pending_review','duplicate'])
         self.assertEqual([r['attempts'] for r in self.store.items(ids)],[1,1])
-        self.assertEqual([r['requests'] for r in self.store.query('SELECT requests FROM attempt WHERE item_id IN (%s,%s)',ids)],[0,0])
+        self.assertEqual([r['requests'] for r in self.store.query('SELECT requests FROM data_collection_attempt WHERE item_id IN (%s,%s)',ids)],[0,0])
 
     def test_bad_member_fails_without_blocking_other_original(self):
         bad=dict(self.crate,archive_member='fixture-1.0/src/missing.rs',native_key='src/missing.rs',

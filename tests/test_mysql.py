@@ -67,7 +67,7 @@ class MySQLTests(unittest.TestCase):
         self.store.retry(item_id, 'Confirmed test-stopped ended', 'test-stopped')
         row = self.store.claim([item_id], 'test-final')
         self.store.finish(row, 'rejected', 'Test fixture completed; not delivery')
-        attempts = self.store.query('SELECT outcome,reason FROM attempt WHERE item_id=%s ORDER BY attempt_id', (item_id,))
+        attempts = self.store.query('SELECT outcome,reason FROM data_collection_attempt WHERE item_id=%s ORDER BY attempt_id', (item_id,))
         self.assertEqual([a['outcome'] for a in attempts], ['failed', 'interrupted', 'rejected'])
         self.assertIn('transport failure', attempts[0]['reason'])
         self.assertEqual(self.store.items([item_id])[0]['attempts'], 3)
@@ -91,7 +91,7 @@ class MySQLTests(unittest.TestCase):
         self.assertEqual(rows[0]['line_breaks'], rows[2]['line_breaks'])
         # Fixtures stay visible in the trial ledger but cannot enter an internal preview.
         for item_id in ids:
-            self.store.execute("UPDATE item SET status='rejected',reason='Synthetic test fixture; never export' WHERE item_id=%s", (item_id,))
+            self.store.execute("UPDATE data_candidate SET status='rejected',reason='Synthetic test fixture; never export' WHERE item_id=%s", (item_id,))
             self.store.event(item_id, 'fixture', 'rejected', 'Synthetic fixture retained, not real supply')
 
     def test_one_failure_continues_other_objects(self):

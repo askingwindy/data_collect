@@ -7,6 +7,7 @@ reused as reported; this script does not derive content identifiers or scores.
 import argparse
 import csv
 import json
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -48,6 +49,10 @@ def business_key(row):
     values = tuple(row[k] for k in KEY_FIELDS)
     require(all(isinstance(v, str) and v for v in values), 'Empty business key')
     return values
+
+
+def is_rfc(row):
+    return row['channel'] == 'RFC Editor' and row['project'] == 'IETF RFC'
 
 
 def unique(values, name):
@@ -123,22 +128,34 @@ def validate_screening(summary, quality, overlap, objects):
     unique([r['ref'] for r in quality], 'screening refs')
     by_ref = {r['ref']: r for r in quality}
     code = {r['ref'] for r in quality if r['source']['kind'] == 'mysql_code'}
+    rfcs = {r['ref'] for r in quality if r['source']['kind'] == 'mysql_rfc'}
+    mysql = code | rfcs
     documents = {r['ref'] for r in quality if r['source']['kind'] == 'local_document'}
-    require(code | documents == set(by_ref), 'Unexpected screening source kind')
-    expected_code = {f'item:{i}' for i, r in objects.items() if r['recomputed_tokens'] >= 32768}
-    require(code == expected_code, 'Screening code source set differs from audit length candidates')
+    require(mysql | documents == set(by_ref), 'Unexpected screening source kind')
+    # Earlier code-only audits may have RFC counterparts in newer screening runs.
+    audited = {f'item:{i}': r for i, r in objects.items()}
+    expected = {ref for ref, r in audited.items() if r['recomputed_tokens'] >= 32768}
+    require(mysql.intersection(audited) == expected and code <= expected,
+            'Screening source set differs from audit length candidates')
     source_projects = {}
     project_sources = {}
-    for ref in code:
+    for ref in mysql:
         row = by_ref[ref]
-        item = objects[int(ref.split(':')[1])]
-        require(row['source']['channel'] == item['channel'], f'{ref} channel differs')
+        item = audited.get(ref)
+        if ref in rfcs:
+            require(re.fullmatch(r'item:[1-9][0-9]*', ref) and row['source']['channel'] == 'RFC Editor',
+                    'Invalid screening RFC reference')
+            integer(row['token_count'], 'RFC Tokens', 32768)
+            integer(row['counts']['utf8_bytes'], 'RFC cleaned bytes', 1)
+        if item is not None:
+            require((ref in rfcs) == is_rfc(item), f'{ref} kind differs')
+            require(row['source']['channel'] == item['channel'], f'{ref} channel differs')
+            require(row['token_count'] == item['recomputed_tokens'] and row['status'] == item['status']
+                    and row['counts']['utf8_bytes'] == item['cleaned_bytes'], f'{ref} count/status differs')
         source_id = integer(row['source']['source_id'], 'screening source ID', 1)
-        project = (item['channel'], item['project'])
+        project = ('RFC Editor', 'IETF RFC') if ref in rfcs else (item['channel'], item['project'])
         require(source_projects.setdefault(source_id, project) == project, 'Screening source/project set differs')
         require(project_sources.setdefault(project, source_id) == source_id, 'Screening project/source set differs')
-        require(row['token_count'] == item['recomputed_tokens'] and row['status'] == item['status']
-                and row['counts']['utf8_bytes'] == item['cleaned_bytes'], f'{ref} count/status differs')
     expected_documents = set()
     directory_ids = []
     for entry in summary['document_inputs']:
@@ -157,7 +174,8 @@ def validate_screening(summary, quality, overlap, objects):
         document_paths.append(source['relative_file'])
         integer(row['token_count'], 'document Tokens')
     unique(document_paths, 'document file locators')
-    require(summary['mysql_rows_selected'] == summary['mysql_bodies_read'] == len(code)
+    require(summary['mysql_rows_selected'] == summary['mysql_bodies_read'] == len(mysql)
+            and summary.get('mysql_rfc_rows_selected', 0) == summary.get('mysql_rfc_bodies_read', 0) == len(rfcs)
             and summary['local_documents_read'] == len(documents)
             and summary['objects_screened'] == len(quality), 'Screening object counts differ')
     require(summary['objects_with_quality_suggestions'] == sum(bool(r['findings']) for r in quality)
@@ -191,15 +209,16 @@ def validate_screening(summary, quality, overlap, objects):
 
 
 def validate_exact_scope(audit, overlap, by_ref):
-    """Two complete code-body equality reports must agree within their overlap."""
+    """Two complete body equality reports must agree within their overlap."""
+    audit_refs = {f'item:{item["item_id"]}' for item in audit['objects']}
     reported = [set(g['members']) for g in overlap['exact_groups']]
     audited = [{f'item:{i}' for i in group} for group in audit['global_exact_text']['equal_groups']]
     for group in audited:
         screened = group.intersection(by_ref)
         require(len(screened) < 2 or any(screened <= g for g in reported), 'Screening exact-text group missing')
     for group in reported:
-        code = {ref for ref in group if ref.startswith('item:')}
-        require(len(code) < 2 or any(code <= g for g in audited), 'Screening exact-text group differs from audit')
+        common = group.intersection(audit_refs)
+        require(len(common) < 2 or any(common <= g for g in audited), 'Screening exact-text group differs from audit')
         require(len({(by_ref[ref]['token_count'], by_ref[ref]['counts']['utf8_bytes']) for ref in group}) == 1,
                 'Screening exact group per-item counts differ')
 
@@ -214,7 +233,7 @@ def select_manifest(path, objects):
         require(set(KEY_FIELDS + ('kind', 'primary_language', 'expected_bytes')).issubset(reader.fieldnames or []),
                 'Manifest required columns missing')
         for row in reader:
-            require(row['kind'] == 'code', 'Manifest must contain code objects: audit does not expose other kinds')
+            require(row['kind'] == ('standard' if is_rfc(row) else 'code'), 'Manifest must contain code or RFC standards')
             key = business_key(row)
             require(key in lookup, 'Manifest business key absent from audited scope')
             item_id = lookup[key]

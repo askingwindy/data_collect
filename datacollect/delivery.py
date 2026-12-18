@@ -12,7 +12,7 @@ from .selection import check_eligibility, eligible, latest_quality
 
 
 def batch_row(store, name):
-    rows = store.query('SELECT * FROM delivery_batch WHERE name=%s', (name.encode(),))
+    rows = store.query('SELECT * FROM output_delivery_batch WHERE name=%s', (name.encode(),))
     if not rows:
         raise ValueError('Unknown delivery batch')
     return rows[0]
@@ -26,7 +26,7 @@ def mappings(store, batch_id, part_no=None):
     clause, args = '', [batch_id]
     if part_no is not None:
         clause, args = ' AND part_no=%s', [batch_id, part_no]
-    return store.query('SELECT * FROM delivery_item WHERE batch_id=%s' + clause + ' ORDER BY part_no,line_no', args)
+    return store.query('SELECT * FROM output_delivery_sample WHERE batch_id=%s' + clause + ' ORDER BY part_no,line_no', args)
 
 
 def formal_sample(row, *, previous=None):
@@ -43,9 +43,9 @@ def current_qualified(store, mapping):
     row = store.items([mapping['item_id']])[0]
     row['_verified_text'] = eligible(store, row)
     decision = latest_quality(store, row['item_id'])
-    original_review = store.query("SELECT result FROM review WHERE review_id=%s AND item_id=%s "
+    original_review = store.query("SELECT result FROM data_review WHERE review_id=%s AND item_id=%s "
                                   "AND check_name='independent_quality'", (mapping['review_id'], row['item_id']))
-    selected = store.query('SELECT * FROM selection WHERE item_id=%s', (row['item_id'],))
+    selected = store.query('SELECT * FROM data_selection WHERE item_id=%s', (row['item_id'],))
     if (not decision or decision['result'] != 'passed' or not original_review
             or original_review[0]['result'] != 'passed' or not selected or selected[0]['status'] != 'selected'):
         raise ValueError(f'Quality/selection changed for assigned object {row["item_id"]}; correction required')
@@ -65,13 +65,13 @@ def reserve(store, batch, ids):
     """Resume planning in item order. Each assignment commits with a unique item and position."""
     batch_id = batch['batch_id']
     # Calls for this batch are serialized. Count once on resume, not for every assignment.
-    number = store.query('SELECT COUNT(*) AS n FROM delivery_item WHERE batch_id=%s', (batch_id,))[0]['n']
+    number = store.query('SELECT COUNT(*) AS n FROM output_delivery_sample WHERE batch_id=%s', (batch_id,))[0]['n']
     for row in store.iter_items(ids):
-        if store.query('SELECT item_id FROM delivery_item WHERE item_id=%s', (row['item_id'],)):
+        if store.query('SELECT item_id FROM output_delivery_sample WHERE item_id=%s', (row['item_id'],)):
             continue
         if (row['sample_group'] == 'test') != (batch['scope'] == 'simulation'):
             continue
-        selection = store.query("SELECT * FROM selection WHERE item_id=%s AND status='selected'", (row['item_id'],))
+        selection = store.query("SELECT * FROM data_selection WHERE item_id=%s AND status='selected'", (row['item_id'],))
         if not selection:
             continue
         try:
@@ -92,9 +92,9 @@ def reserve(store, batch, ids):
         with store.group_lock(*group):
             store.conn.begin()
             try:
-                store.query('SELECT item_id FROM item WHERE item_id=%s FOR UPDATE', (row['item_id'],))
-                selected = store.query("SELECT * FROM selection WHERE item_id=%s AND status='selected' FOR UPDATE", (row['item_id'],))
-                if not selected or store.query('SELECT item_id FROM delivery_item WHERE item_id=%s', (row['item_id'],)):
+                store.query('SELECT item_id FROM data_candidate WHERE item_id=%s FOR UPDATE', (row['item_id'],))
+                selected = store.query("SELECT * FROM data_selection WHERE item_id=%s AND status='selected' FOR UPDATE", (row['item_id'],))
+                if not selected or store.query('SELECT item_id FROM output_delivery_sample WHERE item_id=%s', (row['item_id'],)):
                     store.conn.commit()
                     continue
                 fresh = store.items([row['item_id']])[0]
@@ -112,8 +112,8 @@ def reserve(store, batch, ids):
                 if not decision or decision['result'] != 'passed' or decision['review_id'] != selected[0]['review_id']:
                     raise ValueError('Selection no longer matches independent quality decision')
                 text = fresh['_verified_text'].encode('utf-8')
-                others = store.query('SELECT d.*,i.text_location FROM delivery_item d JOIN item i USING(item_id) '
-                                     'JOIN delivery_batch b USING(batch_id) '
+                others = store.query('SELECT d.*,i.text_location FROM output_delivery_sample d JOIN data_candidate i USING(item_id) '
+                                     'JOIN output_delivery_batch b USING(batch_id) '
                                      "WHERE i.text_bytes=%s AND i.line_breaks=%s AND b.scope=%s AND "
                                      "(i.sample_group='test')=%s",
                                      (row['text_bytes'], row['line_breaks'], batch['scope'], row['sample_group']=='test'))
@@ -122,9 +122,9 @@ def reserve(store, batch, ids):
                     store.conn.commit()
                     continue
                 part_no, line_no = number // batch['rows_per_part'] + 1, number % batch['rows_per_part'] + 1
-                store.execute('INSERT INTO delivery_part(batch_id,part_no) VALUES(%s,%s) '
+                store.execute('INSERT INTO output_delivery_part(batch_id,part_no) VALUES(%s,%s) '
                               'ON DUPLICATE KEY UPDATE part_no=VALUES(part_no)', (batch_id, part_no))
-                store.execute('INSERT INTO delivery_item(item_id,batch_id,review_id,part_no,line_no) VALUES(%s,%s,%s,%s,%s)',
+                store.execute('INSERT INTO output_delivery_sample(item_id,batch_id,review_id,part_no,line_no) VALUES(%s,%s,%s,%s,%s)',
                               (row['item_id'], batch_id, decision['review_id'], part_no, line_no))
                 store.event(row['item_id'], 'delivery', 'assigned', f'Batch {batch_id}, part {part_no}, line {line_no}')
                 store.conn.commit()
@@ -134,13 +134,13 @@ def reserve(store, batch, ids):
                 raise
     if not number:
         raise ValueError('No qualified unassigned objects in the limited list')
-    store.execute("UPDATE delivery_batch SET status='writing' WHERE batch_id=%s AND status='planning'", (batch_id,))
+    store.execute("UPDATE output_delivery_batch SET status='writing' WHERE batch_id=%s AND status='planning'", (batch_id,))
     if batch_row(store, batch['name'])['status'] != 'writing':
         raise ValueError('Quality decision changed during assignment; correction required')
 
 
 def assigned_body(store, record):
-    batch = store.query('SELECT directory,status FROM delivery_batch WHERE batch_id=%s', (record['batch_id'],))[0]
+    batch = store.query('SELECT directory,status FROM output_delivery_batch WHERE batch_id=%s', (record['batch_id'],))[0]
     path = Path(batch['directory']) / 'data' / part_name(record['part_no'])
     if path.exists():
         with path.open(encoding='utf-8') as stream:
@@ -155,7 +155,7 @@ def assigned_body(store, record):
 
 def scan(store, batch, counter, part_totals=None):
     """Read one object at a time; candidate groups use DB indexes, not a body cache."""
-    parts = store.query('SELECT * FROM delivery_part WHERE batch_id=%s ORDER BY part_no', (batch['batch_id'],))
+    parts = store.query('SELECT * FROM output_delivery_part WHERE batch_id=%s ORDER BY part_no', (batch['batch_id'],))
     directory = Path(batch['directory'])
     expected_names = {part_name(p['part_no']) for p in parts}
     if not parts or {p.name for p in (directory / 'data').glob('*.jsonl')} != expected_names:
@@ -188,8 +188,8 @@ def scan(store, batch, counter, part_totals=None):
                 actual = counter.count(text)
                 if actual < 32768 or actual != row['token_count']:
                     raise ValueError('Final exported token count differs or is short')
-                candidates = store.query('SELECT d.*,i.text_location FROM delivery_item d JOIN item i USING(item_id) '
-                                         'JOIN delivery_batch b USING(batch_id) '
+                candidates = store.query('SELECT d.*,i.text_location FROM output_delivery_sample d JOIN data_candidate i USING(item_id) '
+                                         'JOIN output_delivery_batch b USING(batch_id) '
                                          "WHERE i.text_bytes=%s AND i.line_breaks=%s AND d.item_id<>%s "
                                          "AND b.scope=%s AND (i.sample_group='test')=%s",
                                          (len(text.encode('utf-8')), text.count('\n'), row['item_id'],
@@ -309,19 +309,19 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
         raise ValueError('Batch requires stable name, nonempty limited IDs and positive rows per part')
     if not directory.is_relative_to(store.work) or directory == store.work:
         raise ValueError('Batch directory must be below the configured work root')
-    existing = store.query('SELECT name FROM delivery_batch WHERE name=%s', (name.encode(),))
+    existing = store.query('SELECT name FROM output_delivery_batch WHERE name=%s', (name.encode(),))
     if not existing:
         if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
             raise ValueError('New delivery requires an empty directory separate from earlier previews')
         # Validate the full request before reserving even the first item.
         for offset in range(0, len(ids), 1000):
             page = ids[offset:offset + 1000]
-            found = store.query('SELECT item_id FROM item WHERE item_id IN (' +
+            found = store.query('SELECT item_id FROM data_candidate WHERE item_id IN (' +
                                 ','.join(['%s'] * len(page)) + ')', page)
             if len(found) != len(page):
                 raise ValueError('Unknown object in delivery list')
     scope = 'simulation' if store.simulation else 'real'
-    store.execute('INSERT INTO delivery_batch(name,directory,scope,rows_per_part,requested_ids,status) '
+    store.execute('INSERT INTO output_delivery_batch(name,directory,scope,rows_per_part,requested_ids,status) '
                   "VALUES(%s,%s,%s,%s,%s,'planning') ON DUPLICATE KEY UPDATE batch_id=LAST_INSERT_ID(batch_id)",
                   (name.encode(), str(directory).encode(), scope, rows_per_part, json.dumps(ids)))
     batch = batch_row(store, name)
@@ -339,7 +339,7 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
             return verify_delivery(store, name, counter)
         if batch['status'] == 'planning':
             reserve(store, batch, ids)
-        parts = store.query('SELECT * FROM delivery_part WHERE batch_id=%s ORDER BY part_no', (batch['batch_id'],))
+        parts = store.query('SELECT * FROM output_delivery_part WHERE batch_id=%s ORDER BY part_no', (batch['batch_id'],))
         for part in parts:
             target = directory / 'data' / part_name(part['part_no'])
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -364,16 +364,16 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
         # Independent delivery-verify still performs a fresh complete scan.
         verify_documents(store, batch, stats, dimensions)
         for part_no, count, file_bytes, total in part_totals:
-            store.execute("UPDATE delivery_part SET status='complete',row_count=%s,file_bytes=%s,total_tokens=%s "
+            store.execute("UPDATE output_delivery_part SET status='complete',row_count=%s,file_bytes=%s,total_tokens=%s "
                           'WHERE batch_id=%s AND part_no=%s',
                           (count, file_bytes, total, batch['batch_id'], part_no))
-        store.execute("UPDATE delivery_batch SET status='internal_verified',reason=NULL "
+        store.execute("UPDATE output_delivery_batch SET status='internal_verified',reason=NULL "
                       "WHERE batch_id=%s AND status='writing'", (batch['batch_id'],))
         if batch_row(store, name)['status'] != 'internal_verified':
             raise ValueError('Quality decision changed during export; correction required')
         return stats
     except BaseException as exc:
-        store.execute('UPDATE delivery_batch SET reason=%s WHERE batch_id=%s', (type(exc).__name__ + ': ' + str(exc)[:500], batch['batch_id']))
+        store.execute('UPDATE output_delivery_batch SET reason=%s WHERE batch_id=%s', (type(exc).__name__ + ': ' + str(exc)[:500], batch['batch_id']))
         assigned = mappings(store, batch['batch_id'])
         if assigned:
             store.event(assigned[0]['item_id'], 'delivery_batch', 'interrupted_or_failed',

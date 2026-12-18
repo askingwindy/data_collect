@@ -258,7 +258,7 @@ def compare_candidates(candidates, min_anchor_chars=24, min_block_lines=4, min_b
             if exact_group[a] == exact_group[b]:
                 continue
             seeds[a, b].update((p, q) for p in postings[a] for q in postings[b])
-    roles = [line_roles(c.text, c.source.get('primary_language')) for c in candidates]
+    roles = [_candidate_roles(c) for c in candidates]
     exact = _exact_report(candidates, lines, body_groups, lambda n: len(candidates[n].text.encode('utf-8')))
     return _literal_report(candidates, lines, roles, exact, sorted(seeds.items()), len(seeds), len(index),
                            shared_groups, suppressed_lines, suppressed_occurrences, min_anchor_chars,
@@ -385,29 +385,28 @@ def external_comparison(candidates, min_anchor_chars=24, min_block_lines=4, min_
                 PRAGMA cache_size=-8192;
                 PRAGMA temp_store=FILE;
                 PRAGMA journal_mode=OFF;
-                CREATE TABLE body(n INTEGER PRIMARY KEY, ref TEXT UNIQUE, body BLOB,
+                CREATE TABLE data_compare_body(n INTEGER PRIMARY KEY, ref TEXT UNIQUE, body BLOB,
                                   bytes INTEGER, lf INTEGER, representative INTEGER,
                                   source TEXT, tokens INTEGER, status TEXT, native TEXT, upstream TEXT, role BLOB);
-                CREATE INDEX bucket ON body(bytes, lf, representative);
-                CREATE TABLE line(id INTEGER PRIMARY KEY, literal TEXT UNIQUE);
-                CREATE TABLE posting(line INTEGER, n INTEGER, pos INTEGER,
+                CREATE INDEX bucket ON data_compare_body(bytes, lf, representative);
+                CREATE TABLE data_compare_line(id INTEGER PRIMARY KEY, literal TEXT UNIQUE);
+                CREATE TABLE data_compare_posting(line INTEGER, n INTEGER, pos INTEGER,
                                      PRIMARY KEY(line, n, pos)) WITHOUT ROWID;
-                CREATE TABLE common_group(id INTEGER PRIMARY KEY, members TEXT UNIQUE, line_values INTEGER);
-                CREATE TABLE common_posting(group_id INTEGER, n INTEGER, pos INTEGER,
+                CREATE TABLE data_compare_group(id INTEGER PRIMARY KEY, members TEXT UNIQUE, line_values INTEGER);
+                CREATE TABLE data_compare_membership(group_id INTEGER, n INTEGER, pos INTEGER,
                                             PRIMARY KEY(group_id,n,pos)) WITHOUT ROWID;
-                CREATE TABLE seed(a INTEGER, b INTEGER, p INTEGER, q INTEGER,
+                CREATE TABLE data_compare_seed(a INTEGER, b INTEGER, p INTEGER, q INTEGER,
                                   PRIMARY KEY(a,b,p,q)) WITHOUT ROWID;
             """)
             for n, candidate in enumerate(candidates):
                 body = candidate.text.encode('utf-8')
                 raw_lines = physical_lines(candidate.text)
                 bucket = (len(body), candidate.text.count('\n'))
-                rep = db.execute('SELECT n FROM body WHERE bytes=? AND lf=? AND representative=n AND body=?',
+                rep = db.execute('SELECT n FROM data_compare_body WHERE bytes=? AND lf=? AND representative=n AND body=?',
                                  (*bucket, body)).fetchone()
-                role = bytes(r == 'logic_or_unclassified'
-                             for r in line_roles(candidate.text, candidate.source.get('primary_language')))
+                role = bytes(r == 'logic_or_unclassified' for r in _candidate_roles(candidate))
                 try:
-                    db.execute('INSERT INTO body VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                    db.execute('INSERT INTO data_compare_body VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                                (n, candidate.ref, body, *bucket, rep[0] if rep else n, json.dumps(candidate.source),
                                 candidate.tokens, candidate.status, candidate.native_path, candidate.verified_upstream, role))
                 except sqlite3.IntegrityError as exc:
@@ -415,17 +414,17 @@ def external_comparison(candidates, min_anchor_chars=24, min_block_lines=4, min_
                 anchors = ((line, n, pos) for pos, line in enumerate(raw_lines)
                            if len(line.strip()) >= min_anchor_chars)
                 for line, number, position in anchors:
-                    cur = db.execute('INSERT OR IGNORE INTO line(literal) VALUES (?)', (line,))
+                    cur = db.execute('INSERT OR IGNORE INTO data_compare_line(literal) VALUES (?)', (line,))
                     line_id = (cur.lastrowid if cur.rowcount else
-                               db.execute('SELECT id FROM line WHERE literal=?', (line,)).fetchone()[0])
-                    db.execute('INSERT INTO posting VALUES (?,?,?)', (line_id, number, position))
+                               db.execute('SELECT id FROM data_compare_line WHERE literal=?', (line,)).fetchone()[0])
+                    db.execute('INSERT INTO data_compare_posting VALUES (?,?,?)', (line_id, number, position))
                 del candidate, body, raw_lines
                 if n % 64 == 63:
                     db.commit()
             db.commit()
 
             metadata_columns = 'ref,source,tokens,status,native,upstream'
-            total, = db.execute('SELECT count(*) FROM body').fetchone()
+            total, = db.execute('SELECT count(*) FROM data_compare_body').fetchone()
 
             def from_metadata(row, body=''):
                 ref, source, tokens, status, native, upstream = row
@@ -436,26 +435,26 @@ def external_comparison(candidates, min_anchor_chars=24, min_block_lines=4, min_
                     return total
 
                 def __getitem__(self, n):
-                    record = db.execute(f'SELECT {metadata_columns} FROM body WHERE n=?', (n,)).fetchone()
+                    record = db.execute(f'SELECT {metadata_columns} FROM data_compare_body WHERE n=?', (n,)).fetchone()
                     if record is None:
                         raise IndexError(n)
                     return from_metadata(record)
 
                 def __iter__(self):
-                    for record in db.execute(f'SELECT {metadata_columns} FROM body ORDER BY n'):
+                    for record in db.execute(f'SELECT {metadata_columns} FROM data_compare_body ORDER BY n'):
                         yield from_metadata(record)
 
             metadata = Members()
 
             def load(ref):
-                record = db.execute(f'SELECT body,{metadata_columns} FROM body WHERE ref=?', (ref,)).fetchone()
+                record = db.execute(f'SELECT body,{metadata_columns} FROM data_compare_body WHERE ref=?', (ref,)).fetchone()
                 if record is None:
                     raise KeyError(ref)
                 return from_metadata(record[1:], record[0].decode('utf-8'))
 
             @lru_cache(maxsize=2)
             def prepared(n):
-                body, role = db.execute('SELECT body,role FROM body WHERE n=?', (n,)).fetchone()
+                body, role = db.execute('SELECT body,role FROM data_compare_body WHERE n=?', (n,)).fetchone()
                 # Pair evidence needs only membership in the logic role.
                 return physical_lines(body.decode('utf-8')), ['logic_or_unclassified' if value else '' for value in role]
 
@@ -468,16 +467,16 @@ def external_comparison(candidates, min_anchor_chars=24, min_block_lines=4, min_
 
             lines, roles = Side(0), Side(1)
             exact_rows = db.execute("""
-                SELECT representative, n FROM body
-                 WHERE representative IN (SELECT representative FROM body GROUP BY representative HAVING count(*)>1)
+                SELECT representative, n FROM data_compare_body
+                 WHERE representative IN (SELECT representative FROM data_compare_body GROUP BY representative HAVING count(*)>1)
                  ORDER BY representative,n
             """)
             exact = _exact_report(metadata, lines,
                                   ([n for _, n in members] for _, members in groupby(exact_rows, key=lambda r: r[0])),
-                                  lambda n: db.execute('SELECT bytes FROM body WHERE n=?', (n,)).fetchone()[0])
+                                  lambda n: db.execute('SELECT bytes FROM data_compare_body WHERE n=?', (n,)).fetchone()[0])
             distinct_lines = suppressed_lines = suppressed_occurrences = 0
             for line_id, documents, occurrences in db.execute("""
-                SELECT line, count(DISTINCT n), count(*) FROM posting GROUP BY line ORDER BY line
+                SELECT line, count(DISTINCT n), count(*) FROM data_compare_posting GROUP BY line ORDER BY line
             """):
                 distinct_lines += 1
                 if documents < 2:
@@ -486,33 +485,33 @@ def external_comparison(candidates, min_anchor_chars=24, min_block_lines=4, min_
                     suppressed_lines += 1
                     suppressed_occurrences += occurrences
                     members = ','.join(str(n) for n, in db.execute(
-                        'SELECT DISTINCT n FROM posting WHERE line=? ORDER BY n', (line_id,)))
+                        'SELECT DISTINCT n FROM data_compare_posting WHERE line=? ORDER BY n', (line_id,)))
                     group_id, = db.execute("""
-                        INSERT INTO common_group(members,line_values) VALUES (?,1)
+                        INSERT INTO data_compare_group(members,line_values) VALUES (?,1)
                         ON CONFLICT(members) DO UPDATE SET line_values=line_values+1 RETURNING id
                     """, (members,)).fetchone()
                     db.execute("""
-                        INSERT OR IGNORE INTO common_posting
-                        SELECT ?,n,pos+1 FROM posting WHERE line=?
+                        INSERT OR IGNORE INTO data_compare_membership
+                        SELECT ?,n,pos+1 FROM data_compare_posting WHERE line=?
                     """, (group_id, line_id))
                     continue
                 db.execute("""
-                    INSERT OR IGNORE INTO seed
-                    SELECT l.n, r.n, l.pos, r.pos FROM posting l
-                    JOIN posting r ON r.line=l.line AND r.n>l.n
-                    JOIN body a ON a.n=l.n JOIN body b ON b.n=r.n
+                    INSERT OR IGNORE INTO data_compare_seed
+                    SELECT l.n, r.n, l.pos, r.pos FROM data_compare_posting l
+                    JOIN data_compare_posting r ON r.line=l.line AND r.n>l.n
+                    JOIN data_compare_body a ON a.n=l.n JOIN data_compare_body b ON b.n=r.n
                     WHERE l.line=? AND a.representative<>b.representative
                 """, (line_id,))
             db.commit()
-            candidate_pairs = db.execute('SELECT count(*) FROM (SELECT a,b FROM seed GROUP BY a,b)').fetchone()[0]
+            candidate_pairs = db.execute('SELECT count(*) FROM (SELECT a,b FROM data_compare_seed GROUP BY a,b)').fetchone()[0]
             pair_seeds = (
                 (pair, ((p, q) for _, _, p, q in hits))
-                for pair, hits in groupby(db.execute('SELECT a,b,p,q FROM seed ORDER BY a,b,p,q'),
+                for pair, hits in groupby(db.execute('SELECT a,b,p,q FROM data_compare_seed ORDER BY a,b,p,q'),
                                           key=lambda r: r[:2])
             )
             def report_common():
-                for group_id, raw_line_values in db.execute('SELECT id,line_values FROM common_group ORDER BY id'):
-                    rows = db.execute('SELECT n,pos FROM common_posting WHERE group_id=? ORDER BY n,pos',
+                for group_id, raw_line_values in db.execute('SELECT id,line_values FROM data_compare_group ORDER BY id'):
+                    rows = db.execute('SELECT n,pos FROM data_compare_membership WHERE group_id=? ORDER BY n,pos',
                                       (group_id,))
                     yield _common_group(metadata, lines, roles, raw_line_values,
                                         ((n, (pos for _, pos in hits))
@@ -577,6 +576,13 @@ def known_case_validation():
                 true_positive_hits=sum(c['actual_near_review'] and c['expected_near_review'] for c in result),
                 false_positives=sum(c['false_positive'] for c in result), misses=sum(c['missed'] for c in result),
                 note='Synthetic controls test literal evidence discovery; not an estimate of corpus error rate. Large templates can trigger a review false positive; extensive renaming can be missed.')
+
+
+def _candidate_roles(candidate):
+    # RFC prose such as "from ..." must not be discounted as code imports.
+    if candidate.source.get('kind') == 'mysql_rfc':
+        return ['logic_or_unclassified' if line.strip() else 'blank' for line in physical_lines(candidate.text)]
+    return line_roles(candidate.text, candidate.source.get('primary_language'))
 
 
 def line_roles(text, language=None):
@@ -654,9 +660,9 @@ def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair'
     """Explain a supplied original pair; never generate normalized retrieval keys or similarity scores."""
     report = compare_candidates([left, right])
     left_lines, right_lines = physical_lines(left.text), physical_lines(right.text)
-    left_roles = line_roles(left.text, left.source.get('primary_language'))
-    right_roles = line_roles(right.text, right.source.get('primary_language'))
-    python_pair = left.source.get('primary_language') == right.source.get('primary_language') == 'Python'
+    left_roles, right_roles = _candidate_roles(left), _candidate_roles(right)
+    literal_only = any(c.source.get('kind') == 'mysql_rfc' for c in (left, right))
+    python_pair = not literal_only and left.source.get('primary_language') == right.source.get('primary_language') == 'Python'
     lp, rp = (_python_atoms(left.text), _python_atoms(right.text)) if python_pair else (None, None)
     if lp is None or rp is None:
         lp, rp = None, None
@@ -666,7 +672,7 @@ def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair'
         if tag == 'equal':
             equal_runs.append((a, b, c, d))
             continue
-        if tag != 'replace' or b - a != d - c:
+        if literal_only or tag != 'replace' or b - a != d - c:
             differences.append(dict(kind='unpaired_original_lines', left=[a + 1, b] if a < b else None,
                                     right=[c + 1, d] if c < d else None))
             continue
@@ -731,7 +737,8 @@ def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair'
                 identifier_correspondences=[dict(left_original=k, right_original=v) for k, v in mappings.items()],
                 identifier_occurrences=occurrences, mapping_conflicts=conflicts,
                 key_differences=differences, consistent_rename_evidence=renamed,
-                lexical_mode=('python_whole_file' if lp is not None else 'python_unresolved' if python_pair else 'line_lexical'),
+                lexical_mode=('literal_text' if literal_only else 'python_whole_file' if lp is not None else
+                              'python_unresolved' if python_pair else 'line_lexical'),
                 body_relationship_evidence=literal or renamed, literal_evidence=report,
                 action='manual_context_review_required_not_auto_reject',
                 limitations=['Only explicitly supplied pairs are aligned; this does not improve automatic rename retrieval',

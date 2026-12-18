@@ -21,12 +21,12 @@ def register_cached(store, records):
             inputs={k:record[k] for k in ('raw_path','archive_path','archive_member','evidence_path','rights_path','rights_member') if record.get(k)}
             store.conn.begin()
             try:
-                row=store.query('SELECT boundary_note FROM item WHERE item_id=%s FOR UPDATE',(item_id,))[0]
+                row=store.query('SELECT boundary_note FROM data_candidate WHERE item_id=%s FOR UPDATE',(item_id,))[0]
                 note=json.loads(row['boundary_note']) if row['boundary_note'] else {}
                 if note.get('local_input') and note['local_input']!=inputs:
                     raise ValueError('Existing cached input differs; preserve original registration')
                 if not note:
-                    store.execute('UPDATE item SET boundary_note=%s WHERE item_id=%s',
+                    store.execute('UPDATE data_candidate SET boundary_note=%s WHERE item_id=%s',
                                   (json.dumps(dict(local_input=inputs)),item_id))
                 elif not note.get('local_input'):
                     raise ValueError('Existing object has other origin evidence; explicit reconciliation required')

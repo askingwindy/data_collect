@@ -39,7 +39,7 @@ def safe_path(path, label):
 
 def matches(store, row, body):
     scope = " AND sample_group='test'" if row['sample_group'] == 'test' else " AND sample_group<>'test'"
-    candidates = store.query('SELECT item_id,text_location FROM item WHERE text_bytes=%s AND line_breaks=%s '
+    candidates = store.query('SELECT item_id,text_location FROM data_candidate WHERE text_bytes=%s AND line_breaks=%s '
                              'AND text_location IS NOT NULL AND item_id<>%s' + scope,
                              (len(body), body.count(b'\n'), row['item_id']))
     return [other['item_id'] for other in candidates
@@ -51,11 +51,11 @@ def protected(store, row):
     if row.get('duplicate_of') is not None:
         raise Conflict('Object already depends on a same-body representative')
     checks = [
-        ("SELECT review_id FROM review WHERE item_id=%s AND check_name='independent_quality' LIMIT 1", 'Object has an independent quality decision'),
-        ('SELECT item_id FROM selection WHERE item_id=%s LIMIT 1', 'Object has a selection record'),
-        ('SELECT item_id FROM delivery_item WHERE item_id=%s LIMIT 1', 'Object has an assigned delivery position'),
-        ('SELECT item_id FROM item WHERE duplicate_of=%s LIMIT 1', 'Another object depends on this representative'),
-        ("SELECT attempt_id FROM attempt WHERE item_id=%s AND outcome='working' LIMIT 1", 'Object has an active processing attempt'),
+        ("SELECT review_id FROM data_review WHERE item_id=%s AND check_name='independent_quality' LIMIT 1", 'Object has an independent quality decision'),
+        ('SELECT item_id FROM data_selection WHERE item_id=%s LIMIT 1', 'Object has a selection record'),
+        ('SELECT item_id FROM output_delivery_sample WHERE item_id=%s LIMIT 1', 'Object has an assigned delivery position'),
+        ('SELECT item_id FROM data_candidate WHERE duplicate_of=%s LIMIT 1', 'Another object depends on this representative'),
+        ("SELECT attempt_id FROM data_collection_attempt WHERE item_id=%s AND outcome='working' LIMIT 1", 'Object has an active processing attempt'),
     ]
     for sql, reason in checks:
         if store.query(sql, (item_id,)):
@@ -91,7 +91,7 @@ def inspect(store, row, registered, counter, directory):
                  before_anonymized_unique_values=old_note.get('anonymized_unique_values', {}),
                  after_anonymized_unique_values=note.get('anonymized_unique_values', {}))
     if old == new:
-        previous = store.query("SELECT reason FROM review WHERE item_id=%s AND check_name=%s AND result='corrected' ORDER BY review_id DESC LIMIT 1",
+        previous = store.query("SELECT reason FROM data_review WHERE item_id=%s AND check_name=%s AND result='corrected' ORDER BY review_id DESC LIMIT 1",
                                (row['item_id'], CHECK))
         already = bool(previous and json.loads(previous[0]['reason']).get('new_text_location') == str(old_path.resolve()))
         return dict(result='already_corrected' if already else 'unchanged', **stats), None
@@ -124,7 +124,7 @@ def correct_one(store, row, registered, counter, directory, reason):
             stack.enter_context(store.group_lock(size, lines, row['sample_group']))
         store.conn.begin()
         try:
-            store.query('SELECT item_id FROM item WHERE item_id=%s FOR UPDATE', (row['item_id'],))
+            store.query('SELECT item_id FROM data_candidate WHERE item_id=%s FOR UPDATE', (row['item_id'],))
             current = store.items([row['item_id']])[0]
             result, plan = inspect(store, current, registered, counter, directory)
             if plan is None:
@@ -146,7 +146,7 @@ def correct_one(store, row, registered, counter, directory, reason):
                             new_text_location=str(plan['target'].resolve()), reason=reason,
                             old_reason=current['reason'], old_processing_note=current['processing_note'],
                             **{k: v for k, v in result.items() if k != 'result'})
-            store.execute('UPDATE item SET text_location=%s,text_bytes=%s,line_breaks=%s,token_count=%s,'
+            store.execute('UPDATE data_candidate SET text_location=%s,text_bytes=%s,line_breaks=%s,token_count=%s,'
                           'status=%s,processing_note=%s,reason=%s WHERE item_id=%s',
                           (str(plan['target'].resolve()), len(plan['new']), plan['new'].count(b'\n'),
                            result['after_tokens'], result['after_status'], json.dumps(plan['note'], ensure_ascii=False),

@@ -1,11 +1,11 @@
-CREATE TABLE IF NOT EXISTS source (
+CREATE TABLE IF NOT EXISTS data_source_registry (
  source_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
  channel VARBINARY(64) NOT NULL,
  project VARBINARY(512) NOT NULL,
  UNIQUE KEY origin (channel, project)
 ) ENGINE=InnoDB;
 
-CREATE TABLE IF NOT EXISTS item (
+CREATE TABLE IF NOT EXISTS data_candidate (
  item_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
  source_id BIGINT UNSIGNED NOT NULL,
  kind VARBINARY(64) NOT NULL,
@@ -38,10 +38,10 @@ CREATE TABLE IF NOT EXISTS item (
  UNIQUE KEY native_object (source_id, kind, native_key),
  KEY queue (status, item_id),
  KEY text_candidates (text_bytes, line_breaks),
- FOREIGN KEY (source_id) REFERENCES source(source_id)
+ FOREIGN KEY (source_id) REFERENCES data_source_registry(source_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE TABLE IF NOT EXISTS attempt (
+CREATE TABLE IF NOT EXISTS data_collection_attempt (
  attempt_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
  item_id BIGINT UNSIGNED NOT NULL,
  worker VARCHAR(255) NOT NULL,
@@ -51,10 +51,10 @@ CREATE TABLE IF NOT EXISTS attempt (
  reason TEXT,
  requests INT NOT NULL DEFAULT 0,
  bytes_in BIGINT UNSIGNED NOT NULL DEFAULT 0,
- FOREIGN KEY (item_id) REFERENCES item(item_id)
+ FOREIGN KEY (item_id) REFERENCES data_candidate(item_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE TABLE IF NOT EXISTS review (
+CREATE TABLE IF NOT EXISTS data_review (
  review_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
  item_id BIGINT UNSIGNED NOT NULL,
  related_item_id BIGINT UNSIGNED,
@@ -62,20 +62,20 @@ CREATE TABLE IF NOT EXISTS review (
  result VARCHAR(32) NOT NULL,
  reason TEXT NOT NULL,
  checked_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
- FOREIGN KEY (item_id) REFERENCES item(item_id)
+ FOREIGN KEY (item_id) REFERENCES data_candidate(item_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE TABLE IF NOT EXISTS selection (
+CREATE TABLE IF NOT EXISTS data_selection (
  item_id BIGINT UNSIGNED PRIMARY KEY,
  review_id BIGINT UNSIGNED NOT NULL,
  status VARCHAR(32) NOT NULL,
  selected_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
- FOREIGN KEY (item_id) REFERENCES item(item_id),
- FOREIGN KEY (review_id) REFERENCES review(review_id),
+ FOREIGN KEY (item_id) REFERENCES data_candidate(item_id),
+ FOREIGN KEY (review_id) REFERENCES data_review(review_id),
  KEY inventory (status,item_id)
 ) ENGINE=InnoDB;
 
-CREATE TABLE IF NOT EXISTS delivery_batch (
+CREATE TABLE IF NOT EXISTS output_delivery_batch (
  batch_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
  name VARBINARY(128) NOT NULL UNIQUE,
  directory VARBINARY(2048) NOT NULL UNIQUE,
@@ -88,19 +88,19 @@ CREATE TABLE IF NOT EXISTS delivery_batch (
  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE=InnoDB;
 
-CREATE TABLE IF NOT EXISTS delivery_item (
+CREATE TABLE IF NOT EXISTS output_delivery_sample (
  item_id BIGINT UNSIGNED PRIMARY KEY,
  batch_id BIGINT UNSIGNED NOT NULL,
  review_id BIGINT UNSIGNED NOT NULL,
  part_no INT UNSIGNED NOT NULL,
  line_no INT UNSIGNED NOT NULL,
  UNIQUE KEY position (batch_id,part_no,line_no),
- FOREIGN KEY (item_id) REFERENCES item(item_id),
- FOREIGN KEY (batch_id) REFERENCES delivery_batch(batch_id),
- FOREIGN KEY (review_id) REFERENCES review(review_id)
+ FOREIGN KEY (item_id) REFERENCES data_candidate(item_id),
+ FOREIGN KEY (batch_id) REFERENCES output_delivery_batch(batch_id),
+ FOREIGN KEY (review_id) REFERENCES data_review(review_id)
 ) ENGINE=InnoDB;
 
-CREATE TABLE IF NOT EXISTS delivery_part (
+CREATE TABLE IF NOT EXISTS output_delivery_part (
  batch_id BIGINT UNSIGNED NOT NULL,
  part_no INT UNSIGNED NOT NULL,
  status VARCHAR(32) NOT NULL DEFAULT 'writing',
@@ -108,5 +108,5 @@ CREATE TABLE IF NOT EXISTS delivery_part (
  file_bytes BIGINT UNSIGNED,
  total_tokens BIGINT UNSIGNED,
  PRIMARY KEY (batch_id,part_no),
- FOREIGN KEY (batch_id) REFERENCES delivery_batch(batch_id)
+ FOREIGN KEY (batch_id) REFERENCES output_delivery_batch(batch_id)
 ) ENGINE=InnoDB;

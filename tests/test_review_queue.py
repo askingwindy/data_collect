@@ -106,6 +106,38 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertNotIn('by_language', result)
         self.assertTrue(all(r['primary_language'] == '' for r in rows))
 
+    def test_rfc_in_audited_manifest_keeps_code_counterpart(self):
+        self.audit['objects'][2].update(channel='RFC Editor', project='IETF RFC', native_key='rfc30')
+        self.quality[2]['source'].update(kind='mysql_rfc', source_id=15, channel='RFC Editor')
+        self.summary.update(mysql_rfc_rows_selected=1, mysql_rfc_bodies_read=1)
+        self.manifest.write_text(self.manifest.read_text().replace(
+            'GitHub,organization/example,code,src/30.c,80000,C', 'RFC Editor,IETF RFC,standard,rfc30,80000,Plain Text'))
+        self.write()
+        rows, result = self.execute()
+        self.assertEqual(result['by_language']['Plain Text']['objects'], 1)
+        self.assertEqual(next(r for r in rows if r['item_id'] == 30)['large_shared_partners'], ['item:7'])
+        self.quality[2]['source']['kind'] = 'mysql_code'
+        self.write()
+        with self.assertRaises(ValueError):
+            self.execute()
+
+    def test_rfc_outside_code_audit_is_a_counterpart_only(self):
+        self.quality.append(dict(self.quality[1], ref='item:99',
+                                 source=dict(kind='mysql_rfc', source_id=15, channel='RFC Editor')))
+        self.summary.update(mysql_rows_selected=4, mysql_bodies_read=4, mysql_rfc_rows_selected=1,
+                            mysql_rfc_bodies_read=1, objects_screened=5, overlap_statistics=dict(objects=5))
+        self.summary['cohorts']['all'].update(objects=5, refs=[r['ref'] for r in self.quality])
+        self.overlap['statistics']['objects'] = 5
+        self.overlap['exact_groups'][0].update(size=3, members=['item:7', 'item:20', 'item:99'])
+        self.write()
+        rows, _ = self.execute(manifest=False)
+        self.assertNotIn(99, {r['item_id'] for r in rows})
+        self.assertIn('item:99', next(r for r in rows if r['item_id'] == 20)['exact_group_members'])
+        self.summary['mysql_rfc_bodies_read'] = 0
+        self.write()
+        with self.assertRaises(ValueError):
+            self.execute()
+
     def test_no_alert_is_pending_review_not_acceptance(self):
         self.overlap['pairs'] = []
         self.summary.update(reported_overlap_pairs=0, suspected_large_shared_pairs=0)

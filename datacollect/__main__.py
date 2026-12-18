@@ -3,7 +3,7 @@ import json
 import os
 import socket
 
-from .pipeline import manifest, run
+from .pipeline import manifest, register_manifest, run
 from .preview import export, verify
 from .store import ROOT, WORK, Store
 from .text import CounterTokens
@@ -11,9 +11,10 @@ from .text import CounterTokens
 
 def main():
     parser = argparse.ArgumentParser(description='DataCollect 未审核内部小样 CLI')
-    parser.add_argument('command', choices=['init', 'register', 'run', 'status', 'retry', 'recover',
+    parser.add_argument('command', choices=['init', 'migrate-table-names', 'register', 'run', 'status', 'retry', 'recover',
                                            'export', 'verify', 'quality', 'holds', 'resolve-hold',
                                            'semantic-review', 'delivery', 'delivery-verify'])
+    parser.add_argument('--apply', action='store_true', help='Apply migrate-table-names; otherwise preview only')
     parser.add_argument('--manifest', default=str(ROOT / 'examples/pilot.csv'))
     parser.add_argument('--tokenizer', default=str(WORK / 'models/qwen2.5.json'))
     parser.add_argument('--directory', help='Preview directory, or a separate directory for a delivery batch')
@@ -27,6 +28,8 @@ def main():
     parser.add_argument('--rows-per-part', type=int, default=1000)
     parser.add_argument('--ids-file', help='JSON array of already registered item IDs; limits delivery scope')
     args = parser.parse_args()
+    if args.apply and args.command != 'migrate-table-names':
+        parser.error('--apply is only for migrate-table-names')
     if args.command == 'delivery' and not args.directory:
         parser.error('delivery requires a separate --directory for this batch')
     if args.command in ('export', 'verify') and not args.directory:
@@ -37,9 +40,15 @@ def main():
         return
     store = Store()
     try:
-        if args.command == 'init':
-            store.init()
-            print('Trial InnoDB tables ready; existing records preserved')
+        if args.command in ('init', 'migrate-table-names'):
+            try:
+                if args.command == 'init':
+                    store.init()
+                    print('Trial InnoDB tables ready; existing records preserved')
+                else:
+                    print(json.dumps(store.migrate_table_names(apply=args.apply), ensure_ascii=False))
+            except ValueError as error:
+                parser.error(str(error))
             return
         if args.command == 'quality':
             from .selection import record_quality
@@ -90,21 +99,24 @@ def main():
             store.retry(args.item, args.reason, args.worker if args.command == 'recover' else None)
             print(json.dumps({'item_id': args.item, 'status': 'queued'}))
             return
-        rows = manifest(args.manifest)
-        if args.command in ('status', 'export'):
-            ids = [store.lookup(row) for row in rows]
-        else:
-            ids = [store.register(row) for row in rows]
-        if args.command == 'register':
-            print(json.dumps({'registered_unique': len(set(ids)), 'item_ids': ids}))
-        elif args.command == 'status':
+        if args.command in ('register', 'run'):
+            ids, errors = register_manifest(store, args.manifest)
+            summary = {'registered_unique': len(set(ids))}
+            if errors:
+                summary['manifest_errors'] = errors
+            if args.command == 'register':
+                summary['item_ids'] = ids
+            else:
+                worker = args.worker or f'{socket.gethostname()}:{os.getpid()}'
+                results = run(store, ids, worker, CounterTokens(args.tokenizer)) if ids else []
+                summary['processed_this_run'] = len(results)
+            print(json.dumps(summary, ensure_ascii=False))
+            return
+        ids = [store.lookup(row) for row in manifest(args.manifest)]
+        if args.command == 'status':
             items = store.items(ids)
             print(json.dumps([{k: r[k] for k in ('item_id', 'status', 'attempts', 'token_count', 'reason', 'duplicate_of')}
                               for r in items], ensure_ascii=False, indent=2))
-        elif args.command == 'run':
-            worker = args.worker or f'{socket.gethostname()}:{os.getpid()}'
-            results = run(store, ids, worker, CounterTokens(args.tokenizer))
-            print(json.dumps({'processed_this_run': len(results), 'registered_unique': len(set(ids))}))
         else:
             print(json.dumps(export(store, ids, CounterTokens(args.tokenizer), args.directory), ensure_ascii=False))
     finally:

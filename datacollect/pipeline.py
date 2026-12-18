@@ -7,6 +7,9 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from pymysql import err
+from pymysql.constants import ER
+
 from .origins import archive_source, check_rfc, path_parts, read_archive_members, reused_boundary, rfc_source
 from .store import ROOT, WORK, TaskOwnershipError
 from .text import clean, length_status, same_text
@@ -15,17 +18,73 @@ FIELDS = ['channel', 'project', 'kind', 'native_key', 'url', 'rights_url', 'doma
           'primary_language', 'type', 'expected_bytes']
 
 
-def manifest(path):
-    with Path(path).open(newline='', encoding='utf-8') as stream:
-        reader = csv.DictReader(stream)
-        if reader.fieldnames != FIELDS:
+def _manifest_error(line, row, stage, error):
+    key = {name: row.get(name) for name in ('channel', 'project', 'kind', 'native_key')}
+    return dict(line=line, **key, stage=stage, reason=str(error)[:500])
+
+
+def _manifest_rows(path, errors=None):
+    # Defer invalid UTF-8 to the individual record, not the stream's read-ahead buffer.
+    with Path(path).open(newline='', encoding='utf-8', errors='surrogateescape') as stream:
+        reader = csv.reader(iter(stream.readline, ''), strict=True)
+        if next(reader, None) != FIELDS:
             raise ValueError('Manifest header must match the documented pilot columns')
-        rows = list(reader)
-    for row in rows:
-        if None in row or any(not row.get(k) for k in FIELDS) or int(row['expected_bytes']) <= 0:
-            raise ValueError('Incomplete manifest row')
-        validate_origin(row)
-    return rows
+        offset = 0
+        while True:
+            line = offset + reader.line_num + 1
+            start = stream.tell() if errors is not None else None
+            try:
+                values = next(reader, None)
+            except csv.Error as exc:
+                if errors is None:
+                    raise
+                errors.append(_manifest_error(line, {}, 'validate', exc))
+                # A broken quote can consume later rows. Resume just after the bad line.
+                stream.seek(start)
+                stream.readline()
+                offset = line
+                reader = csv.reader(iter(stream.readline, ''), strict=True)
+                continue
+            if values is None:
+                return
+            if not values:
+                continue
+            row = {}
+            try:
+                # Reject surrogate-escaped bytes before any values reach MySQL or logs.
+                ''.join(values).encode('utf-8')
+                row = dict(zip(FIELDS, values))
+                if len(values) != len(FIELDS) or not all(values):
+                    raise ValueError('Incomplete manifest row or unexpected extra column')
+                if int(row['expected_bytes']) <= 0:
+                    raise ValueError('expected_bytes must be positive')
+                validate_origin(row)
+            except ValueError as exc:
+                if errors is None:
+                    raise
+                errors.append(_manifest_error(line, row, 'validate', exc))
+                continue
+            yield line, row
+
+
+def manifest(path):
+    """Require the complete scope for inspection, reconciliation and export."""
+    return [row for _, row in _manifest_rows(path)]
+
+
+def register_manifest(store, path):
+    """Only successfully registered objects may be claimed by this invocation."""
+    ids, errors = [], []
+    for line, row in _manifest_rows(path, errors):
+        try:
+            ids.append(store.register(row))
+        except (ValueError, err.DataError, err.IntegrityError, err.OperationalError) as exc:
+            # Store.register rolls back its own row. Propagate connection/schema failures.
+            if isinstance(exc, err.OperationalError) and (
+                    not exc.args or exc.args[0] not in (ER.LOCK_WAIT_TIMEOUT, ER.LOCK_DEADLOCK)):
+                raise
+            errors.append(_manifest_error(line, row, 'register', exc))
+    return ids, errors
 
 
 def validate_origin(row):
@@ -81,11 +140,11 @@ def check_response(response, content_types):
 
 
 def record_request(store, row):
-    store.execute('UPDATE attempt SET requests=requests+1 WHERE attempt_id=%s', (row['attempt_id'],))
+    store.execute('UPDATE data_collection_attempt SET requests=requests+1 WHERE attempt_id=%s', (row['attempt_id'],))
 
 
 def record_bytes(store, row, size):
-    store.execute('UPDATE attempt SET bytes_in=%s WHERE attempt_id=%s', (size, row['attempt_id']))
+    store.execute('UPDATE data_collection_attempt SET bytes_in=%s WHERE attempt_id=%s', (size, row['attempt_id']))
 
 
 def fetch_archive(store, row, target):
@@ -201,7 +260,7 @@ def fetch(store, row):
 def exact_matches(store, text, item_id, sample_group, metrics=None):
     data = text.encode('utf-8')
     scope = " AND sample_group='test'" if sample_group == 'test' else " AND sample_group<>'test'"
-    candidates = store.query('SELECT item_id,text_location,token_count,status FROM item '
+    candidates = store.query('SELECT item_id,text_location,token_count,status FROM data_candidate '
                              'WHERE text_bytes=%s AND line_breaks=%s AND text_location IS NOT NULL '
                              'AND item_id<>%s' + scope + ' ORDER BY item_id', (len(data), text.count('\n'), item_id))
     matches = []

@@ -93,9 +93,9 @@ def audit(store, paths, model_path, preview_path=None):
     try:
         all_items = store.items()
         attempts = store.query('SELECT attempt_id,item_id,outcome,requests,bytes_in,'
-                               'reason=%s AS clean_failed_after_fetch FROM attempt ORDER BY attempt_id',
+                               'reason=%s AS clean_failed_after_fetch FROM data_collection_attempt ORDER BY attempt_id',
                                ('ValueError: Empty, binary or replacement-character text',))
-        corrections = store.query("SELECT item_id,reason FROM review WHERE check_name='origin_size_reconcile' AND result='corrected' ORDER BY review_id")
+        corrections = store.query("SELECT item_id,reason FROM data_review WHERE check_name='origin_size_reconcile' AND result='corrected' ORDER BY review_id")
     finally:
         store.conn.rollback()
     counter = CounterTokens(model_path)

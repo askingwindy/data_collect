@@ -34,7 +34,7 @@ def main():
                                        domain='Simulation', primary_language='Python', type='synthetic', expected_bytes=len(raw)), 'test')
             path = folder / f'{item_id}.raw'
             write_once(path, raw)
-            db.execute('UPDATE item SET raw_location=%s WHERE item_id=%s', (str(path), item_id))
+            db.execute('UPDATE data_candidate SET raw_location=%s WHERE item_id=%s', (str(path), item_id))
             row = db.claim([item_id], 'offline-cli-demo')
             with patch('datacollect.pipeline.fetch', side_effect=offline_fetch):
                 process(db, row, counter)

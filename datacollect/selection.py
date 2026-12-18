@@ -23,7 +23,7 @@ def semantic_evidence(note):
 
 
 def review_state(store, item_id):
-    rows = store.query('SELECT * FROM review WHERE item_id=%s ORDER BY review_id', (item_id,))
+    rows = store.query('SELECT * FROM data_review WHERE item_id=%s ORDER BY review_id', (item_id,))
     blockers = {r['review_id']: r for r in rows if blocking_review(r)}
     resolved, cutoff = set(), 0
     for row in rows:
@@ -72,7 +72,7 @@ def resolve_hold(store, item_id, review_id, reviewer, basis):
     if review_id not in {r['review_id'] for r in unresolved}:
         raise ValueError('Review is not an unresolved blocker of this object')
     proof = dict(blocking_review_id=review_id, item_id=item_id, reviewer=reviewer, basis=basis)
-    new_id = store.execute("INSERT INTO review(item_id,check_name,result,reason) VALUES(%s,'hold_resolution','resolved',%s)",
+    new_id = store.execute("INSERT INTO data_review(item_id,check_name,result,reason) VALUES(%s,'hold_resolution','resolved',%s)",
                            (item_id, json.dumps(proof, ensure_ascii=False)))
     return dict(item_id=item_id, review_id=new_id, resolved_review_id=review_id,
                 requires_new_independent_quality=True)
@@ -98,13 +98,13 @@ def record_semantic_review(store, item_id, reviewer, basis):
             except (ValueError, TypeError, AttributeError):
                 pass
     proof = dict(reviewer=reviewer, basis=basis, processing_note=note)
-    review_id = store.execute("INSERT INTO review(item_id,check_name,result,reason) VALUES(%s,'semantic_change','hold',%s)",
+    review_id = store.execute("INSERT INTO data_review(item_id,check_name,result,reason) VALUES(%s,'semantic_change','hold',%s)",
                               (item_id, json.dumps(proof, ensure_ascii=False)))
     return dict(item_id=item_id, review_id=review_id)
 
 
 def latest_quality(store, item_id):
-    rows = store.query("SELECT * FROM review WHERE item_id=%s AND check_name='independent_quality' "
+    rows = store.query("SELECT * FROM data_review WHERE item_id=%s AND check_name='independent_quality' "
                        'ORDER BY review_id DESC LIMIT 1', (item_id,))
     return rows[0] if rows else None
 
@@ -179,7 +179,7 @@ def record_quality(store, item_id, decision, reviewer, basis, counter):
                 if fresh['token_count'] != row['token_count'] or fresh['sample_group'] != row['sample_group']:
                     raise ValueError('Object count or review group changed; recheck this object')
                 check_eligibility(store, fresh, require_fresh_quality=False, replay=replay)
-            review_id = store.execute("INSERT INTO review(item_id,check_name,result,reason) "
+            review_id = store.execute("INSERT INTO data_review(item_id,check_name,result,reason) "
                                       "VALUES(%s,'independent_quality',%s,%s)", (item_id, decision, reason))
             if text is None:
                 store.conn.commit()
@@ -203,11 +203,11 @@ def record_quality(store, item_id, decision, reviewer, basis, counter):
                         # Its independent source must not stop other qualified objects.
                         continue
                     passed.append(candidate)
-            assignments = store.query('SELECT item_id FROM delivery_item WHERE item_id IN (' +
+            assignments = store.query('SELECT item_id FROM output_delivery_sample WHERE item_id IN (' +
                                       ','.join(['%s'] * len(group)) + ')', [r['item_id'] for r in group])
             assigned = {r['item_id'] for r in assignments}
             if item_id in assigned and decision == 'rejected':
-                store.execute("UPDATE delivery_batch b JOIN delivery_item d USING(batch_id) "
+                store.execute("UPDATE output_delivery_batch b JOIN output_delivery_sample d USING(batch_id) "
                               "SET b.status='correction_required', b.reason=%s WHERE d.item_id=%s",
                               (f'Quality rejected assigned object {item_id}, review {review_id}', item_id))
             # Once assigned, preserve the original location. A rejection requires explicit correction.
@@ -223,12 +223,12 @@ def record_quality(store, item_id, decision, reviewer, basis, counter):
                     status = 'rejected'
                 elif candidate['item_id'] not in {r['item_id'] for r in passed}:
                     status = 'pending_review'
-                store.execute('INSERT INTO selection(item_id,review_id,status) VALUES(%s,%s,%s) '
+                store.execute('INSERT INTO data_selection(item_id,review_id,status) VALUES(%s,%s,%s) '
                               'ON DUPLICATE KEY UPDATE review_id=VALUES(review_id),status=VALUES(status)',
                               (candidate['item_id'], q['review_id'], status))
                 item_status = {'selected': 'selected', 'redundant': 'duplicate', 'rejected': 'quality_rejected',
                                'pending_review': 'pending_review'}[status]
-                store.execute('UPDATE item SET status=%s,duplicate_of=%s,reason=%s WHERE item_id=%s',
+                store.execute('UPDATE data_candidate SET status=%s,duplicate_of=%s,reason=%s WHERE item_id=%s',
                               (item_status, chosen if status == 'redundant' else None,
                                'Independent quality decision; qualified full-body selection: ' + status,
                                candidate['item_id']))

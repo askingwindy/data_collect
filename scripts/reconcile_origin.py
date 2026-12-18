@@ -65,7 +65,7 @@ def compare_original(archive, member, partial):
 
 def inspect_item(store, item_id, rows, project, archive, members, archive_path, lock=False):
     if lock:
-        store.query('SELECT item_id FROM item WHERE item_id=%s FOR UPDATE', (item_id,))
+        store.query('SELECT item_id FROM data_candidate WHERE item_id=%s FOR UPDATE', (item_id,))
     found = store.items([item_id])
     if not found:
         raise ValueError('Unknown object')
@@ -85,7 +85,7 @@ def inspect_item(store, item_id, rows, project, archive, members, archive_path, 
         raise ValueError('Object already has completed processing evidence')
     if (store.work / 'raw' / f'{item_id}.txt').exists() or (store.work / 'text' / f'{item_id}.txt').exists():
         raise ValueError('Object already has a completed original or body file')
-    attempts = store.query('SELECT * FROM attempt WHERE item_id=%s ORDER BY attempt_id', (item_id,))
+    attempts = store.query('SELECT * FROM data_collection_attempt WHERE item_id=%s ORDER BY attempt_id', (item_id,))
     if not attempts or len(attempts) != item['attempts']:
         raise ValueError('Attempt history is incomplete')
     if any(a['outcome'] not in ('failed', 'interrupted') for a in attempts):
@@ -108,7 +108,7 @@ def inspect_item(store, item_id, rows, project, archive, members, archive_path, 
                     before_bytes=old, after_bytes=size, archive=str(archive_path.resolve()),
                     archive_member=candidates[0].name, retained_partial=str(partial.resolve()),
                     basis='Complete archive original directly equals retained partial byte for byte; no extraction or execution')
-    previous = store.query('SELECT reason FROM review WHERE item_id=%s AND check_name=%s ORDER BY review_id DESC',
+    previous = store.query('SELECT reason FROM data_review WHERE item_id=%s AND check_name=%s ORDER BY review_id DESC',
                            (item_id, CHECK))
     already = bool(previous and json.loads(previous[0]['reason']) == evidence)
     if item['expected_bytes'] != old and not (item['expected_bytes'] == size and already):
@@ -179,7 +179,7 @@ def reconcile(store, input_path, project, archive_path, ids, output_path=None, a
                 os.fsync(stream.fileno())
             for item_id, evidence, already in approved:
                 if not already:
-                    store.execute('UPDATE item SET expected_bytes=%s WHERE item_id=%s', (evidence['after_bytes'], item_id))
+                    store.execute('UPDATE data_candidate SET expected_bytes=%s WHERE item_id=%s', (evidence['after_bytes'], item_id))
                     store.event(item_id, CHECK, 'corrected', json.dumps(evidence, ensure_ascii=False, sort_keys=True))
             store.conn.commit()
         except BaseException:

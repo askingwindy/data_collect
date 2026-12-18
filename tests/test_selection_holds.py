@@ -47,7 +47,7 @@ class SelectionHoldTests(unittest.TestCase):
         return record_quality(self.store, item, decision, 'synthetic-reviewer', 'Independent fixture basis', self.counter)
 
     def hold(self, item, result='hold', check='manual_review'):
-        return self.store.execute('INSERT INTO review(item_id,check_name,result,reason) VALUES(%s,%s,%s,%s)',
+        return self.store.execute('INSERT INTO data_review(item_id,check_name,result,reason) VALUES(%s,%s,%s,%s)',
                                   (item, check, result, 'Specific unresolved fixture evidence'))
 
     def test_each_blocker_requires_its_own_bound_resolution_then_new_quality(self):
@@ -77,7 +77,7 @@ class SelectionHoldTests(unittest.TestCase):
         self.quality(first); self.quality(second)
         self.hold(second, 'technical_exclusion_suggested', 'net_technical_rights')
         self.quality(first, 'rejected')
-        selected = self.store.query("SELECT item_id FROM selection WHERE item_id IN (%s,%s) AND status='selected'", (first,second))
+        selected = self.store.query("SELECT item_id FROM data_selection WHERE item_id IN (%s,%s) AND status='selected'", (first,second))
         self.assertEqual(selected, [])
         self.quality(second, 'rejected')
         self.assertEqual(self.store.items([second])[0]['status'], 'quality_rejected')
@@ -122,7 +122,7 @@ class SelectionHoldTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 cli.main()
         self.assertEqual(json.loads(output.getvalue())['resolved_review_id'], hold)
-        self.assertEqual(self.store.query('SELECT result FROM review WHERE review_id=%s',(hold,))[0]['result'], 'hold')
+        self.assertEqual(self.store.query('SELECT result FROM data_review WHERE review_id=%s',(hold,))[0]['result'], 'hold')
 
 
 if __name__ == '__main__':

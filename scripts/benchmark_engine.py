@@ -115,7 +115,7 @@ def replay(db, ids, processes):
         if bucket in seen:
             continue
         seen.add(bucket)
-        history = db.query("SELECT COUNT(*) AS objects,COALESCE(SUM(text_bytes),0) AS bytes FROM item "
+        history = db.query("SELECT COUNT(*) AS objects,COALESCE(SUM(text_bytes),0) AS bytes FROM data_candidate "
                            "WHERE sample_group='test' AND text_location IS NOT NULL AND text_bytes=%s AND line_breaks=%s", bucket)[0]
         initial_buckets.append(dict(text_bytes=bucket[0], line_breaks=bucket[1],
                                     historical_candidates=int(history['objects']), historical_body_bytes=int(history['bytes'])))
@@ -151,14 +151,14 @@ def replay(db, ids, processes):
     if status.get('pending_review') != expected_unique:
         raise AssertionError('Wrong direct-body duplicate representative count')
     placeholder = ','.join(['%s'] * len(ids))
-    attempts = db.query('SELECT outcome,COUNT(*) AS n FROM attempt WHERE item_id IN (' + placeholder + ') GROUP BY outcome', ids)
+    attempts = db.query('SELECT outcome,COUNT(*) AS n FROM data_collection_attempt WHERE item_id IN (' + placeholder + ') GROUP BY outcome', ids)
     stages = Counter()
     for result in results:
         stages.update(result['stage_metrics_sum'])
     same_size = [Path(r['text_location']).read_bytes() for r in rows[-2:]]
     if len(same_size[0]) != len(same_size[1]) or same_size[0] == same_size[1]:
         raise AssertionError('Same-length different-body controls are invalid')
-    network = db.query('SELECT SUM(requests) AS n FROM attempt WHERE item_id IN (' + placeholder + ')', ids)[0]['n']
+    network = db.query('SELECT SUM(requests) AS n FROM data_collection_attempt WHERE item_id IN (' + placeholder + ')', ids)[0]['n']
     if network != 0:
         raise AssertionError('Offline benchmark sent a request')
     return {'initial_history_buckets': initial_buckets, 'workers': processes, 'processed': len(ids), 'elapsed_s': elapsed, 'items_per_s': len(ids) / elapsed,
@@ -250,7 +250,7 @@ def main():
     db = Store()
     try:
         db.init()
-        if db.query('SELECT item_id FROM item LIMIT 1'):
+        if db.query('SELECT item_id FROM data_candidate LIMIT 1'):
             parser.error('Engine database already contains objects; use a separate fresh isolated instance')
         seed_ids, seed_tokens = fixtures(db, 'h-offline', 1, args.pairs)
         seed = replay(db, seed_ids, 1)

@@ -36,7 +36,7 @@ class EngineTests(unittest.TestCase):
         write_once(path, raw)
         self.assertEqual(clean(raw)[0].encode(), raw)
         if queued:
-            self.db.execute('UPDATE item SET raw_location=%s WHERE item_id=%s', (str(path), item_id))
+            self.db.execute('UPDATE data_candidate SET raw_location=%s WHERE item_id=%s', (str(path), item_id))
             return item_id
         row = self.db.claim([item_id], 'fixture')
         count = self.counter.count(raw.decode())
@@ -57,8 +57,8 @@ class EngineTests(unittest.TestCase):
         self.quality(first, 'rejected')
         self.assertEqual(self.db.items([second])[0]['status'], 'selected')
         self.assertEqual(self.db.items([first])[0]['status'], 'quality_rejected')
-        self.assertEqual(self.db.query("SELECT COUNT(*) AS n FROM review WHERE item_id=%s AND check_name='independent_quality'", (first,))[0]['n'], 2)
-        self.assertEqual(self.db.query("SELECT COUNT(*) AS n FROM selection WHERE item_id IN (%s,%s) AND status='selected'", (first, second))[0]['n'], 1)
+        self.assertEqual(self.db.query("SELECT COUNT(*) AS n FROM data_review WHERE item_id=%s AND check_name='independent_quality'", (first,))[0]['n'], 2)
+        self.assertEqual(self.db.query("SELECT COUNT(*) AS n FROM data_selection WHERE item_id IN (%s,%s) AND status='selected'", (first, second))[0]['n'], 1)
 
     def test_short_and_unreviewed_never_selected(self):
         short, undecided = self.fixture(1, short=True), self.fixture(2)
@@ -66,22 +66,22 @@ class EngineTests(unittest.TestCase):
             self.quality(short)
         with self.assertRaisesRegex(ValueError, 'No qualified'):
             export_delivery(self.db, self.name, [short, undecided], self.folder / 'delivery', 1, self.counter)
-        self.assertFalse(self.db.query('SELECT * FROM delivery_item WHERE item_id IN (%s,%s)', (short, undecided)))
+        self.assertFalse(self.db.query('SELECT * FROM output_delivery_sample WHERE item_id IN (%s,%s)', (short, undecided)))
 
     def test_synthetic_boundary_and_failed_cannot_pass_real_selection(self):
         item_id = self.fixture(1)
-        before = self.db.query('SELECT COUNT(*) AS n FROM review WHERE item_id=%s', (item_id,))[0]['n']
+        before = self.db.query('SELECT COUNT(*) AS n FROM data_review WHERE item_id=%s', (item_id,))[0]['n']
         self.db.simulation = False
         with self.assertRaisesRegex(ValueError, 'Synthetic'):
             self.quality(item_id)
         self.db.simulation = True
-        self.assertEqual(self.db.query('SELECT COUNT(*) AS n FROM review WHERE item_id=%s', (item_id,))[0]['n'], before)
+        self.assertEqual(self.db.query('SELECT COUNT(*) AS n FROM data_review WHERE item_id=%s', (item_id,))[0]['n'], before)
         boundary = self.fixture(2, body='alpha ' * 32000)
         self.assertEqual(self.db.items([boundary])[0]['status'], 'boundary')
         with self.assertRaises(ValueError):
             self.quality(boundary)
         failed = self.fixture(3, 'delta')
-        self.db.execute("UPDATE item SET status='failed',reason='Synthetic failure gate' WHERE item_id=%s", (failed,))
+        self.db.execute("UPDATE data_candidate SET status='failed',reason='Synthetic failure gate' WHERE item_id=%s", (failed,))
         with self.assertRaises(ValueError):
             self.quality(failed)
 
@@ -125,7 +125,7 @@ class EngineTests(unittest.TestCase):
             export_delivery(self.db, self.name, [item_id], folder, 1, self.counter)
         with self.assertRaises(ValueError):
             export_delivery(self.db, self.name, [item_id, 999999999999], self.folder / 'fresh', 1, self.counter)
-        self.assertFalse(self.db.query('SELECT * FROM delivery_item WHERE item_id=%s', (item_id,)))
+        self.assertFalse(self.db.query('SELECT * FROM output_delivery_sample WHERE item_id=%s', (item_id,)))
 
     def test_post_assignment_rejection_requires_correction_and_keeps_files(self):
         item_id = self.fixture(1)
@@ -180,7 +180,7 @@ class EngineTests(unittest.TestCase):
         self.quality(undecided)
         other = export_delivery(self.db, self.name + '-next', [*ids, undecided], self.folder / 'next', 2, self.counter)
         self.assertEqual(other['rows'], 1)
-        assigned = self.db.query('SELECT * FROM delivery_item WHERE item_id IN (%s,%s,%s,%s)', [*ids, undecided])
+        assigned = self.db.query('SELECT * FROM output_delivery_sample WHERE item_id IN (%s,%s,%s,%s)', [*ids, undecided])
         self.assertEqual(len(assigned), 4)
         self.assertEqual(batch_row(self.db, self.name)['external_status'], 'not_submitted')
 
@@ -217,25 +217,25 @@ class EngineTests(unittest.TestCase):
             # Deliberately inject an erroneous independent selection, bypassing the production arbiter.
             # Each corruption case has its own retained records; no previous assignment is deleted.
             for item_id in ids:
-                review_id = self.db.execute("INSERT INTO review(item_id,check_name,result,reason) VALUES(%s,'independent_quality','passed','Synthetic corrupt selection test')", (item_id,))
-                self.db.execute("INSERT INTO selection(item_id,review_id,status) VALUES(%s,%s,'selected')", (item_id, review_id))
-                self.db.execute("UPDATE item SET status='selected' WHERE item_id=%s", (item_id,))
+                review_id = self.db.execute("INSERT INTO data_review(item_id,check_name,result,reason) VALUES(%s,'independent_quality','passed','Synthetic corrupt selection test')", (item_id,))
+                self.db.execute("INSERT INTO data_selection(item_id,review_id,status) VALUES(%s,%s,'selected')", (item_id, review_id))
+                self.db.execute("UPDATE data_candidate SET status='selected' WHERE item_id=%s", (item_id,))
             names = [self.name + ('-cross' if split_batches else '-parts') + str(n) for n in range(2 if split_batches else 1)]
             batches = []
             for name in names:
                 folder = self.folder / name
-                batch_id = self.db.execute("INSERT INTO delivery_batch(name,directory,scope,rows_per_part,requested_ids) VALUES(%s,%s,'simulation',1,%s)",
+                batch_id = self.db.execute("INSERT INTO output_delivery_batch(name,directory,scope,rows_per_part,requested_ids) VALUES(%s,%s,'simulation',1,%s)",
                                            (name.encode(), str(folder).encode(), json.dumps(ids)))
                 batches.append(batch_id)
             for n, item_id in enumerate(ids):
                 batch_id = batches[n] if split_batches else batches[0]
                 part = 1 if split_batches else n + 1
-                q = self.db.query('SELECT review_id FROM selection WHERE item_id=%s', (item_id,))[0]['review_id']
-                self.db.execute('INSERT INTO delivery_part(batch_id,part_no) VALUES(%s,%s)', (batch_id, part))
-                self.db.execute('INSERT INTO delivery_item(item_id,batch_id,review_id,part_no,line_no) VALUES(%s,%s,%s,%s,1)', (item_id, batch_id, q, part))
-                batch = self.db.query('SELECT directory FROM delivery_batch WHERE batch_id=%s', (batch_id,))[0]
+                q = self.db.query('SELECT review_id FROM data_selection WHERE item_id=%s', (item_id,))[0]['review_id']
+                self.db.execute('INSERT INTO output_delivery_part(batch_id,part_no) VALUES(%s,%s)', (batch_id, part))
+                self.db.execute('INSERT INTO output_delivery_sample(item_id,batch_id,review_id,part_no,line_no) VALUES(%s,%s,%s,%s,1)', (item_id, batch_id, q, part))
+                batch = self.db.query('SELECT directory FROM output_delivery_batch WHERE batch_id=%s', (batch_id,))[0]
                 write_once(Path(batch['directory']) / 'data' / f'part-{part:06d}.jsonl',
-                           (json.dumps(formal_sample(current_qualified(self.db, self.db.query('SELECT * FROM delivery_item WHERE item_id=%s', (item_id,))[0]))) + '\n').encode())
+                           (json.dumps(formal_sample(current_qualified(self.db, self.db.query('SELECT * FROM output_delivery_sample WHERE item_id=%s', (item_id,))[0]))) + '\n').encode())
             with self.assertRaisesRegex(ValueError, 'Same full body'):
                 scan(self.db, batch_row(self.db, names[0]), self.counter)
 

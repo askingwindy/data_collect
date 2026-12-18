@@ -50,16 +50,16 @@ class FakeStore:
         return [dict(self.records[i]) for i in ids if i in self.records]
 
     def query(self, sql, args):
-        if sql.startswith('SELECT item_id FROM item'):
+        if sql.startswith('SELECT item_id FROM data_candidate'):
             return [{'item_id': args[0]}] if args[0] in self.records else []
-        if sql.startswith('SELECT * FROM attempt'):
+        if sql.startswith('SELECT * FROM data_collection_attempt'):
             return copy.deepcopy(self.attempts.get(args[0], []))
-        if sql.startswith('SELECT reason FROM review'):
+        if sql.startswith('SELECT reason FROM data_review'):
             return [r for r in reversed(self.reviews) if r['item_id'] == args[0] and r['check_name'] == args[1]]
         raise AssertionError(sql)
 
     def execute(self, sql, args):
-        if sql == 'UPDATE item SET expected_bytes=%s WHERE item_id=%s':
+        if sql == 'UPDATE data_candidate SET expected_bytes=%s WHERE item_id=%s':
             self.records[args[1]]['expected_bytes'] = args[0]
             return
         raise AssertionError(sql)

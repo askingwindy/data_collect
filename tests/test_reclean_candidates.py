@@ -56,23 +56,23 @@ class FakeStore:
             return []
         if sql.endswith('FOR UPDATE'):
             return [dict(item_id=args[0])]
-        if sql.startswith('SELECT item_id,text_location FROM item'):
+        if sql.startswith('SELECT item_id,text_location FROM data_candidate'):
             size, lines, item_id = args
             return [dict(item_id=i, text_location=r['text_location']) for i, r in self.records.items()
                     if i != item_id and r['text_bytes'] == size and r['line_breaks'] == lines]
-        if sql.startswith('SELECT reason FROM review'):
+        if sql.startswith('SELECT reason FROM data_review'):
             item_id, check = args
             return [dict(reason=e['reason']) for e in reversed(self.events)
                     if e['item_id'] == item_id and e['check_name'] == check][:1]
         if "check_name='independent_quality'" in sql:
             kind = 'quality'
-        elif 'FROM selection' in sql:
+        elif 'FROM data_selection' in sql:
             kind = 'selection'
-        elif 'FROM delivery_item' in sql:
+        elif 'FROM output_delivery_sample' in sql:
             kind = 'delivery'
         elif 'duplicate_of=' in sql:
             kind = 'dependent'
-        elif 'FROM attempt' in sql:
+        elif 'FROM data_collection_attempt' in sql:
             kind = 'working'
         else:
             raise AssertionError(sql)
@@ -83,7 +83,7 @@ class FakeStore:
         yield {}
 
     def execute(self, sql, args):
-        if not sql.startswith('UPDATE item SET text_location='):
+        if not sql.startswith('UPDATE data_candidate SET text_location='):
             raise AssertionError(sql)
         fields = ('text_location', 'text_bytes', 'line_breaks', 'token_count', 'status', 'processing_note', 'reason')
         self.records[args[-1]].update(dict(zip(fields, args[:-1])))

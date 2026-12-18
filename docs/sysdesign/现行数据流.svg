@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 882" width="1080" height="882" role="img" aria-labelledby="title desc" lang="zh-CN">
+<title id="title">从一份原件到一行 JSONL</title>
+<desc id="desc">同一 item_id 贯穿候选、待审与入选。MySQL 记状态和位置，文件保存原件、正文和交付物。</desc>
+<style>
+  text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif }
+  .code { font-family: Menlo, Consolas, monospace }
+</style>
+<defs>
+<marker id="green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#006c61"/></marker>
+<marker id="blue" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#1c5396"/></marker>
+<marker id="orange" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#8a470d"/></marker>
+<marker id="purple" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#614489"/></marker>
+</defs>
+<rect x="1" y="1" width="1078" height="880" rx="16" fill="#ffffff" stroke="#d7e3e9" stroke-width="1.4"/>
+<text x="32" y="40" text-anchor="start" fill="#006c61" font-size="17" font-weight="700">DATACOLLECT    /    01</text>
+<text x="1046" y="40" text-anchor="end" fill="#006c61" font-size="18" font-weight="650">当前实现   ·   单机</text>
+<text x="32" y="88" text-anchor="start" fill="#163446" font-size="32" font-weight="700">从一份原件到一行 JSONL</text>
+<text x="32" y="124" text-anchor="start" fill="#456071" font-size="19" font-weight="500">同一 item_id 贯穿候选、待审与入选。MySQL 记状态和位置，文件保存原件、正文和交付物。</text>
+<path d="M32 148H1048" fill="none" stroke="#cedde5" stroke-width="1.6"/>
+<text x="204" y="190" text-anchor="middle" fill="#006c61" font-size="20" font-weight="650">处理环节</text>
+<text x="559" y="190" text-anchor="middle" fill="#1c5396" font-size="20" font-weight="650">MySQL  ·  5 张业务表</text>
+<text x="902" y="190" text-anchor="middle" fill="#456071" font-size="20" font-weight="650">文件与证据</text>
+<g>
+<rect x="32" y="212" width="346" height="122" rx="10" fill="#e7f6f1" stroke="#9ad6c6" stroke-width="1.4"/>
+<text x="205" y="252" text-anchor="middle" fill="#006c61" font-size="21" font-weight="650">登记与领取</text>
+<text x="205" y="281" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">GitHub 单文件、固定归档成员</text>
+<text x="205" y="308" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">RFC 官方原文</text>
+</g>
+<g>
+<rect x="410" y="212" width="304" height="122" rx="10" fill="#eef5ff" stroke="#acc9eb" stroke-width="1.4"/>
+<text x="562" y="238" text-anchor="middle" fill="#1c5396" font-size="20" font-weight="650">来源、对象与尝试</text>
+<text x="562" y="267" text-anchor="middle" fill="#163446" font-size="17" font-weight="500" class="code">data_source_registry</text>
+<text x="562" y="294" text-anchor="middle" fill="#163446" font-size="17" font-weight="500" class="code">data_candidate</text>
+<text x="562" y="321" text-anchor="middle" fill="#163446" font-size="17" font-weight="500" class="code">data_collection_attempt</text>
+</g>
+<g>
+<rect x="746" y="212" width="302" height="122" rx="10" fill="#f3f7f9" stroke="#c9d8e1" stroke-width="1.4"/>
+<text x="897" y="252" text-anchor="middle" fill="#163446" font-size="21" font-weight="650">清单与原件</text>
+<text x="897" y="281" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">渠道、项目、类型、原路径</text>
+<text x="897" y="308" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">完整取回与边界证据</text>
+</g>
+<path d="M378 273H408" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)"/>
+<path d="M714 273H744" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)" stroke-dasharray="7 5"/>
+<path d="M205 334v38" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<g>
+<rect x="32" y="374" width="346" height="122" rx="10" fill="#e7f6f1" stroke="#9ad6c6" stroke-width="1.4"/>
+<text x="205" y="414" text-anchor="middle" fill="#006c61" font-size="21" font-weight="650">清洗与判重</text>
+<text x="205" y="443" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">脱敏后比较最终正文</text>
+<text x="205" y="470" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">逐条分词或复用同文计数</text>
+</g>
+<g>
+<rect x="410" y="374" width="304" height="122" rx="10" fill="#eef5ff" stroke="#acc9eb" stroke-width="1.4"/>
+<text x="562" y="414" text-anchor="middle" fill="#1c5396" font-size="21" font-weight="650">更新原行</text>
+<text x="562" y="443" text-anchor="middle" fill="#163446" font-size="18" font-weight="500" class="code">data_candidate</text>
+<text x="562" y="470" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">状态、位置、计数、同文关联</text>
+</g>
+<g>
+<rect x="746" y="374" width="302" height="122" rx="10" fill="#f3f7f9" stroke="#c9d8e1" stroke-width="1.4"/>
+<text x="897" y="414" text-anchor="middle" fill="#163446" font-size="21" font-weight="650">清洗后正文</text>
+<text x="897" y="443" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">原件与正文分别留存</text>
+<text x="897" y="470" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">按登记位置回读</text>
+</g>
+<path d="M378 435H408" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)"/>
+<path d="M714 435H744" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)" stroke-dasharray="7 5"/>
+<path d="M205 496v38" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<g>
+<rect x="32" y="536" width="346" height="122" rx="10" fill="#e7f6f1" stroke="#9ad6c6" stroke-width="1.4"/>
+<text x="205" y="576" text-anchor="middle" fill="#006c61" font-size="21" font-weight="650">独立复核与入选</text>
+<text x="205" y="605" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">同文组只选合格代表</text>
+<text x="205" y="632" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">原件与备选来源均保留</text>
+</g>
+<g>
+<rect x="410" y="536" width="304" height="122" rx="10" fill="#eef5ff" stroke="#acc9eb" stroke-width="1.4"/>
+<text x="562" y="576" text-anchor="middle" fill="#1c5396" font-size="21" font-weight="650">复核与代表决定</text>
+<text x="562" y="605" text-anchor="middle" fill="#163446" font-size="18" font-weight="500" class="code">data_review</text>
+<text x="562" y="632" text-anchor="middle" fill="#163446" font-size="18" font-weight="500" class="code">data_selection</text>
+</g>
+<g>
+<rect x="746" y="536" width="302" height="122" rx="10" fill="#f3f7f9" stroke="#c9d8e1" stroke-width="1.4"/>
+<text x="897" y="576" text-anchor="middle" fill="#163446" font-size="21" font-weight="650">复核依据</text>
+<text x="897" y="605" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">来源许可、语义与相似线索</text>
+<text x="897" y="632" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">预览仅供复查</text>
+</g>
+<path d="M378 597H408" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)"/>
+<path d="M714 597H744" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)" stroke-dasharray="7 5"/>
+<path d="M205 658v38" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<g>
+<rect x="32" y="698" width="346" height="138" rx="10" fill="#e7f6f1" stroke="#9ad6c6" stroke-width="1.4"/>
+<text x="205" y="746" text-anchor="middle" fill="#006c61" font-size="21" font-weight="650">预留、写片与核验</text>
+<text x="205" y="775" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">选中且未分配才可预留</text>
+<text x="205" y="802" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">内置回读后可再独立复验</text>
+</g>
+<g>
+<rect x="410" y="698" width="304" height="138" rx="10" fill="#eef5ff" stroke="#acc9eb" stroke-width="1.4"/>
+<text x="562" y="732" text-anchor="middle" fill="#1c5396" font-size="20" font-weight="650">3 张内部出包表</text>
+<text x="562" y="761" text-anchor="middle" fill="#163446" font-size="17" font-weight="500" class="code">output_delivery_batch</text>
+<text x="562" y="788" text-anchor="middle" fill="#163446" font-size="17" font-weight="500" class="code">output_delivery_part</text>
+<text x="562" y="815" text-anchor="middle" fill="#163446" font-size="17" font-weight="500" class="code">output_delivery_sample</text>
+</g>
+<path d="M378 767H408" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)"/>
+<path d="M714 767H744" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)" stroke-dasharray="7 5"/>
+<g>
+<rect x="746" y="698" width="302" height="138" rx="10" fill="#f3f7f9" stroke="#c9d8e1" stroke-width="1.4"/>
+<text x="897" y="746" text-anchor="middle" fill="#163446" font-size="21" font-weight="650">四类物料</text>
+<text x="897" y="775" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">JSONL 分片、metadata.csv</text>
+<text x="897" y="802" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">质检抽检报告、README</text>
+</g>
+<text x="540" y="865" text-anchor="middle" fill="#456071" font-size="18" font-weight="500">实线表示处理或记账，虚线表示证据关联。内部核验通过后，对外提交和采购验收仍须分别登记。</text>
+</svg>

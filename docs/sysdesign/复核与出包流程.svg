@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1126" width="1080" height="1126" role="img" aria-labelledby="title desc" lang="zh-CN">
+<title id="title">达长之后，哪些样本可以写进分片？</title>
+<desc id="desc">从上到下读主流程。右侧记录分流与恢复条件，保留原编号、原证据和已经分配的位置。</desc>
+<style>
+  text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif }
+  .code { font-family: Menlo, Consolas, monospace }
+</style>
+<defs>
+<marker id="green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#006c61"/></marker>
+<marker id="blue" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#1c5396"/></marker>
+<marker id="orange" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#8a470d"/></marker>
+<marker id="purple" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#614489"/></marker>
+</defs>
+<rect x="1" y="1" width="1078" height="1124" rx="16" fill="#ffffff" stroke="#d7e3e9" stroke-width="1.4"/>
+<text x="32" y="40" text-anchor="start" fill="#006c61" font-size="17" font-weight="700">DATACOLLECT    /    03</text>
+<text x="1046" y="40" text-anchor="end" fill="#006c61" font-size="18" font-weight="650">当前实现   ·   单机</text>
+<text x="32" y="88" text-anchor="start" fill="#163446" font-size="32" font-weight="700">达长之后，哪些样本可以写进分片？</text>
+<text x="32" y="124" text-anchor="start" fill="#456071" font-size="19" font-weight="500">从上到下读主流程。右侧记录分流与恢复条件，保留原编号、原证据和已经分配的位置。</text>
+<path d="M32 148H1048" fill="none" stroke="#cedde5" stroke-width="1.6"/>
+<g>
+<rect x="32" y="174" width="524" height="104" rx="10" fill="#e7f6f1" stroke="#9ad6c6" stroke-width="1.4"/>
+<text x="294" y="205" text-anchor="middle" fill="#006c61" font-size="22" font-weight="650">按最终 text 实测 Token</text>
+<text x="294" y="234" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">Qwen2.5 单独编码，不截断</text>
+<text x="294" y="261" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">暂按至少 32,768 进入复核</text>
+</g>
+<g>
+<rect x="626" y="174" width="422" height="104" rx="10" fill="#fff5e7" stroke="#efc689" stroke-width="1.4"/>
+<text x="837" y="205" text-anchor="middle" fill="#8a470d" font-size="20" font-weight="650">长度分流</text>
+<text x="837" y="234" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">低于 32,000 记 rejected</text>
+<text x="837" y="261" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">32,000 至 32,767 记 boundary</text>
+</g>
+<path d="M556 226H624" fill="none" stroke="#8a470d" stroke-width="2" stroke-linejoin="round" marker-end="url(#orange)" stroke-dasharray="7 5"/>
+<path d="M294 278v38" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<g>
+<rect x="32" y="318" width="524" height="102" rx="10" fill="#e7f6f1" stroke="#9ad6c6" stroke-width="1.4"/>
+<text x="294" y="348" text-anchor="middle" fill="#006c61" font-size="22" font-weight="650">确认同文关系</text>
+<text x="294" y="377" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">按字节数和换行数找候选，再直接比较全文</text>
+<text x="294" y="404" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">没有待审或已选的同文代表则记 pending_review</text>
+</g>
+<g>
+<rect x="626" y="318" width="422" height="102" rx="10" fill="#eef5ff" stroke="#acc9eb" stroke-width="1.4"/>
+<text x="837" y="348" text-anchor="middle" fill="#1c5396" font-size="20" font-weight="650">发现同文代表</text>
+<text x="837" y="377" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">记 duplicate，保留来源及原件</text>
+<text x="837" y="404" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">可以按自身证据独立受审</text>
+</g>
+<path d="M556 369H624" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)" stroke-dasharray="7 5"/>
+<path d="M294 420v38" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<g>
+<rect x="32" y="460" width="524" height="108" rx="10" fill="#e7f6f1" stroke="#9ad6c6" stroke-width="1.4"/>
+<text x="294" y="493" text-anchor="middle" fill="#006c61" font-size="22" font-weight="650">独立复核与代表选择</text>
+<text x="294" y="522" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">核实完整性、质量、权利、隐私和近重复</text>
+<text x="294" y="549" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">通过后，未分配组选择合格的最小 item_id</text>
+</g>
+<g>
+<rect x="626" y="460" width="422" height="108" rx="10" fill="#fff5e7" stroke="#efc689" stroke-width="1.4"/>
+<text x="837" y="493" text-anchor="middle" fill="#8a470d" font-size="20" font-weight="650">未决或改判</text>
+<text x="837" y="522" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">暂缓项逐笔结案，拒绝留因</text>
+<text x="837" y="549" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">已分配后改拒，批次转 correction_required</text>
+</g>
+<path d="M556 514H624" fill="none" stroke="#8a470d" stroke-width="2" stroke-linejoin="round" marker-end="url(#orange)" stroke-dasharray="7 5"/>
+<path d="M294 568v38" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<g>
+<rect x="32" y="608" width="524" height="108" rx="10" fill="#e7f6f1" stroke="#9ad6c6" stroke-width="1.4"/>
+<text x="294" y="641" text-anchor="middle" fill="#006c61" font-size="22" font-weight="650">以 selected 身份预留位置</text>
+<text x="294" y="670" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">按指定名单重查证据、决定与已分配同文</text>
+<text x="294" y="697" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">固定 batch_id、part_no、line_no 和 review_id</text>
+</g>
+<g>
+<rect x="626" y="608" width="422" height="108" rx="10" fill="#fff5e7" stroke="#efc689" stroke-width="1.4"/>
+<text x="837" y="641" text-anchor="middle" fill="#8a470d" font-size="20" font-weight="650">未分配项检查失败</text>
+<text x="837" y="670" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">资格或元数据异常记原因，继续下一件</text>
+<text x="837" y="697" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">同一对象只能占用一个位置</text>
+</g>
+<path d="M556 662H624" fill="none" stroke="#8a470d" stroke-width="2" stroke-linejoin="round" marker-end="url(#orange)" stroke-dasharray="7 5"/>
+<path d="M294 716v38" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<g>
+<rect x="32" y="756" width="524" height="108" rx="10" fill="#e7f6f1" stroke="#9ad6c6" stroke-width="1.4"/>
+<text x="294" y="789" text-anchor="middle" fill="#006c61" font-size="22" font-weight="650">按位置写片，核对实际文件</text>
+<text x="294" y="818" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">逐行核对编号、正文、字段、Token 和跨批全等</text>
+<text x="294" y="845" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">生成配套文件，校验后标 internal_verified</text>
+</g>
+<g>
+<rect x="626" y="756" width="422" height="108" rx="10" fill="#fff5e7" stroke="#efc689" stroke-width="1.4"/>
+<text x="837" y="789" text-anchor="middle" fill="#8a470d" font-size="20" font-weight="650">写片中断</text>
+<text x="837" y="818" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">用原批次、名单、目录及片大小续做</text>
+<text x="837" y="845" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">保留已有片，补写缺片后整批核对</text>
+</g>
+<path d="M556 810H624" fill="none" stroke="#8a470d" stroke-width="2" stroke-linejoin="round" marker-end="url(#orange)" stroke-dasharray="7 5"/>
+<path d="M294 864v38" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<g>
+<rect x="32" y="904" width="524" height="108" rx="10" fill="#e7f6f1" stroke="#9ad6c6" stroke-width="1.4"/>
+<text x="294" y="937" text-anchor="middle" fill="#006c61" font-size="22" font-weight="650">独立执行 delivery-verify</text>
+<text x="294" y="966" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">重新读取原件、该批实际分片和配套材料</text>
+<text x="294" y="993" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">核查结果单独报告，对外状态保持不变</text>
+</g>
+<g>
+<rect x="626" y="904" width="422" height="108" rx="10" fill="#fff5e7" stroke="#efc689" stroke-width="1.4"/>
+<text x="837" y="937" text-anchor="middle" fill="#8a470d" font-size="20" font-weight="650">发现不一致</text>
+<text x="837" y="966" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">定位到对象、分片与行号</text>
+<text x="837" y="993" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">整改和重验保留旧去向，不覆盖原片</text>
+</g>
+<path d="M556 958H624" fill="none" stroke="#8a470d" stroke-width="2" stroke-linejoin="round" marker-end="url(#orange)" stroke-dasharray="7 5"/>
+<path d="M294 1012v38" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<rect x="32" y="1050" width="1016" height="52" rx="10" fill="#15384a" stroke="none" stroke-width="1.4"/>
+<text x="540" y="1083" text-anchor="middle" fill="#fff" font-size="21" font-weight="650">内部核验  →  补齐抽检与合规依据  →  另行提交  →  采购方验收</text>
+</svg>

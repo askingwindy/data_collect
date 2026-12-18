@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1470" viewBox="0 0 1080 1470" role="img" aria-labelledby="title desc" lang="zh-CN">
+<title id="title">原生代码长文 · 从采集、近重复复核到交付</title>
+<desc id="desc">白天写入 ES，夜间检查同轮和历史关系。只有疑难对进入全天模型队列，结果交还夜间统一入选。未决只暂缓相关对象，正式出包独立回读。</desc>
+<style>
+text{font:19px "PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#314b60}
+.heading{font-size:30px;font-weight:700;fill:white}
+.phase{font-size:22px;font-weight:700}
+.name{font-size:22px;font-weight:650;fill:#12344a}
+.meta{font-size:18px;fill:#c3e4e5}
+.mini{font-size:17px;fill:#516678}
+.teal{fill:#066c61}.blue{fill:#205694}.purple{fill:#664196}.amber{fill:#894c14}
+</style>
+<defs>
+<marker id="arr" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="#48647b"/></marker>
+<marker id="model" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="#7552a0"/></marker>
+</defs>
+<rect x="1" y="1" width="1078" height="1468" rx="15" fill="white" stroke="#cddae2"/>
+<path d="M1 16Q1 1 16 1H1064Q1079 1 1079 16V95H1Z" fill="#102d43"/>
+<text x="32" y="42" class="heading">长文去重与入选　｜　从原件到交付</text>
+<text x="32" y="75" class="meta">推荐设计 · 未部署　　北京时间　　MySQL 记录决定，ES 检索相似对象，模型辅助复核</text>
+<text x="32" y="134" class="phase teal">01　05:00–24:00　白天生成可检索的正文代表</text>
+<rect x="32" y="154" width="558" height="82" rx="12" fill="#eaf7f3" stroke="#9fccc2"/>
+<text x="51" y="187" class="name teal">来源登记 → 原件领取 → 清洗、脱敏与分词</text>
+<text x="51" y="217" class="">按最终正文计数，达到 32,768 Token 继续</text>
+<path d="M590 195H656" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<rect x="660" y="154" width="388" height="82" rx="12" fill="#fff8eb" stroke="#e6c797"/>
+<text x="677" y="187" class="name amber">过短、边界或单件异常</text>
+<text x="677" y="217" class="">记录原因，边界待确认，其他件继续</text>
+<rect x="32" y="267" width="558" height="82" rx="12" fill="#eaf7f3" stroke="#9fccc2"/>
+<text x="51" y="300" class="name teal">MySQL 用 SHA-256 唯一键判断同文</text>
+<text x="51" y="330" class="">新正文登记唯一代表，提交后再计算特征</text>
+<path d="M590 308H656" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<rect x="660" y="267" width="388" height="82" rx="12" fill="#fff8eb" stroke="#e6c797"/>
+<text x="677" y="300" class="name amber">同文已有代表</text>
+<text x="677" y="330" class="">关联来源，单独核许可，复用特征</text>
+<rect x="32" y="380" width="558" height="82" rx="12" fill="#eaf7f3" stroke="#9fccc2"/>
+<text x="51" y="413" class="name teal">本地算 MinHash 和片段特征 → 写入 ES</text>
+<text x="51" y="443" class="">按正文代表编号写入，逐项核对写入回执</text>
+<path d="M590 421H656" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<rect x="660" y="380" width="388" height="82" rx="12" fill="#fff8eb" stroke="#e6c797"/>
+<text x="677" y="413" class="name amber">失败或中断</text>
+<text x="677" y="443" class="">保留待补写记录，按原编号恢复</text>
+<text x="32" y="513" class="phase blue">02　00:00–04:30　核查昨日新增、积压与受影响的候选</text>
+<rect x="32" y="533" width="558" height="82" rx="12" fill="#eff5fc" stroke="#adcae6"/>
+<text x="51" y="566" class="name blue">停止新增写入 → 等待在途请求 → 核对可搜性</text>
+<text x="51" y="596" class="">固定已可搜名单，排除自身，历史代表留作对照</text>
+<path d="M590 574H656" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<rect x="660" y="533" width="388" height="82" rx="12" fill="#fff8eb" stroke="#e6c797"/>
+<text x="677" y="566" class="name amber">迟到或不可搜</text>
+<text x="677" y="596" class="">记录缺口，补齐后再查受影响项</text>
+<rect x="32" y="646" width="558" height="82" rx="12" fill="#eff5fc" stroke="#adcae6"/>
+<text x="51" y="679" class="name blue">候选互查，同时对照待审、正式和已交付正文</text>
+<text x="51" y="709" class="">查全篇与局部，翻完相关结果，按对象对去重</text>
+<path d="M590 687H656" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<rect x="660" y="646" width="388" height="82" rx="12" fill="#fff8eb" stroke="#e6c797"/>
+<text x="677" y="679" class="name amber">超时、漏页或历史缺项</text>
+<text x="677" y="709" class="">只暂缓受影响的判断，保留补查任务</text>
+<rect x="32" y="759" width="558" height="82" rx="12" fill="#eff5fc" stroke="#adcae6"/>
+<text x="51" y="792" class="name blue">命中时对齐原文，核实模板、覆盖与关键差异</text>
+<text x="51" y="822" class="">无命中或关系明确，进入下方汇总。疑难对向右</text>
+<rect x="32" y="910" width="558" height="82" rx="12" fill="#eff5fc" stroke="#adcae6"/>
+<text x="51" y="943" class="name blue">汇总该候选的全部直接关系和复核证据</text>
+<text x="51" y="973" class="">跨轮先核对正文、补查新增关系，再使用早先意见</text>
+<rect x="32" y="1024" width="558" height="82" rx="12" fill="#eff5fc" stroke="#adcae6"/>
+<text x="51" y="1057" class="name blue">统一入选入口 → 核验质量、许可和有效代表</text>
+<text x="51" y="1087" class="">仅有完整结论的对象可入选。近似关系不能传递</text>
+<path d="M590 1065H656" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<rect x="660" y="1024" width="388" height="82" rx="12" fill="#fff8eb" stroke="#e6c797"/>
+<text x="677" y="1057" class="name amber">未决、缺证或结论冲突</text>
+<text x="677" y="1087" class="">暂缓相关候选，其他合格对象照常推进</text>
+<path d="M311 236V263" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<path d="M311 349V376" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<path d="M311 615V642" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<path d="M311 728V755" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<path d="M311 992V1020" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<path d="M311 462V479H12V574H28" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<path d="M311 841V906" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<text x="329" y="883" class="mini">无须等待其他对象的模型结果</text>
+<rect x="660" y="759" width="388" height="233" rx="12" fill="#f6f0fe" stroke="#cab7e0"/>
+<text x="677" y="792" class="phase purple">全天　模型独立领取疑难对</text>
+<text x="677" y="830" class="">MySQL 按对象对合并重复任务</text>
+<text x="677" y="862" class="">读取差异与上下文，保存建议和依据</text>
+<text x="677" y="894" class="">证据不足转人工，服务失败留待重试</text>
+<text x="677" y="926" class="">只回写复核意见，不直接选样</text>
+<text x="677" y="958" class="mini purple">赶不上本轮的结果留给下轮核验</text>
+<path d="M590 800H656" fill="none" stroke="#7552a0" stroke-width="2.2" marker-end="url(#model)"/>
+<path d="M660 950H594" fill="none" stroke="#7552a0" stroke-width="2.2" marker-end="url(#model)"/>
+<path d="M311 1119H884V1169" stroke="#48647b" fill="none" stroke-width="2.2" marker-end="url(#arr)"/>
+<path d="M540 1119V1169" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<text x="32" y="1150" class="phase blue">03　逐件登记结论，保留来源和判定依据</text>
+<path d="M311 1106V1119H12V1215H28" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<rect x="32" y="1173" width="328" height="84" rx="12" fill="#eaf7f3" stroke="#cbdce2"/>
+<text x="47" y="1207" class="name">合格且独立 → 正式入选</text>
+<text x="47" y="1238" class="">记录有效代表与复核依据</text>
+<rect x="376" y="1173" width="328" height="84" rx="12" fill="#f5f7f9" stroke="#cbdce2"/>
+<text x="391" y="1207" class="name">确认重复 → 沿用合格代表</text>
+<text x="391" y="1238" class="">记录重复依据，同文不重复计量</text>
+<rect x="720" y="1173" width="328" height="84" rx="12" fill="#f5f7f9" stroke="#cbdce2"/>
+<text x="735" y="1207" class="name">明确不合格 → 记录落选</text>
+<text x="735" y="1238" class="">无复核或替补依赖才清理特征</text>
+<path d="M196 1257V1283" fill="none" stroke="#48647b" stroke-width="2.2" marker-end="url(#arr)"/>
+<rect x="32" y="1287" width="1016" height="74" rx="12" fill="#eaf7f3" stroke="#a6ccc2"/>
+<text x="51" y="1318" class="name teal">正式入选 → 分批分片导出 → 独立回读与全局复验 → 交付</text>
+<text x="51" y="1346" class="">只统计回读合格的有效样本。复验失败保留去向并整改，客户验收另计。</text>
+<text x="32" y="1406" class="phase amber">04:30–05:00　对账与交接</text>
+<text x="32" y="1440" class="">核查停止领取，未完任务留在原账，安全清理已退出比对的特征。模型队列继续工作。</text>
+</svg>

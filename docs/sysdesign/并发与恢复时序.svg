@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1050" width="1080" height="1050" role="img" aria-labelledby="title desc" lang="zh-CN">
+<title id="title">两个工作进程怎样领取、发布和恢复</title>
+<desc id="desc">示例编号仅用于说明时序。A、B 连接同一 MySQL，下载和分词在领取事务提交后执行。</desc>
+<style>
+  text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif }
+  .code { font-family: Menlo, Consolas, monospace }
+</style>
+<defs>
+<marker id="green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#006c61"/></marker>
+<marker id="blue" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#1c5396"/></marker>
+<marker id="orange" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#8a470d"/></marker>
+<marker id="purple" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#614489"/></marker>
+</defs>
+<rect x="1" y="1" width="1078" height="1048" rx="16" fill="#ffffff" stroke="#d7e3e9" stroke-width="1.4"/>
+<text x="32" y="40" text-anchor="start" fill="#006c61" font-size="17" font-weight="700">DATACOLLECT    /    02</text>
+<text x="1046" y="40" text-anchor="end" fill="#006c61" font-size="18" font-weight="650">当前实现   ·   单机</text>
+<text x="32" y="88" text-anchor="start" fill="#163446" font-size="32" font-weight="700">两个工作进程怎样领取、发布和恢复</text>
+<text x="32" y="124" text-anchor="start" fill="#456071" font-size="19" font-weight="500">示例编号仅用于说明时序。A、B 连接同一 MySQL，下载和分词在领取事务提交后执行。</text>
+<path d="M32 148H1048" fill="none" stroke="#cedde5" stroke-width="1.6"/>
+<g>
+<rect x="38" y="170" width="188" height="52" rx="10" fill="#f3f7f9" stroke="#c9d8e1" stroke-width="1.4"/>
+<text x="132" y="203" text-anchor="middle" fill="#163446" font-size="20" font-weight="650">工作进程 A</text>
+</g>
+<path d="M132 222V998" fill="none" stroke="#9db3c3" stroke-width="1.6" stroke-dasharray="5 6"/>
+<g>
+<rect x="342" y="170" width="188" height="52" rx="10" fill="#eef5ff" stroke="#acc9eb" stroke-width="1.4"/>
+<text x="436" y="203" text-anchor="middle" fill="#1c5396" font-size="20" font-weight="650">MySQL</text>
+</g>
+<path d="M436 222V998" fill="none" stroke="#9db3c3" stroke-width="1.6" stroke-dasharray="5 6"/>
+<g>
+<rect x="641" y="170" width="188" height="52" rx="10" fill="#f3f7f9" stroke="#c9d8e1" stroke-width="1.4"/>
+<text x="735" y="203" text-anchor="middle" fill="#163446" font-size="20" font-weight="650">工作进程 B</text>
+</g>
+<path d="M735 222V998" fill="none" stroke="#9db3c3" stroke-width="1.6" stroke-dasharray="5 6"/>
+<g>
+<rect x="857" y="170" width="188" height="52" rx="10" fill="#f3f7f9" stroke="#c9d8e1" stroke-width="1.4"/>
+<text x="951" y="203" text-anchor="middle" fill="#163446" font-size="20" font-weight="650">原件与正文</text>
+</g>
+<path d="M951 222V998" fill="none" stroke="#9db3c3" stroke-width="1.6" stroke-dasharray="5 6"/>
+<path d="M132 275H436" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<text x="284" y="265" text-anchor="middle" fill="#006c61" font-size="17" font-weight="600">锁住 queued 对象 101</text>
+<path d="M735 324H436" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<text x="585" y="314" text-anchor="middle" fill="#006c61" font-size="17" font-weight="600">跳过锁定行，领取 102</text>
+<path d="M436 374H132" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)" stroke-dasharray="7 5"/>
+<text x="284" y="364" text-anchor="middle" fill="#1c5396" font-size="17" font-weight="600">提交 working 与尝试 501</text>
+<path d="M436 422H735" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)" stroke-dasharray="7 5"/>
+<text x="585" y="412" text-anchor="middle" fill="#1c5396" font-size="17" font-weight="600">提交 working 与尝试 502</text>
+<rect x="54" y="446" width="972" height="46" rx="7" fill="#e7f6f1" stroke="#9ad6c6" stroke-width="1.4"/>
+<text x="540" y="476" text-anchor="middle" fill="#006c61" font-size="18" font-weight="600">正常路径　两进程分别取回原件。每次发布都需校验对象与当前尝试。</text>
+<path d="M132 542H436" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<text x="284" y="532" text-anchor="middle" fill="#006c61" font-size="17" font-weight="600">锁 101 和 501，核对归属</text>
+<path d="M132 591H951" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<text x="541" y="581" text-anchor="middle" fill="#006c61" font-size="17" font-weight="600">持行锁发布原件，清洗后再校验并发布正文</text>
+<path d="M132 640H436" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<text x="284" y="630" text-anchor="middle" fill="#006c61" font-size="17" font-weight="600">组锁内复比全文并结案</text>
+<rect x="54" y="665" width="972" height="46" rx="7" fill="#f3f7f9" stroke="#c9d8e1" stroke-width="1.4"/>
+<text x="540" y="695" text-anchor="middle" fill="#163446" font-size="18" font-weight="600">同文组锁只协调同一范围、字节数与换行数的候选。完成时再次核对执行者、尝试次数和状态。</text>
+<rect x="54" y="731" width="972" height="46" rx="7" fill="#fff5e7" stroke="#efc689" stroke-width="1.4"/>
+<text x="540" y="761" text-anchor="middle" fill="#8a470d" font-size="18" font-weight="600">另一种情况　若 A 在结案前停止，先确认已停，再显式 recover。没有超时自动接管。</text>
+<path d="M436 792h63v40h-63" fill="none" stroke="#8a470d" stroke-width="2" stroke-linejoin="round" marker-end="url(#orange)"/>
+<text x="512" y="818" text-anchor="start" fill="#8a470d" font-size="17" font-weight="600">501 记 interrupted，101 回到 queued</text>
+<path d="M735 874H436" fill="none" stroke="#006c61" stroke-width="2" stroke-linejoin="round" marker-end="url(#green)"/>
+<text x="585" y="864" text-anchor="middle" fill="#006c61" font-size="17" font-weight="600">重新领取已回队的 101</text>
+<path d="M436 923H735" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)" stroke-dasharray="7 5"/>
+<text x="585" y="913" text-anchor="middle" fill="#1c5396" font-size="17" font-weight="600">原对象 101，新的尝试 503</text>
+<path d="M132 972H436" fill="none" stroke="#8a470d" stroke-width="2" stroke-linejoin="round" marker-end="url(#orange)" stroke-dasharray="7 5"/>
+<text x="284" y="962" text-anchor="middle" fill="#8a470d" font-size="17" font-weight="600">迟到的 501 无权发布或结案</text>
+<text x="540" y="1024" text-anchor="middle" fill="#456071" font-size="18" font-weight="500">同机多进程已验证。双机仍需实测共享路径、原子发布、断机接管和旧尝试迟到回写。</text>
+</svg>

@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1050" width="1080" height="1050" role="img" aria-labelledby="title desc" lang="zh-CN">
+<title id="title">怎样增量查全历史，防止同文被选两次？</title>
+<desc id="desc">目标是让每批新增同时对照本批与历史。全等、近重复和成品复验分别出具证据。</desc>
+<style>
+  text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif }
+  .code { font-family: Menlo, Consolas, monospace }
+</style>
+<defs>
+<marker id="green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#006c61"/></marker>
+<marker id="blue" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#1c5396"/></marker>
+<marker id="orange" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#8a470d"/></marker>
+<marker id="purple" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#614489"/></marker>
+</defs>
+<rect x="1" y="1" width="1078" height="1048" rx="16" fill="#ffffff" stroke="#d7e3e9" stroke-width="1.4"/>
+<text x="32" y="40" text-anchor="start" fill="#614489" font-size="17" font-weight="700">DATACOLLECT    /    04</text>
+<text x="1046" y="40" text-anchor="end" fill="#614489" font-size="18" font-weight="650">目标设计   ·   待实现与对照</text>
+<text x="32" y="88" text-anchor="start" fill="#163446" font-size="32" font-weight="700">怎样增量查全历史，防止同文被选两次？</text>
+<text x="32" y="124" text-anchor="start" fill="#456071" font-size="19" font-weight="500">目标是让每批新增同时对照本批与历史。全等、近重复和成品复验分别出具证据。</text>
+<path d="M32 148H1048" fill="none" stroke="#cedde5" stroke-width="1.6"/>
+<text x="32" y="187" text-anchor="start" fill="#614489" font-size="18" font-weight="650">01    来源与正文全等    /    L1、L2、L3</text>
+<g>
+<rect x="32" y="210" width="296" height="112" rx="10" fill="#f3f7f9" stroke="#c9d8e1" stroke-width="1.4"/>
+<text x="180" y="245" text-anchor="middle" fill="#163446" font-size="21" font-weight="650">来源登记与归并</text>
+<text x="180" y="274" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">业务键、镜像、修订关系</text>
+<text x="180" y="301" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">复用传输，保留各来源</text>
+</g>
+<g>
+<rect x="380" y="210" width="322" height="112" rx="10" fill="#f4f0fc" stroke="#c9bae6" stroke-width="1.4"/>
+<text x="541" y="245" text-anchor="middle" fill="#614489" font-size="21" font-weight="650">最终正文 SHA-256</text>
+<text x="541" y="274" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">候选普通索引保留多来源</text>
+<text x="541" y="301" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">汇合同文组，逐来源核许可</text>
+</g>
+<g>
+<rect x="754" y="210" width="294" height="112" rx="10" fill="#fff5e7" stroke="#efc689" stroke-width="1.4"/>
+<text x="901" y="245" text-anchor="middle" fill="#8a470d" font-size="21" font-weight="650">历史缺项</text>
+<text x="901" y="274" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">记录未覆盖范围</text>
+<text x="901" y="301" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">先补建或回退全文核对</text>
+</g>
+<path d="M328 266H378" fill="none" stroke="#614489" stroke-width="2" stroke-linejoin="round" marker-end="url(#purple)"/>
+<path d="M754 266H704" fill="none" stroke="#8a470d" stroke-width="2" stroke-linejoin="round" marker-end="url(#orange)" stroke-dasharray="7 5"/>
+<path d="M541 322V366" fill="none" stroke="#614489" stroke-width="2" stroke-linejoin="round" marker-end="url(#purple)"/>
+<g>
+<rect x="32" y="368" width="1016" height="64" rx="10" fill="#f4f0fc" stroke="#c9bae6" stroke-width="1.4"/>
+<text x="540" y="407" text-anchor="middle" fill="#614489" font-size="20" font-weight="650">已入选或已分配的同文不计新增，待审同文共享内容证据，达长新组进入检索</text>
+</g>
+<text x="32" y="480" text-anchor="start" fill="#614489" font-size="18" font-weight="650">02    近重复离线对照    /    L4</text>
+<path d="M540 432V471H344V500" fill="none" stroke="#614489" stroke-width="2" marker-end="url(#purple)"/>
+<path d="M540 471H806V500" fill="none" stroke="#614489" stroke-width="2" stroke-linejoin="round" marker-end="url(#purple)"/>
+<g>
+<rect x="32" y="502" width="484" height="99" rx="10" fill="#eef5ff" stroke="#acc9eb" stroke-width="1.4"/>
+<text x="274" y="530" text-anchor="middle" fill="#1c5396" font-size="21" font-weight="650">全篇提名</text>
+<text x="274" y="559" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">逻辑代码与词法骨架两种视角</text>
+<text x="274" y="586" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">MinHash + LSH 寻找改名、改包等候选</text>
+</g>
+<g>
+<rect x="564" y="502" width="484" height="99" rx="10" fill="#eef5ff" stroke="#acc9eb" stroke-width="1.4"/>
+<text x="806" y="530" text-anchor="middle" fill="#1c5396" font-size="21" font-weight="650">片段提名</text>
+<text x="806" y="559" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">稀有连续片段及双向覆盖</text>
+<text x="806" y="586" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">查找局部包含、嵌入与跨边界重合</text>
+</g>
+<path d="M274 601V623H440V648" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)"/>
+<path d="M806 601V623H640V648" fill="none" stroke="#1c5396" stroke-width="2" stroke-linejoin="round" marker-end="url(#blue)"/>
+<g>
+<rect x="32" y="650" width="640" height="92" rx="10" fill="#f4f0fc" stroke="#c9bae6" stroke-width="1.4"/>
+<text x="352" y="689" text-anchor="middle" fill="#614489" font-size="21" font-weight="650">合并候选，回读原文定位差异</text>
+<text x="352" y="718" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">核对行号、改名、关键修复与模板，争议交复核</text>
+</g>
+<g>
+<rect x="710" y="650" width="338" height="92" rx="10" fill="#fff5e7" stroke="#efc689" stroke-width="1.4"/>
+<text x="879" y="689" text-anchor="middle" fill="#8a470d" font-size="21" font-weight="650">证据不足</text>
+<text x="879" y="718" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">未查大桶和缺件保留未决</text>
+</g>
+<path d="M672 696H708" fill="none" stroke="#8a470d" stroke-width="2" stroke-linejoin="round" marker-end="url(#orange)" stroke-dasharray="7 5"/>
+<text x="32" y="787" text-anchor="start" fill="#614489" font-size="18" font-weight="650">03    晋级补查与交付复验    /    L5 独立核对实际文件</text>
+<path d="M578 742V799H182V810" fill="none" stroke="#614489" stroke-width="2" marker-end="url(#purple)"/>
+<g>
+<rect x="32" y="812" width="300" height="120" rx="10" fill="#f4f0fc" stroke="#c9bae6" stroke-width="1.4"/>
+<text x="182" y="851" text-anchor="middle" fill="#614489" font-size="21" font-weight="650">晋级前补查</text>
+<text x="182" y="880" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">重查建索引后新增的代表</text>
+<text x="182" y="907" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">覆盖本批与历史增量</text>
+</g>
+<g>
+<rect x="384" y="812" width="312" height="120" rx="10" fill="#f4f0fc" stroke="#c9bae6" stroke-width="1.4"/>
+<text x="540" y="851" text-anchor="middle" fill="#614489" font-size="21" font-weight="650">正式代表唯一约束</text>
+<text x="540" y="880" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">短事务只选一个有效代表</text>
+<text x="540" y="907" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">并发冲突重查原组</text>
+</g>
+<g>
+<rect x="748" y="812" width="300" height="120" rx="10" fill="#f4f0fc" stroke="#c9bae6" stroke-width="1.4"/>
+<text x="898" y="851" text-anchor="middle" fill="#614489" font-size="21" font-weight="650">全包独立回读</text>
+<text x="898" y="880" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">核对位置、正文与计数</text>
+<text x="898" y="907" text-anchor="middle" fill="#163446" font-size="18" font-weight="500">分报多余副本及相似簇</text>
+</g>
+<path d="M332 872H382" fill="none" stroke="#614489" stroke-width="2" stroke-linejoin="round" marker-end="url(#purple)"/>
+<path d="M696 872H746" fill="none" stroke="#614489" stroke-width="2" stroke-linejoin="round" marker-end="url(#purple)"/>
+<rect x="32" y="961" width="1016" height="64" rx="10" fill="#f4f0fc" stroke="#c9bae6" stroke-width="1.4"/>
+<text x="540" y="988" text-anchor="middle" fill="#614489" font-size="18" font-weight="600">新正式代表进入后续批次的历史范围。正文变化后，旧计数、摘要、签名与关联都要重新核对。</text>
+<text x="540" y="1014" text-anchor="middle" fill="#456071" font-size="18" font-weight="500">用独立标签和未命中对照检查漏检。同一套检索再跑一次，无法证明全局重复率达标。</text>
+</svg>

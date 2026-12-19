@@ -235,7 +235,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
     <p><b>开发与单机验证环境</b> <code>DATACOLLECT_MODE=dev</code><br>连接本机 MySQL（socket 或 localhost TCP），读写 <code>DATACOLLECT_WORK_ROOT</code> 下的相对对象键与 <code>signatures/base/*.bin</code>，无网络与云依赖即可跑通全套 11 表链路。</p>
     <p><b>阿里云生产集群环境</b> <code>DATACOLLECT_MODE=prod</code><br>共享阿里云 RDS MySQL（强制远程 TCP）与同地域 OSS（禁用静默回退本地），查重节点本地 NVMe SSD 热归并并覆盖备份 OSS <code>signatures/base/</code>，物理隔离零测试数据。</p>
   </div>
-  <p class="note"><b>当前代码状态</b>　11 表无外键建表、对象存储抽象、归档一包多件、SHA-256 原子初筛、46 桶归并与异步复核框架均已落地，并已直接废弃历史 8 表旧库与全部迁移代码，固定提交发现、到期重试、按仓对账和人工结案已接入。本地隔离 MySQL 全套回归 <b>273 项通过、零跳过</b>（含代码审核修复的归档竞争重试、<code>content_status</code> 选样同步与空缓冲中断收尾）。云端 RDS/OSS 实机双机联调、真实付费模型接入与人工/许可放行仍待执行。<a href="#merge-results">最新实测结果 ↓</a>　<a href="sysdesign/运行模式与跨机复核.md">运行模式与跨机规则 ↗</a></p>
+  <p class="note"><b>当前代码状态</b>　11 表无外键建表、对象存储抽象、归档一包多件、SHA-256 原子初筛、46 桶归并与异步复核框架均已落地，并已直接废弃历史 8 表旧库与全部迁移代码，固定提交发现、到期重试、按仓对账和人工结案已接入。单机复核改造前，隔离 MySQL 基线 <b>273 项通过、零跳过</b>（含代码审核修复的归档竞争重试、<code>content_status</code> 选样同步与空缓冲中断收尾）。本轮聚焦单机 <code>dev</code>，<a href="#pair-replay">全文词法核对、分层抽检标记与按收益复核</a>已接入。低重合自动结案默认关闭。真实模型、逐来源许可和独立质审待执行。<a href="#merge-results">最新实测结果 ↓</a>　<a href="sysdesign/运行模式与跨机复核.md">运行模式与跨机规则 ↗</a></p>
 
   <h3 id="python-schedule">角色进程分工与并发边界 <em class="ok">已落地核心进程</em></h3>
   <p>采集（<code>datacollect run</code>）、46 桶归并（<code>scripts/merge_signatures.py</code>）、CPU 核对（<code>scripts/verify_pairs.py</code>）、异步模型复核（<code>scripts/review_pairs.py</code>）和质审出包（<code>datacollect quality / delivery</code>）均独立运行，通过 MySQL 状态与租约解耦。每个物理环境仅允许一个归并写入者，其内部通过多进程并行处理 46 个桶。</p>
@@ -308,10 +308,10 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
     </article>
     <article class="tech-card">
       <h3><b>T5</b>两段式解耦：极速归并 + 异步文件核对（CPU 模板 + 灰区模型）</h3>
-      <p>近重复遵循「直接核实、不传递」原则。针对实测大文件 <code>difflib</code> 尾延迟，将正文读取与 CPU 模板/对齐整体划入多机异步核对链路，彻底解放单点归并进程。</p>
+      <p>归并只负责提名。CPU 在独立进程核对每一对原文，并保存可追溯的局部证据。相似关系不传递。</p>
       <ul>
         <li><b>归并单点零正文读盘（本地已验证）</b>：46 桶归并只产出候选对与三流命中计数并批量入队，不碰 OSS 原文、不跑 <code>difflib</code>。</li>
-        <li><b>异步文件核对（多机水平扩展）</b>：按租约领任务 → 从 OSS/LRU 读原文验摘要 → <b>第一关 CPU 模板过滤与快速对齐</b>（纯注释/许可证 <code>shared_context_only</code> 直接 <code>pair_cpu</code> 放行，行数积超过 1,600 万走字面锚点和抽样 5-gram 包含度，全部转模型）→ <b>第二关仅语义灰区</b>写有界 <code>pairs/</code> 差异调大模型。</li>
+        <li><b>单机 CPU 核对</b>　普通文件保留原对齐和公共模板判定。行数乘积超过 1,600 万时改用字面锚点，跳过全篇逐行对齐。两条路径都提取逻辑 5 元包含度和 Jaccard、连续 20 词元字面重合、一致改名段及 24 元窗口重合率。片段保留双方原文行号，扫描不完整时保留待审。</li>
         <li>模型消费受 <code>attempt_no</code>、租约与双方 <code>text_sha256</code> 围栏保护，故障 <code>30s..3600s</code> 指数退避；<code>duplicate / insufficient</code> 转 <code>pending_human</code>，绝不直接改选样。</li>
       </ul>
     </article>
@@ -861,16 +861,16 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
         <!-- Phase 3: Async File Verification (CPU Template + LLM) -->
         <rect x="14" y="446" width="1012" height="142" rx="6" class="band-s"/>
-        <text x="24" y="465" class="btag-s">阶段三 · 多机异步文件核对链路（读 OSS 原文 → CPU 模板/对齐快筛 → 灰区调大模型）</text>
+        <text x="24" y="465" class="btag-s">阶段三 · 异步配对复核（读原文 → CPU 全文指标和局部证据 → 人工或模型复核）</text>
 
         <line x1="934" y1="486" x2="307" y2="486" class="msg-s"/>
         <text x="322" y="480" class="mt">9. claim: SKIP LOCKED 领到期候选对（attempt_no++, lease_until=+600s）并核双方摘要</text>
 
         <line x1="934" y1="516" x2="512" y2="516" class="msg-s"/>
-        <text x="524" y="510" class="mt">10. 按 LRU/OSS 读双方原文 → ① CPU 模板过滤与快速对齐（纯模板直接 pair_cpu 放行）</text>
+        <text x="524" y="510" class="mt">10. 读双方原文，核对逻辑窗口与一致改名，保留行数积上限</text>
 
         <line x1="934" y1="544" x2="512" y2="544" class="msg-s"/>
-        <text x="524" y="538" class="mc">11. ② 仅语义灰区写有界 pairs/ 差异 JSON → 事务外仅传差异摘要调 LLM（大文件设护栏）</text>
+        <text x="524" y="538" class="mc">11. 保存带行号片段、低重合观察与抽检标记，人工或模型按收益复核</text>
 
         <line x1="934" y1="572" x2="307" y2="572" class="msg-s"/>
         <text x="322" y="566" class="mt">12. complete 锁双方正文核 attempt_no 与摘要 → 追加 data_review 置 done（dup/insuff 转人工）</text>
@@ -896,7 +896,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
   <dl id="journey">
     <div id="boundary"><dt>24×7 持续<small>采集、全等与初筛</small></dt><dd>清洗脱敏后先算 <code>text_sha256</code> 点查 <code>data_text</code>，命中即跳过分词复用 <code>text_id</code>；未命中再跑 Qwen2.5 分词（暂 ≥32,768）与低成本初筛，通过后本地算 240–496B <code>sig_blob</code>，先写对象并回读再同事务写 <code>data_text</code> 与 <code>data_text_signature</code>。</dd></div>
     <div id="es-dedup"><dt>单次或轮询<small>46 桶极速归并</small></dt><dd id="similarity">完全不阻塞上游采集。单写入者进程分页拉取 <code>data_text_signature</code> 与有效 ID 位图，本地 SSD 多进程归并 <code>signatures/base/*.bin</code>（14 逻辑 + 16 骨架 + 16 片段，热桶 &gt;200 隔离），产出候选对入队，完成原子替换与 <code>prod</code> OSS 备份后再删缓冲。</dd></div>
-    <div id="pair-flow"><dt>多机按租约<small>异步文件核对（CPU + 模型）</small></dt><dd id="pair-flow-diagram">消费者按 <code>task_id</code> 领对并从 OSS/LRU 读原文核对摘要：先走 <b>CPU 模板过滤与快速对齐</b>（仅纯模板直接 <code>pair_cpu</code> 放行，超大文件设对齐护栏），仅语义灰区写有界 <code>pairs/</code> 差异在事务外调模型。<code>CPU 结案或模型意见</code> 均结案记 <code>data_review</code>，建议重复与证据不足转人工，模型不直接选代表。</dd></div>
+    <div id="pair-flow"><dt>按租约复核<small>CPU、人工与模型</small></dt><dd id="pair-flow-diagram">CPU 核验摘要，写入 <code>pairs/</code> 证据与 <code>pair_triage</code> 观察。默认沿用到期顺序。<code>--priority release</code> 先恢复过期租约，再优先处理低重合且能直接释放正文的配对，接着处理强风险、其他有收益及多重阻塞配对。每份正文都要核清全部关联及语义挂起，才能进独立质审。模型建议重复或证据不足转人工。</dd></div>
     <div id="pair-state-diagram"><dt>同文组互斥<small>统一质审与入选</small></dt><dd>校验 <code>dedup_state='checked'</code>、无未结配对、无未解除暂缓、原件与许可完整及重洗一致后，提交 <code>data_selection(PK text_id, UK item_id)</code> 并同步 <code>data_text.content_status='selected'</code>。落选正文永不物理删 <code>.bin</code>。</dd></div>
     <div id="quality"><dt>限定清单<small>流式出包与第五层回读</small></dt><dd>先逐件预留 <code>output_delivery_sample</code>，再流式写片并全包独立回读，核验逐条 Token、跨批全等与四类交付物料，已分配对象改拒触发批次 <code>correction_required</code>。</dd></div>
   </dl>
@@ -987,6 +987,8 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
   <h3 id="merge-results">2026-12-19 · 审核修复与本地实测结果</h3>
   <p class="note" id="supply-field"><b>50 个新上游实采。</b> 从 509,390 个目录文件选取 438 件，全部完整取回并计数。83 件不足 32,000，9 件边界，346 件达长。扣批内 2 件全等副本，预览回读 344 行、31,009,773 Token。扣已查历史同文 1 份、配对未决 198 份和仅有语义疑点 7 份，<b>138 份可进质审，建议先审 88 份</b>。正式入选仍为 0。<a href="sysdesign/实际采集清洗前置补齐方案.md#本轮实采与审核">逐档产量与损耗 ↗</a></p>
   <p>网络中断后 112 件沿原编号恢复，另有两件编码示例误拒在本机重洗。479 对 CPU 核对后 478 对待复核。独立读取预览的 DataTrove 提名 4 对，均已在待办，按多余件计 1.16%，按涉及件计 2.33%。预览结果不作采购验收结论。11 表、0 外键、46 桶参数不变，<a href="运行手册.md#新上游发现真网采集与对账">已有库补到期字段和索引 ↗</a></p>
+  <p id="pair-replay"><b>2026-12-19 · 单机配对回放。</b> 隔离 MySQL 回归 319 项通过、零跳过。50 仓副本中 478 对全部带原文行号，396 对旧证据缺口清零，旧任务补证与新任务领取的证据逐对一致。新任务 CPU 均值 135.3 ms，P95 354.9 ms。331 对符合观察条件，扣除抽检、普通文件与来源限制后最多可减少 268 对复核。200 对留出无单骨架命中，自动结案保持关闭。</p>
+  <p>按解锁收益排列的前 15 对在副本中模拟确认为独立，可进独立质审的净正文从 138 份增至 159 份，增加 1,303,180 Token。原库仍待审 478 对，未发生人工或许可核准，正式入选、正式分片回读、提交及验收均为 0。<a href="sysdesign/实际采集清洗前置补齐方案.md#单机配对回放">回放明细与分母 ↗</a></p>
   <p><b>脚本精简时的回归与第五层复验。</b> 精简 28 个历史脚本并移除 SQLite 外排后，空白 MySQL 8.4.9 实查 11 表、0 外键、0 旧隔离字段，249 项通过、零跳过。模拟 3 片 429 行，DataTrove 命中全部 6 个精确副本和 6 个改写。35 簇最大 5 件，多余 48 件（11.19%），涉重 83 件（19.35%），触发预期超限。真实正式包待验证。</p>
   <p><b><a href="sysdesign/千万级验收指标与判重算法设计.md#九语言标定">九语言标定</a>。</b> 10,000 件中 4,510 件达到 32K，其余只用于 16K 档研究。基于提名对包含度的多余正文估计为 12.69%，达长子集为 18.03%。骨架 r=5 将提名从 222,081 对降至 110,196 对，受控命中从 503/540 降至 501/540。先复核差异，保留 r=4、全局 32 和大文件转复核。暂不引入滑窗、Tree-sitter 或 rensa。10 万篇验证尚未完成。</p>
   <p><b>Step 1 本地完成。</b> 全新 MySQL 8.4.9 实查 11 张 InnoDB 表、0 外键、0 旧隔离字段。相同 100 份长文及 20 份镜像复跑，92 份正文归并 <b>0.252 秒</b>，0 次正文读盘。31 对异步核对含启动 2.696 秒，单对最大 173.0 ms，31 对模型桩消费 0.054 秒。留存 Java 原件 60,000 × 15,000 行受控对照耗时 125.2 ms，识别全部 15,000 行重合。</p>
@@ -1005,9 +1007,9 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
     <thead><tr><th>核心工作</th><th>已有证据</th><th>下一步</th></tr></thead>
     <tbody>
       <tr><th>数据供给</th><td>新 50 仓已回读 344 行。此前 629 件达长，扣 13 件批内副本与 5 件历史同文余 611 件（244 路径待查、121 重合/质量、34 材料、212 优先复核）；三类入口隔离实采与归档一包多件已通过回归。</td><td>核查旧批 244 件路径组。新批先核 88 件，主档尚有 425 件无路径提示未测。</td></tr>
-      <tr><th>重复性比较</th><td>175 件留存 297 对对照（现行 + CPU 模板过滤：逻辑重合查准 95.79%、召回 92.76%）；独立未见留出集 200 对（查准 100%、召回 94.0%，全改名 20/20、30% 嵌入 15/20）；百万签名归并 24.77 秒（重跑 35.99 秒）。</td><td><a href="#fragment-check">片段复测已完成</a>。优先核对首包疑点、实际分片残留和相似组，随新增批次观察热桶及复核量。</td></tr>
+      <tr><th>重复性比较</th><td>175 件留存 297 对对照（现行方案加 CPU 模板过滤后，逻辑重合查准 95.79%、召回 92.76%）。独立未见留出集 200 对（查准 100%、召回 94.0%，全改名 20/20、30% 嵌入 15/20）。百万签名归并 24.77 秒（重跑 35.99 秒）。</td><td>已完成<a href="#fragment-check">片段复测</a>和<a href="#pair-replay">配对回放</a>。优先核对首包疑点、实际分片残留和相似组，随新增批次观察热桶及复核量。</td></tr>
       <tr><th>质量与许可</th><td>344 件复核计划（72 存量 + 272 新候选，含 212 优先）已完成机器回放，343 件有待核许可材料，1 件缺证。</td><td>先从 9 个上游各抽 1 件做真实人工复核与许可核准并记录工时，配合 D01 确认单收口边界。</td></tr>
-      <tr><th>量产验证</th><td>11 表无外键新库、对象存储抽象与 46 桶归并全套 273 项隔离回归通过（旧表与迁移逻辑已废弃删除）；100 份真实长文（708 万 Token）端到端采集 17.99 秒、20 份同文 0 次分词复用 0.92 秒、92 份归并复测 0.252 秒，异步核对 2.696 秒；百万签名复测 24.56 秒。</td><td>先完成首份真实正式样包独立回读，再在 <code>prod</code>（RDS + 2 ECS + OSS）跑 24 小时双机联调与断机恢复。</td></tr>
+      <tr><th>量产验证</th><td>11 表无外键新库、对象存储抽象与 46 桶归并的基线回归 273 项通过，单机配对改造后 319 项通过（旧表与迁移逻辑已废弃删除）。100 份真实长文（708 万 Token）端到端采集 17.99 秒、20 份同文 0 次分词复用 0.92 秒、92 份归并复测 0.252 秒，异步核对 2.696 秒。百万签名复测 24.56 秒。</td><td>本阶段先完成单机真实首包、独立回读和连续净产验证。</td></tr>
     </tbody>
   </table>
   <p class="refs"><a href="项目进度.md#四项核心工作">项目记录 ↗</a><a id="baseline" href="300个上游实采与净留存.md">上游基线 ↗</a><a id="empirical" href="Maven全模块实采与118份复核.md">Maven 实采 ↗</a><a id="joint" href="需求方确认单.md">需求方确认单 ↗</a></p>
@@ -1180,8 +1182,8 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
     collect:'24×7 逐件领取、归档一包多件、SHA-256 查重复用分词、达长初筛并同事务写 data_text 与签名缓冲。',
     discover:'24×7 按不同上游目录分页推进，单行错误留因继续。',
     dedup:'单次或间隔轮询，单个归并写入者调度多进程，处理 46 桶拉链归并、批量派单与 OSS 备份。',
-    cpu:'按租约核验原文，模板结案，灰区写差异包并回读后转模型。',
-    model:'按租约领取待办，事务外调模型，核对 attempt_no 与双方摘要后回写 data_review。',
+    cpu:'核验原文、逻辑窗口及一致改名，写带行号片段和抽检标记。低重合默认留队。',
+    model:'默认按到期顺序领取，可按预计释放正文数与风险排序。核租约和双方摘要后记账。',
     verify:'按分片多核/多机并行独立回读，汇总核对全局唯一性、Token 分布与四类配套物料。',
     select:'同文组锁内核清直接关系、内容质量与来源许可后提交 data_selection。',
     export:'按限定清单预留位置、流式写片并发布至 delivery/。'

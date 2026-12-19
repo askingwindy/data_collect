@@ -25,6 +25,11 @@ def semantic_evidence(note):
 
 def review_state(store, item_id):
     rows = store.query('SELECT * FROM data_review WHERE item_id=%s ORDER BY review_id', (item_id,))
+    return parse_review_state(rows, item_id)
+
+
+def parse_review_state(rows, item_id):
+    """Parse an ordered source-level ledger without additional queries."""
     blockers = {r['review_id']: r for r in rows if blocking_review(r)}
     resolved, cutoff = set(), 0
     for row in rows:

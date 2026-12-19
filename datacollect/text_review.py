@@ -10,6 +10,11 @@ def text_issues(store, number):
     """Outstanding findings on either side and the last human quality reset."""
     rows = store.query('SELECT * FROM data_review WHERE item_id IS NULL AND '
                        '(text_id=%s OR related_text_id=%s) ORDER BY review_id', (number, number))
+    return parse_text_issues(rows)
+
+
+def parse_text_issues(rows):
+    """Parse an ordered body-level ledger shared by reports and scheduling."""
     pending, cutoff = {}, 0
     for row in rows:
         if row['result'] == 'hold' or (row['check_name'] == 'pair_model'

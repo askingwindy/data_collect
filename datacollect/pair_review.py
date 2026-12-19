@@ -5,7 +5,9 @@ from hashlib import sha256
 import json
 
 from .objects import pair_key, text_key
-from .screening import Candidate, compare_candidate_pair
+from .screening import Candidate, compare_candidate_pair, compare_candidates, physical_lines
+from .pair_metrics import measure_pair
+from .pair_triage import source_context, context_snippets, valid_snippets, observe
 from .store import TaskOwnershipError
 
 
@@ -24,14 +26,30 @@ def transaction(store):
         raise
 
 
-def claim(store, worker, lease_seconds=600, *, cpu=False):
+def claim(store, worker, lease_seconds=600, *, cpu=False, priority='fifo', priority_window=1024):
     if not worker.strip() or lease_seconds < 1:
         raise ValueError('Expected worker and positive lease')
+    if priority not in ('fifo', 'release'):
+        raise ValueError('Expected fifo or release priority')
+    # Sort without locks; recheck eligibility under a single primary-key row lock.
+    ranked = None
+    if priority == 'release':
+        from .pair_priority import priority_tasks
+        ranked = priority_tasks(store, cpu=cpu, candidate_limit=priority_window)
     queued, running = ('queued_cpu', 'running_cpu') if cpu else ('queued', 'running')
     evidence_filter = '' if cpu else ' AND evidence_key IS NOT NULL'
     with transaction(store):
         # Separate indexed reads avoid a filesort locking the entire ready queue.
-        for status, due in ((running, 'lease_until'), (queued, 'next_run_at')):
+        rows = []
+        if ranked is not None:
+            for candidate in ranked:
+                rows = store.query("SELECT * FROM data_pair_review_task WHERE task_id=%s AND "
+                                   "((status=%s AND lease_until<=NOW(6)) OR "
+                                   "(status=%s AND next_run_at<=NOW(6)))" + evidence_filter +
+                                   " FOR UPDATE SKIP LOCKED", (candidate['task_id'], running, queued))
+                if rows:
+                    break
+        for status, due in (() if ranked is not None else ((running, 'lease_until'), (queued, 'next_run_at'))):
             rows = store.query(f"SELECT * FROM data_pair_review_task WHERE status=%s AND {due}<=NOW(6)"
                                f"{evidence_filter} ORDER BY {due},task_id LIMIT 1 FOR UPDATE SKIP LOCKED", (status,))
             if rows:
@@ -45,7 +63,7 @@ def claim(store, worker, lease_seconds=600, *, cpu=False):
         return store.query('SELECT * FROM data_pair_review_task WHERE task_id=%s', (task['task_id'],))[0]
 
 
-def evidence(store, task):
+def evidence(store, task, *, require_snippets=False):
     a, b = task['text_id_a'], task['text_id_b']
     if task['evidence_key'] != pair_key(a, b, task['evidence_sha256']):
         raise ValueError('Pair evidence key mismatch')
@@ -55,6 +73,8 @@ def evidence(store, task):
     record = json.loads(raw)
     if (record['ids'] != [a, b] or record['sha256'] != [task['sha_a'].hex(), task['sha_b'].hex()]):
         raise ValueError('Pair evidence identity mismatch')
+    if require_snippets and not valid_snippets(record.get('differences', {}).get('snippets')):
+        raise ValueError('Pair evidence lacks readable line-numbered snippets; explicitly refresh this queued task')
     return record
 
 
@@ -114,23 +134,24 @@ def open_pair(store, number):
 
 def retry(store, task, error):
     delay = min(3600, 30 * 2 ** min(task['attempt_no'] - 1, 7))
+    message = f'{type(error).__name__}: {str(error)[:500]}'
     with transaction(store):
         require_current(store, task)
         store.execute("UPDATE data_pair_review_task SET status=%s,lease_until=NULL,last_error=%s,"
                       "next_run_at=TIMESTAMPADD(SECOND,%s,NOW(6)) WHERE task_id=%s",
                       ('queued_cpu' if task['status'] == 'running_cpu' else 'queued',
-                       f'{type(error).__name__}: {str(error)[:500]}', delay, task['task_id']))
+                       message, delay, task['task_id']))
 
 
-def consume(store, worker, model, lease_seconds=600):
+def consume(store, worker, model, lease_seconds=600, *, priority='fifo'):
     """Adapter receives a stable task ID for receipt lookup and a changing attempt number."""
-    task = claim(store, worker, lease_seconds)
+    task = claim(store, worker, lease_seconds, priority=priority)
     if not task:
         return None
     result = dict(task_id=task['task_id'], attempt_no=task['attempt_no'])
     try:
         try:
-            record = evidence(store, task)
+            record = evidence(store, task, require_snippets=True)
             check_hashes(store, task)
             answer = model(record, task_id=task['task_id'], attempt_no=task['attempt_no'])
             review = complete(store, task, answer)
@@ -187,49 +208,131 @@ def reader(objects, cache_size):
 def original(store, task, side, read):
     number = task['text_id_' + side]
     digest = task['sha_' + side]
-    rows = store.query("SELECT t.text_sha256,t.text_location,c.primary_language,c.kind "
-                       "FROM data_text t LEFT JOIN data_candidate c USING(text_id) WHERE t.text_id=%s "
-                       "ORDER BY c.item_id LIMIT 1", (number,))
+    rows = store.query("SELECT t.text_sha256,t.text_location,c.primary_language,c.kind,c.native_key,c.url,c.rights_url,c.expected_bytes,s.channel,s.project "
+                       "FROM data_text t LEFT JOIN data_candidate c USING(text_id) "
+                       "LEFT JOIN data_source_registry s USING(source_id) WHERE t.text_id=%s ORDER BY c.item_id", (number,))
     if not rows or rows[0]['text_sha256'] != digest or rows[0]['text_location'] != text_key(digest):
         raise InvalidBody(f'Missing or inconsistent original {number}')
     row = rows[0]
     source = dict(primary_language=row['primary_language'],
-                  kind='mysql_rfc' if row['kind'] == 'standard' else 'mysql_code')
+                  kind='mysql_rfc' if row['kind'] == 'standard' else 'mysql_code', pair_source=source_context(rows))
     return Candidate(str(number), read(row['text_location'], digest), source)
 
 
-def verify_cpu(store, task, cache_size):
+def anchor_difference(left, right):
+    """Same bounded block checks as screening; skip sampled grams before triage."""
+    report = compare_candidates([left, right], separate_context=True, min_anchor_chars=8,
+                                max_anchor_occurrences=2, bounded_roles=True)
+    shared = []
+    for pair in report['pairs']:
+        relation = pair['context_evidence']['relation']
+        shared.append(dict(left=pair['left_same_ranges'][:20], right=pair['right_same_ranges'][:20],
+                           relation='unresolved_context' if relation == 'shared_context_only' else relation))
+    strong = bool(report['exact_groups'] or any(p['context_evidence']['large_logic_overlap'] for p in report['pairs'])
+                  or any(g['large_logic_content_evidence'] for g in report['common_context_groups']))
+    return dict(mode='bounded_anchor_fallback', rename=False, strong=strong, shared=shared,
+                counts={}, identifier_correspondences=[], mapping_conflicts=[], key_differences=[],
+                identifier_occurrences=[], limitations=['No full line alignment; full lexical metrics recorded separately'])
+
+
+def verify_cpu(store, task, cache_size, *, metric_cache_bytes=134217728, audit_rate=.1,
+               audit_seed='pair-audit', allow_low_overlap=False, refresh=False):
     a, b = task['text_id_a'], task['text_id_b']
+    def current(*, lock=True):
+        if not refresh:
+            return require_current(store, task, lock=lock)
+        rows = store.query('SELECT * FROM data_pair_review_task WHERE task_id=%s' + (' FOR UPDATE' if lock else ''),
+                           (task['task_id'],))
+        if not rows or rows[0] != task:
+            raise TaskOwnershipError('Queued pair changed during evidence refresh')
     read = reader(store.objects, cache_size)
     left, right = (original(store, task, side, read) for side in 'ab')
-    report = compare_candidate_pair(left, right, candidate_basis='compact_signature')
-    proof = difference(report)
-    shared = (proof['shared'] and all(p['relation'] == 'shared_context_only' for p in proof['shared'])
-              and not proof['strong'] and not report['identifier_correspondences']
-              and not report['mapping_conflicts'] and proof['mode'] not in ('python_unresolved', 'bounded_anchor_fallback'))
-    if not shared:
+    metrics = dict(measure_pair(left, right, cache_bytes=metric_cache_bytes))
+    snippets = metrics.pop('snippets', [])
+    if (not valid_snippets(snippets, left, right)
+            or not any(p['kind'] in ('difference', 'literal_match', 'rename_match') for p in snippets)):
+        metrics['complete'] = False
+        metrics['snippet_error'] = 'Missing or invalid metric intervals; retained context only'
+        snippets = []
+    snippets = snippets + context_snippets(left, right)
+    large = len(physical_lines(left.text)) * len(physical_lines(right.text)) > 16_000_000
+    proof = anchor_difference(left, right) if large else difference(
+        compare_candidate_pair(left, right, candidate_basis='compact_signature'))
+    proof.update(full_metrics=metrics, snippets=snippets)
+    triage = observe(task, left, right, proof, metrics, large=large, audit_rate=audit_rate, audit_seed=audit_seed)
+    shared = bool(proof['shared'] and all(p['relation'] == 'shared_context_only' for p in proof['shared'])
+                  and not proof['strong'] and not proof['identifier_correspondences']
+                  and not proof['mapping_conflicts'] and proof['mode'] not in ('python_unresolved', 'bounded_anchor_fallback'))
+    low_overlap = bool(allow_low_overlap and large and triage['eligible'] and triage['auto_source_eligible']
+                       and not triage['audit_selected'] and not refresh)
+    triage.update(allow_low_overlap=allow_low_overlap, auto_closed=low_overlap)
+    proof['triage'] = triage
+    # Refresh retains a decision-free evidence trail even for shared-context pairs.
+    persist = not shared or refresh
+    if persist:
+        if not valid_snippets(snippets, left, right):
+            raise InvalidBody('Originals have no readable line-numbered context')
         record = dict(ids=[a, b], sha256=[task['sha_a'].hex(), task['sha_b'].hex()], differences=proof)
         raw = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
         digest = sha256(raw).digest()
-        # put verifies the readback before we make this key visible to model workers.
-        require_current(store, task, lock=False)
-        key = store.objects.put(pair_key(a, b, digest), raw)
+        current(lock=False)
+        key = pair_key(a, b, digest)
+        reuse = refresh and key == task.get('evidence_key') and digest == task.get('evidence_sha256')
+        if not reuse:
+            key = store.objects.put(key, raw)
     with transaction(store):
         check_hashes(store, task, lock=True)
-        require_current(store, task)
-        if shared:
+        current()
+        if persist and refresh and reuse:
+            return dict(status='queued', mode=proof['mode'], triage=triage, evidence_reused=True)
+        if persist:
+            triage_record = dict(triage, evidence_key=key, previous_evidence_key=task.get('evidence_key'))
+            store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
+                          "VALUES(%s,%s,'pair_triage',%s,%s)",
+                          (a, b, triage['result'], json.dumps(triage_record, ensure_ascii=False)))
+        if shared and not refresh:
             review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
                                    "VALUES(%s,%s,'pair_cpu','shared_context',%s)", (a, b, json.dumps(proof['shared'])))
             finish(store, task, review, hold=False)
             return dict(status='done', decision='shared_context', review_id=review)
-        # Attempts are per phase. The status fence separates CPU and model identities.
-        store.execute("UPDATE data_pair_review_task SET evidence_key=%s,evidence_sha256=%s,status='queued',"
-                      "lease_until=NULL,next_run_at=NOW(6),worker=NULL,attempt_no=0 WHERE task_id=%s",
-                      (key, digest, task['task_id']))
-        return dict(status='queued', mode=proof['mode'])
+        if low_overlap:
+            store.execute("UPDATE data_pair_review_task SET evidence_key=%s,evidence_sha256=%s WHERE task_id=%s",
+                          (key, digest, task['task_id']))
+            review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
+                                   "VALUES(%s,%s,'pair_cpu','low_overlap',%s)",
+                                   (a, b, json.dumps(dict(triage, evidence_key=key))))
+            finish(store, task, review, hold=False)
+            return dict(status='done', decision='low_overlap', review_id=review, triage=triage)
+        if refresh:
+            store.execute('UPDATE data_pair_review_task SET evidence_key=%s,evidence_sha256=%s WHERE task_id=%s',
+                          (key, digest, task['task_id']))
+        else:
+            store.execute("UPDATE data_pair_review_task SET evidence_key=%s,evidence_sha256=%s,status='queued',"
+                          "lease_until=NULL,next_run_at=NOW(6),worker=NULL,attempt_no=0 WHERE task_id=%s",
+                          (key, digest, task['task_id']))
+        return dict(status='queued', mode=proof['mode'], triage=triage)
 
 
-def verify_one(store, worker, lease_seconds=600, cache_size=32):
+def refresh_one(store, task_id, worker, lease_seconds=600, cache_size=32, **options):
+    """Refresh a queued snapshot; computation never claims or changes its scheduling."""
+    if not worker.strip() or lease_seconds < 1 or cache_size < 0:
+        raise ValueError('Expected worker, positive lease and nonnegative cache')
+    rows = store.query('SELECT * FROM data_pair_review_task WHERE task_id=%s', (task_id,))
+    if not rows or rows[0]['status'] != 'queued' or rows[0]['result_review_id'] is not None:
+        raise ValueError('Refresh requires an undecided queued task')
+    task = rows[0]
+    try:
+        check_hashes(store, task)
+        if task.get('evidence_key'):
+            evidence(store, task, require_snippets=False)
+        return dict(task_id=task_id, **verify_cpu(store, task, cache_size, **dict(options, refresh=True)))
+    except TaskOwnershipError:
+        return dict(task_id=task_id, status='superseded')
+    except Exception as exc:
+        return dict(task_id=task_id, status='queued', error=type(exc).__name__, reason=str(exc)[:500])
+
+
+def verify_one(store, worker, lease_seconds=600, cache_size=32, **options):
     if cache_size < 0:
         raise ValueError('Negative cache size')
     task = claim(store, worker, lease_seconds, cpu=True)
@@ -238,7 +341,7 @@ def verify_one(store, worker, lease_seconds=600, cache_size=32):
     result = dict(task_id=task['task_id'], attempt_no=task['attempt_no'])
     try:
         try:
-            return dict(result, **verify_cpu(store, task, cache_size))
+            return dict(result, **verify_cpu(store, task, cache_size, **options))
         except TaskOwnershipError:
             raise
         except InvalidBody as exc:

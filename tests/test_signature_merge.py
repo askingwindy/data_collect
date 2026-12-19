@@ -385,7 +385,7 @@ merge_pending(Store(), workers=1, after_rename=kill)
         self.assertEqual(pair_review.consume(self.db, 'model', model)['status'], 'done')
         self.assertEqual(self.statuses(), ['pending_review'] * 4)
         self.assertEqual([r['check_name'] for r in self.db.query('SELECT * FROM data_review ORDER BY review_id')],
-                         ['pair_cpu', 'pair_model'])
+                         ['pair_cpu', 'pair_triage', 'pair_model'])
 
     def test_cpu_retry_expiry_and_late_result(self):
         self.add('a')
@@ -462,6 +462,8 @@ merge_pending(Store(), workers=1, after_rename=kill)
 
     def test_model_lease_superseded_and_current_sha_checked(self):
         self.pair()
+        observations = self.db.query('SELECT * FROM data_review ORDER BY review_id')
+        self.assertEqual([r['check_name'] for r in observations], ['pair_triage'])
         old = pair_review.claim(self.db, 'worker')
         self.assertIsNone(pair_review.claim(self.db, 'other'))
         self.db.execute('UPDATE data_pair_review_task SET lease_until=NOW(6)-INTERVAL 1 SECOND')
@@ -472,7 +474,8 @@ merge_pending(Store(), workers=1, after_rename=kill)
         self.db.execute('UPDATE data_text SET text_sha256=%s WHERE text_id=1', (bytes(32),))
         with self.assertRaisesRegex(ValueError, 'Current text'):
             pair_review.complete(self.db, new, answer)
-        self.assertFalse(self.db.query('SELECT * FROM data_review'))
+        self.assertEqual(self.db.query('SELECT * FROM data_review ORDER BY review_id'), observations)
+        self.assertIsNone(self.tasks()[0]['result_review_id'])
         self.db.execute('UPDATE data_text SET text_sha256=%s WHERE text_id=1', (new['sha_a'],))
         pair_review.complete(self.db, new, answer)
         self.assertEqual(self.statuses(), ['pending_human'] * 2)

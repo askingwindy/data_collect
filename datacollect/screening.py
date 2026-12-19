@@ -1,18 +1,14 @@
 """Readable evidence only. No body excerpts, automatic rejection or acceptance."""
 import re
-import sqlite3
-import json
-import tempfile
-from contextlib import closing, contextmanager
-from functools import lru_cache
-from pathlib import Path
 import difflib
+from heapq import nsmallest
+from zlib import crc32
 import keyword
 import io
 import tokenize
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from itertools import combinations, groupby
+from itertools import combinations
 from datacollect.text import context_scan
 
 
@@ -188,11 +184,12 @@ def inspect_quality(candidate):
 
 
 def _blocks(left, right, seeds, min_lines, min_chars, *, ordered=False):
-    diagonals = defaultdict(list)
+    # Seeds advance by left position. Only the last end per offset can cover the next seed.
+    diagonals = {}
     result = []
     for a, b in (seeds if ordered else sorted(seeds)):
         offset = b - a
-        if any(start <= a <= stop for start, stop in diagonals[offset]):
+        if a <= diagonals.get(offset, -1):
             continue
         start_a, start_b = a, b
         while start_a and start_b and left[start_a - 1] == right[start_b - 1]:
@@ -202,7 +199,7 @@ def _blocks(left, right, seeds, min_lines, min_chars, *, ordered=False):
         while stop_a + 1 < len(left) and stop_b + 1 < len(right) and left[stop_a + 1] == right[stop_b + 1]:
             stop_a += 1
             stop_b += 1
-        diagonals[offset].append((start_a, stop_a))
+        diagonals[offset] = stop_a
         common = left[start_a:stop_a + 1]
         chars = sum(len(line) for line in common)
         if len(common) >= min_lines and chars >= min_chars and sum(bool(line.strip()) for line in common) >= 3:
@@ -212,7 +209,8 @@ def _blocks(left, right, seeds, min_lines, min_chars, *, ordered=False):
 
 
 def compare_candidates(candidates, min_anchor_chars=24, min_block_lines=4, min_block_chars=160,
-                       max_anchor_documents=8, max_anchor_occurrences=64, separate_context=False):
+                       max_anchor_documents=8, max_anchor_occurrences=64, separate_context=False,
+                       *, bounded_roles=False):
     """Index actual raw lines; expand exact runs only for pairs sharing useful original lines.
 
     High-fanout original lines become shared-context groups instead of all-pairs expansion.
@@ -258,7 +256,11 @@ def compare_candidates(candidates, min_anchor_chars=24, min_block_lines=4, min_b
             if exact_group[a] == exact_group[b]:
                 continue
             seeds[a, b].update((p, q) for p in postings[a] for q in postings[b])
-    roles = [_candidate_roles(c) for c in candidates]
+    if bounded_roles:
+        # Do not tokenize whole Python modules here. Uncertain lines count as possible logic.
+        roles = [[_quick_role(line) for line in doc] for doc in lines]
+    else:
+        roles = [_candidate_roles(c) for c in candidates]
     exact = _exact_report(candidates, lines, body_groups, lambda n: len(candidates[n].text.encode('utf-8')))
     return _literal_report(candidates, lines, roles, exact, sorted(seeds.items()), len(seeds), len(index),
                            shared_groups, suppressed_lines, suppressed_occurrences, min_anchor_chars,
@@ -368,172 +370,8 @@ def _common_group(candidates, lines, roles, raw_line_values, postings, separate_
                          'frequent_or_repeated_raw_lines_not_expanded_all_pairs')
 
 
-@contextmanager
-def external_comparison(candidates, min_anchor_chars=24, min_block_lines=4, min_block_chars=160,
-                        max_anchor_documents=8, max_anchor_occurrences=64, separate_context=False,
-                        *, scratch_dir=None):
-    """Spill original bodies, literal-line B-tree and ordered pair seeds to private scratch.
-
-    Input is a one-pass iterator. Bodies are scoped to one record or pair, without hashes
-    or inferred mappings. Returned report metadata still scales with the emitted evidence.
-    """
-    if min_anchor_chars < 1 or min_block_lines < 1 or min_block_chars < 1 or max_anchor_documents < 2 or max_anchor_occurrences < 2:
-        raise ValueError('Positive line/block limits and at least two anchor documents/occurrences required')
-    with tempfile.TemporaryDirectory(prefix='literal-overlap-', dir=scratch_dir) as temp:
-        with closing(sqlite3.connect(Path(temp) / 'comparison.sqlite')) as db:
-            db.executescript("""
-                PRAGMA cache_size=-8192;
-                PRAGMA temp_store=FILE;
-                PRAGMA journal_mode=OFF;
-                CREATE TABLE data_compare_body(n INTEGER PRIMARY KEY, ref TEXT UNIQUE, body BLOB,
-                                  bytes INTEGER, lf INTEGER, representative INTEGER,
-                                  source TEXT, tokens INTEGER, status TEXT, native TEXT, upstream TEXT, role BLOB);
-                CREATE INDEX bucket ON data_compare_body(bytes, lf, representative);
-                CREATE TABLE data_compare_line(id INTEGER PRIMARY KEY, literal TEXT UNIQUE);
-                CREATE TABLE data_compare_posting(line INTEGER, n INTEGER, pos INTEGER,
-                                     PRIMARY KEY(line, n, pos)) WITHOUT ROWID;
-                CREATE TABLE data_compare_group(id INTEGER PRIMARY KEY, members TEXT UNIQUE, line_values INTEGER);
-                CREATE TABLE data_compare_membership(group_id INTEGER, n INTEGER, pos INTEGER,
-                                            PRIMARY KEY(group_id,n,pos)) WITHOUT ROWID;
-                CREATE TABLE data_compare_seed(a INTEGER, b INTEGER, p INTEGER, q INTEGER,
-                                  PRIMARY KEY(a,b,p,q)) WITHOUT ROWID;
-            """)
-            for n, candidate in enumerate(candidates):
-                body = candidate.text.encode('utf-8')
-                raw_lines = physical_lines(candidate.text)
-                bucket = (len(body), candidate.text.count('\n'))
-                rep = db.execute('SELECT n FROM data_compare_body WHERE bytes=? AND lf=? AND representative=n AND body=?',
-                                 (*bucket, body)).fetchone()
-                role = bytes(r == 'logic_or_unclassified' for r in _candidate_roles(candidate))
-                try:
-                    db.execute('INSERT INTO data_compare_body VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-                               (n, candidate.ref, body, *bucket, rep[0] if rep else n, json.dumps(candidate.source),
-                                candidate.tokens, candidate.status, candidate.native_path, candidate.verified_upstream, role))
-                except sqlite3.IntegrityError as exc:
-                    raise ValueError('Candidate references must be unique') from exc
-                anchors = ((line, n, pos) for pos, line in enumerate(raw_lines)
-                           if len(line.strip()) >= min_anchor_chars)
-                for line, number, position in anchors:
-                    cur = db.execute('INSERT OR IGNORE INTO data_compare_line(literal) VALUES (?)', (line,))
-                    line_id = (cur.lastrowid if cur.rowcount else
-                               db.execute('SELECT id FROM data_compare_line WHERE literal=?', (line,)).fetchone()[0])
-                    db.execute('INSERT INTO data_compare_posting VALUES (?,?,?)', (line_id, number, position))
-                del candidate, body, raw_lines
-                if n % 64 == 63:
-                    db.commit()
-            db.commit()
-
-            metadata_columns = 'ref,source,tokens,status,native,upstream'
-            total, = db.execute('SELECT count(*) FROM data_compare_body').fetchone()
-
-            def from_metadata(row, body=''):
-                ref, source, tokens, status, native, upstream = row
-                return Candidate(ref, body, json.loads(source), tokens, status, native, upstream)
-
-            class Members:
-                def __len__(self):
-                    return total
-
-                def __getitem__(self, n):
-                    record = db.execute(f'SELECT {metadata_columns} FROM data_compare_body WHERE n=?', (n,)).fetchone()
-                    if record is None:
-                        raise IndexError(n)
-                    return from_metadata(record)
-
-                def __iter__(self):
-                    for record in db.execute(f'SELECT {metadata_columns} FROM data_compare_body ORDER BY n'):
-                        yield from_metadata(record)
-
-            metadata = Members()
-
-            def load(ref):
-                record = db.execute(f'SELECT body,{metadata_columns} FROM data_compare_body WHERE ref=?', (ref,)).fetchone()
-                if record is None:
-                    raise KeyError(ref)
-                return from_metadata(record[1:], record[0].decode('utf-8'))
-
-            @lru_cache(maxsize=2)
-            def prepared(n):
-                body, role = db.execute('SELECT body,role FROM data_compare_body WHERE n=?', (n,)).fetchone()
-                # Pair evidence needs only membership in the logic role.
-                return physical_lines(body.decode('utf-8')), ['logic_or_unclassified' if value else '' for value in role]
-
-            class Side:
-                def __init__(self, part):
-                    self.part = part
-
-                def __getitem__(self, n):
-                    return prepared(n)[self.part]
-
-            lines, roles = Side(0), Side(1)
-            exact_rows = db.execute("""
-                SELECT representative, n FROM data_compare_body
-                 WHERE representative IN (SELECT representative FROM data_compare_body GROUP BY representative HAVING count(*)>1)
-                 ORDER BY representative,n
-            """)
-            exact = _exact_report(metadata, lines,
-                                  ([n for _, n in members] for _, members in groupby(exact_rows, key=lambda r: r[0])),
-                                  lambda n: db.execute('SELECT bytes FROM data_compare_body WHERE n=?', (n,)).fetchone()[0])
-            distinct_lines = suppressed_lines = suppressed_occurrences = 0
-            for line_id, documents, occurrences in db.execute("""
-                SELECT line, count(DISTINCT n), count(*) FROM data_compare_posting GROUP BY line ORDER BY line
-            """):
-                distinct_lines += 1
-                if documents < 2:
-                    continue
-                if documents > max_anchor_documents or occurrences > max_anchor_occurrences:
-                    suppressed_lines += 1
-                    suppressed_occurrences += occurrences
-                    members = ','.join(str(n) for n, in db.execute(
-                        'SELECT DISTINCT n FROM data_compare_posting WHERE line=? ORDER BY n', (line_id,)))
-                    group_id, = db.execute("""
-                        INSERT INTO data_compare_group(members,line_values) VALUES (?,1)
-                        ON CONFLICT(members) DO UPDATE SET line_values=line_values+1 RETURNING id
-                    """, (members,)).fetchone()
-                    db.execute("""
-                        INSERT OR IGNORE INTO data_compare_membership
-                        SELECT ?,n,pos+1 FROM data_compare_posting WHERE line=?
-                    """, (group_id, line_id))
-                    continue
-                db.execute("""
-                    INSERT OR IGNORE INTO data_compare_seed
-                    SELECT l.n, r.n, l.pos, r.pos FROM data_compare_posting l
-                    JOIN data_compare_posting r ON r.line=l.line AND r.n>l.n
-                    JOIN data_compare_body a ON a.n=l.n JOIN data_compare_body b ON b.n=r.n
-                    WHERE l.line=? AND a.representative<>b.representative
-                """, (line_id,))
-            db.commit()
-            candidate_pairs = db.execute('SELECT count(*) FROM (SELECT a,b FROM data_compare_seed GROUP BY a,b)').fetchone()[0]
-            pair_seeds = (
-                (pair, ((p, q) for _, _, p, q in hits))
-                for pair, hits in groupby(db.execute('SELECT a,b,p,q FROM data_compare_seed ORDER BY a,b,p,q'),
-                                          key=lambda r: r[:2])
-            )
-            def report_common():
-                for group_id, raw_line_values in db.execute('SELECT id,line_values FROM data_compare_group ORDER BY id'):
-                    rows = db.execute('SELECT n,pos FROM data_compare_membership WHERE group_id=? ORDER BY n,pos',
-                                      (group_id,))
-                    yield _common_group(metadata, lines, roles, raw_line_values,
-                                        ((n, (pos for _, pos in hits))
-                                         for n, hits in groupby(rows, key=lambda r: r[0])),
-                                        separate_context)
-
-            report = _literal_report(metadata, lines, roles, exact, pair_seeds, candidate_pairs, distinct_lines,
-                                     None, suppressed_lines, suppressed_occurrences, min_anchor_chars,
-                                     min_block_lines, min_block_chars, max_anchor_documents, max_anchor_occurrences,
-                                     separate_context, ordered=True, common_reports=report_common())
-            prepared.cache_clear()
-            yield report, metadata, load
-
-
-def compare_candidates_on_disk(candidates, **options):
-    """Compare a streaming cohort without keeping its bodies or ordinary postings in RAM."""
-    with external_comparison(candidates, **options) as (report, _, _):
-        return report
-
-
-def known_case_validation():
-    """Fixed semantic controls, with an intentional measured miss for extensive renaming."""
+def development_pairs():
+    """Shared eight controls for literal and compact signature retrieval."""
     base = [f'    output_{n:03d} = source_{n:03d} * factor_{n:03d} + adjustment_{n:03d}' for n in range(140)]
     cases = [
         ('full_equal', base, base, True),
@@ -552,6 +390,11 @@ def known_case_validation():
          [f'    independent_{n:03d} = validate_record_{n:03d}(configuration_{n:03d})' for n in range(140)], False),
         ('independent', base, [f'    other_{n:03d} = parse_message_{n:03d}(network_buffer_{n:03d})' for n in range(140)], False),
     ]
+    return cases
+
+
+def known_case_validation():
+    cases = development_pairs()
     result = []
     for name, left, right, expected in cases:
         comparison = compare_candidates([Candidate('left', '\n'.join(left)), Candidate('right', '\n'.join(right))])
@@ -656,10 +499,74 @@ def _renameable(value, kind):
     return kind == tokenize.NAME and not (keyword.iskeyword(value) or keyword.issoftkeyword(value))
 
 
-def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair'):
-    """Explain a supplied original pair; never generate normalized retrieval keys or similarity scores."""
-    report = compare_candidates([left, right])
+def _quick_role(line):
+    value = line.strip()
+    if not value:
+        return 'blank'
+    if value.startswith(('//', '# ', '/*', '* ', 'import ', 'from ', 'using ', 'package ', '#include')):
+        return 'comment_or_header'
+    return 'logic_or_unclassified' if value.strip('{}[]();,:') else 'delimiter'
+
+
+def _sample_anchors(lines):
+    # Bottom-k by line content keeps common anchors even when an excerpt moves.
+    # Use original tokens for equality. CRC only orders the sample.
+    anchors = {}
+    for n, line in enumerate(lines):
+        if _quick_role(line) == 'logic_or_unclassified':
+            anchors.setdefault(line, n)
+    return nsmallest(2048, ((crc32(line.encode()), n) for line, n in anchors.items()))
+
+
+def _sample_grams(lines, anchors, cutoff):
+    logic, skel = set(), set()
+    for rank, n in anchors:
+        if rank > cutoff:
+            break
+        tokens = PAIR_TOKEN.findall(' '.join(s[:256] for s in lines[n:n+5])[:256])[:24]
+        shape = ['ID' if t.isidentifier() and t not in RESERVED else t for t in tokens]
+        for values, grams in ((tokens, logic), (shape, skel)):
+            grams.update(zip(values, values[1:], values[2:], values[3:], values[4:]))
+    return logic, skel
+
+
+def _bounded_pair(left, right, basis, left_lines, right_lines):
+    report = compare_candidates([left, right], separate_context=True, min_anchor_chars=8, max_anchor_occurrences=2,
+                                bounded_roles=True)
+    differences = []
+    for pair in report['pairs']:
+        context = pair['context_evidence']
+        if context['relation'] == 'shared_context_only':
+            context['relation'] = 'unresolved_context'
+            pair['relation'] = 'local_shared_content'
+        for side in ('left', 'right'):
+            differences.extend(dict(kind='unverified_range', **{side: interval})
+                               for interval in pair[side + '_difference_ranges'][:10])
+    scores = {}
+    # Compare at the same sampling rate even for strongly asymmetric lengths.
+    left_sample, right_sample = _sample_anchors(left_lines), _sample_anchors(right_lines)
+    cutoff = min((s[-1][0] for s in (left_sample, right_sample) if len(s) == 2048), default=2**32)
+    for key, a, b in zip(('logic', 'skel'), _sample_grams(left_lines, left_sample, cutoff),
+                         _sample_grams(right_lines, right_sample, cutoff)):
+        smaller = min(len(a), len(b))
+        scores[key] = len(a & b) / smaller if smaller else None
+    strong = bool(report['exact_groups'] or any(p['context_evidence']['large_logic_overlap']
+                                                for p in report['pairs'])
+                  or any(g['large_logic_content_evidence'] for g in report['common_context_groups']))
+    return dict(left=left.ref, right=right.ref, candidate_basis=basis,
+                identifier_correspondences=[], identifier_occurrences=[], mapping_conflicts=[],
+                key_differences=differences, consistent_rename_evidence=False, lexical_mode='bounded_anchor_fallback',
+                body_relationship_evidence=strong, literal_evidence=report, containment=scores,
+                action='manual_context_review_required_not_auto_reject',
+                limitations=['Approximate roles and sampled token 5-gram containment. No rename alignment or automatic clearance.'])
+
+
+def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair', *, max_line_product=16_000_000):
+    """Align supplied originals, bounding large comparisons before whole-file tokenization."""
     left_lines, right_lines = physical_lines(left.text), physical_lines(right.text)
+    if len(left_lines) * len(right_lines) > max_line_product:
+        return _bounded_pair(left, right, candidate_basis, left_lines, right_lines)
+    report = compare_candidates([left, right])
     left_roles, right_roles = _candidate_roles(left), _candidate_roles(right)
     literal_only = any(c.source.get('kind') == 'mysql_rfc' for c in (left, right))
     python_pair = not literal_only and left.source.get('primary_language') == right.source.get('primary_language') == 'Python'

@@ -20,25 +20,25 @@ CREATE TABLE IF NOT EXISTS data_candidate (
  author VARCHAR(255) NULL,
  vuln_related TINYINT(1) NULL,
  metadata_note JSON NULL,
- sample_group VARCHAR(32) NOT NULL DEFAULT 'pilot',
+ native_key_sha256 BINARY(32) NOT NULL,
+ text_id BIGINT UNSIGNED,
+ lease_until DATETIME(6),
+ next_run_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+ rights_location TEXT,
  status VARCHAR(32) NOT NULL DEFAULT 'queued',
  worker VARCHAR(255),
  reason TEXT,
  attempts INT NOT NULL DEFAULT 0,
  raw_location TEXT,
- text_location TEXT,
  boundary_note JSON,
  processing_note JSON,
- text_bytes BIGINT UNSIGNED,
- line_breaks BIGINT UNSIGNED,
- token_count BIGINT UNSIGNED,
- duplicate_of BIGINT UNSIGNED,
  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
  updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
- UNIQUE KEY native_object (source_id, kind, native_key),
+ UNIQUE KEY native_object (source_id, kind, native_key_sha256),
  KEY queue (status, item_id),
- KEY text_candidates (text_bytes, line_breaks),
- FOREIGN KEY (source_id) REFERENCES data_source_registry(source_id)
+ KEY ready (status, next_run_at),
+ KEY by_text (text_id),
+ KEY expired (status, lease_until)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS data_collection_attempt (
@@ -51,28 +51,76 @@ CREATE TABLE IF NOT EXISTS data_collection_attempt (
  reason TEXT,
  requests INT NOT NULL DEFAULT 0,
  bytes_in BIGINT UNSIGNED NOT NULL DEFAULT 0,
- FOREIGN KEY (item_id) REFERENCES data_candidate(item_id)
+ rights_requests INT UNSIGNED NOT NULL DEFAULT 0,
+ rights_bytes_in BIGINT UNSIGNED NOT NULL DEFAULT 0,
+ raw_key TEXT,
+ rights_key TEXT,
+ boundary_note JSON,
+ KEY by_item(item_id,attempt_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS data_text (
+ text_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ text_sha256 BINARY(32) NOT NULL UNIQUE,
+ text_bytes BIGINT UNSIGNED NOT NULL,
+ line_breaks BIGINT UNSIGNED NOT NULL,
+ token_count BIGINT UNSIGNED NOT NULL,
+ text_location VARCHAR(128) NOT NULL,
+ content_status VARCHAR(32) NOT NULL DEFAULT 'pending_review',
+ dedup_state ENUM('pending','checked') NOT NULL DEFAULT 'pending',
+ KEY pending (dedup_state,text_id),
+ KEY by_length (text_bytes,line_breaks)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS data_text_signature (
+ text_id BIGINT UNSIGNED PRIMARY KEY,
+ sig_blob VARBINARY(4096) NOT NULL,
+ created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS data_pair_review_task (
+ task_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ text_id_a BIGINT UNSIGNED NOT NULL,
+ text_id_b BIGINT UNSIGNED NOT NULL,
+ sha_a BINARY(32) NOT NULL,
+ sha_b BINARY(32) NOT NULL,
+ evidence_key VARCHAR(255) NULL,
+ evidence_sha256 BINARY(32) NULL,
+ hit_summary JSON NULL,
+ status VARCHAR(32) NOT NULL DEFAULT 'queued',
+ worker VARCHAR(255),
+ attempt_no INT UNSIGNED NOT NULL DEFAULT 0,
+ lease_until DATETIME(6),
+ next_run_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+ last_error TEXT,
+ result_review_id BIGINT UNSIGNED,
+ UNIQUE KEY pair (text_id_a,text_id_b),
+ KEY by_second (text_id_b,status),
+ CHECK (text_id_a < text_id_b),
+ KEY ready (status,next_run_at),
+ KEY expired (status,lease_until)
+) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS data_review (
  review_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
- item_id BIGINT UNSIGNED NOT NULL,
+ item_id BIGINT UNSIGNED,
+ text_id BIGINT UNSIGNED,
+ related_text_id BIGINT UNSIGNED,
  related_item_id BIGINT UNSIGNED,
  check_name VARCHAR(64) NOT NULL,
  result VARCHAR(32) NOT NULL,
  reason TEXT NOT NULL,
  checked_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
- FOREIGN KEY (item_id) REFERENCES data_candidate(item_id)
+ KEY by_item (item_id),
+ KEY by_text (text_id),
+ KEY by_related (related_text_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS data_selection (
- item_id BIGINT UNSIGNED PRIMARY KEY,
+ text_id BIGINT UNSIGNED PRIMARY KEY,
+ item_id BIGINT UNSIGNED NOT NULL UNIQUE,
  review_id BIGINT UNSIGNED NOT NULL,
- status VARCHAR(32) NOT NULL,
- selected_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
- FOREIGN KEY (item_id) REFERENCES data_candidate(item_id),
- FOREIGN KEY (review_id) REFERENCES data_review(review_id),
- KEY inventory (status,item_id)
+ selected_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS output_delivery_batch (
@@ -90,14 +138,12 @@ CREATE TABLE IF NOT EXISTS output_delivery_batch (
 
 CREATE TABLE IF NOT EXISTS output_delivery_sample (
  item_id BIGINT UNSIGNED PRIMARY KEY,
+ text_id BIGINT UNSIGNED NOT NULL UNIQUE,
  batch_id BIGINT UNSIGNED NOT NULL,
  review_id BIGINT UNSIGNED NOT NULL,
  part_no INT UNSIGNED NOT NULL,
  line_no INT UNSIGNED NOT NULL,
- UNIQUE KEY position (batch_id,part_no,line_no),
- FOREIGN KEY (item_id) REFERENCES data_candidate(item_id),
- FOREIGN KEY (batch_id) REFERENCES output_delivery_batch(batch_id),
- FOREIGN KEY (review_id) REFERENCES data_review(review_id)
+ UNIQUE KEY position (batch_id,part_no,line_no)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS output_delivery_part (
@@ -107,6 +153,5 @@ CREATE TABLE IF NOT EXISTS output_delivery_part (
  row_count BIGINT UNSIGNED,
  file_bytes BIGINT UNSIGNED,
  total_tokens BIGINT UNSIGNED,
- PRIMARY KEY (batch_id,part_no),
- FOREIGN KEY (batch_id) REFERENCES output_delivery_batch(batch_id)
+ PRIMARY KEY (batch_id,part_no)
 ) ENGINE=InnoDB;

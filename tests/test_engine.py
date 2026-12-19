@@ -31,18 +31,15 @@ class EngineTests(unittest.TestCase):
         raw = (body if body is not None else f'# {self.name}\n' + (word + ' ') * (10 if short else 33000)).encode()
         item_id = self.db.register(dict(channel='Test', project=self.name, kind='code', native_key=f'{number}.py',
                                        url=f'https://example.invalid/{self.name}/{number}', rights_url='https://example.invalid/license',
-                                       domain='Simulation', primary_language='Python', type='synthetic', expected_bytes=len(raw)), 'test')
+                                       domain='Simulation', primary_language='Python', type='synthetic', expected_bytes=len(raw)))
         path = self.folder / f'{item_id}.txt'
         write_once(path, raw)
         self.assertEqual(clean(raw)[0].encode(), raw)
         if queued:
-            self.db.execute('UPDATE data_candidate SET raw_location=%s WHERE item_id=%s', (str(path), item_id))
             return item_id
         row = self.db.claim([item_id], 'fixture')
-        count = self.counter.count(raw.decode())
-        self.db.finish(row, length_status(count), 'Synthetic engine fixture only',
-                       raw_location=str(path), text_location=str(path), text_bytes=len(raw), line_breaks=raw.count(b'\n'),
-                       token_count=count, boundary_note=json.dumps({'simulation': True}))
+        process(self.db,row,self.counter,lambda db,r:(raw,b'Fixture licence',{}))
+        self.db.execute("UPDATE data_text JOIN data_candidate USING(text_id) SET dedup_state='checked' WHERE item_id=%s",(item_id,))
         return item_id
 
     def quality(self, item_id, decision='passed'):
@@ -58,14 +55,14 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.db.items([second])[0]['status'], 'selected')
         self.assertEqual(self.db.items([first])[0]['status'], 'quality_rejected')
         self.assertEqual(self.db.query("SELECT COUNT(*) AS n FROM data_review WHERE item_id=%s AND check_name='independent_quality'", (first,))[0]['n'], 2)
-        self.assertEqual(self.db.query("SELECT COUNT(*) AS n FROM data_selection WHERE item_id IN (%s,%s) AND status='selected'", (first, second))[0]['n'], 1)
+        self.assertEqual(self.db.query("SELECT COUNT(*) AS n FROM data_selection WHERE item_id IN (%s,%s)", (first, second))[0]['n'], 1)
 
     def test_short_and_unreviewed_never_selected(self):
         short, undecided = self.fixture(1, short=True), self.fixture(2)
         with self.assertRaises(ValueError):
             self.quality(short)
         with self.assertRaisesRegex(ValueError, 'No qualified'):
-            export_delivery(self.db, self.name, [short, undecided], self.folder / 'delivery', 1, self.counter)
+            export_delivery(self.db, self.name, [short, undecided], self.db.work / 'delivery' / self.name, 1, self.counter)
         self.assertFalse(self.db.query('SELECT * FROM output_delivery_sample WHERE item_id IN (%s,%s)', (short, undecided)))
 
     def test_synthetic_boundary_and_failed_cannot_pass_real_selection(self):
@@ -98,8 +95,8 @@ class EngineTests(unittest.TestCase):
                 return real_counter.count(text)
 
         def fetch(store, row):
-            path = Path(row['raw_location'])
-            return path.read_bytes(), path, {'simulation': True}
+            path = self.folder / f'{row["item_id"]}.txt'
+            return path.read_bytes(), b'Licence', {'simulation': True}
 
         def work(row):
             db = Store()
@@ -112,8 +109,9 @@ class EngineTests(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 list(pool.map(work, claimed))
         rows = self.db.items(ids)
-        self.assertEqual(sorted(r['status'] for r in rows), ['duplicate', 'pending_review'])
-        self.assertTrue(all(json.loads(r['processing_note'])['group_wait_s'] >= 0 for r in rows))
+        self.assertEqual(sorted(r['status'] for r in rows), ['pending_review'] * 2)
+        self.assertEqual(rows[0]['text_id'], rows[1]['text_id'])
+        self.assertEqual(len(self.db.query('SELECT sig_blob FROM data_text_signature WHERE text_id=%s', (rows[0]['text_id'],))), 1)
 
     def test_bad_scope_and_occupied_directory_leave_no_assignment(self):
         item_id = self.fixture(1)
@@ -130,9 +128,9 @@ class EngineTests(unittest.TestCase):
     def test_post_assignment_rejection_requires_correction_and_keeps_files(self):
         item_id = self.fixture(1)
         self.quality(item_id)
-        folder = self.folder / 'delivery'
+        folder = self.db.work / 'delivery' / self.name
         export_delivery(self.db, self.name, [item_id], folder, 1, self.counter)
-        path = folder / 'data/part-000001.jsonl'
+        path = folder / 'part-000001.jsonl'
         original = path.read_bytes()
         self.quality(item_id, 'rejected')
         self.assertEqual(batch_row(self.db, self.name)['status'], 'correction_required')
@@ -161,16 +159,16 @@ class EngineTests(unittest.TestCase):
         undecided = self.fixture(4, 'delta')
         for item_id in ids:
             self.quality(item_id)
-        directory = self.folder / 'delivery'
+        directory = self.db.work / 'delivery' / self.name
 
         def stop(part):
             if part == 1:
                 raise RuntimeError('Simulated export process stopped after first published part')
         with self.assertRaises(RuntimeError):
             export_delivery(self.db, self.name, [undecided, *reversed(ids)], directory, 2, self.counter, after_part=stop)
-        first = directory / 'data/part-000001.jsonl'
+        first = directory / 'part-000001.jsonl'
         first_bytes, first_time = first.read_bytes(), first.stat().st_mtime_ns
-        (directory / 'data/part-000002.partial').write_text('unfinished partial')
+        (directory / 'part-000002.partial').write_text('unfinished partial')
         stats = export_delivery(self.db, self.name, [*ids, undecided], directory, 2, self.counter)
         self.assertEqual((stats['rows'], stats['parts'], stats['scope']), (3, 2, 'simulation'))
         self.assertEqual(first.read_bytes(), first_bytes)
@@ -178,7 +176,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(verify_delivery(self.db, self.name, self.counter), stats)
         self.assertEqual(export_delivery(self.db, self.name, [*ids, undecided], directory, 2, self.counter), stats)
         self.quality(undecided)
-        other = export_delivery(self.db, self.name + '-next', [*ids, undecided], self.folder / 'next', 2, self.counter)
+        other = export_delivery(self.db, self.name + '-next', [*ids, undecided], self.db.work / 'delivery' / (self.name+'-next'), 2, self.counter)
         self.assertEqual(other['rows'], 1)
         assigned = self.db.query('SELECT * FROM output_delivery_sample WHERE item_id IN (%s,%s,%s,%s)', [*ids, undecided])
         self.assertEqual(len(assigned), 4)
@@ -188,16 +186,16 @@ class EngineTests(unittest.TestCase):
         ids = [self.fixture(n, word) for n, word in enumerate(['alpha', 'bravo'], 1)]
         for item_id in ids:
             self.quality(item_id)
-        directory = self.folder / 'delivery'
+        directory = self.db.work / 'delivery' / self.name
         export_delivery(self.db, self.name, ids, directory, 1, self.counter)
-        first, second = [directory / 'data' / f'part-{n:06d}.jsonl' for n in (1, 2)]
+        first, second = [directory / f'part-{n:06d}.jsonl' for n in (1, 2)]
         original = first.read_bytes()
         for content in (b'', second.read_bytes(), original + original):
             first.write_bytes(content)
             with self.assertRaises(ValueError):
                 verify_delivery(self.db, self.name, self.counter)
         first.write_bytes(original)
-        extra = directory / 'data/part-000003.jsonl'
+        extra = directory / 'part-000003.jsonl'
         extra.write_bytes(original)
         with self.assertRaisesRegex(ValueError, 'extra delivery part'):
             verify_delivery(self.db, self.name, self.counter)
@@ -210,34 +208,41 @@ class EngineTests(unittest.TestCase):
         meta.write_bytes(original_meta)
         self.assertEqual(verify_delivery(self.db, self.name, self.counter)['rows'], 2)
 
-    def test_readback_detects_registered_cross_part_and_cross_batch_same_body(self):
+    def test_cross_batch_duplicate_detection_reads_actual_historical_part(self):
+        a, b = self.fixture(1, 'alpha'), self.fixture(2, 'bravo')
+        for item in (a, b):
+            self.quality(item)
+        other = self.name + '-other'
+        export_delivery(self.db, self.name, [a], None, 1, self.counter)
+        export_delivery(self.db, other, [b], None, 1, self.counter)
+        path = self.db.work / 'delivery' / self.name / 'part-000001.jsonl'
+        original = path.read_bytes()
+        try:
+            path.write_bytes(original.replace(b'alpha ', b'bravo '))
+            with self.assertRaisesRegex(ValueError, 'Same full body repeated'):
+                verify_delivery(self.db, other, self.counter)
+        finally:
+            path.write_bytes(original)
+        self.assertEqual(verify_delivery(self.db, other, self.counter)['rows'], 1)
+
+    def test_schema_and_reservation_prevent_cross_part_and_cross_batch_same_body(self):
         for split_batches in (False, True):
             body = f'# {self.name}: split {split_batches}\n' + 'alpha ' * 33000
             ids = [self.fixture(n + (10 if split_batches else 20), body=body) for n in (1, 2)]
-            # Deliberately inject an erroneous independent selection, bypassing the production arbiter.
-            # Each corruption case has its own retained records; no previous assignment is deleted.
-            for item_id in ids:
-                review_id = self.db.execute("INSERT INTO data_review(item_id,check_name,result,reason) VALUES(%s,'independent_quality','passed','Synthetic corrupt selection test')", (item_id,))
-                self.db.execute("INSERT INTO data_selection(item_id,review_id,status) VALUES(%s,%s,'selected')", (item_id, review_id))
-                self.db.execute("UPDATE data_candidate SET status='selected' WHERE item_id=%s", (item_id,))
-            names = [self.name + ('-cross' if split_batches else '-parts') + str(n) for n in range(2 if split_batches else 1)]
-            batches = []
-            for name in names:
-                folder = self.folder / name
-                batch_id = self.db.execute("INSERT INTO output_delivery_batch(name,directory,scope,rows_per_part,requested_ids) VALUES(%s,%s,'simulation',1,%s)",
-                                           (name.encode(), str(folder).encode(), json.dumps(ids)))
-                batches.append(batch_id)
-            for n, item_id in enumerate(ids):
-                batch_id = batches[n] if split_batches else batches[0]
-                part = 1 if split_batches else n + 1
-                q = self.db.query('SELECT review_id FROM data_selection WHERE item_id=%s', (item_id,))[0]['review_id']
-                self.db.execute('INSERT INTO output_delivery_part(batch_id,part_no) VALUES(%s,%s)', (batch_id, part))
-                self.db.execute('INSERT INTO output_delivery_sample(item_id,batch_id,review_id,part_no,line_no) VALUES(%s,%s,%s,%s,1)', (item_id, batch_id, q, part))
-                batch = self.db.query('SELECT directory FROM output_delivery_batch WHERE batch_id=%s', (batch_id,))[0]
-                write_once(Path(batch['directory']) / 'data' / f'part-{part:06d}.jsonl',
-                           (json.dumps(formal_sample(current_qualified(self.db, self.db.query('SELECT * FROM output_delivery_sample WHERE item_id=%s', (item_id,))[0]))) + '\n').encode())
-            with self.assertRaisesRegex(ValueError, 'Same full body'):
-                scan(self.db, batch_row(self.db, names[0]), self.counter)
+            self.quality(ids[0])
+            self.quality(ids[1])
+            name = self.name + ('-cross' if split_batches else '-parts')
+            stats = export_delivery(self.db, name, ids, None, 1, self.counter)
+            self.assertEqual(stats['rows'], 1)
+            if split_batches:
+                with self.assertRaisesRegex(ValueError, 'No qualified'):
+                    export_delivery(self.db, name+'-other', ids, None, 1, self.counter)
+            # Schema refuses even a forged second representative for the same body.
+            import pymysql
+            with self.assertRaises(pymysql.IntegrityError):
+                self.db.execute('INSERT INTO data_selection(text_id,item_id,review_id) '
+                                'SELECT text_id,%s,review_id FROM data_selection WHERE item_id=%s', (ids[1],ids[0]))
+            self.assertEqual(verify_delivery(self.db,name,self.counter)['rows'],1)
 
 
 if __name__ == '__main__':

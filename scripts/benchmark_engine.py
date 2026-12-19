@@ -72,7 +72,7 @@ def fixtures(db, run, lane, pairs):
         for copy in range(2 if index < pairs else 1):
             native = f'src/{index:03d}.py'
             common = dict(kind='code', native_key=native, domain='Simulation', primary_language='Python',
-                          type='synthetic', expected_bytes=len(raw), raw_path=str(raw_path), sample_group='test')
+                          type='synthetic', expected_bytes=len(raw), raw_path=str(raw_path))
             if copy == 0:
                 upstream = f'engine-replay/{project}'
                 record = dict(common, channel='GitHub', project=upstream,
@@ -115,8 +115,8 @@ def replay(db, ids, processes):
         if bucket in seen:
             continue
         seen.add(bucket)
-        history = db.query("SELECT COUNT(*) AS objects,COALESCE(SUM(text_bytes),0) AS bytes FROM data_candidate "
-                           "WHERE sample_group='test' AND text_location IS NOT NULL AND text_bytes=%s AND line_breaks=%s", bucket)[0]
+        history = db.query("SELECT COUNT(*) AS objects,COALESCE(SUM(text_bytes),0) AS bytes FROM data_text "
+                           "WHERE text_bytes=%s AND line_breaks=%s", bucket)[0]
         initial_buckets.append(dict(text_bytes=bucket[0], line_breaks=bucket[1],
                                     historical_candidates=int(history['objects']), historical_body_bytes=int(history['bytes'])))
     started = time.perf_counter()
@@ -148,14 +148,14 @@ def replay(db, ids, processes):
     # Each native duplicate pair must have exactly one pending representative.
     expected_unique = (len(ids) - 2) // 2 + 2
     status = dict(Counter(r['status'] for r in rows))
-    if status.get('pending_review') != expected_unique:
+    if len({r['text_id'] for r in rows}) != expected_unique:
         raise AssertionError('Wrong direct-body duplicate representative count')
     placeholder = ','.join(['%s'] * len(ids))
     attempts = db.query('SELECT outcome,COUNT(*) AS n FROM data_collection_attempt WHERE item_id IN (' + placeholder + ') GROUP BY outcome', ids)
     stages = Counter()
     for result in results:
         stages.update(result['stage_metrics_sum'])
-    same_size = [Path(r['text_location']).read_bytes() for r in rows[-2:]]
+    same_size = [db.objects.read(r['text_location']) for r in rows[-2:]]
     if len(same_size[0]) != len(same_size[1]) or same_size[0] == same_size[1]:
         raise AssertionError('Same-length different-body controls are invalid')
     network = db.query('SELECT SUM(requests) AS n FROM data_collection_attempt WHERE item_id IN (' + placeholder + ')', ids)[0]['n']
@@ -183,7 +183,12 @@ def verify_counts(expected, actual):
 def measure_delivery(db, ids, run, rows_per_part):
     """Only synthetic representatives enter the real export/readback code paths."""
     counter = CounterTokens(WORK / 'models/qwen2.5.json')
-    selected = [r['item_id'] for r in db.items(ids) if r['status'] == 'pending_review']
+    if not db.simulation or db.database != 'datacollect_engine_test':
+        raise ValueError('Synthetic benchmark only')
+    by_text = {r['text_id']: r['item_id'] for r in db.items(ids) if r['status'] == 'pending_review'}
+    selected = sorted(by_text.values())
+    # Only the isolated benchmark simulates a completed dedup pass.
+    db.executemany("UPDATE data_text SET dedup_state='checked' WHERE text_id=%s", [(t,) for t in by_text])
     start = time.perf_counter()
     for item_id in selected:
         decision = record_quality(db, item_id, 'passed', 'offline-fixture',
@@ -191,8 +196,8 @@ def measure_delivery(db, ids, run, rows_per_part):
         if decision['selected_item_id'] != item_id:
             raise AssertionError('Wrong simulation delivery representative')
     review_s = time.perf_counter() - start
-    folder = db.work / 'benchmark' / run / 'package'
     name = f'offline-benchmark-{run}'
+    folder = db.work / 'delivery' / name
     start = time.perf_counter()
     stats = export_delivery(db, name, selected, folder, rows_per_part, counter)
     export_s = time.perf_counter() - start
@@ -219,7 +224,7 @@ def compare_runs(first_path, second_path):
 
     def delivered_bodies(report):
         folder = Path(report['delivery']['package'])
-        return sorted(json.loads(line)['text'] for part in sorted((folder / 'data').glob('part-*.jsonl'))
+        return sorted(json.loads(line)['text'] for part in sorted(folder.glob('part-*.jsonl'))
                       for line in part.read_text().splitlines())
 
     bodies = delivered_bodies(first)

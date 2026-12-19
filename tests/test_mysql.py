@@ -26,9 +26,9 @@ class MySQLTests(unittest.TestCase):
                     domain='Test', primary_language='Python', type='fixture', expected_bytes='1')
 
     def test_register_case_sensitive_and_rerun(self):
-        one = self.store.register(self.row(), 'test')
-        self.assertEqual(one, self.store.register(self.row(), 'test'))
-        two = self.store.register(self.row('A.py'), 'test')
+        one = self.store.register(self.row())
+        self.assertEqual(one, self.store.register(self.row()))
+        two = self.store.register(self.row('A.py'))
         self.assertNotEqual(one, two)
         for item_id in (one, two):
             row = self.store.claim([item_id], 'test-register')
@@ -37,7 +37,7 @@ class MySQLTests(unittest.TestCase):
         self.assertEqual([r['attempts'] for r in self.store.items([one, two])], [1, 1])
 
     def test_concurrent_workers_claim_once(self):
-        ids = [self.store.register(self.row(f'{n}.py'), 'test') for n in range(8)]
+        ids = [self.store.register(self.row(f'{n}.py')) for n in range(8)]
 
         def worker(number):
             store = Store()
@@ -57,7 +57,7 @@ class MySQLTests(unittest.TestCase):
         self.assertTrue(all(r['attempts'] == 1 for r in self.store.items(ids)))
 
     def test_failure_retry_and_recovery_retain_attempts(self):
-        item_id = self.store.register(self.row(), 'test')
+        item_id = self.store.register(self.row())
         row = self.store.claim([item_id], 'test-first')
         self.store.finish(row, 'failed', 'Observed fixture transport failure')
         self.store.retry(item_id, 'Retry same fixture')
@@ -73,7 +73,7 @@ class MySQLTests(unittest.TestCase):
         self.assertEqual(self.store.items([item_id])[0]['attempts'], 3)
 
     def test_full_text_duplicate_and_equal_length_different_body(self):
-        ids = [self.store.register(self.row(f'body-{n}.py'), 'test') for n in range(3)]
+        ids = [self.store.register(dict(self.row(f'body-{n}.py'),expected_bytes=165000)) for n in range(3)]
         # Real final-body token counts on a synthetic test-only object; never exported.
         from datacollect.text import CounterTokens
         counter = CounterTokens(WORK / 'models/qwen2.5.json')
@@ -82,11 +82,11 @@ class MySQLTests(unittest.TestCase):
             row = self.store.claim([item_id], 'test-body')
             path = self.store.work / 'tests' / f'{item_id}.raw'
             write_once(path, body)
-            with patch('datacollect.pipeline.fetch', return_value=(body, path, {'fixture': True})):
+            with patch('datacollect.pipeline.fetch', return_value=(body, b'Fixture licence', {'fixture': True})):
                 process(self.store, row, counter)
         rows = self.store.items(ids)
-        self.assertEqual([r['status'] for r in rows], ['pending_review', 'duplicate', 'pending_review'])
-        self.assertEqual(rows[1]['duplicate_of'], ids[0])
+        self.assertEqual([r['status'] for r in rows], ['pending_review'] * 3)
+        self.assertEqual(rows[1]['text_id'], rows[0]['text_id'])
         self.assertEqual(rows[0]['text_bytes'], rows[2]['text_bytes'])
         self.assertEqual(rows[0]['line_breaks'], rows[2]['line_breaks'])
         # Fixtures stay visible in the trial ledger but cannot enter an internal preview.
@@ -95,7 +95,7 @@ class MySQLTests(unittest.TestCase):
             self.store.event(item_id, 'fixture', 'rejected', 'Synthetic fixture retained, not real supply')
 
     def test_one_failure_continues_other_objects(self):
-        ids = [self.store.register(self.row(f'failure-{n}.py'), 'test') for n in range(2)]
+        ids = [self.store.register(self.row(f'failure-{n}.py')) for n in range(2)]
 
         def processing(store, row, counter):
             if row['item_id'] == ids[0]:

@@ -148,6 +148,7 @@ class ReviewTests(unittest.TestCase):
     def test_verify_checks_entire_preview(self):
         WORK.mkdir(exist_ok=True)
         db, counter = Mock(), Mock()
+        db.objects.read.side_effect = lambda key: Path(key).read_bytes()
         db.query.return_value = [{'acquired': 1}]
         counter.count.return_value = 32768
         with tempfile.TemporaryDirectory(dir=runtime_work()) as folder:
@@ -156,7 +157,7 @@ class ReviewTests(unittest.TestCase):
             for i in (1, 2):
                 path = base / f'body{i}'
                 path.write_text(f'body {i}', encoding='utf-8')
-                candidates.append(dict(item_id=i, text_location=str(path), sample_group='pilot',
+                candidates.append(dict(item_id=i, text_location=str(path),
                                        status='pending_review', channel='GitHub', project=f'org/project{i}',
                                        domain='Test', primary_language='Python', type='code', token_count=32768,
                                        url='https://example.invalid/file'))
@@ -184,8 +185,7 @@ class ReviewTests(unittest.TestCase):
         self.addCleanup(db.close)
         item = db.register(dict(channel='Test', project=f'review/{time.time_ns()}',
                                 kind='code', native_key='stale.py', url='test', rights_url='test',
-                                domain='Test', primary_language='Python', type='fixture', expected_bytes=1),
-                           'test')
+                                domain='Test', primary_language='Python', type='fixture', expected_bytes=1))
         old = db.claim([item], 'same-worker')
         db.retry(item, 'Worker stopped', 'same-worker')
         current = db.claim([item], 'same-worker')

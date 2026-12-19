@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from datacollect.screening import (SOURCE_LINK_KINDS, Candidate, compare_candidate_pair, evaluation_counts, external_comparison,
+from datacollect.screening import (SOURCE_LINK_KINDS, Candidate, compare_candidate_pair, compare_candidates, evaluation_counts,
                                    inspect_quality, known_case_validation, retrieve_source_pairs)
 from datacollect.store import ROOT, WORK, Store
 from datacollect.text import CounterTokens
@@ -32,16 +32,16 @@ def iter_mysql_candidates(errors, stats):
     # Page only metadata; the original rows remain on a single read-only snapshot.
     store = Store()
     try:
-        if store.simulation:
+        if store.database == 'datacollect_engine_test':
             raise ValueError('Screening real sources cannot use the isolated engine test database')
         store.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
         store.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
         last = 0
         while True:
             rows = store.query('SELECT item_id,source_id,channel,kind,native_key,primary_language,token_count,status,text_location,text_bytes,line_breaks '
-                               'FROM data_candidate JOIN data_source_registry USING(source_id) WHERE sample_group<>%s AND channel<>%s '
+                               'FROM data_candidate JOIN data_source_registry USING(source_id) JOIN data_text USING(text_id) WHERE channel<>%s '
                                'AND (kind=%s OR (kind=%s AND channel=%s AND project=%s)) AND token_count>=32768 AND item_id>%s '
-                               'ORDER BY item_id LIMIT 256', ('test', b'Test', b'code', b'standard', b'RFC Editor', b'IETF RFC', last))
+                               'ORDER BY item_id LIMIT 256', (b'Test', b'code', b'standard', b'RFC Editor', b'IETF RFC', last))
             stats['selected'] += len(rows)
             for row in rows:
                 ref = f'item:{row["item_id"]}'
@@ -52,7 +52,7 @@ def iter_mysql_candidates(errors, stats):
                     errors.append(dict(ref=ref, reason='missing_final_text_location'))
                     continue
                 try:
-                    data = Path(row['text_location']).read_bytes()
+                    data = store.objects.read(row['text_location'])
                     text = data.decode('utf-8', errors='strict')
                     if not text.strip():
                         raise ValueError('empty')
@@ -239,12 +239,12 @@ def main():
     parser.add_argument('--documents', action='append', type=Path, help='Repeatable directories of *.clean.txt; default standards and validation/documents')
     parser.add_argument('--tokenizer', type=Path, default=WORK / 'models/qwen2.5.json')
     parser.add_argument('--documents-only', action='store_true', help='Do not open the MySQL ledger')
-    parser.add_argument('--scratch-dir', type=Path, help='Existing local scratch directory for temporary original-line index')
+    parser.add_argument('--scratch-dir', type=Path, help='Reserved for existing callers. Small offline samples run in memory.')
     parser.add_argument('--pair-labels', type=Path, help='Label CSV with left,right,label,reviewer,basis (near, distinct, unresolved)')
     parser.add_argument('--source-links', type=Path, help='Source nominations CSV (left,right,basis,evidence)')
     args = parser.parse_args()
     started = time.perf_counter()
-    errors, document_inputs, quality = [], [], []
+    errors, document_inputs = [], []
     stats = Counter()
 
     def candidates():
@@ -254,16 +254,14 @@ def main():
             args.documents if args.documents is not None else [WORK / 'standards', WORK / 'validation/documents'],
             args.tokenizer, errors, document_inputs)
 
-    def inspected():
-        for candidate in candidates():
-            quality.append(inspect_quality(candidate))
-            yield candidate
-
-    with external_comparison(inspected(), separate_context=True, scratch_dir=args.scratch_dir) as (overlap, members, load):
-        mapped = retrieve_source_pairs(members, load=load,
-                                       source_links=iter_source_links(args.source_links) if args.source_links else ())
-        independent = (independent_pair_validation(args.pair_labels, overlap, mapped, load)
-                       if args.pair_labels else None)
+    members = list(candidates())
+    quality = [inspect_quality(candidate) for candidate in members]
+    overlap = compare_candidates(members, separate_context=True)
+    mapped = retrieve_source_pairs(members, source_links=iter_source_links(args.source_links) if args.source_links else ())
+    independent = None
+    if args.pair_labels:
+        by_ref = {item.ref: item for item in members}
+        independent = independent_pair_validation(args.pair_labels, overlap, mapped, by_ref.__getitem__)
     n_documents = len(members) - stats['read']
     controls = known_case_validation()
     development = development_validation(quality, overlap)
@@ -306,7 +304,7 @@ def main():
               'item:N 定位数据库原件；document:D:F 同时保留 relative_file 相对文件路径，以便新增文件改变排序后仍可定位原件。不输出绝对路径或含个人账户的原始出处字段。\n',
               '脚本：scripts/screen_candidates.py；指定数据库环境后可用 --documents 多次增加目录、--output 写入其他 work/ 子目录。\n',
               f'读取失败或目录缺失 {len(errors)} 项在 summary.json 保留，其他独立对象继续。耗时 {summary["elapsed_s"]:.3f} 秒。\n']
-    readme.append('全批字面行与配对索引在本机临时目录，正文逐件或逐对读取；报告元数据随证据量增长。\n')
+    readme.append('小样本正文与行索引驻内存，规模化提名请用签名归并。\n')
     readme.append('--pair-labels 对已标注对要求 reviewer、basis；独立性仍需人工核实。缺正文和未标注不计指标，手工来源指定配对不计自动召回。\n')
     readme.append('source-pairs.json 将原路径或 --source-links 提供的候选与原文及改名证据分开；两者都不能单独判重。\n')
     readme.append('\n## 开发对照及新对象分开统计\n\n')

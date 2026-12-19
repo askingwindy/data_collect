@@ -5,7 +5,7 @@ Apply creates a separate body and records an item-level correction transaction;
 raw files, old bodies, IDs, attempts and prior reviews are retained.
 """
 import argparse
-from contextlib import ExitStack
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import sys
@@ -13,7 +13,7 @@ import sys
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from datacollect.pipeline import FIELDS, manifest, write_once
+from datacollect.pipeline import FIELDS, manifest, prepare
 from datacollect.store import ROOT, Store
 from datacollect.text import CounterTokens, clean, find_pii_candidates, length_status
 
@@ -30,31 +30,12 @@ def key(row):
     return tuple(row[k] for k in KEYS)
 
 
-def safe_path(path, label):
-    path = Path(path)
-    if path.is_symlink() or not path.is_file():
-        raise Conflict(f'{label} must be a retained regular file')
-    return path
-
-
-def matches(store, row, body):
-    scope = " AND sample_group='test'" if row['sample_group'] == 'test' else " AND sample_group<>'test'"
-    candidates = store.query('SELECT item_id,text_location FROM data_candidate WHERE text_bytes=%s AND line_breaks=%s '
-                             'AND text_location IS NOT NULL AND item_id<>%s' + scope,
-                             (len(body), body.count(b'\n'), row['item_id']))
-    return [other['item_id'] for other in candidates
-            if safe_path(other['text_location'], 'Other final body').read_bytes() == body]
-
-
 def protected(store, row):
     item_id = row['item_id']
-    if row.get('duplicate_of') is not None:
-        raise Conflict('Object already depends on a same-body representative')
     checks = [
         ("SELECT review_id FROM data_review WHERE item_id=%s AND check_name='independent_quality' LIMIT 1", 'Object has an independent quality decision'),
         ('SELECT item_id FROM data_selection WHERE item_id=%s LIMIT 1', 'Object has a selection record'),
         ('SELECT item_id FROM output_delivery_sample WHERE item_id=%s LIMIT 1', 'Object has an assigned delivery position'),
-        ('SELECT item_id FROM data_candidate WHERE duplicate_of=%s LIMIT 1', 'Another object depends on this representative'),
         ("SELECT attempt_id FROM data_collection_attempt WHERE item_id=%s AND outcome='working' LIMIT 1", 'Object has an active processing attempt'),
     ]
     for sql, reason in checks:
@@ -67,99 +48,73 @@ def inspect(store, row, registered, counter, directory):
         raise Conflict('Manifest differs from current original registration')
     if row['status'] not in ALLOWED or row['token_count'] is None:
         raise Conflict('Only completed pending_review/rejected/boundary objects are supported')
-    if not row.get('raw_location') or not row.get('text_location'):
-        raise Conflict('Missing retained original or final body')
-    raw_path = safe_path(row['raw_location'], 'Original')
-    old_path = safe_path(row['text_location'], 'Old final body')
-    raw, old = raw_path.read_bytes(), old_path.read_bytes()
+    if not row.get('raw_location') or not row.get('rights_location'):
+        raise Conflict('Missing retained original or rights')
+    raw = store.objects.read(row['raw_location'])
+    rights = store.objects.read(row['rights_location'])
     if len(raw) != row['expected_bytes']:
         raise Conflict('Retained original length differs from registration')
-    try:
-        old_text = old.decode('utf-8')
-    except UnicodeError:
-        raise Conflict('Old final body is not UTF-8') from None
-    before_count = counter.count(old_text)
-    if (len(old), old_text.count('\n'), before_count) != (row['text_bytes'], row['line_breaks'], row['token_count']):
+    old_key = row['text_location']
+    old = store.objects.read(old_key) if old_key else None
+    if old is not None and (len(old), old.count(b'\n'), counter.count(old.decode())) != (
+            row['text_bytes'], row['line_breaks'], row['token_count']):
         raise Conflict('Old final-body metrics differ from ledger')
     text, note = clean(raw, row.get('primary_language'))
-    new = text.encode('utf-8')
-    after_count = counter.count(text)
-    old_note = json.loads(row.get('processing_note') or '{}')
-    stats = dict(item_id=row['item_id'], before_tokens=before_count, after_tokens=after_count,
-                 before_bytes=len(old), after_bytes=len(new), before_status=row['status'],
-                 after_status=length_status(after_count),
-                 before_anonymized_unique_values=old_note.get('anonymized_unique_values', {}),
+    new = text.encode()
+    status, reason, plan, processing = prepare(store, row, text, rights, counter)
+    note.update(processing)
+    metrics = plan or note['screened_out']
+    stats = dict(item_id=row['item_id'], before_tokens=row['token_count'], after_tokens=metrics['token_count'],
+                 before_bytes=row['text_bytes'], after_bytes=len(new), before_status=row['status'], after_status=status,
+                 before_anonymized_unique_values=json.loads(row.get('processing_note') or '{}').get('anonymized_unique_values', {}),
                  after_anonymized_unique_values=note.get('anonymized_unique_values', {}))
-    if old == new:
+    if old == new or (old is None and not plan and row['status']==status and row['token_count']==metrics['token_count']
+                      and row['text_bytes']==len(new) and row['line_breaks']==text.count('\n')):
         previous = store.query("SELECT reason FROM data_review WHERE item_id=%s AND check_name=%s AND result='corrected' ORDER BY review_id DESC LIMIT 1",
                                (row['item_id'], CHECK))
-        already = bool(previous and json.loads(previous[0]['reason']).get('new_text_location') == str(old_path.resolve()))
+        already = bool(previous and json.loads(previous[0]['reason']).get('new_text_location') == old_key)
         return dict(result='already_corrected' if already else 'unchanged', **stats), None
     protected(store, row)
     if find_pii_candidates(text):
         raise Conflict('Recognized contact information remains after cleaning')
-    if matches(store, row, old):
-        raise Conflict('Old body has another same-body object; representative correction needs explicit handling')
-    if matches(store, row, new):
-        raise Conflict('New body conflicts with another object; representative correction needs explicit handling')
-    target = directory / 'text' / f'{row["item_id"]}.txt' if directory else None
-    if target:
-        if target.resolve() in (raw_path.resolve(), old_path.resolve()):
-            raise Conflict('Correction must retain both the original and the old final body')
-        if target.exists() and (target.is_symlink() or not target.is_file() or target.read_bytes() != new):
-            raise Conflict('Correction destination already contains different data')
     return dict(result='eligible', **stats), dict(raw=raw, old=old, new=new, note=note,
-                                                raw_path=raw_path, old_path=old_path, target=target)
+                                                plan=plan, reason=reason)
 
 
 def correct_one(store, row, registered, counter, directory, reason):
-    # Existing body-group locks also serialize against processing and selection.
-    preview, plan = inspect(store, row, registered, counter, directory)
-    if plan is None:
-        return preview
-    groups = sorted({(len(plan['old']), plan['old'].count(b'\n')),
-                     (len(plan['new']), plan['new'].count(b'\n'))})
-    with ExitStack() as stack:
-        for size, lines in groups:
-            stack.enter_context(store.group_lock(size, lines, row['sample_group']))
+    result, change = inspect(store, row, registered, counter, directory)
+    if change is None:
+        return result
+    plan = change['plan']
+    target = plan['text_location'] if plan else None
+    if target:
+        store.objects.put(target, change['new'])
+    if (store.objects.read(row['raw_location']) != change['raw'] or
+            (row['text_location'] and store.objects.read(row['text_location']) != change['old'])):
+        raise Conflict('Retained object changed during publication')
+    with store.group_lock(row['text_id']) if row['text_id'] else nullcontext():
         store.conn.begin()
         try:
             store.query('SELECT item_id FROM data_candidate WHERE item_id=%s FOR UPDATE', (row['item_id'],))
             current = store.items([row['item_id']])[0]
-            result, plan = inspect(store, current, registered, counter, directory)
-            if plan is None:
-                store.conn.rollback()
-                return result
-            if (len(plan['old']), plan['old'].count(b'\n')) not in groups or (len(plan['new']), plan['new'].count(b'\n')) not in groups:
-                raise Conflict('Body changed while acquiring correction locks')
-            write_once(plan['target'], plan['new'])
-            if (plan['target'].read_bytes() != plan['new']
-                    or plan['raw_path'].read_bytes() != plan['raw']
-                    or plan['old_path'].read_bytes() != plan['old']):
-                raise Conflict('Retained or new body changed during publication')
-            # Re-read and recount the published bytes before the DB can reference them.
-            if counter.count(plan['target'].read_bytes().decode('utf-8')) != result['after_tokens']:
-                raise Conflict('Published final-body count differs')
-            evidence = dict(scope='Retained-original correction; no download or independent quality approval',
-                            original_location=str(plan['raw_path'].resolve()),
-                            old_text_location=str(plan['old_path'].resolve()),
-                            new_text_location=str(plan['target'].resolve()), reason=reason,
-                            old_reason=current['reason'], old_processing_note=current['processing_note'],
+            if any(current[k] != row[k] for k in ('text_id','status','attempts','processing_note','raw_location','rights_location')):
+                raise Conflict('Source changed during reclean')
+            protected(store, current)
+            text_id = store.bind_text(plan)
+            evidence = dict(original_location=row['raw_location'], old_text_location=row['text_location'],
+                            old_text_id=row['text_id'], new_text_id=text_id, new_text_location=target, reason=reason,
+                            old_reason=row['reason'], old_processing_note=row['processing_note'],
                             **{k: v for k, v in result.items() if k != 'result'})
-            store.execute('UPDATE data_candidate SET text_location=%s,text_bytes=%s,line_breaks=%s,token_count=%s,'
-                          'status=%s,processing_note=%s,reason=%s WHERE item_id=%s',
-                          (str(plan['target'].resolve()), len(plan['new']), plan['new'].count(b'\n'),
-                           result['after_tokens'], result['after_status'], json.dumps(plan['note'], ensure_ascii=False),
-                           'Recleaned retained original; independent review remains pending', current['item_id']))
-            store.event(current['item_id'], CHECK, 'corrected', json.dumps(evidence, ensure_ascii=False))
-            if plan['note'].get('semantic_change_review_required'):
-                store.event(current['item_id'], 'semantic_change', 'hold',
-                            json.dumps({'processing_note': plan['note']}, ensure_ascii=False))
+            store.execute('UPDATE data_candidate SET text_id=%s,status=%s,processing_note=%s,reason=%s WHERE item_id=%s',
+                          (text_id, result['after_status'], json.dumps(change['note']), change['reason'], row['item_id']))
+            store.event(row['item_id'], CHECK, 'corrected', json.dumps(evidence, ensure_ascii=False))
+            if change['note'].get('semantic_change_review_required'):
+                store.event(row['item_id'], 'semantic_change', 'hold',
+                            json.dumps({'processing_note': change['note']}, ensure_ascii=False))
             store.conn.commit()
             return dict(result, result='corrected')
         except BaseException:
             store.conn.rollback()
-            # A published but unreferenced complete body is retained for an exact-byte retry.
             raise
 
 

@@ -1,7 +1,7 @@
 """Offline screening of registered standards alongside code and loose documents."""
 import io
 import json
-import sqlite3
+import os
 import sys
 import tempfile
 import unittest
@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from datacollect.screening import Candidate, compare_candidate_pair
+from datacollect.store import Store
 from scripts.screen_candidates import main
 
 
@@ -25,11 +26,11 @@ class RFCScreeningTests(unittest.TestCase):
                        (4, 'Test', 'Test'), (5, 'RFC Editor', 'Other')]
             rows = []
 
-            def add(item, source, text=standard, group='main', tokens=32768):
+            def add(item, source, text=standard, tokens=32768):
                 path = folder / f'{item}.txt'
                 if text:
                     path.write_text(text, encoding='utf-8')
-                rows.append((item, source, 'code' if source in (2, 4) else 'standard', group,
+                rows.append((item, source, 'code' if source in (2, 4) else 'standard', item,
                              f'rfc{item}' if source == 1 else 'main.c',
                              'Plain Text' if source == 1 else 'C', tokens, 'rejected',
                              str(path) if text is not None else None, len((text or '').encode()), (text or '').count('\n')))
@@ -39,32 +40,41 @@ class RFCScreeningTests(unittest.TestCase):
             add(3, 1, '')
             add(4, 1, 'Different introductory text\n' + common)
             add(5, 2, '/*\n' + ''.join(common.splitlines(keepends=True)[:8]) + '*/\nint main(void) { return 0; }\n')
-            add(6, 1, group='test')
+            add(6, 4)
             add(7, 1, tokens=32767)
             add(8, 3)
             add(9, 4)
             add(10, 5)
 
-            # Exercise the actual selection predicates over literal fixtures only.
-            db = sqlite3.connect(':memory:')
-            self.addCleanup(db.close)
-            db.row_factory = sqlite3.Row
+            db = Store() if os.environ.get('DATACOLLECT_MYSQL_TESTS') == '1' else None
+            if db:
+                self.addCleanup(db.close)
 
             def query(sql, args=()):
                 if not sql.startswith('SELECT '):
                     return []
-                cte = ('WITH data_source_registry(source_id,channel,project) AS (VALUES '
-                       + ','.join(['(?,?,?)'] * len(sources))
-                       + '), data_candidate(item_id,source_id,kind,sample_group,native_key,primary_language,token_count,'
-                         'status,text_location,text_bytes,line_breaks) AS (VALUES '
-                       + ','.join(['(?,?,?,?,?,?,?,?,?,?,?)'] * len(rows)) + ') ')
-                values = [v for row in sources + rows for v in row]
-                values.extend(v.decode() if isinstance(v, bytes) else v for v in args)
-                return [dict(row) for row in db.execute(cte + sql.replace('%s', '?'), values)]
+                self.assertIn('token_count>=32768', sql)
+                self.assertEqual(args, (b'Test', b'code', b'standard', b'RFC Editor', b'IETF RFC', 0))
+                if db:
+                    # Exercise the actual predicates with literal MySQL rows, without creating tables.
+                    def values(count, width):
+                        return 'VALUES ' + ','.join(['ROW(' + ','.join(['%s']*width) + ')']*count)
+
+                    cte = ('WITH data_source_registry(source_id,channel,project) AS (' + values(len(sources), 3)
+                           + '), data_candidate(item_id,source_id,kind,text_id,native_key,primary_language) AS ('
+                           + values(len(rows), 6) + '), '
+                           'data_text(text_id,token_count,status,text_location,text_bytes,line_breaks) AS ('
+                           + values(len(rows), 6) + ') ')
+                    fixtures = sources + [r[:6] for r in rows] + [(r[3], *r[6:]) for r in rows]
+                    return db.query(cte + sql, tuple(v for r in fixtures for v in r) + args)
+                columns = ('item_id source_id kind text_id native_key primary_language token_count '
+                           'status text_location text_bytes line_breaks').split()
+                return [dict(zip(columns, row), channel=sources[row[1]-1][1]) for row in rows[:5]]
 
             store = Mock(simulation=False)
             store.query.side_effect = query
-            argv = ['screen_candidates', '--documents', tmp, '--output', str(output), '--scratch-dir', tmp]
+            store.objects.read.side_effect = lambda key: Path(key).read_bytes()
+            argv = ['screen_candidates', '--documents', tmp, '--output', str(output)]
             with patch('scripts.screen_candidates.Store', return_value=store), patch.object(sys, 'argv', argv), \
                     patch('scripts.screen_candidates.CounterTokens') as counter, redirect_stdout(io.StringIO()):
                 counter.return_value.count.return_value = 32768

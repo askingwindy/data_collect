@@ -38,9 +38,10 @@ class SelectionHoldTests(unittest.TestCase):
         item = self.store.register(dict(channel='GitHub', project=f'fixtures/{self.folder.name}', kind='code',
             native_key=key, url=f'https://raw.githubusercontent.com/fixtures/{self.folder.name}/main/{key}',
             rights_url=f'https://github.com/fixtures/{self.folder.name}/blob/main/LICENSE', domain='Test', primary_language='Python',
-            type='fixture', expected_bytes=len(raw)), sample_group='test')
-        write_once(self.folder/'raw'/f'{item}.txt', raw)
-        process(self.store, self.store.claim([item], 'hold-regression'), self.counter)
+            type='fixture', expected_bytes=len(raw)))
+        process(self.store, self.store.claim([item], 'hold-regression'), self.counter,
+                lambda db,row: (raw,b'Fixture licence',{}))
+        self.store.execute("UPDATE data_text JOIN data_candidate USING(text_id) SET dedup_state='checked' WHERE item_id=%s",(item,))
         return item
 
     def quality(self, item, decision='passed'):
@@ -77,7 +78,7 @@ class SelectionHoldTests(unittest.TestCase):
         self.quality(first); self.quality(second)
         self.hold(second, 'technical_exclusion_suggested', 'net_technical_rights')
         self.quality(first, 'rejected')
-        selected = self.store.query("SELECT item_id FROM data_selection WHERE item_id IN (%s,%s) AND status='selected'", (first,second))
+        selected = self.store.query("SELECT item_id FROM data_selection WHERE item_id IN (%s,%s)", (first,second))
         self.assertEqual(selected, [])
         self.quality(second, 'rejected')
         self.assertEqual(self.store.items([second])[0]['status'], 'quality_rejected')

@@ -1,8 +1,53 @@
+import json
+import tempfile
 import unittest
-from datacollect.screening import Candidate, compare_candidates, compare_candidate_pair, known_case_validation
+from pathlib import Path
+
+from datacollect.screening import Candidate, compare_candidates, compare_candidate_pair, known_case_validation, retrieve_source_pairs
+from scripts.screen_candidates import independent_pair_validation, iter_source_links
+
+
+def body(name):
+    return '\n'.join(f'{name}_{i:03d} = calculate_business_result({i})' for i in range(130))
 
 
 class PairEvidenceTests(unittest.TestCase):
+    def test_manual_labels_distinguish_automatic_miss_from_supplied_pair_hit(self):
+        source, moved, distinct = (body(n) for n in ('source', 'moved', 'independent'))
+        items = [Candidate('a', source, {'primary_language': 'Python'}),
+                 Candidate('b', moved, {'primary_language': 'Python'}),
+                 Candidate('c', distinct.replace('calculate_business_result', 'calculate_unrelated_value') + '\n# changed')]
+        with tempfile.TemporaryDirectory() as folder:
+            label_path = Path(folder) / 'labels.csv'
+            label_path.write_text('left,right,label,reviewer,basis\na,b,near,R1,manual reading\n'
+                                  'a,c,distinct,R2,manual reading\nb,c,unresolved,,\n'
+                                  'a,missing,near,R1,manual reading\n')
+            report = compare_candidates(items)
+            mapped = retrieve_source_pairs(items, source_links=[('a', 'b', 'project_family')])
+            self.assertEqual(mapped['pairs'][0]['action'], 'review_only')
+            scored = independent_pair_validation(label_path, report, mapped, {c.ref: c for c in items}.__getitem__)
+            self.assertEqual(scored['label_rows'], 4)
+            self.assertEqual(scored['assessed_pairs'], 2)
+            self.assertEqual(scored['automatic_retrieval']['false_negatives'], 1)
+            self.assertEqual(scored['supplied_pair_recognition']['true_positives'], 1)
+            self.assertEqual(scored['supplied_pair_recognition']['true_negatives'], 1)
+            self.assertEqual([r['reason'] for r in scored['skipped']], ['not_labelled', 'body_not_available'])
+
+    def test_source_link_evidence_stays_out_of_report_and_not_auto_reject(self):
+        items = [Candidate('a', body('source'), {'primary_language': 'Python'}),
+                 Candidate('b', body('target'), {'primary_language': 'Python'}),
+                 Candidate('c', 'a distinct object')]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'links.csv'
+            path.write_text('left,right,basis,evidence\na,b,release_build_mapping,private receipt\n'
+                            'a,c,dependency_mapping,another receipt\nx,c,project_family,private receipt\n')
+            result = retrieve_source_pairs(items, max_pairs=1, source_links=iter_source_links(path))
+            self.assertEqual(result['supplied_links_over_budget'], 1)
+            self.assertEqual(result['supplied_links_unavailable'], 1)
+            self.assertEqual(result['pairs'][0]['reasons'], ['supplied_release_build_mapping'])
+            self.assertEqual(result['pairs'][0]['action'], 'review_only')
+            self.assertNotIn('receipt', json.dumps(result))
+
     def test_preserve_literal_baseline_and_separate_retrieval_recognition(self):
         result = known_case_validation()
         self.assertEqual((result['true_positive_hits'], result['false_positives'], result['misses']), (4, 1, 1))

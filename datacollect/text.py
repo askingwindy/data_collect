@@ -57,12 +57,59 @@ UNICODE_EXAMPLE = re.compile(r"""\bU\+FFFD[ \t]+(['"])\ufffd\1""", re.I)
 DECODE_EXPECTATION = re.compile(r'\[errors\.UndecodableBytesDefect\](?:\s*\*\s*(\d+))?,')
 
 
-def unexplained_replacement(text):
+def _rust_utf8_expectation(lines, i):
+    # A single high byte immediately before the closing quote cannot complete UTF-8.
+    expected = re.fullmatch(r'assert_eq!\(\w+(?:\.\w+\(\))?\["(\w+)"\],\s*"([^"\\\ufffd]+)\ufffd"\.into\(\)\);',
+                            lines[i].strip())
+    if not expected or not expected[2].isascii():
+        return False
+    for j in range(i - 1, max(0, i - 21), -1):
+        if lines[j].strip() == '}':
+            return False
+        if not re.match(r'(?:async )?fn ', lines[j].strip()):
+            continue
+        if (not re.fullmatch(r'#\[(?:\w+::)?test\]', lines[j-1].strip())
+                or not re.fullmatch(r'(?:async )?fn \w*(?:non|invalid)_utf8\w*\(\) \{', lines[j].strip())):
+            return False
+        field = re.escape(r'\"' + expected[1] + r'\":') + r'\s*' + re.escape(r'\"' + expected[2])
+        return any(re.fullmatch(r'let \w+ = b"(?:[^"\\]|\\.)*";', line.strip())
+                   and re.search(field + r'\\x[89a-fA-F][0-9a-fA-F]\\"', line)
+                   for line in lines[j+1:i])
+    return False
+
+
+def _scrub_documentation(lines, i):
+    # Pair the documented Unicode default with a matching example in the same C comment.
+    start = i - 2 if '.scrub' in lines[i] else i
+    if start < 0 or start + 2 >= len(lines):
+        return False
+    default, gap, example = (line.strip() for line in lines[start:start+3])
+    if (not re.fullmatch(r"""\*\s+\(by default, <tt>"\ufffd"</tt> for a Unicode encoding, <tt>'\?'</tt> otherwise\):""", default)
+            or gap != '*'):
+        return False
+    context = '\n'.join(lines[max(0, start-12):start]).rpartition('/*')
+    if (not context[1] or not re.match(r'\s*\*\s+call-seq:\s*\*\s+scrub\(', context[2])
+            or '*/' in context[2] or 'invalid byte sequence' not in context[2]
+            or not any(line.strip() == '*/' for line in lines[start+3:start+25])):
+        return False
+    # Each isolated continuation byte yields exactly one replacement. Match the entire output.
+    match = re.fullmatch(r'\*\s+"(\w+(?:\\x[89aAbB][0-9a-fA-F])+\w+)"\.scrub\s+# => "([^"]+)"', example)
+    return bool(match and match[1].isascii() and re.sub(r'\\x..', '\ufffd', match[1]) == match[2])
+
+
+def unexplained_replacement(text, language=None):
     # Count only unexplained characters. The source and its byte offsets stay intact.
     if '\ufffd' not in text:
         return False
-    lines = UNICODE_EXAMPLE.sub('', text).split('\n')
+    lines = text.split('\n')
     for i, line in enumerate(lines):
+        if '\ufffd' not in line:
+            continue
+        if language == 'Rust' and _rust_utf8_expectation(lines, i):
+            continue
+        if language == 'C' and _scrub_documentation(lines, i):
+            continue
+        line = UNICODE_EXAMPLE.sub('', line)
         if '\ufffd' not in line:
             continue
         # An email parser test can deliberately show the expected decoded value
@@ -221,7 +268,7 @@ def find_pii_candidates(value):
 
 def clean(raw, language=None):
     text = raw.decode('utf-8-sig', errors='strict').replace('\r\n', '\n').replace('\r', '\n')
-    if not text.strip() or '\x00' in text or unexplained_replacement(text):
+    if not text.strip() or '\x00' in text or unexplained_replacement(text, language):
         raise ValueError('Empty, binary or replacement-character text')
     if text.lstrip().lower().startswith(('<!doctype html', '<html', 'version https://git-lfs.github.com/spec/')):
         raise ValueError('HTML or Git LFS pointer, not the native raw file')

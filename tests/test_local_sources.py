@@ -55,7 +55,7 @@ class LocalSourceTests(unittest.TestCase):
             results=run(self.store,ids,'offline-mixed',self.counter,fetcher=fetch_cached)
             self.assertEqual(run(self.store,ids,'offline-repeat',self.counter,fetcher=fetch_cached),[])
         self.assertEqual(len(results),2)
-        self.assertEqual([r['status'] for r in self.store.items(ids)],['pending_review','duplicate'])
+        self.assertEqual([r['status'] for r in self.store.items(ids)],['pending_review','pending_review'])
         self.assertEqual([r['attempts'] for r in self.store.items(ids)],[1,1])
         self.assertEqual([r['requests'] for r in self.store.query('SELECT requests FROM data_collection_attempt WHERE item_id IN (%s,%s)',ids)],[0,0])
 

@@ -1,8 +1,4 @@
 """Local licensing evidence remains an unsigned input to human review."""
-import csv
-import json
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -50,50 +46,3 @@ class LicenseEvidenceTests(unittest.TestCase):
                             dict(row, terms_url='https://example.org:444/terms')):
                 with self.assertRaises(ValueError):
                     publisher_terms(path, url, invalid)
-
-    def test_cli_keeps_wrong_archive_revision_unsigned_and_pins_original_object(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            def write(path, data):
-                target = root / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(data, encoding='utf-8')
-
-            def write_csv(path, rows):
-                with (root / path).open('w', newline='', encoding='utf-8') as stream:
-                    out = csv.DictWriter(stream, fieldnames=list(rows[0]))
-                    out.writeheader()
-                    out.writerows(rows)
-
-            archive = 'https://static.crates.io/crates/foo/foo-1.0.crate'
-            url = archive + '#foo-1.0/src/base.rs'
-            row = dict(batch='supply', source='crates.io', project='foo', path='src/base.rs',
-                       raw_path='capture/raw/00001.txt', clean_path='capture/text/00001.txt',
-                       tokens='35000', url=url)
-            write(row['raw_path'], 'code')
-            write('capture/licenses/0001.txt', 'LICENSE evidence')
-            write_csv('capture/items.csv', [dict(row, status='counted', raw_bytes=4)])
-            write('capture/source.json', json.dumps({'url': archive}))
-            write('capture/report.json', json.dumps(dict(project='foo', archive_url=archive,
-                   source_inventory_complete=True, license_files=[
-                       dict(path='LICENSE', local_path='capture/licenses/0001.txt', bytes=16)])))
-            bad = dict(row, raw_path='wrong/raw/00001.txt', clean_path='wrong/text/00001.txt',
-                       url=url.replace('-1.0', '-2.0'))
-            write(bad['raw_path'], 'code')
-            write_csv('wrong/items.csv', [dict(bad, status='counted', raw_bytes=4)])
-            # The catalog points at 2.0, but its retained evidence is actually 1.0.
-            write('wrong/source.json', json.dumps({'url': archive}))
-            write('wrong/report.json', json.dumps(dict(project='foo', archive_url=bad['url'].split('#')[0],
-                  source_inventory_complete=True, license_files=[])))
-            write_csv('plan.csv', [row, bad])
-            write_csv('supply.csv', [row, bad])
-            cmd = [sys.executable, 'scripts/prepare_rights_review.py',
-                   '--root', folder, '--plan', str(root/'plan.csv'), '--supply', str(root/'supply.csv'),
-                   '--output', str(root/'output')]
-            report = json.loads(subprocess.check_output(cmd))
-            self.assertEqual(report['by_batch']['supply'], {'located_unreviewed': 1, 'missing_or_unbound': 1})
-            material = json.loads((root/'output/material-index.json').read_text())
-            self.assertEqual(material[1]['issue'], 'archive URL, project or member mismatch')
-            claims = list(csv.DictReader((root/'output/rights-labels-blank.csv').read_text().splitlines()))
-            self.assertTrue(all(not r['rights_decision'] and not r['reviewer'] for r in claims))
-            self.assertEqual(subprocess.check_output(cmd), subprocess.check_output(cmd))

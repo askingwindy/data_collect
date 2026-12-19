@@ -3,12 +3,14 @@ import csv
 import io
 import json
 import os
+import tempfile
 from collections import Counter
 from pathlib import Path
 
-from .pipeline import write_once
+from .objects import checked
 from .preview import sample, validate_sample
-from .selection import check_eligibility, eligible, latest_quality
+from .pair_review import open_pair
+from .selection import check_eligibility, eligible, latest_quality, require_resolved
 
 
 def batch_row(store, name):
@@ -47,7 +49,8 @@ def current_qualified(store, mapping):
                                   "AND check_name='independent_quality'", (mapping['review_id'], row['item_id']))
     selected = store.query('SELECT * FROM data_selection WHERE item_id=%s', (row['item_id'],))
     if (not decision or decision['result'] != 'passed' or not original_review
-            or original_review[0]['result'] != 'passed' or not selected or selected[0]['status'] != 'selected'):
+            or original_review[0]['result'] != 'passed' or not selected or selected[0]['text_id'] != mapping['text_id']
+            or mapping['text_id'] != row['text_id'] or selected[0]['review_id'] != decision['review_id']):
         raise ValueError(f'Quality/selection changed for assigned object {row["item_id"]}; correction required')
     row['_quality_verified'] = True
     return row
@@ -69,9 +72,7 @@ def reserve(store, batch, ids):
     for row in store.iter_items(ids):
         if store.query('SELECT item_id FROM output_delivery_sample WHERE item_id=%s', (row['item_id'],)):
             continue
-        if (row['sample_group'] == 'test') != (batch['scope'] == 'simulation'):
-            continue
-        selection = store.query("SELECT * FROM data_selection WHERE item_id=%s AND status='selected'", (row['item_id'],))
+        selection = store.query("SELECT * FROM data_selection WHERE item_id=%s", (row['item_id'],))
         if not selection:
             continue
         try:
@@ -88,20 +89,32 @@ def reserve(store, batch, ids):
                         'Delivery metadata/privacy validation failed; explicit review required')
             unassigned_failure(store, row['item_id'], 'metadata_or_final_body', error)
             continue
-        group = (row['text_bytes'], row['line_breaks'], row['sample_group'])
-        with store.group_lock(*group):
+        with store.group_lock(row['text_id']):
+            # Re-read immutable objects before taking any row lock, including on OSS.
+            try:
+                check_eligibility(store, row, replay=replay)
+            except (ValueError, OSError) as error:
+                unassigned_failure(store, row['item_id'], 'locked_eligibility_or_metadata', error)
+                continue
             store.conn.begin()
             try:
+                store.query('SELECT text_id FROM data_text WHERE text_id=%s FOR UPDATE', (row['text_id'],))
                 store.query('SELECT item_id FROM data_candidate WHERE item_id=%s FOR UPDATE', (row['item_id'],))
-                selected = store.query("SELECT * FROM data_selection WHERE item_id=%s AND status='selected' FOR UPDATE", (row['item_id'],))
+                selected = store.query("SELECT * FROM data_selection WHERE item_id=%s FOR UPDATE", (row['item_id'],))
                 if not selected or store.query('SELECT item_id FROM output_delivery_sample WHERE item_id=%s', (row['item_id'],)):
                     store.conn.commit()
                     continue
                 fresh = store.items([row['item_id']])[0]
                 try:
-                    if (fresh['text_bytes'], fresh['line_breaks'], fresh['sample_group']) != group:
+                    if fresh['text_id'] != row['text_id'] or selected[0]['text_id'] != row['text_id']:
                         raise ValueError('Object changed comparison bucket during reservation')
-                    fresh['_verified_text'] = check_eligibility(store, fresh, replay=replay).text
+                    if any(fresh[k] != row[k] for k in ('raw_location','rights_location','text_location',
+                                                          'primary_language','dedup_state','content_status','status')):
+                        raise ValueError('Source eligibility changed during reservation')
+                    if open_pair(store, fresh['text_id']):
+                        raise ValueError('New pair during reservation')
+                    require_resolved(store, fresh, replay.note, True)
+                    fresh['_verified_text'] = replay.text
                     fresh['_quality_verified'] = True
                     formal_sample(fresh, previous=validated)
                 except (ValueError, OSError) as error:
@@ -111,21 +124,15 @@ def reserve(store, batch, ids):
                 decision = latest_quality(store, row['item_id'])
                 if not decision or decision['result'] != 'passed' or decision['review_id'] != selected[0]['review_id']:
                     raise ValueError('Selection no longer matches independent quality decision')
-                text = fresh['_verified_text'].encode('utf-8')
-                others = store.query('SELECT d.*,i.text_location FROM output_delivery_sample d JOIN data_candidate i USING(item_id) '
-                                     'JOIN output_delivery_batch b USING(batch_id) '
-                                     "WHERE i.text_bytes=%s AND i.line_breaks=%s AND b.scope=%s AND "
-                                     "(i.sample_group='test')=%s",
-                                     (row['text_bytes'], row['line_breaks'], batch['scope'], row['sample_group']=='test'))
-                if any(assigned_body(store, r) == text.decode('utf-8') for r in others):
+                if store.query('SELECT item_id FROM output_delivery_sample WHERE text_id=%s', (row['text_id'],)):
                     store.event(row['item_id'], 'delivery', 'already_represented', 'Same final full body already assigned')
                     store.conn.commit()
                     continue
                 part_no, line_no = number // batch['rows_per_part'] + 1, number % batch['rows_per_part'] + 1
                 store.execute('INSERT INTO output_delivery_part(batch_id,part_no) VALUES(%s,%s) '
                               'ON DUPLICATE KEY UPDATE part_no=VALUES(part_no)', (batch_id, part_no))
-                store.execute('INSERT INTO output_delivery_sample(item_id,batch_id,review_id,part_no,line_no) VALUES(%s,%s,%s,%s,%s)',
-                              (row['item_id'], batch_id, decision['review_id'], part_no, line_no))
+                store.execute('INSERT INTO output_delivery_sample(item_id,text_id,batch_id,review_id,part_no,line_no) VALUES(%s,%s,%s,%s,%s,%s)',
+                              (row['item_id'], row['text_id'], batch_id, decision['review_id'], part_no, line_no))
                 store.event(row['item_id'], 'delivery', 'assigned', f'Batch {batch_id}, part {part_no}, line {line_no}')
                 store.conn.commit()
                 number += 1
@@ -141,33 +148,32 @@ def reserve(store, batch, ids):
 
 def assigned_body(store, record):
     batch = store.query('SELECT directory,status FROM output_delivery_batch WHERE batch_id=%s', (record['batch_id'],))[0]
-    path = Path(batch['directory']) / 'data' / part_name(record['part_no'])
-    if path.exists():
-        with path.open(encoding='utf-8') as stream:
-            for n, line in enumerate(stream, 1):
-                if n == record['line_no']:
-                    return json.loads(line)['text']
-        raise ValueError('Historical assigned row is missing')
-    if batch['status'] not in ('planning', 'writing'):
+    key = batch['directory'] + '/' + part_name(record['part_no'])
+    if not store.objects.exists(key):
         raise ValueError('Historical delivery part is missing')
-    return Path(record['text_location']).read_bytes().decode('utf-8')
+    with store.objects.local(key) as path, path.open(encoding='utf-8') as stream:
+        for n, line in enumerate(stream, 1):
+            if n == record['line_no']:
+                return json.loads(line)['text']
+    raise ValueError('Historical assigned row is missing')
 
 
 def scan(store, batch, counter, part_totals=None):
     """Read one object at a time; candidate groups use DB indexes, not a body cache."""
     parts = store.query('SELECT * FROM output_delivery_part WHERE batch_id=%s ORDER BY part_no', (batch['batch_id'],))
-    directory = Path(batch['directory'])
+    directory = batch['directory']
     expected_names = {part_name(p['part_no']) for p in parts}
-    if not parts or {p.name for p in (directory / 'data').glob('*.jsonl')} != expected_names:
+    if not parts or {n for n in store.objects.names(directory) if n.endswith('.jsonl')} != expected_names:
         raise ValueError('Missing or extra delivery part')
     stats = {'rows': 0, 'file_bytes': 0, 'total_tokens': 0, 'min_tokens': None,
              'exact_duplicate_excess': 0, 'scope': batch['scope']}
     dimensions = {k: Counter() for k in ('language', 'domain', 'source', 'project')}
     for part in parts:
-        path = directory / 'data' / part_name(part['part_no'])
+        key = directory + '/' + part_name(part['part_no'])
         planned = mappings(store, batch['batch_id'], part['part_no'])
         count, tokens = 0, 0
-        with path.open(encoding='utf-8', newline='') as stream:
+        with store.objects.local(key) as path, path.open(encoding='utf-8', newline='') as stream:
+            file_bytes = path.stat().st_size
             for line_no, line in enumerate(stream, 1):
                 if line_no > len(planned):
                     raise ValueError(f'Extra row in {path.name}:{line_no}')
@@ -175,8 +181,6 @@ def scan(store, batch, counter, part_totals=None):
                 if mapping['line_no'] != line_no:
                     raise ValueError('Noncontiguous registered line numbers')
                 row = current_qualified(store, mapping)
-                if (row['sample_group'] == 'test') != (batch['scope'] == 'simulation'):
-                    raise ValueError('Assigned object differs from batch scope')
                 obj = json.loads(line)
                 expected = formal_sample(row)
                 # Equality alone equates bool/int and int/float. Keep field
@@ -188,12 +192,9 @@ def scan(store, batch, counter, part_totals=None):
                 actual = counter.count(text)
                 if actual < 32768 or actual != row['token_count']:
                     raise ValueError('Final exported token count differs or is short')
-                candidates = store.query('SELECT d.*,i.text_location FROM output_delivery_sample d JOIN data_candidate i USING(item_id) '
-                                         'JOIN output_delivery_batch b USING(batch_id) '
-                                         "WHERE i.text_bytes=%s AND i.line_breaks=%s AND d.item_id<>%s "
-                                         "AND b.scope=%s AND (i.sample_group='test')=%s",
-                                         (len(text.encode('utf-8')), text.count('\n'), row['item_id'],
-                                          batch['scope'], row['sample_group']=='test'))
+                candidates = store.query('SELECT d.* FROM output_delivery_sample d JOIN data_text t USING(text_id) '
+                                         'WHERE t.text_bytes=%s AND t.line_breaks=%s AND d.item_id<>%s',
+                                         (len(text.encode()), text.count('\n'), row['item_id']))
                 if any(assigned_body(store, other) == text for other in candidates):
                     raise ValueError('Same full body repeated across parts or batches')
                 count += 1
@@ -204,12 +205,12 @@ def scan(store, batch, counter, part_totals=None):
                     dimensions[dimension][value] += 1
         if count != len(planned) or not count:
             raise ValueError(f'Missing/empty registered rows in {path.name}')
-        if part['status'] == 'complete' and (part['row_count'], part['file_bytes'], part['total_tokens']) != (count, path.stat().st_size, tokens):
+        if part['status'] == 'complete' and (part['row_count'], part['file_bytes'], part['total_tokens']) != (count, file_bytes, tokens):
             raise ValueError('Completed part totals changed')
         if part_totals is not None:
-            part_totals.append((part['part_no'], count, path.stat().st_size, tokens))
+            part_totals.append((part['part_no'], count, file_bytes, tokens))
         stats['rows'] += count
-        stats['file_bytes'] += path.stat().st_size
+        stats['file_bytes'] += file_bytes
         stats['total_tokens'] += tokens
     stats['mean_tokens'] = stats['total_tokens'] / stats['rows']
     stats['parts'] = len(parts)
@@ -245,15 +246,15 @@ def quality_report(store, batch, stats):
              '| 编号 | 分片 | 行号 | 质审记录 |\n| --- | --- | --- | --- |\n']
     # Only compact metadata is accumulated; exported bodies are never retained in the report.
     for row in mappings(store, batch['batch_id']):
-        lines.append(f'| dc-{row["item_id"]:012d} | data/{part_name(row["part_no"])} | {row["line_no"]} | {row["review_id"]} |\n')
+        lines.append(f'| dc-{row["item_id"]:012d} | {part_name(row["part_no"])} | {row["line_no"]} | {row["review_id"]} |\n')
     return ''.join(lines)
 
 
 def documents(store, batch, stats, dimensions):
-    directory = Path(batch['directory'])
-    write_once(directory / 'metadata.csv', metadata(stats, dimensions).encode('utf-8'))
-    write_once(directory / 'readback.json', (json.dumps(stats, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
-    write_once(directory / '质检抽检报告.md', quality_report(store, batch, stats).encode('utf-8'))
+    directory = batch['directory']
+    store.objects.put(directory + '/metadata.csv', metadata(stats, dimensions).encode('utf-8'))
+    store.objects.put(directory + '/readback.json', (json.dumps(stats, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+    store.objects.put(directory + '/质检抽检报告.md', quality_report(store, batch, stats).encode('utf-8'))
     readme = f'''# 已登记分片的内部核验包
 
 批次 {batch['batch_id']}，范围 {batch['scope']}。仅内部核验，不表示已提交客户或采购验收。
@@ -262,33 +263,31 @@ def documents(store, batch, stats, dimensions):
 字段为 id/text/meta，顺序号沿用原件。meta 记录来源、领域、语言、最终 Token、类型与清洗状态，未知可选项为 null。
 Token 对完整最终正文以 Qwen2.5 tokenizer 编码，不加特殊符号、不截断、不填充，至少32768。
 全文直接比较去重，字节数与换行数仅找候选。独立质审承担来源、隐私、禁收、深度及近重复判断并留据。
-data/ 下分片按对象编号排列，每个物理行 json.loads(line) 得到一个完整对象。
+分片按对象编号排列，每个物理行 json.loads(line) 得到一个完整对象。
 metadata.csv、质检抽检报告.md、readback.json 均依据实际分片回读。file_bytes 只统计JSONL，配套件磁盘字节未计入。
 原件与许可位置留在内部数据库，不把原件和排错日志放进本包。多样性与总规模仍需另行验收。
 同批恢复重写未完成临时片，已完成文件不可覆盖。每个对象只可分配一个批次、分片与行号。
 复验命令为 `.venv/bin/python -m datacollect delivery-verify --batch {batch['name']}`。
 '''
-    write_once(directory / 'README.md', readme.encode('utf-8'))
+    store.objects.put(directory + '/README.md', readme.encode('utf-8'))
 
 
 def verify_documents(store, batch, stats, dimensions):
     """Validate companion files against the completed on-disk data scan."""
-    directory = Path(batch['directory'])
-    if stats != json.loads((directory / 'readback.json').read_text(encoding='utf-8')):
+    directory = batch['directory']
+    def read(name):
+        key = directory + '/' + name
+        if not store.objects.exists(key):
+            raise ValueError('Missing registered companion file: ' + name)
+        return store.objects.read(key).decode('utf-8')
+
+    if stats != json.loads(read('readback.json')):
         raise ValueError('Readback totals changed')
-    with (directory / 'metadata.csv').open(encoding='utf-8', newline='') as stream:
-        if list(csv.reader(stream)) != list(csv.reader(io.StringIO(metadata(stats, dimensions)))):
-            raise ValueError('Metadata differs from actual registered parts')
-    report_path = directory / '质检抽检报告.md'
-    if not report_path.exists():
-        readme = (directory / 'README.md').read_text(encoding='utf-8')
-        if 'metadata.csv、质检报告.md、readback.json' not in readme:
-            raise ValueError('Missing registered quality report')
-        report_path = directory / '质检报告.md'
-    report = report_path.read_text(encoding='utf-8')
-    if report != quality_report(store, batch, stats):
+    if list(csv.reader(io.StringIO(read('metadata.csv')))) != list(csv.reader(io.StringIO(metadata(stats, dimensions)))):
+        raise ValueError('Metadata differs from actual registered parts')
+    if read('质检抽检报告.md') != quality_report(store, batch, stats):
         raise ValueError('Report differs from assigned objects, positions or reviews')
-    if not (directory / 'README.md').read_text(encoding='utf-8').strip():
+    if not read('README.md').strip():
         raise ValueError('Missing dataset README')
 
 
@@ -304,14 +303,19 @@ def verify_delivery(store, name, counter, check_documents=True):
 
 def export_delivery(store, name, ids, directory, rows_per_part, counter, after_part=None):
     ids = sorted(set(ids))
-    directory = Path(directory).resolve()
+    if '/' in name:
+        raise ValueError('Batch name cannot contain a path')
+    directory_key = 'delivery/' + checked(name)
+    directory = Path(directory).resolve() if directory else store.work / directory_key
+    if directory != store.work / directory_key:
+        raise ValueError('Use the fixed batch directory below delivery/')
     if not name or len(name.encode()) > 128 or not ids or rows_per_part < 1:
         raise ValueError('Batch requires stable name, nonempty limited IDs and positive rows per part')
     if not directory.is_relative_to(store.work) or directory == store.work:
         raise ValueError('Batch directory must be below the configured work root')
     existing = store.query('SELECT name FROM output_delivery_batch WHERE name=%s', (name.encode(),))
     if not existing:
-        if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+        if store.objects.names(directory_key):
             raise ValueError('New delivery requires an empty directory separate from earlier previews')
         # Validate the full request before reserving even the first item.
         for offset in range(0, len(ids), 1000):
@@ -323,9 +327,9 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
     scope = 'simulation' if store.simulation else 'real'
     store.execute('INSERT INTO output_delivery_batch(name,directory,scope,rows_per_part,requested_ids,status) '
                   "VALUES(%s,%s,%s,%s,%s,'planning') ON DUPLICATE KEY UPDATE batch_id=LAST_INSERT_ID(batch_id)",
-                  (name.encode(), str(directory).encode(), scope, rows_per_part, json.dumps(ids)))
+                  (name.encode(), directory_key.encode(), scope, rows_per_part, json.dumps(ids)))
     batch = batch_row(store, name)
-    if (batch['directory'] != str(directory) or batch['scope'] != scope or batch['rows_per_part'] != rows_per_part
+    if (batch['directory'] != directory_key or batch['scope'] != scope or batch['rows_per_part'] != rows_per_part
             or json.loads(batch['requested_ids']) != ids):
         raise ValueError('Resume requires the same limited list, directory and part size')
     lock = f'dc:batch:{store.database}:{batch["batch_id"]}'
@@ -341,18 +345,18 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
             reserve(store, batch, ids)
         parts = store.query('SELECT * FROM output_delivery_part WHERE batch_id=%s ORDER BY part_no', (batch['batch_id'],))
         for part in parts:
-            target = directory / 'data' / part_name(part['part_no'])
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists():
-                partial = target.with_suffix('.partial')
-                with partial.open('w', encoding='utf-8', newline='\n') as stream:
+            key = directory_key + '/' + part_name(part['part_no'])
+            if not store.objects.exists(key):
+                if part['status'] == 'complete':
+                    raise ValueError('Published delivery part missing')
+                store.work.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=store.work, mode='w', encoding='utf-8', newline='\n') as stream:
                     for mapping in mappings(store, batch['batch_id'], part['part_no']):
                         row = current_qualified(store, mapping)
                         stream.write(json.dumps(formal_sample(row), ensure_ascii=False, separators=(',', ':')) + '\n')
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.link(partial, target)
-                partial.unlink()
+                    store.objects.publish_file(key, Path(stream.name))
             # Mark complete only after all actual rows and identity/counts are checked below.
             if after_part:
                 after_part(part['part_no'])
@@ -373,7 +377,7 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
             raise ValueError('Quality decision changed during export; correction required')
         return stats
     except BaseException as exc:
-        store.execute('UPDATE output_delivery_batch SET reason=%s WHERE batch_id=%s', (type(exc).__name__ + ': ' + str(exc)[:500], batch['batch_id']))
+        store.execute("UPDATE output_delivery_batch SET reason=%s WHERE batch_id=%s AND status<>'correction_required'", (type(exc).__name__ + ': ' + str(exc)[:500], batch['batch_id']))
         assigned = mappings(store, batch['batch_id'])
         if assigned:
             store.event(assigned[0]['item_id'], 'delivery_batch', 'interrupted_or_failed',

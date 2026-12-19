@@ -2,6 +2,8 @@ import argparse
 import json
 import os
 import socket
+import signal
+from threading import Event
 
 from .pipeline import manifest, register_manifest, run
 from .preview import export, verify
@@ -11,14 +13,14 @@ from .text import CounterTokens
 
 def main():
     parser = argparse.ArgumentParser(description='DataCollect 未审核内部小样 CLI')
-    parser.add_argument('command', choices=['init', 'migrate-table-names', 'register', 'run', 'status', 'retry', 'recover',
+    parser.add_argument('command', choices=['init', 'register', 'run', 'status', 'retry', 'recover',
                                            'export', 'verify', 'quality', 'holds', 'resolve-hold',
                                            'semantic-review', 'delivery', 'delivery-verify'])
-    parser.add_argument('--apply', action='store_true', help='Apply migrate-table-names; otherwise preview only')
-    parser.add_argument('--manifest', default=str(ROOT / 'examples/pilot.csv'))
+    parser.add_argument('--manifest')
     parser.add_argument('--tokenizer', default=str(WORK / 'models/qwen2.5.json'))
     parser.add_argument('--directory', help='Preview directory, or a separate directory for a delivery batch')
     parser.add_argument('--worker')
+    parser.add_argument('--continuous', action='store_true', help='Poll registered tasks until stopped')
     parser.add_argument('--item', type=int)
     parser.add_argument('--reason')
     parser.add_argument('--decision', choices=['passed', 'rejected'])
@@ -28,10 +30,9 @@ def main():
     parser.add_argument('--rows-per-part', type=int, default=1000)
     parser.add_argument('--ids-file', help='JSON array of already registered item IDs; limits delivery scope')
     args = parser.parse_args()
-    if args.apply and args.command != 'migrate-table-names':
-        parser.error('--apply is only for migrate-table-names')
-    if args.command == 'delivery' and not args.directory:
-        parser.error('delivery requires a separate --directory for this batch')
+    if args.continuous and (args.command != 'run' or args.manifest):
+        parser.error('--continuous consumes the registered queue only. Register a manifest separately')
+    args.manifest = args.manifest or str(ROOT / 'examples/pilot.csv')
     if args.command in ('export', 'verify') and not args.directory:
         args.directory = str(WORK / 'preview')
     if args.command == 'verify':
@@ -39,14 +40,16 @@ def main():
         print(json.dumps(stats, ensure_ascii=False))
         return
     store = Store()
+    stop = Event()
+    handlers = {}
     try:
-        if args.command in ('init', 'migrate-table-names'):
+        if args.command == 'run':
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                handlers[sig] = signal.signal(sig, lambda *_: stop.set())
+        if args.command == 'init':
             try:
-                if args.command == 'init':
-                    store.init()
-                    print('Trial InnoDB tables ready; existing records preserved')
-                else:
-                    print(json.dumps(store.migrate_table_names(apply=args.apply), ensure_ascii=False))
+                store.init()
+                print('InnoDB tables ready; existing records preserved')
             except ValueError as error:
                 parser.error(str(error))
             return
@@ -99,6 +102,16 @@ def main():
             store.retry(args.item, args.reason, args.worker if args.command == 'recover' else None)
             print(json.dumps({'item_id': args.item, 'status': 'queued'}))
             return
+        if args.continuous:
+            worker = args.worker or f'{socket.gethostname()}:{os.getpid()}'
+            counter = CounterTokens(args.tokenizer)
+            try:
+                while not stop.is_set():
+                    if not run(store, None, worker, counter, once=True, stop=stop):
+                        stop.wait(2)
+                return
+            except KeyboardInterrupt:
+                return
         if args.command in ('register', 'run'):
             ids, errors = register_manifest(store, args.manifest)
             summary = {'registered_unique': len(set(ids))}
@@ -108,18 +121,21 @@ def main():
                 summary['item_ids'] = ids
             else:
                 worker = args.worker or f'{socket.gethostname()}:{os.getpid()}'
-                results = run(store, ids, worker, CounterTokens(args.tokenizer)) if ids else []
-                summary['processed_this_run'] = len(results)
+                counter = CounterTokens(args.tokenizer)
+                results = run(store, ids, worker, counter, stop=stop) if ids else []
+                summary['processed_this_run'] = len({r['item_id'] for r in results})
             print(json.dumps(summary, ensure_ascii=False))
             return
         ids = [store.lookup(row) for row in manifest(args.manifest)]
         if args.command == 'status':
             items = store.items(ids)
-            print(json.dumps([{k: r[k] for k in ('item_id', 'status', 'attempts', 'token_count', 'reason', 'duplicate_of')}
+            print(json.dumps([{k: r[k] for k in ('item_id', 'status', 'attempts', 'token_count', 'reason', 'text_id')}
                               for r in items], ensure_ascii=False, indent=2))
         else:
             print(json.dumps(export(store, ids, CounterTokens(args.tokenizer), args.directory), ensure_ascii=False))
     finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
         store.close()
 
 

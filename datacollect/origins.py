@@ -1,4 +1,4 @@
-"""Native RFC and single-member GitHub source archives for the main queue.
+"""Native RFC and multi-member GitHub source archives for the main queue.
 
 Archives are transport only. The original object is still one native file;
 archive and raw transports share the GitHub repository/path business key.
@@ -43,7 +43,7 @@ def archive_source(row):
     if not member_scope(key, witness) or not RIGHTS_NAME.fullmatch(rights_parts[-1]):
         raise ValueError('Rights reference must be an ancestor licence member of the original archive')
     if int(row['expected_bytes']) > MAX_MEMBER_BYTES:
-        raise ValueError('Registered archive member exceeds the pilot transport bound')
+        raise ValueError('Registered archive member exceeds the transport bound')
     return url._replace(fragment='').geturl(), key, witness
 
 
@@ -67,15 +67,18 @@ def check_rfc(raw, number):
 
 
 class CountedArchiveStream:
-    def __init__(self, source):
+    def __init__(self, source, on_read=None):
+        self.on_read = on_read
         self.source, self.bytes = source, 0
 
     def read(self, size):
         remaining = MAX_ARCHIVE_BYTES - self.bytes + 1
         body = self.source.read(remaining if size < 0 else min(size, remaining))
         self.bytes += len(body)
+        if self.on_read:
+            self.on_read(self.bytes)
         if self.bytes > MAX_ARCHIVE_BYTES:
-            raise ValueError('Compressed archive exceeds the pilot transport bound')
+            raise ValueError('Compressed archive exceeds the transport bound')
         return body
 
 
@@ -84,7 +87,7 @@ class BoundedTarStream(StrictGzipReader):
         remaining = MAX_TAR_BYTES - self.bytes + 1
         body = super().read(remaining if size < 0 else min(size, remaining))
         if self.bytes > MAX_TAR_BYTES:
-            raise ValueError('Expanded tar exceeds the pilot transport bound')
+            raise ValueError('Expanded tar exceeds the transport bound')
         return body
 
     def finish_tar(self):
@@ -100,38 +103,42 @@ class BoundedTarStream(StrictGzipReader):
                 raise ValueError('Unexpected bytes after the tar end blocks')
 
 
-def read_archive_members(response, key, witness, expected_bytes, archive_root, on_read=None):
-    compressed = CountedArchiveStream(response)
+def read_archive_targets(response, targets, archive_root, on_read=None):
+    """Buffer only requested regular files. No member escapes until both tails pass."""
+    compressed = CountedArchiveStream(response, on_read)
     decoded = BoundedTarStream(compressed)
-    captured = {}
+    captured, bad = {}, set()
     try:
         with tarfile.open(fileobj=decoded, mode='r|', bufsize=512) as archive:
             for member in archive:
                 parts = path_parts(member.name)
                 if parts[0] != archive_root:
                     raise ValueError('Archive root does not match the pinned repository')
-                member_path = '/'.join(parts[1:])
-                if member_path in (key, witness):
-                    if not member.isfile() or member_path in captured:
-                        raise ValueError('Repeated or non-file native archive member')
-                    if member_path == key and member.size != expected_bytes:
-                        raise ValueError('Archive source member size changed')
-                    if member_path == witness and not 0 < member.size <= MAX_RIGHTS_BYTES:
-                        raise ValueError('Invalid archived rights witness size')
-                    with archive.extractfile(member) as content:
-                        body = content.read()
-                    if len(body) != member.size:
-                        raise ValueError('Incomplete archive member')
-                    captured[member_path] = body
-                archive.members.clear()  # tarfile otherwise caches a full index
+                path = '/'.join(parts[1:])
+                if path in targets:
+                    if path in captured or not member.isfile() or not 0 < member.size <= targets[path]:
+                        bad.add(path)
+                    elif path not in bad:
+                        with archive.extractfile(member) as content:
+                            body = content.read()
+                        if len(body) != member.size:
+                            raise ValueError('Incomplete archive member')
+                        captured[path] = body
+                archive.members.clear()
             decoded.finish_tar()
     finally:
         decoded.stream.close()
-        if on_read is not None:
-            on_read(compressed.bytes)
-    if captured.keys() != {key, witness}:
-        raise ValueError('Missing registered source or associated rights witness in archive')
-    return captured[key], captured[witness], compressed.bytes
+    for path in bad:
+        captured.pop(path, None)
+    return captured, compressed.bytes
+
+
+def read_archive_members(response, key, witness, expected_bytes, archive_root, on_read=None):
+    files, size = read_archive_targets(response, {key: expected_bytes, witness: MAX_RIGHTS_BYTES},
+                                       archive_root, on_read)
+    if key not in files or witness not in files or len(files[key]) != expected_bytes:
+        raise ValueError('Missing or invalid registered source or rights witness')
+    return files[key], files[witness], size
 
 
 def reused_boundary(row, origin):

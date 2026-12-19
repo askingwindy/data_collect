@@ -216,7 +216,7 @@ class ScreeningTests(unittest.TestCase):
             self.assertTrue(all(not Path(c.source['relative_file']).is_absolute() for c in candidates))
 
     def test_isolated_engine_records_do_not_enter_real_screening(self):
-        fake = Mock(simulation=True)
+        fake = Mock(database='datacollect_engine_test')
         with patch('scripts.screen_candidates.Store', return_value=fake):
             with self.assertRaisesRegex(ValueError, 'engine test database'):
                 mysql_candidates()

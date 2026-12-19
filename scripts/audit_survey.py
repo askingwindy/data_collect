@@ -9,7 +9,8 @@ from pathlib import Path
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from datacollect.pipeline import FIELDS, manifest
+from datacollect.origins import archive_source
+from datacollect.pipeline import ARCHIVE_FETCH, ARCHIVE_REUSE, FIELDS, manifest, validate_origin
 from datacollect.preview import sample, verify
 from datacollect.store import Store
 from datacollect.text import CounterTokens, clean
@@ -33,14 +34,97 @@ def token_band(count):
 
 
 def prior_clean_failures(boundary, received, completed):
-    # fetch() publishes the complete original *before* clean(). Only the explicit
-    # post-download failure is evidence here. A full-length HTTP failure isn't.
+    # The explicit cleanup error is tracked separately from other failed attempts.
     if boundary.get('retrieval') != 'reuse saved full original; no network request':
         return []
     return [a['attempt_id'] for a in received
             if a['outcome'] == 'failed' and a.get('clean_failed_after_fetch')
             and any(b['attempt_id'] > a['attempt_id'] and b['requests'] == 0 and b['bytes_in'] == 0
                     for b in completed)]
+
+
+def archive_evidence(row, boundary, raw_bytes, history, completed, transfers):
+    # The registered source determines the transport, never the untrusted note.
+    url, member, witness = archive_source(row)
+    root = row['project'].split('/')[1] + '-' + url.rsplit('/', 1)[1]
+    if (boundary.get('origin') != 'archive' or boundary.get('final_url') != url
+            or boundary.get('archive_root') != root or boundary.get('native_key') != member):
+        raise ValueError('Archive member or pinned repository differs from registration')
+    if boundary.get('received_bytes') != raw_bytes or raw_bytes != row['expected_bytes']:
+        raise ValueError('Retained archive member length differs from recorded or declared size')
+
+    compressed = boundary.get('compressed_bytes')
+    length = boundary.get('content_length')
+    if type(compressed) is not int or compressed <= 0:
+        raise ValueError('Missing or invalid compressed archive size')
+    # HTTP can omit Content-Length. In that case the checked gzip/tar EOF and
+    # the counted request are the transfer evidence.
+    if length is not None and (not str(length).isdecimal() or int(length) != compressed):
+        raise ValueError('Archive Content-Length differs from compressed bytes')
+
+    if boundary.get('rights_url') != row['rights_url'] or boundary.get('rights_member') != witness:
+        raise ValueError('Inconsistent archive rights witness')
+
+    # Each member retains its own boundary plus the shared transfer ID.
+    # A retry keeps the transfer fields, but replaces the retrieval marker.
+    if not history or history[-1] not in completed:
+        raise ValueError('No completed archive attempt')
+    last = history[-1]
+    transfer = transfers.get(boundary.get('archive_attempt_id'))
+    if (not transfer or transfer['requests'] != 1 or transfer['bytes_in'] != compressed
+            or transfer['archive_url'] != url):
+        raise ValueError('Archive request bytes or pinned URL differ')
+    reuse = boundary.get('retrieval') == ARCHIVE_REUSE
+    clean_failure = transfer['outcome'] == 'failed' and transfer.get('clean_failed_after_fetch')
+    shared = transfer['item_id'] != row['item_id']
+    if reuse or shared:
+        if last['requests'] or last['bytes_in'] or transfer['attempt_id'] >= last['attempt_id']:
+            raise ValueError('Archive reuse lacks a verified prior transfer and zero-byte completion')
+        if not shared and not (transfer in completed or transfer['outcome'] == 'interrupted' or clean_failure
+                               or transfer.get('raw_key')):
+            raise ValueError('Missing published source evidence before reuse')
+    if not reuse and (boundary.get('retrieval') != ARCHIVE_FETCH or (not shared and transfer != last)):
+        raise ValueError('Archive completion lacks a verified gzip/tar transfer')
+    original_id = transfer['attempt_id']
+    return dict(compressed_bytes=compressed, content_length=length, member_bytes=raw_bytes,
+                rights_bytes=boundary['rights_bytes'], full_received_attempt_ids=[] if shared else [original_id],
+                archive_attempt_id=original_id, shared_archive=shared,
+                completed_attempt_ids=[a['attempt_id'] for a in completed],
+                direct_completed_download_attempt_ids=[original_id] if transfer in completed else [],
+                archive_reuse_attempt_ids=[last['attempt_id']] if reuse else [],
+                prior_clean_failure_attempt_ids=[original_id] if clean_failure else [],
+                corrected_prior_partial_equal_raw_attempt_ids=[])
+
+
+def original_evidence(store, row, boundary, raw, history, completed, corrections):
+    work = store.work
+    received = [a for a in history if a['requests'] > 0 and a['bytes_in'] == len(raw)]
+    direct = [a['attempt_id'] for a in received if a in completed]
+    clean_reuses = prior_clean_failures(boundary, received, completed)
+    retained = []
+    if (boundary.get('retrieval') == 'reuse saved full original; no network request'
+            and history and history[-1] in completed and not history[-1]['requests'] and not history[-1]['bytes_in']):
+        for attempt in received:
+            number = attempt['attempt_id']
+            if (number < history[-1]['attempt_id'] and attempt.get('raw_key') == f"raw/{row['item_id']}/{number}.bin"
+                    and attempt.get('rights_key') == f"rights/{row['item_id']}/{number}.txt"
+                    and store.objects.read(attempt['raw_key']) == raw
+                    and store.objects.read(attempt['rights_key']) == store.objects.read(row['rights_location'])):
+                retained.append(number)
+    reused = []
+    for note in corrections:
+        evidence = json.loads(note)
+        attempt_id = evidence.get('attempt_id')
+        partial = work / 'raw' / f'{row["item_id"]}.{attempt_id}.partial'
+        if (evidence.get('project') == row['project'] and evidence.get('native_key') == row['native_key']
+                and evidence.get('after_bytes') == len(raw) and any(a['attempt_id'] == attempt_id for a in received)
+                and evidence.get('retained_partial') == str(partial.resolve()) and partial.read_bytes() == raw):
+            reused.append(attempt_id)
+    return dict(full_received_attempt_ids=[a['attempt_id'] for a in received],
+                completed_attempt_ids=[a['attempt_id'] for a in completed],
+                direct_completed_download_attempt_ids=direct,
+                prior_clean_failure_attempt_ids=clean_reuses, retained_download_attempt_ids=retained,
+                corrected_prior_partial_equal_raw_attempt_ids=reused)
 
 
 def summary(objects):
@@ -53,6 +137,8 @@ def summary(objects):
                   not_counted=len(objects) - len(counted), total_tokens=sum(tokens),
                   minimum_tokens=min(tokens, default=None), maximum_tokens=max(tokens, default=None),
                   historical_attempts=sum(len(r['attempts']) for r in objects),
+                  historical_rights_requests=sum(a.get('rights_requests', 0) for r in objects for a in r['attempts']),
+                  historical_rights_bytes=sum(a.get('rights_bytes_in', 0) for r in objects for a in r['attempts']),
                   historical_download_requests=sum(r['requests'] for r in objects),
                   historical_received_bytes=sum(r['received_bytes'] for r in objects),
                   completed_attempts_without_new_request=sum(a['requests'] == 0 and a['outcome'] in ('pending_review', 'rejected', 'boundary', 'duplicate') for r in objects for a in r['attempts']),
@@ -92,7 +178,8 @@ def audit(store, paths, model_path, preview_path=None):
     store.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
     try:
         all_items = store.items()
-        attempts = store.query('SELECT attempt_id,item_id,outcome,requests,bytes_in,'
+        attempts = store.query('SELECT attempt_id,item_id,outcome,requests,bytes_in,raw_key,rights_key,rights_requests,rights_bytes_in,'
+                               "JSON_UNQUOTE(JSON_EXTRACT(boundary_note,'$.final_url')) AS archive_url,"
                                'reason=%s AS clean_failed_after_fetch FROM data_collection_attempt ORDER BY attempt_id',
                                ('ValueError: Empty, binary or replacement-character text',))
         corrections = store.query("SELECT item_id,reason FROM data_review WHERE check_name='origin_size_reconcile' AND result='corrected' ORDER BY review_id")
@@ -102,6 +189,7 @@ def audit(store, paths, model_path, preview_path=None):
     ledger = {key(r): r for r in all_items}
     attempts_by_id = defaultdict(list)
     corrections_by_id = defaultdict(list)
+    transfers = {a['attempt_id']: a for a in attempts}
     for attempt in attempts:
         attempts_by_id[attempt['item_id']].append(attempt)
     for correction in corrections:
@@ -138,37 +226,40 @@ def audit(store, paths, model_path, preview_path=None):
         try:
             if not row['raw_location']:
                 raise ValueError('No completed original recorded')
-            if Path(row['raw_location']).resolve() != (store.work / 'raw' / f'{item_id}.txt').resolve():
+            if not history or row['raw_location'] != f'raw/{item_id}/{history[-1]["attempt_id"]}.bin':
                 result['errors'].append('Original location does not belong to this object ID')
             boundary = json.loads(row['boundary_note'] or '{}')
+            if not isinstance(boundary, dict):
+                raise ValueError('Invalid original retrieval boundary evidence')
             if any(boundary.get(field) != row[field] for field in ('url', 'native_key', 'expected_bytes')):
                 result['errors'].append('Original retrieval boundary evidence differs from registration')
-            raw = Path(row['raw_location']).read_bytes()
+            raw = store.objects.read(row['raw_location'])
+            if (not history or row.get('rights_location') != f'rights/{item_id}/{history[-1]["attempt_id"]}.txt'
+                    or boundary.get('rights_location') != row['rights_location']
+                    or boundary.get('rights_url') != row['rights_url']
+                    or not boundary.get('rights_bytes')
+                    or len(store.objects.read(row['rights_location'])) != boundary['rights_bytes']):
+                result['errors'].append('Missing or inconsistent rights witness')
             result['raw_bytes'] = len(raw)
             result['raw_verified'] = len(raw) == row['expected_bytes']
             if not result['raw_verified']:
                 result['errors'].append('Complete original bytes differ from registered size')
             completed = [a for a in history if a['outcome'] in ('pending_review', 'rejected', 'boundary', 'duplicate')]
-            received = [a for a in history if a['requests'] > 0 and a['bytes_in'] == len(raw)]
-            direct = [a['attempt_id'] for a in received if a in completed]
-            clean_reuses = prior_clean_failures(boundary, received, completed)
-            reused = []
-            for note in corrections_by_id[item_id]:
-                evidence = json.loads(note)
-                attempt_id = evidence.get('attempt_id')
-                partial = store.work / 'raw' / f'{item_id}.{attempt_id}.partial'
-                if (evidence.get('project') == row['project'] and evidence.get('native_key') == row['native_key']
-                        and evidence.get('after_bytes') == len(raw) and any(a['attempt_id'] == attempt_id for a in received)
-                        and evidence.get('retained_partial') == str(partial.resolve()) and partial.read_bytes() == raw):
-                    reused.append(attempt_id)
-            result['retrieval_evidence'] = dict(full_received_attempt_ids=[a['attempt_id'] for a in received],
-                                                completed_attempt_ids=[a['attempt_id'] for a in completed],
-                                                direct_completed_download_attempt_ids=direct,
-                                                prior_clean_failure_attempt_ids=clean_reuses,
-                                                corrected_prior_partial_equal_raw_attempt_ids=reused)
-            if not completed or not (direct or reused or clean_reuses):
-                result['errors'].append('No completed download or supported reuse of a retained original')
-            text, _ = clean(raw)
+            try:
+                if validate_origin(row) == 'archive':
+                    evidence = archive_evidence(row, boundary, len(raw), history, completed, transfers)
+                else:
+                    evidence = original_evidence(store, row, boundary, raw, history, completed,
+                                                 corrections_by_id[item_id])
+                    if not completed or not (evidence['direct_completed_download_attempt_ids']
+                                             or evidence['retained_download_attempt_ids']
+                                             or evidence['prior_clean_failure_attempt_ids']
+                                             or evidence['corrected_prior_partial_equal_raw_attempt_ids']):
+                        result['errors'].append('No completed download or supported reuse of a retained original')
+                result['retrieval_evidence'] = evidence
+            except (ValueError, OSError, TypeError) as exc:
+                result['errors'].append(str(exc))
+            text, _ = clean(raw, row['primary_language'])
             count = counter.count(text)
             recomputed[item_id] = text
             result.update(recomputed_tokens=count, token_band=token_band(count),
@@ -176,7 +267,8 @@ def audit(store, paths, model_path, preview_path=None):
                           cleaned_bytes=len(text.encode('utf-8')), cleaned_line_breaks=text.count('\n'))
             if not result['token_count_matches']:
                 result['errors'].append('Raw-recomputed Token count differs from ledger')
-            if not row['text_location'] or Path(row['text_location']).read_bytes() != text.encode('utf-8'):
+            if ((not row['text_location'] and row['status'] not in ('boundary','rejected'))
+                    or (row['text_location'] and store.objects.read(row['text_location']) != text.encode('utf-8'))):
                 result['errors'].append('Raw-recomputed clean body differs from stored final body')
             if result['cleaned_bytes'] != row['text_bytes'] or result['cleaned_line_breaks'] != row['line_breaks']:
                 result['errors'].append('Recomputed final-body bytes or line breaks differ from ledger')
@@ -188,11 +280,12 @@ def audit(store, paths, model_path, preview_path=None):
     # Lengths only locate candidates. Group membership requires entire final bytes equal.
     buckets, equal_groups, global_errors = defaultdict(list), [], []
     for row in sorted(all_items, key=lambda r: r['item_id']):
-        if row['sample_group'] == 'test' or not row['text_location']:
+        if not row['text_location'] and row['status'] not in ('boundary', 'rejected'):
             continue
         try:
-            body = Path(row['text_location']).read_bytes()
-        except OSError as exc:
+            body = (store.objects.read(row['text_location']) if row['text_location'] else
+                    clean(store.objects.read(row['raw_location']), row['primary_language'])[0].encode())
+        except (ValueError, OSError, TypeError) as exc:
             global_errors.append(dict(item_id=row['item_id'], error=str(exc)))
             continue
         candidates = buckets[len(body)]
@@ -248,7 +341,7 @@ def audit(store, paths, model_path, preview_path=None):
         by_size={band: summary([r for r in members if r['byte_band'] == band]) for band in BANDS},
         by_project_and_size={project: {band: summary([r for r in members if r['project'] == project and r['byte_band'] == band]) for band in BANDS} for project in projects},
         strategies=strategies(members, preview_ids),
-        global_exact_text=dict(scope='All stored non-test final bodies, including rejected objects; no near-duplicate claim',
+        global_exact_text=dict(scope='All processed final bodies in this environment, including rejected objects; no near-duplicate claim',
                                objects=sum(len(g['item_ids']) for g in equal_groups), unique_bodies=len(equal_groups),
                                equal_groups=duplicate_groups, duplicate_excess=sum(len(g) - 1 for g in duplicate_groups),
                                duplicate_excess_rate=sum(len(g) - 1 for g in duplicate_groups) / sum(len(g['item_ids']) for g in equal_groups) if equal_groups else None,

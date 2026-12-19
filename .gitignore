@@ -20,3 +20,4 @@ dist/
 /delivery/
 /output/
 /tmp/
+.venv-verify/

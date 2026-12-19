@@ -35,7 +35,8 @@ class MixedBenchmarkTests(unittest.TestCase):
                        'tokenization_calls', 'candidate_body_reads', 'candidate_body_read_bytes'):
             self.assertIn(metric, result['stage_metrics_sum'])
         self.assertGreater(result['stage_metrics_sum']['tokenization_calls'], 0)
-        self.assertGreater(result['stage_metrics_sum']['candidate_body_read_bytes'], 0)
+        self.assertEqual(result['stage_metrics_sum']['candidate_body_read_bytes'], 0)
+        self.assertEqual(result['stage_metrics_sum']['tokenization_calls'], 4)
         export = measure_delivery(db, ids, 'test-export-' + str(time.time_ns()), 2)
         self.assertEqual(export['stats']['rows'], 4)
         self.assertEqual(export['stats']['parts'], 2)

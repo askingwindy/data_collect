@@ -91,7 +91,7 @@ class ReconcileOriginTests(unittest.TestCase):
             reason = f'ValueError: Incomplete/changed original: received {size}, expected 5'
             records[item_id] = dict(row, item_id=item_id, expected_bytes=5, status='failed', attempts=1,
                                     reason=reason, raw_location=None, text_location=None, text_bytes=None,
-                                    token_count=None, duplicate_of=None)
+                                    token_count=None, text_id=None)
             attempts[item_id] = [dict(attempt_id=item_id + 10, outcome='failed', ended_at='finished',
                                       bytes_in=size, reason=reason)]
             (self.root / 'raw' / f'{item_id}.{item_id + 10}.partial').write_bytes(self.bodies[row['native_key']])

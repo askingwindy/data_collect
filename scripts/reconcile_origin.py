@@ -81,7 +81,7 @@ def inspect_item(store, item_id, rows, project, archive, members, archive_path, 
             raise ValueError(f'Manifest disagrees with registered {field}')
     if item['status'] != 'failed':
         raise ValueError('Only failed objects can be reconciled')
-    if any(item.get(k) is not None for k in ('raw_location', 'text_location', 'text_bytes', 'token_count', 'duplicate_of')):
+    if any(item.get(k) is not None for k in ('raw_location', 'text_location', 'text_bytes', 'token_count', 'text_id')):
         raise ValueError('Object already has completed processing evidence')
     if (store.work / 'raw' / f'{item_id}.txt').exists() or (store.work / 'text' / f'{item_id}.txt').exists():
         raise ValueError('Object already has a completed original or body file')

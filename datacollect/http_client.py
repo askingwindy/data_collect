@@ -1,0 +1,187 @@
+"""GET-only transport. The queue, not the connection pool, owns source retries."""
+import math
+import os
+import threading
+import time
+from email.message import Message
+from email.utils import parsedate_to_datetime
+from functools import lru_cache
+from http.client import IncompleteRead
+from urllib.error import HTTPError, URLError
+from urllib.parse import urljoin, urlsplit
+from urllib.request import Request, getproxies, proxy_bypass
+
+import urllib3
+
+MAX_ATTEMPTS = 3
+MAX_WAIT = 60
+_next = {}
+_lock = threading.Lock()
+_totals = dict(requests=0, bytes_in=0)
+
+
+def stats():
+    return _totals.copy()
+
+
+def server_delay(headers):
+    headers = {k.lower(): v for k, v in (headers or {}).items()}
+    waits = []
+    retry = headers.get('retry-after', '').strip()
+    if retry.isdecimal():
+        waits.append(int(retry))
+    elif retry:
+        try:
+            waits.append(math.ceil(parsedate_to_datetime(retry).timestamp() - time.time()))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    if headers.get('x-ratelimit-remaining') == '0':
+        reset = headers.get('x-ratelimit-reset', '')
+        waits.append(math.ceil(int(reset) - time.time()) if reset.isdecimal() else 60)
+    return max(0, *waits) if waits else None
+
+
+def retry_delay(error, attempt):
+    if attempt >= MAX_ATTEMPTS:
+        return None
+    wait = 0
+    if isinstance(error, HTTPError):
+        wait = getattr(error, 'retry_after', None)
+        if wait is None:
+            wait = server_delay(error.headers)
+        if error.code not in (408, 429, 500, 502, 503, 504) and not (error.code == 403 and wait is not None):
+            return None
+    else:
+        if isinstance(error, URLError):
+            error = error.reason
+        if not isinstance(error, (ConnectionError, TimeoutError, IncompleteRead,
+                                  urllib3.exceptions.ProtocolError, urllib3.exceptions.TimeoutError,
+                                  urllib3.exceptions.ProxyError)):
+            return None
+    return max(2 ** (attempt - 1), wait or 0)
+
+
+class HostDeferred(HTTPError):
+    """A long server cooldown is still active. No request was sent."""
+    def __init__(self, url, delay):
+        super().__init__(url, 429, 'Host cooling down', {}, None)
+        self.close()
+        self.no_request = True
+        self.retry_after = math.ceil(delay)
+
+
+def _pace(url):
+    host = urlsplit(url).hostname
+    interval = float(os.environ.get('DATACOLLECT_HTTP_INTERVAL', '1'))
+    if not 0 <= interval <= MAX_WAIT:
+        raise ValueError('DATACOLLECT_HTTP_INTERVAL must be between 0 and 60 seconds')
+    while True:
+        with _lock:
+            now = time.monotonic()
+            delay = _next.get(host, 0) - now
+            if delay <= 0:
+                _next[host] = now + interval
+                return
+        if delay > MAX_WAIT:
+            raise HostDeferred(url, delay)
+        time.sleep(delay)
+
+
+@lru_cache(maxsize=8)
+def _pool(proxy):
+    return urllib3.ProxyManager(proxy) if proxy else urllib3.PoolManager()
+
+
+class Response:
+    def __init__(self, raw, url):
+        self.raw, self.url, self.status = raw, url, raw.status
+        self.size = 0
+        self.headers = Message()
+        for name, value in raw.headers.items():
+            self.headers[name] = value
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.raw.close()
+        self.raw.release_conn()
+
+    def read(self, size=-1):
+        data = self.raw.read(size)
+        self.size += len(data)
+        _totals['bytes_in'] += len(data)
+        return data
+
+
+class Opener:
+    """Keep the native source opener contract, including its redirect policy."""
+    def __init__(self, redirect):
+        self.redirect = redirect
+
+    def open(self, request, timeout):
+        for hop in range(4):
+            url = request.full_url
+            target = urlsplit(url)
+            if target.scheme != 'https':
+                raise ValueError('Expected HTTPS source')
+            headers = {'User-Agent': 'DataCollect', 'Accept-Encoding': 'identity'}
+            token = os.getenv('DATACOLLECT_GITHUB_TOKEN')
+            if target.netloc == 'api.github.com' and token:
+                if not token.isascii() or not token.isprintable():
+                    raise ValueError('Invalid DATACOLLECT_GITHUB_TOKEN')
+                headers['Authorization'] = 'Bearer ' + token
+            proxy = None if proxy_bypass(target.hostname) else getproxies().get('https')
+            pool = _pool(proxy)
+            _pace(url)
+            _totals['requests'] += 1
+            raw = pool.request('GET', url, headers=headers, timeout=timeout, retries=False,
+                               redirect=False, preload_content=False, decode_content=False)
+            response = Response(raw, url)
+            if raw.status == 200:
+                return response
+            with response:
+                if (self.redirect and raw.status in (301, 302, 303, 307, 308)
+                        and raw.headers.get('Location') and hop < 3):
+                    request = self.redirect.redirect_request(
+                        request, raw, raw.status, raw.reason, response.headers, urljoin(url, raw.headers['Location']))
+                    continue
+                error = HTTPError(url, raw.status, raw.reason, response.headers, None)
+                error.close()
+                error.retry_after = server_delay(response.headers)
+                if error.retry_after and retry_delay(error, 1):
+                    with _lock:
+                        _next[target.hostname] = max(_next[target.hostname], time.monotonic() + error.retry_after)
+                raise error
+
+
+def get_stream(url, consume):
+    """Discovery has no candidate yet. Bound retries here and expose traffic via stats()."""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            with Opener(None).open(Request(url), timeout=45) as response:
+                if response.headers.get('Content-Range') or response.headers.get('Content-Encoding', 'identity') != 'identity':
+                    raise ValueError('Expected a complete identity response')
+                result = consume(response)
+                if int(response.headers.get('Content-Length', response.size)) != response.size:
+                    raise IncompleteRead(b'')
+                return result
+        except (OSError, IncompleteRead, urllib3.exceptions.HTTPError) as error:
+            delay = retry_delay(error, attempt)
+            if delay is None or delay > MAX_WAIT:
+                if isinstance(error, OSError):
+                    raise
+                raise OSError(str(error)) from error
+            time.sleep(delay)
+
+
+def get_bytes(url, *, max_bytes=32 * 1024 * 1024):
+    def consume(response):
+        data = bytearray()
+        while chunk := response.read(min(65536, max_bytes + 1 - len(data))):
+            data.extend(chunk)
+            if len(data) > max_bytes:
+                raise ValueError('Discovery response exceeds byte limit')
+        return bytes(data)
+
+    return get_stream(url, consume)

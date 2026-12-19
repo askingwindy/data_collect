@@ -1,27 +1,34 @@
-"""Small InnoDB task store, connected only through the explicit trial socket."""
+"""InnoDB task store for a single physical environment."""
 import os
 import json
 from datetime import date
+from hashlib import sha256
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 import pymysql
 
+from .objects import Objects
+
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / 'work'
 
-# Fixed mapping for the explicit one-time table-name transition.
-TABLE_NAMES = {
-    'source': 'data_source_registry',
-    'item': 'data_candidate',
-    'attempt': 'data_collection_attempt',
-    'review': 'data_review',
-    'selection': 'data_selection',
-    'delivery_batch': 'output_delivery_batch',
-    'delivery_item': 'output_delivery_sample',
-    'delivery_part': 'output_delivery_part',
-}
+# Fixed set of 11 InnoDB tables (zero foreign keys, no legacy migration).
+TABLES = frozenset({
+    'data_source_registry',
+    'data_candidate',
+    'data_collection_attempt',
+    'data_text',
+    'data_text_signature',
+    'data_pair_review_task',
+    'data_review',
+    'data_selection',
+    'output_delivery_batch',
+    'output_delivery_sample',
+    'output_delivery_part',
+})
+BINARY = {'text_sha256', 'native_key_sha256', 'sha_a', 'sha_b', 'evidence_sha256', 'sig_blob'}
 
 
 class TaskOwnershipError(ValueError):
@@ -33,35 +40,42 @@ def runtime_work():
 
 
 def decode(row):
-    return {k: v.decode('utf-8') if isinstance(v, bytes) else v for k, v in row.items()}
+    return {k: v.decode('utf-8') if isinstance(v, bytes) and k not in BINARY else v for k, v in row.items()}
 
 
 class Store:
     def __init__(self):
-        names = ('DATACOLLECT_DB_SOCKET', 'DATACOLLECT_DB_USER', 'DATACOLLECT_DB_NAME')
-        if any(not os.environ.get(n) for n in names):
-            raise ValueError('Explicit DATACOLLECT_DB_SOCKET, DATACOLLECT_DB_USER and DATACOLLECT_DB_NAME required')
-        socket = Path(os.environ[names[0]])
-        if not socket.is_absolute():
+        self.mode = os.getenv('DATACOLLECT_MODE', 'dev')
+        self.database = os.getenv('DATACOLLECT_DB_NAME')
+        user = os.getenv('DATACOLLECT_DB_USER')
+        host, socket = os.getenv('DATACOLLECT_DB_HOST'), os.getenv('DATACOLLECT_DB_SOCKET')
+        if not user or not self.database or bool(host) == bool(socket):
+            raise ValueError('Configure DB_USER, DB_NAME and exactly one of DB_SOCKET or DB_HOST')
+        if socket and not Path(socket).is_absolute():
             raise ValueError('Use an absolute path for DATACOLLECT_DB_SOCKET')
-        self.database = os.environ[names[2]]
+        local_host = host in ('localhost', '127.0.0.1', '::1')
+        if self.mode == 'dev' and host and not local_host:
+            raise ValueError('dev requires a local database')
+        if self.mode == 'prod' and (not host or local_host or not os.getenv('DATACOLLECT_WORK_ROOT')):
+            raise ValueError('prod requires RDS TCP and an explicit local working root')
         self.work = runtime_work()
-        self.simulation = self.database == 'datacollect_engine_test'
-        if self.simulation and not self.work.is_relative_to(WORK / 'engine-test'):
-            raise ValueError('Engine test database requires DATACOLLECT_WORK_ROOT under work/engine-test')
+        self.simulation = self.mode == 'dev'
+        if self.database == 'datacollect_engine_test' and (
+                not self.simulation or not self.work.is_relative_to(WORK / 'engine-test')):
+            raise ValueError('Use an isolated local engine test directory')
+        self.objects = Objects.configured(self.mode, self.work)
         self.conn = pymysql.connect(
-            unix_socket=str(socket), user=os.environ[names[1]], database=os.environ[names[2]],
-            password=os.environ.get('DATACOLLECT_DB_PASSWORD', ''), charset='utf8mb4',
-            cursorclass=pymysql.cursors.DictCursor, autocommit=True,
-        )
+            unix_socket=socket, host=host or 'localhost', port=int(os.getenv('DATACOLLECT_DB_PORT', '3306')),
+            user=user, database=self.database, password=os.environ.get('DATACOLLECT_DB_PASSWORD', ''),
+            init_command='SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED',
+            binary_prefix=True, charset='utf8mb4', cursorclass=pymysql.cursors.DictCursor, autocommit=True)
 
     def close(self):
         self.conn.close()
 
     @contextmanager
-    def group_lock(self, text_bytes, line_breaks, sample_group):
-        scope = 'test' if sample_group == 'test' else 'real'
-        name = f'dc:{self.database}:{scope}:{text_bytes}:{line_breaks}'
+    def group_lock(self, text_id):
+        name = f'dc:text:{text_id}'
         start = time.perf_counter()
         result = self.query('SELECT GET_LOCK(%s,30) AS acquired', (name,))[0]['acquired']
         if result != 1:
@@ -90,9 +104,11 @@ class Store:
             return cur.lastrowid
 
     def named_tables(self):
-        names = (*TABLE_NAMES, *TABLE_NAMES.values())
+        names = tuple(sorted(TABLES))
         rows = self.query(
-            'SELECT TABLE_NAME,TABLE_TYPE,ENGINE FROM information_schema.TABLES '
+            'SELECT TABLE_NAME,TABLE_TYPE,ENGINE, EXISTS(SELECT 1 FROM information_schema.COLUMNS '
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='data_candidate' AND COLUMN_NAME='next_run_at') "
+            'AS queue_ready FROM information_schema.TABLES '
             'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (' + ','.join(['%s'] * len(names)) + ')',
             names)
         tables = set()
@@ -100,44 +116,19 @@ class Store:
             name = row['TABLE_NAME']
             if row['TABLE_TYPE'] != 'BASE TABLE' or row['ENGINE'] != 'InnoDB':
                 raise ValueError(f'{name} must be an InnoDB base table')
+            if name == 'data_candidate' and row.get('queue_ready') == 0:
+                raise ValueError('Existing data_candidate lacks next_run_at. Initialize a fresh database. '
+                                 'Existing data has not been modified.')
             tables.add(name)
         return tables
 
-    def migrate_table_names(self, *, apply=False):
-        present = self.named_tables()
-        old, new = set(TABLE_NAMES), set(TABLE_NAMES.values())
-        if present == new:
-            status = 'already_renamed'
-        elif present == old:
-            status = 'pending'
-            if apply:
-                # One statement: MySQL either renames the whole set or changes nothing.
-                pairs = ', '.join(f'`{before}` TO `{after}`' for before, after in TABLE_NAMES.items())
-                self.execute('RENAME TABLE ' + pairs)
-                status = 'renamed'
-        elif not present:
-            raise ValueError('No DataCollect tables found; use init only for a new empty database')
-        else:
-            raise ValueError('Mixed or incomplete DataCollect tables; no tables changed: '
-                             + ', '.join(sorted(present)))
-        return dict(status=status, table_names=TABLE_NAMES)
-
     def init(self):
         present = self.named_tables()
-        if present & TABLE_NAMES.keys():
-            raise ValueError('Legacy DataCollect tables found; preview migrate-table-names before init')
-        if present and present != set(TABLE_NAMES.values()):
-            raise ValueError('Incomplete DataCollect tables; recover missing tables before init')
+        if present and present != TABLES:
+            raise ValueError('Incomplete DataCollect tables; initialize a fresh database or recover missing tables')
         for statement in Path(__file__).with_name('schema.sql').read_text().split(';'):
             if statement.strip():
                 self.execute(statement)
-        columns = {r['COLUMN_NAME'] for r in self.query(
-            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=%s AND TABLE_NAME='data_candidate'",
-            (self.database,))}
-        for name, definition in (('public_date', 'DATE NULL'), ('author', 'VARCHAR(255) NULL'),
-                                 ('vuln_related', 'TINYINT(1) NULL'), ('metadata_note', 'JSON NULL')):
-            if name not in columns:
-                self.execute(f'ALTER TABLE data_candidate ADD COLUMN {name} {definition}')
 
     def set_metadata(self, item_id, *, public_date=None, author=None, vuln_related=None, reviewer, basis):
         """Record explicitly verified optional facts; never change assigned metadata."""
@@ -171,13 +162,14 @@ class Store:
             self.conn.rollback()
             raise
 
-    def register(self, row, sample_group='pilot'):
+    def register(self, row):
         # Binary business keys preserve case and the entire supported native path.
         channel, project, kind, native = (row[k].encode('utf-8') for k in
                                           ('channel', 'project', 'kind', 'native_key'))
         for value, limit in zip((channel, project, kind, native), (64, 512, 64, 2048)):
             if not value or len(value) > limit:
                 raise ValueError('Empty or too-long business key; never truncate native paths')
+        digest = sha256(native).digest()
         self.conn.begin()
         try:
             self.execute('INSERT INTO data_source_registry(channel,project) VALUES(%s,%s) '
@@ -185,20 +177,20 @@ class Store:
             source_id = self.query('SELECT source_id FROM data_source_registry WHERE channel=%s AND project=%s',
                                    (channel, project))[0]['source_id']
             fields = ('url', 'rights_url', 'domain', 'primary_language', 'type', 'expected_bytes')
-            existing = self.query('SELECT * FROM data_candidate WHERE source_id=%s AND kind=%s AND native_key=%s FOR UPDATE',
-                                  (source_id, kind, native))
+            existing = self.query('SELECT * FROM data_candidate WHERE source_id=%s AND kind=%s AND native_key_sha256=%s FOR UPDATE',
+                                  (source_id, kind, digest))
             values = [row[k] for k in fields]
             values[-1] = int(values[-1])
             if existing:
                 old = existing[0]
-                if any(old[k] != v for k, v in zip(fields, values)) or old['sample_group'] != sample_group:
+                if any(old[k] != v for k, v in zip(fields, values)) or old['native_key'] != row['native_key']:
                     raise ValueError(f'Existing object {old["item_id"]} has different registration; review explicitly')
                 item_id = old['item_id']
             else:
                 item_id = self.execute(
                     'INSERT INTO data_candidate(source_id,kind,native_key,url,rights_url,domain,primary_language,type,'
-                    'expected_bytes,sample_group) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
-                    (source_id, kind, native, *values, sample_group))
+                    'expected_bytes,native_key_sha256) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                    (source_id, kind, native, *values, digest))
             self.conn.commit()
             return item_id
         except BaseException:
@@ -207,9 +199,11 @@ class Store:
 
     def lookup(self, row):
         keys = ('channel', 'project', 'kind', 'native_key')
-        result = self.query('SELECT item_id FROM data_candidate JOIN data_source_registry USING (source_id) '
-                            'WHERE channel=%s AND project=%s AND kind=%s AND native_key=%s',
-                            tuple(row[k].encode('utf-8') for k in keys))
+        result = self.query('SELECT item_id,native_key FROM data_candidate JOIN data_source_registry USING (source_id) '
+                            'WHERE channel=%s AND project=%s AND kind=%s AND native_key_sha256=%s',
+                            (*(row[k].encode() for k in keys[:3]), sha256(row['native_key'].encode()).digest()))
+        if result and result[0]['native_key'] != row['native_key']:
+            raise ValueError('Source digest conflicts with original path')
         if not result:
             raise ValueError(f'Object not registered: {row["native_key"]}')
         return result[0]['item_id']
@@ -217,37 +211,89 @@ class Store:
     def items(self, ids=None):
         if ids is not None:
             ids = list(ids)
-        where = '' if ids is None else ' WHERE item_id IN (' + ','.join(['%s'] * len(ids)) + ')'
-        if ids == []:
-            return []
-        return self.query('SELECT data_candidate.*,channel,project FROM data_candidate JOIN data_source_registry USING(source_id)' +
-                          where + ' ORDER BY item_id', () if ids is None else ids)
+            if not ids:
+                return []
+        where = '' if ids is None else ' WHERE c.item_id IN (' + ','.join(['%s'] * len(ids)) + ')'
+        rows = self.query('SELECT c.*,channel,project,t.text_location,t.text_bytes,t.line_breaks,t.token_count,'
+                          't.text_sha256,t.dedup_state,t.content_status FROM data_candidate c '
+                          'JOIN data_source_registry USING(source_id) LEFT JOIN data_text t USING(text_id)' +
+                          where + ' ORDER BY c.item_id', ids or ())
+        for row in rows:
+            if row['text_id'] is None and row['processing_note']:
+                row.update(json.loads(row['processing_note']).get('screened_out', {}))
+        return rows
 
     def claim(self, ids, worker):
+        rows = self.claim_batch(ids, worker, bundle=False)
+        return rows[0] if rows else None
+
+    def queued_delay(self, ids):
         if not ids:
             return None
-        self.conn.begin()
-        try:
-            rows = self.query("SELECT item_id FROM data_candidate WHERE status='queued' AND item_id IN (" +
-                              ','.join(['%s'] * len(ids)) + ') ORDER BY item_id LIMIT 1 FOR UPDATE SKIP LOCKED', ids)
-            if not rows:
+        row = self.query("SELECT TIMESTAMPDIFF(MICROSECOND,NOW(6),MIN(next_run_at)) AS remaining "
+                         "FROM data_candidate WHERE status='queued' AND item_id IN (" +
+                         ','.join(['%s'] * len(ids)) + ')', ids)[0]
+        return None if row['remaining'] is None else row['remaining'] / 1_000_000
+
+    def claim_batch(self, ids, worker, bundle=True):
+        if ids is not None and not ids:
+            return []
+        scope = '1' if ids is None else 'item_id IN (' + ','.join(['%s'] * len(ids)) + ')'
+        ids = ids or ()
+        ready = "((status='queued' AND next_run_at<=NOW(6)) OR (status='working' AND lease_until<NOW(6)))"
+        while True:
+            self.conn.begin()
+            try:
+                rows = self.query('SELECT item_id,url,status,source_id FROM data_candidate WHERE ' + ready + ' AND ' + scope +
+                                  ' ORDER BY item_id LIMIT 1 FOR UPDATE SKIP LOCKED', ids)
+                if not rows:
+                    self.conn.commit()
+                    return []
+                first = rows[0]
+                if bundle and first['url'].startswith('https://codeload.github.com/'):
+                    # Re-lock the entire fixed archive in item order, so competing
+                    # workers cannot split it by skipping one another's locked rows.
+                    self.conn.rollback()
+                    self.conn.begin()
+                    rows = self.query('SELECT item_id,status FROM data_candidate WHERE ' + ready + ' AND ' + scope +
+                                      " AND source_id=%s AND BINARY SUBSTRING_INDEX(url,'#',1)=%s ORDER BY item_id FOR UPDATE",
+                                      (*ids, first['source_id'], first['url'].split('#')[0]))
+                    if not rows:
+                        # Another worker claimed this archive between rollback and re-lock; try the next ready object.
+                        self.conn.commit()
+                        continue
+                attempts = {}
+                for entry in rows:
+                    item = entry['item_id']
+                    if entry['status'] == 'working':
+                        self.execute("UPDATE data_collection_attempt SET outcome='interrupted',reason='Lease expired',"
+                                 "ended_at=NOW(6) WHERE item_id=%s AND outcome='working'", (item,))
+                    self.execute("UPDATE data_candidate SET status='working',worker=%s,attempts=attempts+1,"
+                                 "lease_until=NOW(6)+INTERVAL 10 MINUTE,reason=NULL WHERE item_id=%s", (worker, item))
+                    attempts[item] = self.execute('INSERT INTO data_collection_attempt(item_id,worker) VALUES(%s,%s)',
+                                                  (item, worker))
+                claimed = self.items(attempts)
+                for row in claimed:
+                    row['attempt_id'] = attempts[row['item_id']]
                 self.conn.commit()
-                return None
-            item_id = rows[0]['item_id']
-            self.execute("UPDATE data_candidate SET status='working',worker=%s,attempts=attempts+1,reason=NULL WHERE item_id=%s",
-                         (worker, item_id))
-            attempt_id = self.execute('INSERT INTO data_collection_attempt(item_id,worker) VALUES(%s,%s)', (item_id, worker))
-            row = self.items([item_id])[0]
-            row['attempt_id'] = attempt_id
-            self.conn.commit()
-            return row
-        except BaseException:
-            self.conn.rollback()
-            raise
+                return claimed
+            except BaseException:
+                self.conn.rollback()
+                raise
+
+    def renew(self, rows):
+        self.executemany("UPDATE data_candidate SET lease_until=NOW(6)+INTERVAL 10 MINUTE "
+                         "WHERE item_id=%s AND worker=%s AND attempts=%s AND status='working'",
+                         [(r['item_id'], r['worker'], r['attempts']) for r in rows])
+
+    def executemany(self, sql, args):
+        with self.conn.cursor() as cur:
+            cur.executemany(sql, args)
 
     def event(self, item_id, check, result, reason, related=None):
-        self.execute('INSERT INTO data_review(item_id,check_name,result,reason,related_item_id) VALUES(%s,%s,%s,%s,%s)',
-                     (item_id, check, result, reason, related))
+        return self.execute('INSERT INTO data_review(item_id,text_id,check_name,result,reason,related_item_id) '
+                            'SELECT item_id,text_id,%s,%s,%s,%s FROM data_candidate WHERE item_id=%s',
+                            (check, result, reason, related, item_id))
 
     def require_owner(self, row):
         current = self.query("SELECT i.status,i.worker,i.attempts,a.outcome,a.worker AS attempt_worker "
@@ -257,43 +303,88 @@ class Store:
                                              outcome='working', attempt_worker=row['worker']):
             raise TaskOwnershipError('Task no longer owned by this attempt')
 
-    def publish(self, row, path, data, boundary=None):
-        """Publish a complete file while recovery/claim is excluded by the item row lock."""
-        from .pipeline import write_once
+    def find_text(self, digest):
+        rows = self.query('SELECT * FROM data_text WHERE text_sha256=%s', (digest,))
+        return rows[0] if rows else None
+
+    def bind_text(self, plan):
+        """Called inside the source transaction. Only the unique-key winner buffers a signature."""
+        if not plan:
+            return None
+        if plan.get('text_id'):
+            return plan['text_id']
+        try:
+            text_id = self.execute('INSERT INTO data_text(text_sha256,text_bytes,line_breaks,token_count,text_location) '
+                                   'VALUES(%s,%s,%s,%s,%s)', tuple(plan[k] for k in
+                                   ('text_sha256','text_bytes','line_breaks','token_count','text_location')))
+        except pymysql.err.IntegrityError as exc:
+            if exc.args[0] != 1062:
+                raise
+            # Current read sees a concurrent winner even under REPEATABLE READ.
+            row = self.query('SELECT * FROM data_text WHERE text_sha256=%s FOR SHARE', (plan['text_sha256'],))[0]
+            if any(row[k] != plan[k] for k in ('text_bytes','token_count','line_breaks','text_location')):
+                raise ValueError('Concurrent final text metadata differs')
+            return row['text_id']
+        self.execute('INSERT INTO data_text_signature(text_id,sig_blob) VALUES(%s,%s)', (text_id, plan['sig_blob']))
+        return text_id
+
+    def finish(self, row, status, reason, *, plan=None, **fields):
+        if fields.keys() - {'raw_location', 'rights_location', 'boundary_note', 'processing_note'}:
+            raise ValueError('Unknown item fields')
         self.conn.begin()
         try:
             self.require_owner(row)
-            write_once(Path(path), data)
-            if boundary is not None:
-                self.execute('UPDATE data_candidate SET raw_location=%s,boundary_note=%s WHERE item_id=%s',
-                             (str(path), json.dumps(boundary, ensure_ascii=False), row['item_id']))
+            if plan:
+                fields['text_id'] = self.bind_text(plan)
+            assignments = ''.join(f',{key}=%s' for key in fields)
+            self.execute('UPDATE data_candidate SET status=%s,reason=%s,lease_until=NULL' + assignments +
+                         ' WHERE item_id=%s', (status, reason, *fields.values(), row['item_id']))
+            self.execute('UPDATE data_collection_attempt SET outcome=%s,reason=%s,ended_at=NOW(6),'
+                         'raw_key=%s,rights_key=%s,boundary_note=COALESCE(%s,boundary_note) WHERE attempt_id=%s',
+                         (status, reason, fields.get('raw_location'), fields.get('rights_location'),
+                          fields.get('boundary_note'), row['attempt_id']))
+            self.event(row['item_id'], 'processing', status, reason)
+            note = json.loads(fields.get('processing_note') or '{}')
+            if note.get('semantic_change_review_required'):
+                self.event(row['item_id'], 'semantic_change', 'hold',
+                           json.dumps({'processing_note': note}, ensure_ascii=False))
             self.conn.commit()
         except BaseException:
             self.conn.rollback()
             raise
 
-    def finish(self, row, status, reason, **fields):
-        allowed = {'raw_location', 'text_location', 'boundary_note', 'processing_note', 'text_bytes',
-                   'line_breaks', 'token_count', 'duplicate_of'}
-        if fields.keys() - allowed:
-            raise ValueError('Unknown item fields')
+    def failed_download_counts(self, rows):
+        ids = [r['item_id'] for r in rows if r['attempts'] > 1]
+        if not ids:
+            return {}
+        counts = self.query("SELECT item_id,COUNT(*) AS failures FROM data_collection_attempt "
+                            "WHERE outcome='failed' AND item_id IN (" + ','.join(['%s'] * len(ids)) +
+                            ") GROUP BY item_id", ids)
+        return {r['item_id']: r['failures'] for r in counts}
+
+    def fail_downloads(self, rows, reason, delays, *, deferred=False):
+        """Close failed attempts together. One database deadline keeps an archive intact."""
+        stale = set()
+        outcome = 'deferred' if deferred else 'failed'
         self.conn.begin()
         try:
-            self.require_owner(row)
-            assignments = ','.join(f'{key}=%s' for key in fields)
-            if assignments:
-                assignments = ',' + assignments
-            self.execute('UPDATE data_candidate SET status=%s,reason=%s' + assignments + ' WHERE item_id=%s',
-                         (status, reason, *fields.values(), row['item_id']))
-            self.execute('UPDATE data_collection_attempt SET outcome=%s,reason=%s,ended_at=NOW(6) WHERE attempt_id=%s',
-                         (status, reason, row['attempt_id']))
-            self.event(row['item_id'], 'processing', status, reason, fields.get('duplicate_of'))
-            note = fields.get('processing_note')
-            note = json.loads(note) if isinstance(note, str) else note
-            if isinstance(note, dict) and note.get('semantic_change_review_required'):
-                self.event(row['item_id'], 'semantic_change', 'hold',
-                           json.dumps({'processing_note': note}, ensure_ascii=False))
+            delay = max((d for d in delays.values() if d is not None), default=0)
+            due = self.query('SELECT TIMESTAMPADD(SECOND,%s,NOW(6)) AS due', (delay,))[0]['due']
+            for row in rows:
+                item = row['item_id']
+                try:
+                    self.require_owner(row)
+                except TaskOwnershipError:
+                    stale.add(item)
+                    continue
+                status = 'queued' if delays[item] is not None else 'failed'
+                self.execute("UPDATE data_candidate SET status=%s,reason=%s,lease_until=NULL,worker=NULL,"
+                             "next_run_at=%s WHERE item_id=%s", (status, reason, due, item))
+                self.execute("UPDATE data_collection_attempt SET outcome=%s,reason=%s,ended_at=NOW(6) "
+                             "WHERE attempt_id=%s", (outcome, reason, row['attempt_id']))
+                self.event(item, 'processing', outcome, reason)
             self.conn.commit()
+            return stale
         except BaseException:
             self.conn.rollback()
             raise
@@ -310,7 +401,8 @@ class Store:
             elif row['status'] not in ('failed', 'interrupted'):
                 raise ValueError('Retry only failed/interrupted objects')
             self.event(item_id, 'retry', 'queued', reason)
-            self.execute("UPDATE data_candidate SET status='queued',worker=NULL,reason=%s WHERE item_id=%s", (reason, item_id))
+            self.execute("UPDATE data_candidate SET status='queued',worker=NULL,lease_until=NULL,next_run_at=NOW(6),"
+                         "reason=%s WHERE item_id=%s", (reason, item_id))
             self.conn.commit()
         except BaseException:
             self.conn.rollback()

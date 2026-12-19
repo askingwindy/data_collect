@@ -17,7 +17,12 @@ class Counter:
 
 
 class Store:
-    def __init__(self, rows): self.rows=rows
+    def __init__(self, rows):
+        self.rows = rows
+        self.objects = self
+
+    def read(self, path):
+        return Path(path).read_bytes()
     def items(self, ids=None):
         return [dict(r) for r in self.rows if ids is None or r['item_id'] in ids]
 
@@ -26,7 +31,7 @@ class PreviewExclusionsTests(unittest.TestCase):
     def row(self,root,item,body='valid native source'):
         path=root/f'{item}.txt'
         path.write_bytes(body if isinstance(body,bytes) else body.encode())
-        return dict(item_id=item,text_location=str(path),status='pending_review',sample_group='pilot',
+        return dict(item_id=item,text_location=str(path),status='pending_review',
                     channel='GitHub',project=f'fixture/project{item}',domain='Test',primary_language='Python',
                     type='code',token_count=32768,url='https://example.org/source')
 

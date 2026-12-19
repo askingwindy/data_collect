@@ -1,5 +1,7 @@
 """Correction behavior in a transactional fake, using only work/validation files."""
 import copy
+from hashlib import sha256
+from datacollect.objects import Objects, text_key
 from contextlib import contextmanager
 import csv
 import json
@@ -41,6 +43,7 @@ class Connection:
 class FakeStore:
     def __init__(self, records):
         self.records = records
+        self.texts = {}
         self.events = []
         self.protection = set()
         self.conn = Connection(self)
@@ -56,10 +59,6 @@ class FakeStore:
             return []
         if sql.endswith('FOR UPDATE'):
             return [dict(item_id=args[0])]
-        if sql.startswith('SELECT item_id,text_location FROM data_candidate'):
-            size, lines, item_id = args
-            return [dict(item_id=i, text_location=r['text_location']) for i, r in self.records.items()
-                    if i != item_id and r['text_bytes'] == size and r['line_breaks'] == lines]
         if sql.startswith('SELECT reason FROM data_review'):
             item_id, check = args
             return [dict(reason=e['reason']) for e in reversed(self.events)
@@ -70,8 +69,6 @@ class FakeStore:
             kind = 'selection'
         elif 'FROM output_delivery_sample' in sql:
             kind = 'delivery'
-        elif 'duplicate_of=' in sql:
-            kind = 'dependent'
         elif 'FROM data_collection_attempt' in sql:
             kind = 'working'
         else:
@@ -82,11 +79,23 @@ class FakeStore:
     def group_lock(self, *args):
         yield {}
 
+    def find_text(self, digest):
+        return self.texts.get(digest)
+
+    def bind_text(self, plan):
+        if plan:
+            self.texts[plan['text_sha256']] = dict(plan, text_id=plan.get('text_id', 2))
+            return self.texts[plan['text_sha256']]['text_id']
+
     def execute(self, sql, args):
-        if not sql.startswith('UPDATE data_candidate SET text_location='):
+        if not sql.startswith('UPDATE data_candidate SET text_id='):
             raise AssertionError(sql)
-        fields = ('text_location', 'text_bytes', 'line_breaks', 'token_count', 'status', 'processing_note', 'reason')
-        self.records[args[-1]].update(dict(zip(fields, args[:-1])))
+        row = self.records[args[-1]]
+        row.update(dict(zip(('text_id','status','processing_note','reason'), args[:-1])))
+        if row['text_id']:
+            row.update(next(t for t in self.texts.values() if t['text_id'] == row['text_id']))
+        else:
+            row.update(json.loads(row['processing_note'])['screened_out'], text_location=None)
         self.updated += 1
 
     def event(self, item_id, check, result, reason):
@@ -120,12 +129,15 @@ class RecleanCandidatesTests(unittest.TestCase):
             writer = csv.DictWriter(stream, fieldnames=FIELDS, lineterminator='\n')
             writer.writeheader()
             writer.writerow(registered)
-        self.row = dict(registered, item_id=1, sample_group='pilot', status='pending_review',
+        self.row = dict(registered, item_id=1, text_id=1, status='pending_review',
                         token_count=len(self.body), text_bytes=len(self.body), line_breaks=1,
-                        raw_location=str(self.raw), text_location=str(self.old), attempts=1,
-                        duplicate_of=None, processing_note=json.dumps(dict(anonymized_unique_values={})),
+                        raw_location=self.raw.name, text_location=self.old.name, attempts=1,
+                        rights_location='licence', processing_note=json.dumps(dict(anonymized_unique_values={})),
                         reason='Original counted result')
         self.store = FakeStore({1: dict(self.row)})
+        self.store.objects = Objects(self.directory)
+        self.store.objects.put('licence', b'Fixture permissions')
+        self.key = text_key(sha256(corrected_clean(self.body)[0].encode()).digest())
         self.clean_patch = patch('scripts.reclean_candidates.clean', corrected_clean)
         self.clean_patch.start()
         self.addCleanup(self.clean_patch.stop)
@@ -143,14 +155,14 @@ class RecleanCandidatesTests(unittest.TestCase):
     def test_apply_preserves_history_and_is_idempotent(self):
         result = reclean(self.store, self.input, Counter(), self.destination, True, 'Observed contact leak')
         self.assertEqual(result['corrected'], 1)
-        target = self.destination / 'text/1.txt'
+        target = self.directory / self.key
         self.assertEqual(target.read_bytes(), corrected_clean(self.body)[0].encode())
         self.assertEqual(self.raw.read_bytes(), self.body)
         self.assertEqual(self.old.read_bytes(), self.body)
         self.assertEqual(self.store.records[1]['attempts'], 1)
-        self.assertEqual(self.store.records[1]['text_location'], str(target))
+        self.assertEqual(self.store.records[1]['text_location'], self.key)
         evidence = json.loads(self.store.events[0]['reason'])
-        self.assertEqual(evidence['old_text_location'], str(self.old))
+        self.assertEqual(evidence['old_text_location'], self.old.name)
         self.assertEqual(evidence['old_reason'], 'Original counted result')
         self.assertEqual(self.store.events[0]['check_name'], CHECK)
         rerun = reclean(self.store, self.input, Counter(), self.destination, True, 'Observed contact leak')
@@ -158,7 +170,7 @@ class RecleanCandidatesTests(unittest.TestCase):
         self.assertEqual(len(self.store.events), 1)
 
     def test_conflicts_do_not_change_protected_objects(self):
-        for protection in ('quality', 'selection', 'delivery', 'dependent', 'working'):
+        for protection in ('quality', 'selection', 'delivery', 'working'):
             with self.subTest(protection=protection):
                 self.store.protection = {protection}
                 result = reclean(self.store, self.input, Counter(), self.destination, True, 'Observed contact leak')
@@ -166,16 +178,17 @@ class RecleanCandidatesTests(unittest.TestCase):
                 self.assertEqual(self.store.records[1], self.row)
                 self.assertFalse(self.destination.exists())
 
-    def test_new_same_body_conflict_is_not_automatically_reselected(self):
-        other = self.directory / 'other.txt'
+    def test_new_same_body_is_bound_without_changing_other_source(self):
         new = corrected_clean(self.body)[0].encode()
-        other.write_bytes(new)
-        self.store.records[2] = dict(self.row, item_id=2, native_key='src/b.c', text_location=str(other),
-                                     text_bytes=len(new), token_count=len(new))
+        self.store.objects.put(self.key, new)
+        self.store.texts[sha256(new).digest()] = dict(text_id=42, text_sha256=sha256(new).digest(), text_location=self.key, text_bytes=len(new),
+                                                     line_breaks=new.count(b'\n'), token_count=len(new))
+        self.store.records[2] = dict(self.row, item_id=2, native_key='src/b.c', text_id=42, text_location=self.key)
+        before = self.store.records[2].copy()
         result = reclean(self.store, self.input, Counter(), self.destination, True, 'Observed contact leak')
-        self.assertEqual(result['conflicts'], 1)
-        self.assertEqual(self.store.records[1], self.row)
-        self.assertFalse(self.destination.exists())
+        self.assertEqual(result['corrected'], 1)
+        self.assertEqual(self.store.records[1]['text_id'], 42)
+        self.assertEqual(before, self.store.records[2])
 
     def test_commit_failure_retains_old_reference_and_allows_exact_retry(self):
         self.store.conn.fail_commit = True
@@ -183,7 +196,7 @@ class RecleanCandidatesTests(unittest.TestCase):
         self.assertEqual(result['conflicts'], 1)
         self.assertEqual(self.store.records[1], self.row)
         self.assertEqual(self.old.read_bytes(), self.body)
-        self.assertTrue((self.destination / 'text/1.txt').exists())
+        self.assertTrue((self.directory / self.key).exists())
         self.assertEqual(self.store.events, [])
         self.store.conn.fail_commit = False
         retried = reclean(self.store, self.input, Counter(), self.destination, True, 'Observed contact leak')

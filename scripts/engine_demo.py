@@ -6,11 +6,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from benchmark_engine import offline_fetch
 from datacollect.pipeline import process, write_once
 from datacollect.store import ROOT, Store, WORK
 from datacollect.text import CounterTokens, clean
@@ -31,13 +29,12 @@ def main():
             assert clean(raw)[0].encode() == raw
             item_id = db.register(dict(channel='Test', project=label, kind='code', native_key=f'{n}.py',
                                        url=f'https://example.invalid/{label}/{n}', rights_url='https://example.invalid/simulation',
-                                       domain='Simulation', primary_language='Python', type='synthetic', expected_bytes=len(raw)), 'test')
-            path = folder / f'{item_id}.raw'
-            write_once(path, raw)
-            db.execute('UPDATE data_candidate SET raw_location=%s WHERE item_id=%s', (str(path), item_id))
+                                       domain='Simulation', primary_language='Python', type='synthetic', expected_bytes=len(raw)))
             row = db.claim([item_id], 'offline-cli-demo')
-            with patch('datacollect.pipeline.fetch', side_effect=offline_fetch):
-                process(db, row, counter)
+            process(db, row, counter, lambda db, item: (raw,b'Synthetic terms',{}))
+            # Simulate an independent merge result only for these isolated demo texts.
+            db.execute("UPDATE data_text JOIN data_candidate USING(text_id) SET dedup_state='checked' WHERE item_id=%s",
+                       (item_id,))
             ids.append(item_id)
         write_once(folder / 'ids.json', (json.dumps(ids) + '\n').encode())
         calls = []
@@ -51,7 +48,7 @@ def main():
             cli('quality', '--item', str(item_id), '--decision', decision, '--reviewer', 'independent-demo-reviewer',
                 '--reason', 'Synthetic CLI flow only; no real quality acceptance')
         arguments = ('delivery', '--batch', label, '--ids-file', str(folder / 'ids.json'),
-                     '--directory', str(folder / 'delivery'), '--rows-per-part', '1')
+                     '--directory', str(db.work / 'delivery' / label), '--rows-per-part', '1')
         cli(*arguments)
         cli('delivery-verify', '--batch', label)
         cli(*arguments)

@@ -17,7 +17,7 @@ def register_cached(store, records):
             identity={k:record[k] for k in ('channel','project','kind','native_key','url','rights_url','domain',
                                            'primary_language','type','expected_bytes')}
             validate_cached(identity,record)
-            item_id=store.register(identity,'test')
+            item_id=store.register(identity)
             inputs={k:record[k] for k in ('raw_path','archive_path','archive_member','evidence_path','rights_path','rights_member') if record.get(k)}
             store.conn.begin()
             try:
@@ -65,7 +65,7 @@ def validate_cached(row,record):
 
 
 def fetch_cached(store,row):
-    if not store.simulation or row['sample_group']!='test':
+    if not store.simulation:
         raise ValueError('Cached fetching is limited to isolated test objects')
     note=json.loads(row['boundary_note'] or '{}')
     inputs=note.get('local_input',{})
@@ -100,7 +100,7 @@ def fetch_cached(store,row):
             raise ValueError('Retained licence differs from same-release ancestor member')
         if member_body!=raw: raise ValueError('Archive member differs from retained whole original')
         evidence.update(archive_integrity='gzip_crc_and_tar_end_validated',rights_evidence=inputs['rights_path'])
-    return raw,Path(inputs['raw_path']),evidence
+    return raw, Path(inputs['rights_path']).read_bytes() if inputs.get('rights_path') else row['rights_url'].encode(), evidence
 
 
 def retained_crate_records(field):

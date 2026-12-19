@@ -164,10 +164,10 @@ def export(store, ids, counter, directory):
     if not directory.is_relative_to(WORK.resolve()) or directory == WORK.resolve():
         raise ValueError('Internal previews must be in a subdirectory of project work/')
     requested = store.items(ids)
-    selected = [r for r in requested if r['status'] == 'pending_review' and r['sample_group'] != 'test']
+    selected = [r for r in requested if r['status'] == 'pending_review']
     selected_ids = {r['item_id'] for r in selected}
     # Recheck all current pending candidates across batches, including simultaneous workers.
-    all_candidates = [r for r in store.items() if r['status'] == 'pending_review' and r['sample_group'] != 'test']
+    all_candidates = [r for r in store.items() if r['status'] == 'pending_review']
     groups = defaultdict(list)
     objects_by_id, exclusions = {}, []
 
@@ -179,7 +179,7 @@ def export(store, ids, counter, directory):
 
     for row in all_candidates:
         try:
-            text = Path(row['text_location']).read_bytes().decode('utf-8')
+            text = store.objects.read(row['text_location']).decode('utf-8')
         except (OSError, TypeError, KeyError):
             exclude(row, 'final_body_missing_or_unreadable')
             continue
@@ -261,7 +261,7 @@ cleaning_status.deduplicated 和 denoised 保持 false；不是全局去重或�
     readme = f'''# 未审核内部预览
 
 仅用于验证本地小样流程，禁止对外发布，所有记录均待复核，已验收量为 0。
-每条对应 GitHub 原站一个原生单文件，不拼接、不拆分、不生成补写。
+每条对应一个原生发布单元，不拼接、不拆分、不生成补写。
 只做抽取、换行规范化、初步匿名化和标注，没有生成新增正文。
 来源在 meta.source / meta.url，许可依据保留于内部 MySQL item.rights_url，尚未人工确认。
 计数用本地 Qwen2.5 tokenizer.json，全文编码，不加特殊符号、不截断、不填充。

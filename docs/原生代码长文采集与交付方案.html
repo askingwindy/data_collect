@@ -5,24 +5,24 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>原生代码长文采集与交付方案 · DataCollect</title>
 <style>
-:root{--ink:#162f39;--text:#314b55;--dim:#516a72;--green:#07695d;--rule:#d6e1df;--tint:#eef6f3;--sand:#86520f;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace}
+:root{--ink:#162f39;--text:#314b55;--dim:#516a72;--green:#07695d;--green-soft:#e8f4f1;--rule:#d6e1df;--tint:#eef6f3;--sand:#86520f;--sand-bg:#fff4de;--blue:#1d4e78;--blue-bg:#edf4fa;--red:#963128;--red-bg:#fceeed;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace}
 *{box-sizing:border-box}
 html{scroll-padding-top:82px}
 body{margin:0;background:#fff;color:var(--text);font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft Yahei",sans-serif;overflow-wrap:anywhere}
-.wrap{max-width:1024px;margin:auto;padding-inline:32px}
+.wrap{max-width:1080px;margin:auto;padding-inline:32px}
 a{color:var(--green);text-decoration:none}
 a:hover{text-decoration:underline;text-underline-offset:4px}
 :focus-visible{outline:3px solid #158879;outline-offset:3px}
 .skip{position:fixed;top:-100px;padding:8px;background:white;z-index:3}
 .skip:focus{top:0}
 b,strong,h1,h2,h3,th{color:var(--ink);font-weight:650}
-.top{position:sticky;top:0;background:#fff;border-bottom:1px solid var(--rule);z-index:2}
+.top{position:sticky;top:0;background:#fff;border-bottom:1px solid var(--rule);z-index:5}
 .bar,nav,.brand,nav a,.title,.adjust,.stepper,footer,.refs{display:flex;align-items:center}
 .bar,.title,footer{justify-content:space-between}
-.brand{font-size:18px;font-weight:740;letter-spacing:-.5px;color:var(--ink);gap:10px}
+.brand{font-size:18px;font-weight:740;letter-spacing:-.5px;color:var(--ink);gap:10px;white-space:nowrap}
 .brand i{background:var(--green);width:6px;height:19px;transform:skew(-20deg);box-shadow:9px 0 #60afa2;margin-inline:4px 10px}
-nav{gap:30px}
-nav a{color:var(--dim);font-size:14px;gap:7px;line-height:60px;border-bottom:3px solid transparent}
+nav{gap:22px}
+nav a{color:var(--dim);font-size:14px;gap:6px;line-height:60px;border-bottom:3px solid transparent;white-space:nowrap}
 nav b{font:12px var(--mono);color:inherit}
 nav a[aria-current]{border-color:var(--green);color:var(--green);font-weight:650}
 nav a:hover,.brand:hover{text-decoration:none;color:var(--green)}
@@ -35,12 +35,15 @@ time{white-space:nowrap}
 section{padding:29px 0 34px;border-top:1px solid var(--rule)}
 h2{font-size:23px;line-height:1.4;margin-bottom:14px;display:flex;align-items:center;gap:13px}
 h2 span{font:600 17px var(--mono);color:var(--green)}
-h3{font-size:18px;margin:23px 0 6px}
-em{font:500 12px/1.7 -apple-system,"PingFang SC",sans-serif;color:var(--sand);background:#fff4de;display:inline-block;vertical-align:2px;padding:1px 7px;border-radius:4px;white-space:nowrap}
-code{font:14px/1.7 var(--mono);color:var(--green);overflow-wrap:anywhere}
+h3{font-size:18px;margin:24px 0 8px}
+em{font:500 12px/1.7 -apple-system,"PingFang SC",sans-serif;color:var(--sand);background:var(--sand-bg);display:inline-block;vertical-align:2px;padding:1px 7px;border-radius:4px;white-space:nowrap}
+em.ok{color:var(--green);background:var(--green-soft)}
+code{font:13.5px/1.65 var(--mono);color:var(--green);overflow-wrap:anywhere}
 .note,.refs{margin-top:12px}
 .note a{white-space:nowrap}
 .refs{flex-wrap:wrap;gap:4px 22px;font-size:14px}
+.inline-refs{display:flex;gap:8px 20px;flex-wrap:wrap;font-size:14px;margin-top:12px}
+.jump{margin:4px 0 18px;display:flex;flex-wrap:wrap;gap:6px 22px;font-weight:550;font-size:14px}
 .flow{background:var(--tint);margin:16px 0 14px;padding:16px 22px 12px;border-radius:8px}
 .flow ol{list-style:none;display:flex;justify-content:space-between;gap:22px;padding:0;margin:0 0 10px}
 .flow li{flex:1;position:relative;color:var(--green);font-weight:650;text-align:center}
@@ -48,15 +51,28 @@ code{font:14px/1.7 var(--mono);color:var(--green);overflow-wrap:anywhere}
 .flow small{font-weight:400;display:block}
 .flow div{font-size:14px;border-top:1px solid #cee2da;text-align:center;padding-top:10px}
 .flow b{color:var(--green)}
-.modes{display:grid;grid-template-columns:2fr 3fr;gap:24px;font-size:15px}
+.modes{display:grid;grid-template-columns:1fr 1fr;gap:24px;font-size:15px}
 .modes p+p{padding-left:24px;border-left:1px solid var(--rule)}
 .modes code{margin-left:5px;font-size:13px}
+.tech-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:16px;margin-top:16px}
+.tech-card{border:1px solid var(--rule);border-radius:8px;padding:16px 18px;background:#fbfdfd}
+.tech-card h3{margin:0 0 8px;font-size:16px;display:flex;align-items:center;gap:8px}
+.tech-card h3 b{font:600 12px var(--mono);color:var(--green);background:var(--green-soft);padding:2px 7px;border-radius:4px}
+.tech-card p{font-size:14px;line-height:1.7;margin-bottom:8px}
+.tech-card ul{margin:0;padding-left:18px;font-size:13.5px;line-height:1.65;color:var(--text)}
+.tech-card li+li{margin-top:4px}
+.diagram-card{margin:16px 0 0;border:1px solid var(--rule);border-radius:8px;overflow:hidden;background:#fff}
+.diagram-card figcaption{color:var(--ink);font-weight:650;font-size:15px;padding:11px 16px;background:#eff5f4;display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 12px}
+.diagram-card small{font-size:13px;font-weight:450}
+.diagram-scroll{overflow-x:auto;padding:14px 16px;background:#fcfefe;-webkit-overflow-scrolling:touch}
+.diagram-scroll svg{display:block;width:100%;height:auto;min-width:860px}
+.diagram-card>p{border-top:1px solid #e8edec;padding:10px 16px;font-size:14px;color:var(--dim)}
 .workers{padding:15px 18px 12px;background:#f5f7f8;border:1px solid #e1e8ea;border-radius:8px;margin-top:12px}
 .adjust{gap:12px;flex-wrap:wrap}
 .adjust label{font-size:14px;font-weight:600;color:var(--ink)}
 button,input,select{font:inherit;font-size:15px;color:var(--ink);border:1px solid #bacbc9;padding:6px 10px;border-radius:6px;background:white;min-width:0}
 button,select,summary{cursor:pointer}
-select{width:137px;height:38px}
+select{width:170px;height:38px}
 button:hover:not(:disabled){color:var(--green);background:var(--tint)}
 button:disabled{color:#93a6a8;background:#f5f7f8;cursor:default}
 .stepper{font:600 17px var(--mono);border:1px solid #bacbc9;border-radius:6px;background:white}
@@ -71,12 +87,10 @@ table{font-size:15px;line-height:1.6;width:100%;border-collapse:collapse;margin-
 th,td{padding:10px 14px;text-align:left;border-bottom:1px solid #e1e8e7;vertical-align:top}
 th{font-weight:600}
 thead th{font-size:14px;background:#f3f6f6;color:var(--dim)}
-tbody th{width:14%}
-
-
-.progress td:nth-child(2){width:46%}
+tbody th{width:15%}
+.progress td:nth-child(2){width:45%}
 dl{margin:17px 0 0;border-top:1px solid var(--rule)}
-dl div{display:grid;grid-template-columns:156px 1fr;gap:12px;padding:13px 0;border-bottom:1px solid var(--rule)}
+dl div{display:grid;grid-template-columns:168px 1fr;gap:12px;padding:13px 0;border-bottom:1px solid var(--rule)}
 dt{color:var(--green);font-weight:650;font-size:15px;font-variant-numeric:tabular-nums}
 dt small{display:block;font-weight:400}
 dd{margin:0;font-size:15px}
@@ -91,7 +105,7 @@ details p,.eqdemo-panel{font-size:14px}
 .calc-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:9px 14px}
 .calc label{font-size:14px;display:flex;flex-direction:column;justify-content:space-between;gap:4px;min-width:0}
 input{width:100%;line-height:1.5}
-.calc-output{padding:9px 14px;background:#f3f6f6;margin:12px 0}
+.calc-output{padding:9px 14px;background:#f3f6f6;margin:12px 0;border-radius:6px}
 .eqdemo-controls{display:none;flex-wrap:wrap;gap:8px}
 .eqdemo-ready .eqdemo-controls{display:flex}
 .eqdemo-controls [aria-selected=true]{background:var(--green);color:white}
@@ -100,48 +114,12 @@ input{width:100%;line-height:1.5}
 .eqdemo-node span{color:var(--green);display:block;font-size:13px}
 .eqdemo-arrow{color:var(--green)}
 .eqdemo-foot{color:var(--dim)}
-footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
-@media(max-width:840px){
- .wrap{padding-inline:23px}nav{gap:20px}nav b{display:none}.title{align-items:flex-start;flex-direction:column;gap:6px}
- .modes{gap:14px}.modes p+p{padding-left:14px}.flow{padding-inline:12px}
- th,td{padding:9px}
-}
-@media(max-width:680px){
- html{scroll-padding-top:66px}
- body{font-size:15px}.brand{display:none}.wrap{padding-inline:17px}
- nav{flex:1;justify-content:space-between;gap:4px}nav a{font-size:14px;line-height:48px}
- header,section{padding-block:21px}h2{font-size:21px;margin-bottom:10px}
- .flow{padding:15px 16px}.flow ol{display:grid;grid-template-columns:1fr;gap:13px}
- .flow li{text-align:left;display:grid;grid-template-columns:42% 58%;align-items:center}
- .flow li:not(:last-child)::after{content:'↓';top:auto;bottom:-18px;left:6px;right:auto;transform:none;font-size:13px}
- .flow div{text-align:left}.modes{display:block}.modes p+p{margin-top:10px;padding:0;border:0}
- .adjust{gap:8px}.workers{padding:13px}.adjust label{width:100%}select{flex:1;min-width:107px}
- .adjust code{width:65%}.stepper button{width:40px;height:38px}
- table,tbody{display:block}thead{position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
- tr{display:grid;grid-template-columns:75px 1fr;border-top:1px solid var(--rule);padding:10px 0}
- tr>*{padding:0;border:0;font-size:14px}tbody th,.progress td:nth-child(2){width:auto}
- tr td{grid-column:2}tr td+td{margin-top:3px}
- .progress tr{display:block}.progress th,.progress td{display:block}.progress th{font-size:16px;margin-bottom:4px}
- .progress td+td:before{content:'下一步　';color:var(--green);font-weight:600}
-
- dl div{display:block}dt{margin-bottom:4px}dt small{display:inline;margin-left:10px}
- .calc-grid{grid-template-columns:1fr 1fr}.eqdemo-flow{display:grid}.eqdemo-arrow{display:none}
-}
-@media(max-width:375px){nav a{font-size:12px}h1{font-size:21px}.wrap{padding-inline:13px}.calc-grid{grid-template-columns:1fr}}
-@media print{
- .top,.skip,.workers,.eqdemo-controls,.refs,details:not([open]),footer{display:none!important}
- .wrap{padding-inline:0}body,table,dd,.note{font-size:10pt}section{padding:12px 0}h1{font-size:20pt}h2{font-size:15pt}h2,h3{break-after:avoid}
- tr,dl div,.flow,.eqdemo-panel,.calc-grid{break-inside:avoid}.eqdemo-panel[hidden]{display:block}
-}
-/* 表目录和数据字典 */
-.jump{margin:4px 0 18px;display:flex;flex-wrap:wrap;gap:6px 22px;font-weight:550;font-size:14px}
-h3[id]{scroll-margin-top:6px}
 .tag{font-weight:500;font-size:13px;color:var(--green);margin-left:6px;white-space:nowrap}
 .db-title{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;margin-top:24px}
 .db-title h3,.db-title + p{margin:0}
 .db-title button{font-size:13px;padding:4px 9px;color:var(--green)}
 #dictionary{margin-top:14px;border-top:1px solid var(--rule)}
-.dictionary-labels,.entity summary,.col-head,.col-row{display:grid;grid-template-columns:27% 34% 1fr;gap:0 12px;align-items:start;line-height:1.6}
+.dictionary-labels,.entity summary,.col-head,.col-row{display:grid;grid-template-columns:27% 35% 1fr;gap:0 12px;align-items:start;line-height:1.6}
 .dictionary-labels,.col-head{font-weight:600;font-size:13px;color:var(--dim);background:#f2f6f5}
 .dictionary-labels,.entity summary,.entity[open]>summary{padding:11px 36px 11px 13px;margin:0}
 .entity,.entity[open],.entity+.entity{padding:0;margin:0;border:0;border-bottom:1px solid var(--rule);border-radius:0}
@@ -156,12 +134,12 @@ h3[id]{scroll-margin-top:6px}
 .identity small{font-size:12px}
 .entity code,.col-row code{font-size:13px;line-height:1.55}
 .keys{display:grid;gap:3px}
-.keys>span{display:grid;grid-template-columns:27px 1fr;gap:5px;align-items:baseline}
+.keys>span{display:grid;grid-template-columns:32px 1fr;gap:5px;align-items:baseline}
 .keys b{color:var(--dim);font:600 11px var(--mono)}
 .keys .uk b{color:var(--sand)}
 .keys code,.columns code{color:var(--ink)}
 .columns{border-left:3px solid #86b5aa}
-.col-head,.col-row{grid-template-columns:25% 32% 1fr;padding:8px 12px;font-size:14px}
+.col-head,.col-row{grid-template-columns:25% 31% 1fr;padding:8px 12px;font-size:14px}
 .col-row{border-top:1px solid #e8edec}
 .col-row:nth-child(odd){background:#fafbfb}
 .col-row small{display:block;font-size:12px}
@@ -169,51 +147,48 @@ h3[id]{scroll-margin-top:6px}
 .schematic{margin:16px 0 0;border:1px solid var(--rule);border-radius:8px;overflow:hidden}
 .schematic figcaption{color:var(--ink);font-weight:650;font-size:15px;padding:11px 16px;background:#eff5f4;display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:3px 10px}
 .schematic small{font-size:13px;font-weight:450}
-.schematic pre{margin:0;padding:14px 16px;background:#f8fbfb;color:#173b44;font:14px/1.8 Menlo,Consolas,"Liberation Mono",monospace;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin;scrollbar-color:#8cafaa #edf3f1;tab-size:2}
-.schematic pre:focus-visible{outline-offset:-3px}
+.schematic pre{margin:0;padding:14px 16px;background:#f8fbfb;color:#173b44;font:13.5px/1.75 Menlo,Consolas,"Liberation Mono",monospace;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin;scrollbar-color:#8cafaa #edf3f1;tab-size:2}
 .schematic p{border-top:1px solid #e8edec;padding:10px 16px;font-size:14px}
-.planned figcaption{background:#faf4e9}
-.planned pre{background:#fdfbf7}
-.design-lines{margin:12px 0 8px}
-.design-lines>div{border-top:1px solid var(--rule);padding:12px 0 9px}
-.design-lines>div>*{display:block}
-.design-lines strong{font-size:15px}
-.design-lines p,.spec dd{font-size:14px}
-.design-lines>div>code{margin:2px 0 6px}
-#three-layer-flow h3:not(.db-title h3){margin-top:28px}
-.inline-refs{display:flex;gap:8px 20px;flex-wrap:wrap;font-size:14px;margin-top:12px}
-@media(max-width:860px){
- .entity summary,.dictionary-labels{grid-template-columns:29% 36% 1fr}
- .keys code,.identity code{font-size:12px}
- .schematic pre{font-size:13px}
+footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
+@media(max-width:900px){
+ .wrap{padding-inline:22px}nav{gap:14px}nav b{display:none}.title{align-items:flex-start;flex-direction:column;gap:6px}
+ .tech-grid,.modes{grid-template-columns:1fr}.modes p+p{padding-left:0;border-left:0;padding-top:10px;border-top:1px solid var(--rule)}
+ th,td{padding:9px}
 }
 @media(max-width:740px){
  .dictionary-labels,.col-head{display:none}
- .entity summary,.entity[open]>summary{display:block;padding:13px 14px 13px 4px}
- .entity summary::after{top:22px;right:4px}
- .identity strong,.identity small{display:inline;margin-right:8px}
- .identity small{display:block}
- .keys{padding:7px 0}
- .keys code,.identity code{font-size:13px}
- .col-row{grid-template-columns:1fr;gap:2px;padding:9px 11px}
+ .entity summary,.entity[open]>summary{display:block;padding:13px 28px 13px 6px}
+ .entity summary::after{top:22px;right:6px}
+ .keys{padding:7px 0}.col-row{grid-template-columns:1fr;gap:2px;padding:9px 11px}
  .col-row>span>code,.col-row small{display:inline;font-size:12px;margin-right:6px;color:var(--dim)}
- .entity[open] summary{padding-left:8px}
- .schematic pre{font-size:12.5px;padding:12px}
- .schematic figcaption,.schematic p{padding:10px 12px}
- .schematic pre[data-wide]::before{content:'左右滑动查看完整图';display:block;position:sticky;left:0;width:fit-content;font:12px/1.5 sans-serif;color:var(--dim);margin-bottom:6px}
- .db-title{margin-bottom:7px}
 }
-@media(max-width:500px){
- .jump{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px}
- .identity strong{display:block}
+@media(max-width:680px){
+ html{scroll-padding-top:66px}
+ body{font-size:15px}.brand{display:none}.wrap{padding-inline:16px}
+ nav{flex:1;min-width:0;overflow-x:auto;justify-content:space-between;gap:4px}nav a{font-size:clamp(12px,3.07vw,13px);line-height:48px}
+ header,section{padding-block:21px}h2{font-size:21px;margin-bottom:10px}
+ .flow{padding:15px 16px}.flow ol{display:grid;grid-template-columns:1fr;gap:13px}
+ .flow li{text-align:left;display:grid;grid-template-columns:42% 58%;align-items:center}
+ .flow li:not(:last-child)::after{content:'↓';top:auto;bottom:-18px;left:6px;right:auto;transform:none;font-size:13px}
+ .flow div{text-align:left}
+ .adjust{gap:8px}.workers{padding:13px}.adjust label{width:100%}select{flex:1;min-width:107px}
+ .stepper button{width:40px;height:38px}
+ table,tbody{display:block}thead{position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
+ tr{display:grid;grid-template-columns:86px 1fr;border-top:1px solid var(--rule);padding:10px 0}
+ tr>*{padding:0;border:0;font-size:14px}tbody th,.progress td:nth-child(2){width:auto}
+ tr td{grid-column:2}tr td+td{margin-top:3px}
+ .progress tr{display:block}.progress th,.progress td{display:block}.progress th{font-size:16px;margin-bottom:4px}
+ .progress td+td:before{content:'下一步　';color:var(--green);font-weight:600}
+ dl div{display:block}dt{margin-bottom:4px}dt small{display:inline;margin-left:10px}
+ .calc-grid{grid-template-columns:1fr 1fr}.eqdemo-flow{display:grid}.eqdemo-arrow{display:none}
 }
+@media(max-width:375px){nav a{font-size:12px}h1{font-size:21px}.wrap{padding-inline:12px}.calc-grid{grid-template-columns:1fr}}
 @media print{
- .schematic pre{overflow:visible;white-space:pre-wrap;font-size:8pt;color:black}
- .schematic,.col-row,.design-lines>div,.entity:not([open]){break-inside:avoid}
+ .top,.skip,.workers,.eqdemo-controls,.refs,.inline-refs,.jump,.db-title button,details:not([open]),footer{display:none!important}
+ .wrap{padding-inline:0}body,table,dd,.note{font-size:10pt}section{padding:12px 0}h1{font-size:20pt}h2{font-size:15pt}h2,h3{break-after:avoid}
+ tr,dl div,.flow,.tech-card,.diagram-card,.eqdemo-panel,.calc-grid,.schematic{break-inside:avoid}.eqdemo-panel[hidden]{display:block}
  #dictionary .entity:not([open]){display:block!important}
- .entity summary::after,.db-title button,.jump,.inline-refs{display:none}
- .dictionary-labels,.entity summary,.entity[open]>summary{padding:6px}
- .identity code,.keys code,.rule,.col-row code{font-size:8pt}
+ .diagram-scroll svg{min-width:0;width:100%}
 }
 </style>
 </head>
@@ -223,40 +198,47 @@ h3[id]{scroll-margin-top:6px}
   <a class="brand" href="#summary"><i aria-hidden="true"></i>DataCollect</a>
   <nav aria-label="文档目录">
     <a href="#architecture" aria-current="location"><b>01</b>总体架构</a>
-    <a href="#three-layer-flow"><b>02</b>领域模型与数据库</a>
-    <a href="#functions"><b>03</b>核心功能</a>
-    <a href="#issues"><b>04</b>当前进度</a>
+    <a href="#tech-solution"><b>02</b>核心技术方案</a>
+    <a href="#three-layer-flow"><b>03</b>数据模型与状态</a>
+    <a href="#functions"><b>04</b>核心流程与时序</a>
+    <a href="#issues"><b>05</b>当前进度</a>
   </nav>
 </div></div>
 
 <main class="wrap">
 <header id="summary">
-  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-18">更新于 2026 年 12 月 18 日晚（定稿收口）</time></div>
+  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-19">更新于 2026 年 12 月 19 日</time></div>
   <p id="acceptance"><a href="../request/03_文本-原生代码长文_技术规范书.pdf#page=8">交付目标</a>　至少 <b>1,600 万条</b>完整原生长文，每条 <b>≥ 32K Token</b>，全局文本重复率 <b>≤ 2%</b>，无大规模高度相似内容。</p>
 </header>
 
 <section id="architecture">
   <h2><span>01</span>总体架构</h2>
-  <p>整套架构收敛为 <b>MySQL + 文件/OSS 两件套</b>（取消 ES 集群、NAS 热区与生产 SQLite；全表不建 <code>FOREIGN KEY</code>，取消 <code>pilot/test</code> 与 <code>sample_group</code>）。采集 24×7 持续运行，单条初筛后同一 MySQL 短事务写入 <code>data_text</code> 与签名缓冲 <code>data_text_signature</code>，由专用查重进程在本地 NVMe SSD 跑 46 桶紧凑二进制拉链归并（OSS 存冷备），仅将难判配对交给全天异步模型复核。</p>
-  <div class="inline-refs"><a href="#db-keys">现行 8 表 ↓</a><a href="#target-schema">定稿 11 表 ↓</a><a href="#pair-states">目标状态图 ↓</a><a href="#multi-sequence">跨机时序 ↓</a></div>
-  <div class="flow" aria-label="目标数据流">
+  <p>当前方案采用极简的 <b>MySQL（11 张 InnoDB 无外键表）+ 统一相对键对象存储（本地目录 / 阿里云 OSS）</b> 两件套，物理隔离 <code>dev</code> 与 <code>prod</code> 环境。业务侧将「来源原件」与「唯一正文」彻底解耦：采集进程 24×7 常驻运行，单条清洗脱敏后先以 SHA-256 点查 <code>data_text</code> 复用已有计数，未命中再分词达长并过低成本初筛，同一 MySQL 短事务写入 <code>data_text</code> 与紧凑签名缓冲 <code>data_text_signature</code>；专用查重进程按批在本地 NVMe SSD 上跑 <b>46 桶定长二进制拉链归并</b>（OSS 备份）与有效 ID 位图过滤，候选对进入 <code>data_pair_review_task</code> 异步 CPU 核对，灰区再交模型复核，最终由统一选样与出包流程生成可独立回读的 JSONL 分片与全套交付物料。</p>
+  <div class="inline-refs">
+    <a href="#tech-solution">核心技术方案 ↓</a>
+    <a href="#db-keys">11 表字段字典 ↓</a>
+    <a href="#core-state-diagram">核心状态流转图 ↓</a>
+    <a href="#core-sequence-diagram">核心时序图 ↓</a>
+    <a href="#issues">实测与进度 ↓</a>
+  </div>
+  <div class="flow" aria-label="端到端数据流">
     <ol>
-      <li>发现来源<small>登记原件</small></li>
-      <li>24×7 采集初筛<small>SHA-256/分词/轻量筛</small></li>
-      <li>46 桶拉链归并<small>紧凑签名与对齐</small></li>
-      <li>异步复核与许可<small>核验后入选</small></li>
-      <li>出包交付<small>分片与全量复验</small></li>
+      <li>来源登记<small>十列清单与单件隔离</small></li>
+      <li>24×7 采集初筛<small>SHA-256 / 分词 / 496B 签名</small></li>
+      <li>46 桶拉链归并<small>SSD 有序索引与批量派单</small></li>
+      <li>异步复核与入选<small>CPU 核对 / 模型 / 人工</small></li>
+      <li>出包与全量回读<small>流式写片 / 第五层校验</small></li>
     </ol>
-    <div id="cluster-sequence"><b>异步复核</b>　疑难正文对 (text_id) → MySQL 任务 → 按键读 OSS 差异 → 模型意见 → 统一核验。无关正文照常入选。</div>
+    <div id="cluster-sequence"><b>全链路解耦</b>　采集写 <code>data_text_signature</code> 不阻塞 → 查重归并派 <code>data_pair_review_task</code> → CPU 核原文 → 模型按租约消费 → 无关合格正文正常入选出包。</div>
   </div>
   <div id="execution-modes" class="modes">
-    <p><b>开发/单机环境</b> <code>dev</code><br>本机 MySQL 与本机工作目录，直接读写相对对象键与 <code>signatures/base/*.bin</code>。</p>
-    <p><b>阿里云集群环境</b> <code>prod</code><br>共享阿里云 RDS MySQL 与同地域 OSS，查重机本地 SSD 热归并并同步 OSS 备份，物理隔离零测试数据。</p>
+    <p><b>开发与单机验证环境</b> <code>DATACOLLECT_MODE=dev</code><br>连接本机 MySQL（socket 或 localhost TCP），读写 <code>DATACOLLECT_WORK_ROOT</code> 下的相对对象键与 <code>signatures/base/*.bin</code>，无网络与云依赖即可跑通全套 11 表链路。</p>
+    <p><b>阿里云生产集群环境</b> <code>DATACOLLECT_MODE=prod</code><br>共享阿里云 RDS MySQL（强制远程 TCP）与同地域 OSS（禁用静默回退本地），查重节点本地 NVMe SSD 热归并并覆盖备份 OSS <code>signatures/base/</code>，物理隔离零测试数据。</p>
   </div>
-  <p class="note"><b>当前实现</b>　工作区已完成 8 表更名、清单单件隔离与达长 RFC 筛查（394 项回归通过），仍使用本机 MySQL 与本地文件。目标 11 表（无外键、无 <code>sample_group</code>）、46 桶拉链归并与 <code>dev/prod</code> 统一存储接口已定稿待研发实施。<a href="sysdesign/运行模式与跨机复核.md">跨机时序与存储规则 ↗</a></p>
+  <p class="note"><b>当前代码状态</b>　11 表无外键建表、对象存储抽象、归档一包多件、SHA-256 原子初筛、46 桶归并与异步复核框架均已落地，并已直接废弃历史 8 表旧库与全部迁移代码，固定提交发现、到期重试、按仓对账和人工结案已接入。本地隔离 MySQL 全套回归 <b>273 项通过、零跳过</b>（含代码审核修复的归档竞争重试、<code>content_status</code> 选样同步与空缓冲中断收尾）。云端 RDS/OSS 实机双机联调、真实付费模型接入与人工/许可放行仍待执行。<a href="#merge-results">最新实测结果 ↓</a>　<a href="sysdesign/运行模式与跨机复核.md">运行模式与跨机规则 ↗</a></p>
 
-  <h3 id="python-schedule">角色进程分工与并发边界 <em>定稿待实施</em></h3>
-  <p>现阶段不提前预建复杂动态编排平台，直接通过 <code>systemd</code> / 启动脚本按角色启动固定进程数（收到 <code>SIGTERM</code> 优雅收尾退出）；待测出单机真实净日产后，再按需决定是否增加自动扩缩容。下方面板可离线查看各角色定位与单点边界：</p>
+  <h3 id="python-schedule">角色进程分工与并发边界 <em class="ok">已落地核心进程</em></h3>
+  <p>采集（<code>datacollect run</code>）、46 桶归并（<code>scripts/merge_signatures.py</code>）、CPU 核对（<code>scripts/verify_pairs.py</code>）、异步模型复核（<code>scripts/review_pairs.py</code>）和质审出包（<code>datacollect quality / delivery</code>）均独立运行，通过 MySQL 状态与租约解耦。每个物理环境仅允许一个归并写入者，其内部通过多进程并行处理 46 个桶。</p>
   <div class="workers" id="workers" hidden>
     <div class="adjust">
       <label for="worker-role">角色演示</label>
@@ -264,6 +246,7 @@ h3[id]{scroll-margin-top:6px}
         <option value="collect" data-initial="2">采集与初筛 (24×7)</option>
         <option value="discover">目录发现 (24×7)</option>
         <option value="dedup" data-single>46 桶拉链查重</option>
+        <option value="cpu">异步 CPU 文件核对</option>
         <option value="model">异步模型复核</option>
         <option value="verify">第五层并行回读</option>
         <option value="select" data-single>统一入选提交</option>
@@ -280,495 +263,821 @@ h3[id]{scroll-margin-top:6px}
     <div class="worker-result" id="worker-result" role="status"></div>
     <small>离线角色说明，仅展示并发与全局单点边界，不修改本机进程。</small>
   </div>
-  <p id="supply-sequence" class="note">发现、采集、模型、回读可多进程/多机并发；<b>46 桶查重、统一入选、正式出包</b>全局各保留 1 个执行节点（随时可换机恢复）。<a href="sysdesign/数据供给与单机调度.md">调度与供给优先项 ↗</a></p>
-  <details id="worker-schedule">
-    <summary>24×7 采集、定时归并与故障恢复时序</summary>
-    <figure class="schematic planned">
-      <figcaption>7 类角色进程运行节奏 <small>取消 00:00–05:00 停写窗</small></figcaption>
-      <pre tabindex="0" aria-label="七类角色进程的并发边界与运行节奏">24×7 持续运行（不设停写窗）
-  ├─ discover 目录发现    1+   按不同上游目录分页推进，错行留因
-  └─ collect  采集与初筛  2+   逐件领取 -> SHA-256 查 data_text(跳过重复分词)
-                               -> 未命中分词达长 + 低成本初筛 -> 算 sig_blob
-                               -> 先写 OSS/本地 -> 同事务写 data_text + data_text_signature
+  <p id="supply-sequence" class="note"><b>46 桶归并写入、统一入选、正式出包</b>为逻辑单点（通过 MySQL 命名锁 <code>dc:merge:*</code> / <code>dc:text:*</code> / <code>dc:batch:*</code> 保护），其余角色可按核数或机器数水平扩展。<a href="sysdesign/数据供给与单机调度.md">供给与调度细则 ↗</a></p>
+</section>
 
-定时 / 按量唤醒（全局单节点，不阻塞采集）
-  └─ dedup    拉链查重    1    每 2 小时或每满 10 万条唤醒：拉缓冲 + 6 MB 有效位图
-                               -> 本地 SSD 46 桶归并 base/*.bin -> CPU 对齐 -> 派疑难对
-                               -> 原子替换 base/ 备份 OSS -> 清理已合 data_text_signature
+<section id="tech-solution">
+  <h2><span>02</span>核心技术方案</h2>
+  <p>围绕「1,600 万条 ≥32K Token、全局重复率 ≤2%、可溯源可独立复验」三大硬约束，整套实现收口为六项核心技术机制，无多余中间件与自建版本链。</p>
+  <div class="tech-grid">
+    <article class="tech-card">
+      <h3><b>T1</b>零外键 11 表解耦与统一相对对象键</h3>
+      <p>彻底拆分「来源原件 <code>data_candidate</code>」与「唯一正文 <code>data_text</code>」，全表零 <code>FOREIGN KEY</code>，引用一致性由短事务维护。</p>
+      <ul>
+        <li>原件唯一键收口为 <code>UNIQUE(source_id, kind, native_key_sha256)</code>，控制亿级索引体积，同时保留 <code>VARBINARY(2048)</code> 原路径精准比对。</li>
+        <li>对象键固定无版本号：原件 <code>raw/&lt;item&gt;/&lt;attempt&gt;.bin</code>、许可 <code>rights/&lt;item&gt;/&lt;attempt&gt;.txt</code>、正文内容寻址 <code>text/&lt;2hex&gt;/&lt;sha256&gt;.txt</code>、差异 <code>pairs/&lt;a&gt;-&lt;b&gt;/&lt;sha256&gt;.json</code>。</li>
+        <li>先写对象存储并强制回读逐字节核验，再执行 MySQL 短事务提交，阻断半写脏账。</li>
+      </ul>
+    </article>
+    <article class="tech-card">
+      <h3><b>T2</b>24×7 原子采集、一包多件与 SHA-256 快路径</h3>
+      <p>支持 GitHub 单文件、固定提交 <code>codeload</code> 归档成员与 IETF RFC 三类入口共用同一 MySQL 队列。</p>
+      <ul>
+        <li>领取用 <code>LIMIT 1 FOR UPDATE SKIP LOCKED</code> + 10 分钟租约续期；固定归档自动重锁同包全成员（含竞争失利自动循环重试），单次下载并核完 gzip CRC 与 tar 双零尾块后逐成员发布。</li>
+        <li>清洗脱敏后先在内存计算 <code>text_sha256</code> 点查 <code>data_text</code>：命中直接复用 <code>text_id</code> 与 <code>token_count</code> 跳过分词与签名；未命中再跑 Qwen2.5 分词（≥32,768）+ 低成本初筛（明确禁发许可/机密头/自动生成路径/常量填充）。</li>
+        <li>并发同文由 <code>UNIQUE(text_sha256)</code> 裁决：仅胜出者在同事务写入 <code>data_text_signature</code>，冲突方回读 <code>text_id</code> 并保留独立来源与许可。</li>
+      </ul>
+    </article>
+    <article class="tech-card">
+      <h3><b>T3</b>三流紧凑签名与 46 桶 SSD 拉链归并</h3>
+      <p>以固定 46 个 16 字节定长有序二进制文件 <code>signatures/base/*.bin</code> 取代 ES，零停写窗、纯顺序 I/O。</p>
+      <ul>
+        <li><code>signatures.py</code> 生成 240–496 字节 <code>sig_blob</code>：<b>14 组逻辑 MinHash</b>（5-gram，去注释/导入、保留字符串）、<b>16 组词法骨架 MinHash</b>（5-gram，遮蔽字面量并归一非保留标识符为 <code>ID</code>，捕获全变量改名）、<b>至多 32 个文内唯一 20-gram 稀有片段</b>（按 <code>hash % 16</code> 分入 16 桶）。</li>
+        <li>每条倒排记录定长 16 字节大端 <code>&gt;QQ (hash_u64, text_id)</code>，严格升序；归并时仅将本批缓冲 <code>N</code> 在内存分桶排序，与历史大文件做流式二路拉链归并。</li>
+        <li>1,600 万条唯一正文主库仅约 <b>15.9 GB</b>（5,000 万条约 49.6 GB），NVMe 单遍顺序扫盘仅数十秒。</li>
+      </ul>
+    </article>
+    <article class="tech-card">
+      <h3><b>T4</b>有效 ID 内存位图与热桶隔离</h3>
+      <p>用一次一致性快照构建的紧凑位图彻底消除“落选删索引”的分布式状态机。</p>
+      <ul>
+        <li>归并前以 <code>REPEATABLE READ</code> 快照分页读取 <code>data_text</code>，对所有有效状态（<code>pending_review / pending_model / pending_human / eligible / selected</code>）按位打标，占用 <code>floor(max_id/8)+1</code> 字节（5,000 万 ID ≈ 6.25 MB）。</li>
+        <li>落选正文不从 <code>.bin</code> 物理删除，下轮位图自动忽略；若未来复核恢复资格，下轮自动重新参与增量比较。</li>
+        <li>单哈希有效成员超过 <code>HOT_LIMIT=200</code> 时不展开 <code>C(k,2)</code> 两两配对，统一记入 <code>data_review(check_name='hot_bucket')</code> 并置 <code>pending_human</code> 隔离。</li>
+      </ul>
+    </article>
+    <article class="tech-card">
+      <h3><b>T5</b>两段式解耦：极速归并 + 异步文件核对（CPU 模板 + 灰区模型）</h3>
+      <p>近重复遵循「直接核实、不传递」原则。针对实测大文件 <code>difflib</code> 尾延迟，将正文读取与 CPU 模板/对齐整体划入多机异步核对链路，彻底解放单点归并进程。</p>
+      <ul>
+        <li><b>归并单点零正文读盘（本地已验证）</b>：46 桶归并只产出候选对与三流命中计数并批量入队，不碰 OSS 原文、不跑 <code>difflib</code>。</li>
+        <li><b>异步文件核对（多机水平扩展）</b>：按租约领任务 → 从 OSS/LRU 读原文验摘要 → <b>第一关 CPU 模板过滤与快速对齐</b>（纯注释/许可证 <code>shared_context_only</code> 直接 <code>pair_cpu</code> 放行，行数积超过 1,600 万走字面锚点和抽样 5-gram 包含度，全部转模型）→ <b>第二关仅语义灰区</b>写有界 <code>pairs/</code> 差异调大模型。</li>
+        <li>模型消费受 <code>attempt_no</code>、租约与双方 <code>text_sha256</code> 围栏保护，故障 <code>30s..3600s</code> 指数退避；<code>duplicate / insufficient</code> 转 <code>pending_human</code>，绝不直接改选样。</li>
+      </ul>
+    </article>
+    <article class="tech-card">
+      <h3><b>T6</b>崩溃幂等发布与第五层独立回读</h3>
+      <p>所有落盘发布具备原子切换与崩溃重跑幂等，最终交付以实际 JSONL 分片独立复算为唯一口径。</p>
+      <ul>
+        <li>归并发布顺序：写 46 个 <code>.tmp</code> + <code>fsync</code> → 写 <code>state.writing</code> + <code>fsync</code> → <code>os.replace</code> 为 <code>state.tmp</code> → 逐桶 <code>os.replace</code> → 目录 <code>fsync</code> → 发布 <code>state.json</code> → <code>prod</code> 逐桶上传 OSS 并回读校验 SHA-256 → 分 500 条提交 <code>dedup_state='checked'</code> 并删 <code>data_text_signature</code>。任一环节崩溃重跑均按 <code>(hash, text_id)</code> 去重幂等。</li>
+        <li><code>data_selection(PK text_id, UK item_id)</code> 与 <code>output_delivery_sample(PK item_id, UK text_id, UK position)</code> 在数据库层锁死单正文单代表与单样本单位置；已分配代表改拒触发批次 <code>correction_required</code>，永不覆写已发布分片。</li>
+        <li>第五层 <code>delivery-verify</code> 直接解码分片逐行重跑 <code>clean(raw)</code>、Qwen2.5 分词、跨批同长正文比对，并核校 <code>metadata.csv</code>、<code>质检抽检报告.md</code>、<code>readback.json</code> 与 <code>README.md</code>。</li>
+      </ul>
+    </article>
+  </div>
 
-全天轮询与按需交付
-  ├─ model    异步模型    1+   每分钟查队列，按并发位领任务（可共用单件质量灰区框架）
-  ├─ select   统一入选    1    核全直接关系、内容质量与来源许可后提交 data_selection
-  ├─ export   正式出包    1    按计划写片至 OSS delivery/
-  └─ verify   并行回读    N    按分片多核/多机独立校验，单机汇总全局唯一性</pre>
-    </figure>
-    <p>领取行锁（<code>FOR UPDATE SKIP LOCKED</code>）在短事务提交后立刻释放；长任务通过应用层 <code>lease_until</code> 租约与 <code>attempt_no</code> 防止旧执行者迟到覆盖。查重机断电前未删除 <code>data_text_signature</code>，重跑对相同 <code>(hash, text_id)</code> 自动合并去重，天然幂等。</p>
-  </details>
+  <h3 id="acceptance-math">1,600 万条验收精确指标、Precision/Recall 转换与 46 路达标评估</h3>
+  <p>验收硬底线为 <b>≥ 1,600 万条</b>（≥ 5,242.88 亿 Token，按 32,768 保守口径）、<b>全局重复率 ≤ 2.00%</b>（若按 1,600 万条中的多余副本计，对应上限 32 万条，分母待确认。工程内控完全重复 0%、近重复残留 ≤ 0.8%–1.0%）且无大规模相似簇。设入库前原始近重复占比为 <code>p</code>、全链路样本级召回率为 <code>r = r_索引 × r_核对</code>、最终判退查准率为 <code>P</code>，则交付集残留重复率 <code>R_res</code> 与守住上限 <code>τ</code> 所需最低召回率 <code>r_min</code> 的精确换算为：</p>
+  <p class="note"><code>R_res = (1 − r)·p / (1 − r·p / P)</code>　｜　<code>r_min = (p − τ) / [p · (1 − τ / P)]</code>　（粗筛查准率 <code>P_index</code> 决定算力与模型成本，最终判退查准率 <code>P_final</code> 决定误杀损失与分母收缩。）</p>
+  <table>
+    <thead><tr><th>入库前原始近重复率 <code>p</code></th><th>过 2.0% 验收线最低总 Recall</th><th>过 1.0% 工程安全线最低总 Recall</th><th>若总 Recall = 90% 残留重复率</th><th>46 路达标评估与策略</th></tr></thead>
+    <tbody>
+      <tr><th>5%</th><td>61.25%</td><td>80.82%</td><td>0.52%</td><td>极稳；源头控重做好后算法余量极大</td></tr>
+      <tr><th>10%</th><td>81.67%</td><td>90.93%</td><td>1.10%</td><td>假设样本级召回 94%，残留约 0.66%。配对实验无法证明该前提。</td></tr>
+      <tr><th>20%</th><td>91.87%</td><td>95.98%</td><td><b>2.45%（超标）</b></td><td>高压区：必须同时做源头去镜像压 <code>p</code> 并加固局部包含</td></tr>
+      <tr><th>30%</th><td>95.28%</td><td>97.66%</td><td><b>4.14%（超标）</b></td><td>高危区：单靠后置去重难以稳定达标</td></tr>
+    </tbody>
+  </table>
+  <p class="note"><b>验收证据范围</b>　百万合成签名只测归并。上表为假设测算。成品残留重复率和最大相似组须另行核验。<a href="#fragment-check">417 件片段对照 ↓</a>　<a href="sysdesign/千万级验收指标与判重算法设计.md">验收口径和测算假设 ↗</a></p>
 </section>
 
 <section id="three-layer-flow">
-  <h2><span>02</span>领域模型与数据库</h2>
-  <div class="jump"><a href="#db-keys">现行表与字段</a><a href="#table-states">现行状态图</a><a href="#target-schema">拟增字段与唯一键</a><a href="#pair-states">目标状态图</a></div>
-  <p>用 <code>source_id</code> 找到来源，用 <code>item_id</code> 跟踪一份原件从登记到交付的全部记录。一次重试增加一条尝试，一次改判追加一条审核依据，原件编号保持不变。</p>
+  <h2><span>03</span>数据模型与核心状态流转</h2>
+  <div class="jump">
+    <a href="#relations">11 表实体关系</a>
+    <a href="#db-keys">11 表字段字典</a>
+    <a href="#core-state-diagram">核心状态流转图</a>
+    <a href="#object-keys">相对对象键约定</a>
+  </div>
+  <p>现行生产与开发统一采用 <a href="../datacollect/schema.sql">schema.sql</a> 定义的 <b>11 张无外键 InnoDB 表（共 106 个字段）</b>：8 张业务核心表（<code>data_*</code>）与 3 张内部出包账表（<code>output_delivery_*</code>）。来源与正文彻底解耦，重试沿用 <code>item_id</code>，正文复用 <code>text_id</code>。</p>
+
   <figure class="schematic" id="relations">
-    <figcaption>现行八表关系 <small>1 是一条，* 表示多条，0..1 表示至多一条</small></figcaption>
-    <pre tabindex="0" aria-label="现行八张表的关联与基数">data_source_registry  1 ── 0..* data_candidate      按 source_id 登记
-                                  │
-                同一 item_id      ├── 0..* data_collection_attempt   领取历史
-                                  ├── 0..* data_review               审核依据
-                                  ├── 0..1 data_selection            当前决定
-                                  └── 0..1 output_delivery_sample    正式位置
-
-output_delivery_batch 1 ┬─ 0..* output_delivery_part    按 batch_id 关联
-                        └─ 0..* output_delivery_sample  按 batch_id 关联
-
-data_selection.review_id ───────────┐
-output_delivery_sample.review_id ───┴──&gt; data_review.review_id</pre>
-    <p>位置表直接引用候选、批次和审核事件。它通过 <code>(batch_id, part_no)</code> 逻辑定位分片。数据库没有为这对字段声明复合外键，也没有让位置表引用入选表。出包前由程序核实有效入选资格。</p>
+    <figcaption>当前 11 表实体关系 <small>全表 0 外键，引用一致性由应用层短事务维护</small></figcaption>
+    <pre tabindex="0" aria-label="当前十一张表的逻辑关联与基数">data_source_registry (source_id)  1 ── 0..* data_candidate (item_id)      按 (source_id, kind, native_key_sha256) 唯一
+                                              │
+          ┌── 0..* data_collection_attempt ───┤  每次领取一条尝试，保留原件/许可对象键与流量
+          ├── 0..* data_review (item_id)   ───┤  来源级处理、脱敏暂缓、独立质审与选样事件
+          │                                   ▼ (多来源共享唯一正文 text_id)
+          │                              data_text (text_id, UK text_sha256)
+          │                                   ├── 0..1 data_text_signature        待归并 240–496B 签名缓冲（归并后 DELETE）
+          │                                   ├── 0..* data_pair_review_task      按 (text_id_a &lt; text_id_b) 唯一配对任务
+          │                                   ├── 0..* data_review (text_id)      热桶、CPU 放行、模型建议与人工裁定
+          │                                   ├── 0..1 data_selection             当前正式入选代表 PK(text_id) + UK(item_id)
+          │                                   └── 0..1 output_delivery_sample     正式出包位置 PK(item_id) + UK(text_id)
+          │
+output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch_id, part_no)
+                                    └─ 0..* output_delivery_sample  UK(batch_id, part_no, line_no)</pre>
+    <p>重清洗改变正文时只新建或改指目标来源的 <code>data_candidate.text_id</code>，同文其他来源及旧 <code>text_id</code> 的审核与配对历史不受破坏。</p>
   </figure>
 
-  <div class="db-title"><h3 id="db-keys">现行表与字段 <span class="tag">8 张表 · 73 个字段</span></h3><button type="button" hidden id="toggle-dictionary" aria-controls="dictionary">展开全部字段</button></div>
-  <p class="note"><b>PK</b> 主键　<b>UK</b> 另设的唯一约束　<b>IDX</b> 普通索引　<b>FK</b> 外键。按<a href="../datacollect/schema.sql">建表语句</a>共 8 个 PK、5 个 UK、3 个显式普通索引、9 个 FK。未列 UK 的表仅主键唯一。点表名查看字段和约束。</p>
+  <div class="db-title" id="target-schema"><h3 id="db-keys">11 表完整字段字典 <span class="tag">11 张表 · 106 个字段 · 0 外键</span></h3><button type="button" hidden id="toggle-dictionary" aria-controls="dictionary">展开全部字段</button></div>
+  <p class="note"><b>PK</b> 主键　<b>UK</b> 唯一约束　<b>IDX</b> 普通索引　<b>CHK</b> 检查约束。全部定义逐列核对自 <a href="../datacollect/schema.sql">datacollect/schema.sql</a>，点击表名展开全部列。</p>
   <div id="dictionary">
     <div class="dictionary-labels" aria-hidden="true"><span>领域与表名</span><span>主键、唯一键与索引</span><span>读写规则</span></div>
-<details class="entity" id="db-data_source_registry" data-table="data_source_registry">
- <summary><span class="identity"><strong>来源登记</strong><code>data_source_registry</code><small>一个渠道下的一个项目 · 3 字段</small></span>
- <span class="keys"><span><b>PK</b> <code>(source_id)</code></span><span class="uk"><b>UK</b> <code>origin(channel, project)</code></span></span><span class="rule">首次成功登记创建，其他原件复用 <code>source_id</code>。渠道和项目区分大小写。</span></summary>
- <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
-<div class="col-row"><code>source_id</code><span><code>BIGINT UNSIGNED</code><small>自增</small></span><span>来源编号。供候选表引用，同一来源可以登记多份原件。</span></div>
-<div class="col-row"><code>channel</code><span><code>VARBINARY(64)</code><small>必填</small></span><span>来源渠道，如 GitHub 或 RFC Editor。按 UTF-8 字节保存。</span></div>
-<div class="col-row"><code>project</code><span><code>VARBINARY(512)</code><small>必填</small></span><span>渠道内的项目标识，如 pandas-dev/pandas。与渠道共同确定来源。</span></div>
- </div>
-</details>
-<details class="entity" id="db-data_candidate" data-table="data_candidate">
- <summary><span class="identity"><strong>候选原件</strong><code>data_candidate</code><small>一份原始对象 · 29 字段</small></span>
- <span class="keys"><span><b>PK</b> <code>(item_id)</code></span><span class="uk"><b>UK</b> <code>native_object(source_id, kind, native_key)</code></span><span><b>IDX</b> <code>queue(status, item_id)</code></span><span><b>IDX</b> <code>text_candidates(text_bytes, line_breaks)</code></span></span><span class="rule"><code>status</code> 管当前进度。<code>text_location</code> 指向最终正文。<code>duplicate_of</code> 只关联同文代表。</span></summary>
- <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
-<div class="col-row"><code>item_id</code><span><code>BIGINT UNSIGNED</code><small>自增</small></span><span>候选编号。重试、重清洗、选样和出包沿用，导出 id 由此生成。</span></div>
-<div class="col-row"><code>source_id</code><span><code>BIGINT UNSIGNED</code><small>必填 · FK → data_source_registry.source_id</small></span><span>所属渠道与项目。由来源登记提供。</span></div>
-<div class="col-row"><code>kind</code><span><code>VARBINARY(64)</code><small>必填</small></span><span>原件种类，例如 code、standard。参与原件身份判定。</span></div>
-<div class="col-row"><code>native_key</code><span><code>VARBINARY(2048)</code><small>必填</small></span><span>原站内的稳定路径或标准编号。按完整 UTF-8 字节比较，不截断或转小写。</span></div>
-<div class="col-row"><code>url</code><span><code>TEXT</code><small>必填</small></span><span>原件取回地址。相同业务键换地址时，登记报冲突，不能据此增加样本。</span></div>
-<div class="col-row"><code>rights_url</code><span><code>TEXT</code><small>必填</small></span><span>许可或权利依据的来源地址。记录地址后仍须核验适用范围。</span></div>
-<div class="col-row"><code>domain</code><span><code>VARCHAR(255)</code><small>必填</small></span><span>内容的主技术领域，导出到 meta.domain。</span></div>
-<div class="col-row"><code>primary_language</code><span><code>VARCHAR(128)</code><small>必填</small></span><span>主要编程语言或文档格式，参与清洗和交付校验。</span></div>
-<div class="col-row"><code>type</code><span><code>VARCHAR(128)</code><small>必填</small></span><span>交付分类，对应 meta.type。原件唯一键使用 kind。</span></div>
-<div class="col-row"><code>expected_bytes</code><span><code>BIGINT UNSIGNED</code><small>必填</small></span><span>预期原件字节数。归档成员用解压后的文件大小，压缩包传输量另记。</span></div>
-<div class="col-row"><code>public_date</code><span><code>DATE</code><small>可空</small></span><span>经核实的首次公开日期。未知时留空。</span></div>
-<div class="col-row"><code>author</code><span><code>VARCHAR(255)</code><small>可空</small></span><span>可公开的作者或组织。不得写入未处理的个人信息。</span></div>
-<div class="col-row"><code>vuln_related</code><span><code>TINYINT(1)</code><small>可空</small></span><span>漏洞相关性。1 为相关，0 为无关，未知留空。</span></div>
-<div class="col-row"><code>metadata_note</code><span><code>JSON</code><small>可空</small></span><span>选填元数据的核实人及依据。</span></div>
-<div class="col-row"><code>sample_group</code><span><code>VARCHAR(32)</code><small>必填 · 默认 'pilot'</small></span><span>样本组。test 与非测试数据分开比较。该字段不参与原件唯一键。</span></div>
-<div class="col-row"><code>status</code><span><code>VARCHAR(32)</code><small>必填 · 默认 'queued'</small></span><span>当前候选状态。登记为 queued，采集、重试、质审或显式纠错时更新。</span></div>
-<div class="col-row"><code>worker</code><span><code>VARCHAR(255)</code><small>可空</small></span><span>本次领取的执行者。恢复 working 任务前核对原执行者，回队时清空。</span></div>
-<div class="col-row"><code>reason</code><span><code>TEXT</code><small>可空</small></span><span>当前状态或处理原因。历次详情查采集尝试和审核事件。</span></div>
-<div class="col-row"><code>attempts</code><span><code>INT</code><small>必填 · 默认 0</small></span><span>该候选累计成功领取次数。每次领取加一，回填时核对以识别旧执行。</span></div>
-<div class="col-row"><code>raw_location</code><span><code>TEXT</code><small>可空</small></span><span>实际保存的原件位置。复验时按此取回并重新清洗。</span></div>
-<div class="col-row"><code>text_location</code><span><code>TEXT</code><small>可空</small></span><span>实际采用的最终正文位置。重清洗后可能变更，必须查当前记录。</span></div>
-<div class="col-row"><code>boundary_note</code><span><code>JSON</code><small>可空</small></span><span>原件边界与取回证据，可含归档成员、来源及许可材料位置。</span></div>
-<div class="col-row"><code>processing_note</code><span><code>JSON</code><small>可空</small></span><span>清洗与脱敏记录、语义疑点、计数复用来源、阶段耗时等。</span></div>
-<div class="col-row"><code>text_bytes</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>最终正文的 UTF-8 字节数。与 line_breaks 一起缩小全文比较范围。</span></div>
-<div class="col-row"><code>line_breaks</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>最终正文 LF 的个数。相同计数仍须比较正文。</span></div>
-<div class="col-row"><code>token_count</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>解码后的最终正文 Token 数。正文变化必须重新计数。</span></div>
-<div class="col-row"><code>duplicate_of</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>同文代表的 item_id，逻辑引用。近重复证据另记在审核事件。</span></div>
-<div class="col-row"><code>created_at</code><span><code>DATETIME(6)</code><small>必填 · 默认 CURRENT_TIMESTAMP(6)</small></span><span>首次登记时间。</span></div>
-<div class="col-row"><code>updated_at</code><span><code>DATETIME(6)</code><small>必填 · 默认 CURRENT_TIMESTAMP(6)</small></span><span>行更新时自动维护。现行采集任务没有自动到期时间。</span></div>
- </div>
-</details>
-<details class="entity" id="db-data_collection_attempt" data-table="data_collection_attempt">
- <summary><span class="identity"><strong>采集尝试</strong><code>data_collection_attempt</code><small>一次成功领取 · 9 字段</small></span>
- <span class="keys"><span><b>PK</b> <code>(attempt_id)</code></span></span><span class="rule"><code>item_id</code> 可重复。<code>outcome</code> 只记本次结果，后续质审改选不改写旧尝试。</span></summary>
- <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
-<div class="col-row"><code>attempt_id</code><span><code>BIGINT UNSIGNED</code><small>自增</small></span><span>一次领取的全局编号，随重领新增。和候选行的累计次数分开使用。</span></div>
-<div class="col-row"><code>item_id</code><span><code>BIGINT UNSIGNED</code><small>必填 · FK → data_candidate.item_id</small></span><span>本次实际处理的候选。一个候选可对应多次尝试。</span></div>
-<div class="col-row"><code>worker</code><span><code>VARCHAR(255)</code><small>必填</small></span><span>执行者标识。发布文件和结案时都要与候选行核对。</span></div>
-<div class="col-row"><code>started_at</code><span><code>DATETIME(6)</code><small>必填 · 默认 CURRENT_TIMESTAMP(6)</small></span><span>领取时刻。</span></div>
-<div class="col-row"><code>ended_at</code><span><code>DATETIME(6)</code><small>可空</small></span><span>完成、失败、中断或确认接管时填写。</span></div>
-<div class="col-row"><code>outcome</code><span><code>VARCHAR(32)</code><small>必填 · 默认 'working'</small></span><span>初值 working。正常结束记当时的候选处理结果，恢复旧尝试时记 interrupted。</span></div>
-<div class="col-row"><code>reason</code><span><code>TEXT</code><small>可空</small></span><span>本次处理结果、异常或接管理由。</span></div>
-<div class="col-row"><code>requests</code><span><code>INT</code><small>必填 · 默认 0</small></span><span>该尝试记录的请求次数，统计重试成本。</span></div>
-<div class="col-row"><code>bytes_in</code><span><code>BIGINT UNSIGNED</code><small>必填 · 默认 0</small></span><span>该尝试累计接收的字节量。归档复用时不能用它推断单个成员长度。</span></div>
- </div>
-</details>
-<details class="entity" id="db-data_review" data-table="data_review">
- <summary><span class="identity"><strong>审核事件</strong><code>data_review</code><small>一次事实或意见 · 7 字段</small></span>
- <span class="keys"><span><b>PK</b> <code>(review_id)</code></span></span><span class="rule"><code>check_name + result</code> 描述事件，<code>reason</code> 留依据。同一候选可追加多条记录。</span></summary>
- <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
-<div class="col-row"><code>review_id</code><span><code>BIGINT UNSIGNED</code><small>自增</small></span><span>审核事件编号。用于引用独立质审意见或定位待解除的暂缓。</span></div>
-<div class="col-row"><code>item_id</code><span><code>BIGINT UNSIGNED</code><small>必填 · FK → data_candidate.item_id</small></span><span>该事件所属的候选。</span></div>
-<div class="col-row"><code>related_item_id</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>另一候选的编号，例如同文代表。逻辑引用，可为空。</span></div>
-<div class="col-row"><code>check_name</code><span><code>VARCHAR(64)</code><small>必填</small></span><span>事件类别，如 processing、semantic_change、independent_quality、selection。</span></div>
-<div class="col-row"><code>result</code><span><code>VARCHAR(32)</code><small>必填</small></span><span>该事件的处理结果，如 hold、passed、rejected。需结合 check_name 解释。</span></div>
-<div class="col-row"><code>reason</code><span><code>TEXT</code><small>必填</small></span><span>事实依据、复核人、原因或结构化说明。保留原意见，后续决定另写一行。</span></div>
-<div class="col-row"><code>checked_at</code><span><code>DATETIME(6)</code><small>必填 · 默认 CURRENT_TIMESTAMP(6)</small></span><span>该事件写入时间。代码按 review_id 取最新独立质审意见。</span></div>
- </div>
-</details>
-<details class="entity" id="db-data_selection" data-table="data_selection">
- <summary><span class="identity"><strong>选样决定</strong><code>data_selection</code><small>一份候选的当前决定 · 4 字段</small></span>
- <span class="keys"><span><b>PK</b> <code>(item_id)</code></span><span><b>IDX</b> <code>inventory(status, item_id)</code></span></span><span class="rule">现行 <code>status</code> 可记录未入选结果。<code>review_id</code> 引用独立质审。仅 <code>selected</code> 可进入出包预检。</span></summary>
- <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
-<div class="col-row"><code>item_id</code><span><code>BIGINT UNSIGNED</code><small>必填 · FK → data_candidate.item_id</small></span><span>一份候选至多一条当前决定。单靠此键无法保证不同编号正文唯一。</span></div>
-<div class="col-row"><code>review_id</code><span><code>BIGINT UNSIGNED</code><small>必填 · FK → data_review.review_id</small></span><span>本次选样引用的独立质审事件，重新质审后可能更新。</span></div>
-<div class="col-row"><code>status</code><span><code>VARCHAR(32)</code><small>必填</small></span><span>现行四值为 selected、redundant、rejected、pending_review。目标方案取消此列。</span></div>
-<div class="col-row"><code>selected_at</code><span><code>DATETIME(6)</code><small>必填 · 默认 CURRENT_TIMESTAMP(6)</small></span><span>该行首次插入时间。现行更新分支只更新 review_id 与 status，最近决定查审核账。</span></div>
- </div>
-</details>
-<details class="entity" id="db-output_delivery_batch" data-table="output_delivery_batch">
- <summary><span class="identity"><strong>交付批次</strong><code>output_delivery_batch</code><small>一次限定范围的出包 · 10 字段</small></span>
- <span class="keys"><span><b>PK</b> <code>(batch_id)</code></span><span class="uk"><b>UK</b> <code>(name)</code></span><span class="uk"><b>UK</b> <code>(directory)</code></span></span><span class="rule"><code>name</code> 和 <code>directory</code> 各自唯一。续做须核对目录、范围、分片行数和原清单。</span></summary>
- <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
-<div class="col-row"><code>batch_id</code><span><code>BIGINT UNSIGNED</code><small>自增</small></span><span>内部出包编号，关联分片和行位置。</span></div>
-<div class="col-row"><code>name</code><span><code>VARBINARY(128)</code><small>必填</small></span><span>业务批次名，对应 --batch。相同批次用于续做。</span></div>
-<div class="col-row"><code>directory</code><span><code>VARBINARY(2048)</code><small>必填</small></span><span>本批次独占的出包目录，不能给另一批次复用。</span></div>
-<div class="col-row"><code>scope</code><span><code>VARCHAR(32)</code><small>必填</small></span><span>real 或 simulation，隔离真实交付与模拟验证。</span></div>
-<div class="col-row"><code>status</code><span><code>VARCHAR(32)</code><small>必填 · 默认 'writing'</small></span><span>DDL 默认 writing。出包入口显式从 planning 开始，验证后 internal_verified，需整改时 correction_required。</span></div>
-<div class="col-row"><code>rows_per_part</code><span><code>INT UNSIGNED</code><small>必填</small></span><span>每片最大行数。只在原件之间切片。</span></div>
-<div class="col-row"><code>requested_ids</code><span><code>JSON</code><small>必填</small></span><span>本次请求的候选编号清单，用于续做核对。已分配明细另查样本位置表。</span></div>
-<div class="col-row"><code>external_status</code><span><code>VARCHAR(32)</code><small>必填 · 默认 'not_submitted'</small></span><span>外部提交状态。当前保持 not_submitted，内部核验完成也不改变它。</span></div>
-<div class="col-row"><code>reason</code><span><code>TEXT</code><small>可空</small></span><span>批次异常或整改原因。</span></div>
-<div class="col-row"><code>created_at</code><span><code>DATETIME(6)</code><small>必填 · 默认 CURRENT_TIMESTAMP(6)</small></span><span>创建批次的时间。</span></div>
- </div>
-</details>
-<details class="entity" id="db-output_delivery_part" data-table="output_delivery_part">
- <summary><span class="identity"><strong>文件分片</strong><code>output_delivery_part</code><small>某批次中的一片 · 6 字段</small></span>
- <span class="keys"><span><b>PK</b> <code>(batch_id, part_no)</code></span></span><span class="rule"><code>status</code> 跟踪写片和复验。回读后登记 <code>row_count</code>、<code>file_bytes</code>、<code>total_tokens</code>。</span></summary>
- <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
-<div class="col-row"><code>batch_id</code><span><code>BIGINT UNSIGNED</code><small>必填 · FK → output_delivery_batch.batch_id</small></span><span>所属批次。同一批次可以有多个分片。</span></div>
-<div class="col-row"><code>part_no</code><span><code>INT UNSIGNED</code><small>必填</small></span><span>从 1 开始的批内片号。与 batch_id 共同定位，文件名由程序生成。</span></div>
-<div class="col-row"><code>status</code><span><code>VARCHAR(32)</code><small>必填 · 默认 'writing'</small></span><span>预留首行时为 writing，整批实际文件与配套件核对后逐片标 complete。</span></div>
-<div class="col-row"><code>row_count</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>实际回读的行数，可能少于每片上限。</span></div>
-<div class="col-row"><code>file_bytes</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>实际 JSONL 文件大小，含元数据与转义等开销。</span></div>
-<div class="col-row"><code>total_tokens</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>本片各条最终正文 Token 复算值之和。</span></div>
- </div>
-</details>
-<details class="entity" id="db-output_delivery_sample" data-table="output_delivery_sample">
- <summary><span class="identity"><strong>样本位置</strong><code>output_delivery_sample</code><small>一次正式位置分配 · 5 字段</small></span>
- <span class="keys"><span><b>PK</b> <code>(item_id)</code></span><span class="uk"><b>UK</b> <code>position(batch_id, part_no, line_no)</code></span></span><span class="rule"><code>item_id</code> 防跨批重复分配，<code>position</code> 防同一行被两件占用。预留成功时文件可以还没写出。</span></summary>
- <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
-<div class="col-row"><code>item_id</code><span><code>BIGINT UNSIGNED</code><small>必填 · FK → data_candidate.item_id</small></span><span>一个候选在当前库中最多占一个正式位置，直接引用候选表。</span></div>
-<div class="col-row"><code>batch_id</code><span><code>BIGINT UNSIGNED</code><small>必填 · FK → output_delivery_batch.batch_id</small></span><span>所属交付批次。</span></div>
-<div class="col-row"><code>review_id</code><span><code>BIGINT UNSIGNED</code><small>必填 · FK → data_review.review_id</small></span><span>预留时固定的独立质审依据。复验时同时检查原判断、当前质审和选样资格。</span></div>
-<div class="col-row"><code>part_no</code><span><code>INT UNSIGNED</code><small>必填</small></span><span>批内片号，从 1 开始。与 batch_id 逻辑关联分片，没有复合外键。</span></div>
-<div class="col-row"><code>line_no</code><span><code>INT UNSIGNED</code><small>必填</small></span><span>片内行号，从 1 开始。与批次和片号共同确定唯一物理位置。</span></div>
- </div>
-</details>
+
+    <details class="entity" id="db-data_source_registry" data-table="data_source_registry">
+      <summary><span class="identity"><strong>来源登记</strong><code>data_source_registry</code><small>一个渠道下的一个项目 · 3 字段</small></span>
+      <span class="keys"><span><b>PK</b> <code>(source_id)</code></span><span class="uk"><b>UK</b> <code>origin(channel, project)</code></span></span>
+      <span class="rule">首次登记创建，同渠道同项目复用 <code>source_id</code>，按 UTF-8 原始字节区分大小写。</span></summary>
+      <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
+        <div class="col-row"><code>source_id</code><span><code>BIGINT UNSIGNED</code><small>PK · 自增</small></span><span>上游来源编号，供候选表关联。</span></div>
+        <div class="col-row"><code>channel</code><span><code>VARBINARY(64)</code><small>NOT NULL</small></span><span>原始渠道，如 <code>GitHub</code>、<code>RFC Editor</code>。</span></div>
+        <div class="col-row"><code>project</code><span><code>VARBINARY(512)</code><small>NOT NULL</small></span><span>渠道内项目标识，如 <code>pandas-dev/pandas</code>、<code>IETF RFC</code>。</span></div>
+      </div>
+    </details>
+
+    <details class="entity" id="db-data_candidate" data-table="data_candidate">
+      <summary><span class="identity"><strong>候选原件</strong><code>data_candidate</code><small>一份来源原件 · 28 字段</small></span>
+      <span class="keys"><span><b>PK</b> <code>(item_id)</code></span><span class="uk"><b>UK</b> <code>native_object(source_id, kind, native_key_sha256)</code></span><span><b>IDX</b> <code>queue(status, item_id)</code></span><span><b>IDX</b> <code>ready(status, next_run_at)</code></span><span><b>IDX</b> <code>by_text(text_id)</code></span><span><b>IDX</b> <code>expired(status, lease_until)</code></span></span>
+      <span class="rule">只管来源级状态、租约、原件/许可对象键与关联 <code>text_id</code>；不存正文计数或假代表。</span></summary>
+      <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
+        <div class="col-row"><code>item_id</code><span><code>BIGINT UNSIGNED</code><small>PK · 自增</small></span><span>原件编号，重试、选样与交付 <code>dc-000000000001</code> 始终沿用。</span></div>
+        <div class="col-row"><code>source_id</code><span><code>BIGINT UNSIGNED</code><small>NOT NULL</small></span><span>逻辑关联 <code>data_source_registry.source_id</code>。</span></div>
+        <div class="col-row"><code>kind</code><span><code>VARBINARY(64)</code><small>NOT NULL</small></span><span>原件种类（<code>code</code>、<code>standard</code>），参与原件身份判定。</span></div>
+        <div class="col-row"><code>native_key</code><span><code>VARBINARY(2048)</code><small>NOT NULL</small></span><span>原站稳定相对路径或 RFC 编号，保留大小写且禁止截断。</span></div>
+        <div class="col-row"><code>native_key_sha256</code><span><code>BINARY(32)</code><small>NOT NULL</small></span><span><code>native_key</code> 的 SHA-256 摘要，压缩联合唯一索引体积，命中后再核原路径。</span></div>
+        <div class="col-row"><code>url</code><span><code>TEXT</code><small>NOT NULL</small></span><span>原件取回地址（含归档 <code>#成员路径</code>）。同键换地址报冲突不扩样。</span></div>
+        <div class="col-row"><code>rights_url</code><span><code>TEXT</code><small>NOT NULL</small></span><span>许可或权利依据地址（归档成员指向同包祖先许可）。</span></div>
+        <div class="col-row"><code>domain</code><span><code>VARCHAR(255)</code><small>NOT NULL</small></span><span>主技术领域，导出为 <code>meta.domain</code>。</span></div>
+        <div class="col-row"><code>primary_language</code><span><code>VARCHAR(128)</code><small>NOT NULL</small></span><span>主编程语言或文档格式，驱动清洗语境、签名和导出。</span></div>
+        <div class="col-row"><code>type</code><span><code>VARCHAR(128)</code><small>NOT NULL</small></span><span>细分数据类型，导出为 <code>meta.type</code>。</span></div>
+        <div class="col-row"><code>expected_bytes</code><span><code>BIGINT UNSIGNED</code><small>NOT NULL</small></span><span>盘点声明的完整原件字节数（归档为解压成员大小）。</span></div>
+        <div class="col-row"><code>public_date</code><span><code>DATE</code><small>可空</small></span><span>经核实的首次公开日期 <code>YYYY-MM-DD</code>，未知为 <code>NULL</code>。</span></div>
+        <div class="col-row"><code>author</code><span><code>VARCHAR(255)</code><small>可空</small></span><span>可公开的组织或匿名作者，禁止明文个人标识。</span></div>
+        <div class="col-row"><code>vuln_related</code><span><code>TINYINT(1)</code><small>可空</small></span><span>漏洞相关性布尔值，未知为 <code>NULL</code>。</span></div>
+        <div class="col-row"><code>metadata_note</code><span><code>JSON</code><small>可空</small></span><span>选填元数据的核实人与依据，已分配出包后禁止修改。</span></div>
+        <div class="col-row"><code>text_id</code><span><code>BIGINT UNSIGNED</code><small>可空 · IDX</small></span><span>关联唯一达长正文 <code>data_text.text_id</code>；过短/边界/初筛淘汰为 <code>NULL</code>。</span></div>
+        <div class="col-row"><code>status</code><span><code>VARCHAR(32)</code><small>默认 'queued'</small></span><span>来源级状态：<code>queued / working / failed / interrupted / rejected / boundary / pending_review / selected / duplicate / quality_rejected</code>。</span></div>
+        <div class="col-row"><code>worker</code><span><code>VARCHAR(255)</code><small>可空</small></span><span>当前领取者标识，结案与接管时严格核对。</span></div>
+        <div class="col-row"><code>attempts</code><span><code>INT</code><small>默认 0</small></span><span>累计成功领取次数，递增用于防旧尝试覆盖。</span></div>
+        <div class="col-row"><code>next_run_at</code><span><code>DATETIME(6)</code><small>默认当前时间 · IDX</small></span><span>候选可领取的最早时刻，按服务端限流和瞬态故障退避。已过期的工作仍可接管。</span></div>
+        <div class="col-row"><code>lease_until</code><span><code>DATETIME(6)</code><small>可空 · IDX</small></span><span>领取租约到期时刻（默认 +10 分钟，下载与批处理期间每 60 秒续租）。</span></div>
+        <div class="col-row"><code>reason</code><span><code>TEXT</code><small>可空</small></span><span>当前状态或失败/淘汰简因。</span></div>
+        <div class="col-row"><code>raw_location</code><span><code>TEXT</code><small>可空</small></span><span>当前有效原件相对键 <code>raw/&lt;item&gt;/&lt;attempt&gt;.bin</code>。</span></div>
+        <div class="col-row"><code>rights_location</code><span><code>TEXT</code><small>可空</small></span><span>当前有效许可材料相对键 <code>rights/&lt;item&gt;/&lt;attempt&gt;.txt</code>。</span></div>
+        <div class="col-row"><code>boundary_note</code><span><code>JSON</code><small>可空</small></span><span>取回方式、归档压缩字节、<code>archive_attempt_id</code> 与许可字节等边界证据。</span></div>
+        <div class="col-row"><code>processing_note</code><span><code>JSON</code><small>可空</small></span><span>清洗脱敏事件、语义风险标记、阶段耗时及初筛淘汰计数。</span></div>
+        <div class="col-row"><code>created_at</code><span><code>DATETIME(6)</code><small>默认当前时间</small></span><span>首次登记时间。</span></div>
+        <div class="col-row"><code>updated_at</code><span><code>DATETIME(6)</code><small>自动更新</small></span><span>行最近更新时间。</span></div>
+      </div>
+    </details>
+
+    <details class="entity" id="db-data_collection_attempt" data-table="data_collection_attempt">
+      <summary><span class="identity"><strong>采集尝试</strong><code>data_collection_attempt</code><small>一次领取执行记录 · 14 字段</small></span>
+      <span class="keys"><span><b>PK</b> <code>(attempt_id)</code></span><span><b>IDX</b> <code>by_item(item_id, attempt_id)</code></span></span>
+      <span class="rule">每次领取追加一行，保留网络请求数、字节量与本尝试对象键，永不覆写历史尝试。</span></summary>
+      <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
+        <div class="col-row"><code>attempt_id</code><span><code>BIGINT UNSIGNED</code><small>PK · 自增</small></span><span>全局尝试编号，用于隔离 <code>raw/</code> 与 <code>rights/</code> 写入路径。</span></div>
+        <div class="col-row"><code>item_id</code><span><code>BIGINT UNSIGNED</code><small>NOT NULL</small></span><span>关联候选原件。</span></div>
+        <div class="col-row"><code>worker</code><span><code>VARCHAR(255)</code><small>NOT NULL</small></span><span>执行者标识，结案时与候选表双向校验。</span></div>
+        <div class="col-row"><code>started_at</code><span><code>DATETIME(6)</code><small>默认当前时间</small></span><span>领取开始时刻。</span></div>
+        <div class="col-row"><code>ended_at</code><span><code>DATETIME(6)</code><small>可空</small></span><span>结案、中断或租约过期接管时回填。</span></div>
+        <div class="col-row"><code>outcome</code><span><code>VARCHAR(32)</code><small>默认 'working'</small></span><span>本次尝试结局（<code>working / failed / interrupted / rejected / boundary / pending_review</code>）。</span></div>
+        <div class="col-row"><code>reason</code><span><code>TEXT</code><small>可空</small></span><span>本次结局说明或异常摘要。</span></div>
+        <div class="col-row"><code>requests</code><span><code>INT</code><small>默认 0</small></span><span>原件/归档请求次数（同包复用成员记 0）。</span></div>
+        <div class="col-row"><code>bytes_in</code><span><code>BIGINT UNSIGNED</code><small>默认 0</small></span><span>实际接收字节数（按 1 MiB 或 1 秒节流落库并在退出时刷尾）。</span></div>
+        <div class="col-row"><code>rights_requests</code><span><code>INT UNSIGNED</code><small>默认 0</small></span><span>独立拉取许可文件的请求次数。</span></div>
+        <div class="col-row"><code>rights_bytes_in</code><span><code>BIGINT UNSIGNED</code><small>默认 0</small></span><span>独立拉取许可文件的字节数。</span></div>
+        <div class="col-row"><code>raw_key</code><span><code>TEXT</code><small>可空</small></span><span>本次尝试落盘的原件对象键。</span></div>
+        <div class="col-row"><code>rights_key</code><span><code>TEXT</code><small>可空</small></span><span>本次尝试落盘的许可对象键。</span></div>
+        <div class="col-row"><code>boundary_note</code><span><code>JSON</code><small>可空</small></span><span>本尝试级归档传输凭证（即使首成员坏件，同包传输凭证仍可被其余成员审计引用）。</span></div>
+      </div>
+    </details>
+
+    <details class="entity" id="db-data_text" data-table="data_text">
+      <summary><span class="identity"><strong>唯一正文</strong><code>data_text</code><small>一份唯一达长正文 · 8 字段</small></span>
+      <span class="keys"><span><b>PK</b> <code>(text_id)</code></span><span class="uk"><b>UK</b> <code>(text_sha256)</code></span><span><b>IDX</b> <code>pending(dedup_state, text_id)</code></span><span><b>IDX</b> <code>by_length(text_bytes, line_breaks)</code></span></span>
+      <span class="rule">正文实体主表。<code>text_id</code> 即 46 桶二进制索引与有效位图键；<code>UNIQUE(text_sha256)</code> 裁决全等并发。</span></summary>
+      <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
+        <div class="col-row"><code>text_id</code><span><code>BIGINT UNSIGNED</code><small>PK · 自增</small></span><span>唯一正文编号，直接写入 <code>signatures/base/*.bin</code> 的 8 字节 ID 槽位。</span></div>
+        <div class="col-row"><code>text_sha256</code><span><code>BINARY(32)</code><small>NOT NULL · UK</small></span><span>清洗规范化后最终 UTF-8 正文的 SHA-256 摘要，采集后 0.1–0.2 ms 点查复用。</span></div>
+        <div class="col-row"><code>text_bytes</code><span><code>BIGINT UNSIGNED</code><small>NOT NULL</small></span><span>最终正文 UTF-8 字节数，参与交付回读跨批索引与元数据核对。</span></div>
+        <div class="col-row"><code>line_breaks</code><span><code>BIGINT UNSIGNED</code><small>NOT NULL</small></span><span>最终正文 LF 换行符数量。</span></div>
+        <div class="col-row"><code>token_count</code><span><code>BIGINT UNSIGNED</code><small>NOT NULL</small></span><span>Qwen2.5 分词器对最终正文全文编码实测 Token 数（≥32,768）。</span></div>
+        <div class="col-row"><code>text_location</code><span><code>VARCHAR(128)</code><small>NOT NULL</small></span><span>内容寻址相对键 <code>text/&lt;2hex&gt;/&lt;sha256&gt;.txt</code>。</span></div>
+        <div class="col-row"><code>content_status</code><span><code>VARCHAR(32)</code><small>默认 'pending_review'</small></span><span>正文级状态：<code>pending_review / pending_model / pending_human / eligible / selected / rejected</code>。</span></div>
+        <div class="col-row"><code>dedup_state</code><span><code>ENUM('pending','checked')</code><small>默认 'pending'</small></span><span><code>pending</code> 待 46 桶归并；归并及必要 OSS 备份完成后标 <code>checked</code>。</span></div>
+      </div>
+    </details>
+
+    <details class="entity" id="db-data_text_signature" data-table="data_text_signature">
+      <summary><span class="identity"><strong>待归并签名缓冲</strong><code>data_text_signature</code><small>轻量待查重队列 · 3 字段</small></span>
+      <span class="keys"><span><b>PK</b> <code>(text_id)</code></span></span>
+      <span class="rule">与 <code>data_text</code> 在同一短事务写入，46 桶归并并备份 OSS 后分 500 条 <code>DELETE</code>，表常驻体积极小。</span></summary>
+      <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
+        <div class="col-row"><code>text_id</code><span><code>BIGINT UNSIGNED</code><small>PK</small></span><span>对应待归并的 <code>data_text.text_id</code>。</span></div>
+        <div class="col-row"><code>sig_blob</code><span><code>VARBINARY(4096)</code><small>NOT NULL</small></span><span>240–496 字节大端紧凑载荷：14 组逻辑 + 16 组骨架 + 至多 32 个稀有片段（每项 8 字节）。</span></div>
+        <div class="col-row"><code>created_at</code><span><code>DATETIME(6)</code><small>默认当前时间</small></span><span>写入缓冲时间，用于观测积压年龄。</span></div>
+      </div>
+    </details>
+
+    <details class="entity" id="db-data_pair_review_task" data-table="data_pair_review_task">
+      <summary><span class="identity"><strong>异步配对任务</strong><code>data_pair_review_task</code><small>CPU 核对与模型复核 · 15 字段</small></span>
+      <span class="keys"><span><b>PK</b> <code>(task_id)</code></span><span class="uk"><b>UK</b> <code>pair(text_id_a, text_id_b)</code></span><span><b>CHK</b> <code>(text_id_a &lt; text_id_b)</code></span><span><b>IDX</b> <code>by_second(text_id_b, status)</code></span><span><b>IDX</b> <code>ready(status, next_run_at)</code></span><span><b>IDX</b> <code>expired(status, lease_until)</code></span></span>
+      <span class="rule">按 <code>text_id</code> 寻址与具体来源解耦，租约 + 尝试号 + 摘要校验防并发错写。</span></summary>
+      <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
+        <div class="col-row"><code>task_id</code><span><code>BIGINT UNSIGNED</code><small>PK · 自增</small></span><span>稳定任务编号，传给模型适配器用于查询服务端回执防重复计费。</span></div>
+        <div class="col-row"><code>text_id_a / text_id_b</code><span><code>BIGINT UNSIGNED</code><small>UK · CHK a &lt; b</small></span><span>升序配对的两份唯一正文编号，数据库层防反向重复派单。</span></div>
+        <div class="col-row"><code>sha_a / sha_b</code><span><code>BINARY(32)</code><small>NOT NULL</small></span><span>派单时固定的两侧正文 SHA-256，调用前与结案时均校验未漂移。</span></div>
+        <div class="col-row"><code>hit_summary</code><span><code>JSON</code><small>可空</small></span><span>归并派单时汇总 logic、skel、frag 各自命中次数。</span></div>
+        <div class="col-row"><code>evidence_key</code><span><code>VARCHAR(255)</code><small>CPU 阶段可空</small></span><span>差异证据相对键 <code>pairs/&lt;a&gt;-&lt;b&gt;/&lt;sha256&gt;.json</code>（不含整篇全文）。</span></div>
+        <div class="col-row"><code>evidence_sha256</code><span><code>BINARY(32)</code><small>CPU 阶段可空</small></span><span>差异 JSON 摘要，消费端读取时核对完整性。</span></div>
+        <div class="col-row"><code>status</code><span><code>VARCHAR(32)</code><small>默认 'queued'</small></span><span>派单显式写 <code>queued_cpu → running_cpu</code>，直接结案或回读差异后转 <code>queued → running → done</code>。</span></div>
+        <div class="col-row"><code>worker</code><span><code>VARCHAR(255)</code><small>可空</small></span><span>当前 CPU 或模型消费者标识。</span></div>
+        <div class="col-row"><code>attempt_no</code><span><code>INT UNSIGNED</code><small>默认 0</small></span><span>各阶段领取自增 1，转模型时归零。按阶段、领取者、租约与尝试号拒收迟到结果。</span></div>
+        <div class="col-row"><code>lease_until</code><span><code>DATETIME(6)</code><small>可空 · IDX</small></span><span>任务租约到期时刻（默认 600 秒），过期后允许其他节点接管。</span></div>
+        <div class="col-row"><code>next_run_at</code><span><code>DATETIME(6)</code><small>默认当前时间 · IDX</small></span><span>允许下次领取时刻，技术错误按 30s→3600s 指数退避。</span></div>
+        <div class="col-row"><code>last_error</code><span><code>TEXT</code><small>可空</small></span><span>最近一次可恢复错误摘要（截断 500 字符）。</span></div>
+        <div class="col-row"><code>result_review_id</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>结案时写入 <code>data_review</code> 的 CPU 或模型审核编号。</span></div>
+      </div>
+    </details>
+
+    <details class="entity" id="db-data_review" data-table="data_review">
+      <summary><span class="identity"><strong>审核事实账</strong><code>data_review</code><small>只追加事件表 · 9 字段</small></span>
+      <span class="keys"><span><b>PK</b> <code>(review_id)</code></span><span><b>IDX</b> <code>by_item(item_id)</code></span><span><b>IDX</b> <code>by_text(text_id)</code></span><span><b>IDX</b> <code>by_related(related_text_id)</code></span></span>
+      <span class="rule">永不覆盖旧结论。来源级许可/脱敏/质审挂 <code>item_id</code>，正文级热桶/对齐/模型建议挂 <code>text_id</code>。</span></summary>
+      <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
+        <div class="col-row"><code>review_id</code><span><code>BIGINT UNSIGNED</code><small>PK · 自增</small></span><span>审核事件编号，供暂缓结案、选样与出包引用。</span></div>
+        <div class="col-row"><code>item_id</code><span><code>BIGINT UNSIGNED</code><small>可空 · IDX</small></span><span>来源级审核事件所属原件编号（正文级事件为 <code>NULL</code>）。</span></div>
+        <div class="col-row"><code>text_id</code><span><code>BIGINT UNSIGNED</code><small>可空 · IDX</small></span><span>关联唯一正文编号；独立质审校验 <code>r.text_id = c.text_id</code> 防旧正文结论串用。</span></div>
+        <div class="col-row"><code>related_text_id</code><span><code>BIGINT UNSIGNED</code><small>可空 · IDX</small></span><span>配对事件（<code>pair_cpu / pair_model / pair_alignment</code>）的另一侧正文编号。</span></div>
+        <div class="col-row"><code>related_item_id</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>选样事件指向当选代表原件编号。</span></div>
+        <div class="col-row"><code>check_name</code><span><code>VARCHAR(64)</code><small>NOT NULL</small></span><span>类别：<code>processing / semantic_change / hold_resolution / independent_quality / selection / hot_bucket / invalid_signature / pair_cpu / pair_alignment / pair_model / delivery*</code>。</span></div>
+        <div class="col-row"><code>result</code><span><code>VARCHAR(32)</code><small>NOT NULL</small></span><span>事件结果，如 <code>hold / resolved / passed / rejected / shared_context / CPU 结案或模型意见</code>。</span></div>
+        <div class="col-row"><code>reason</code><span><code>TEXT</code><small>NOT NULL</small></span><span>结构化 JSON 或事实依据、审核人及位置，不附明文隐私。</span></div>
+        <div class="col-row"><code>checked_at</code><span><code>DATETIME(6)</code><small>默认当前时间</small></span><span>事件写入时间。</span></div>
+      </div>
+    </details>
+
+    <details class="entity" id="db-data_selection" data-table="data_selection">
+      <summary><span class="identity"><strong>正式入选代表</strong><code>data_selection</code><small>当前有效代表 · 4 字段（无 status 列）</small></span>
+      <span class="keys"><span><b>PK</b> <code>(text_id)</code></span><span class="uk"><b>UK</b> <code>(item_id)</code></span></span>
+      <span class="rule">仅有行即代表当前有效入选，数据库直接锁死“一正文至多选一源、一源至多入选一次”。</span></summary>
+      <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
+        <div class="col-row"><code>text_id</code><span><code>BIGINT UNSIGNED</code><small>PK</small></span><span>每份唯一正文至多 1 行正式代表。</span></div>
+        <div class="col-row"><code>item_id</code><span><code>BIGINT UNSIGNED</code><small>NOT NULL · UK</small></span><span>当选来源原件编号，失格时删除本行并保留审核与出包历史。</span></div>
+        <div class="col-row"><code>review_id</code><span><code>BIGINT UNSIGNED</code><small>NOT NULL</small></span><span>引用该来源最新 <code>independent_quality=passed</code> 事件。</span></div>
+        <div class="col-row"><code>selected_at</code><span><code>DATETIME(6)</code><small>默认当前时间</small></span><span>本次正式入选时间。</span></div>
+      </div>
+    </details>
+
+    <details class="entity" id="db-output_delivery_batch" data-table="output_delivery_batch">
+      <summary><span class="identity"><strong>交付批次</strong><code>output_delivery_batch</code><small>一次限定出包 · 10 字段</small></span>
+      <span class="keys"><span><b>PK</b> <code>(batch_id)</code></span><span class="uk"><b>UK</b> <code>(name)</code></span><span class="uk"><b>UK</b> <code>(directory)</code></span></span>
+      <span class="rule">控制整批参数、续做核对、内部核验状态与独立外部提交状态。</span></summary>
+      <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
+        <div class="col-row"><code>batch_id</code><span><code>BIGINT UNSIGNED</code><small>PK · 自增</small></span><span>内部批次编号。</span></div>
+        <div class="col-row"><code>name</code><span><code>VARBINARY(128)</code><small>NOT NULL · UK</small></span><span>稳定批次名（不含路径分隔符），对应 <code>--batch</code>。</span></div>
+        <div class="col-row"><code>directory</code><span><code>VARBINARY(2048)</code><small>NOT NULL · UK</small></span><span>固定相对路径 <code>delivery/&lt;name&gt;</code>，不可跨批复用。</span></div>
+        <div class="col-row"><code>scope</code><span><code>VARCHAR(32)</code><small>NOT NULL</small></span><span><code>simulation</code>（dev）或 <code>real</code>（prod）。</span></div>
+        <div class="col-row"><code>status</code><span><code>VARCHAR(32)</code><small>默认 'writing'</small></span><span>显式由 <code>planning → writing → internal_verified</code>，已分配改拒置 <code>correction_required</code>。</span></div>
+        <div class="col-row"><code>rows_per_part</code><span><code>INT UNSIGNED</code><small>NOT NULL</small></span><span>每片最大样本行数，只在完整样本间切片。</span></div>
+        <div class="col-row"><code>requested_ids</code><span><code>JSON</code><small>NOT NULL</small></span><span>本次限定候选编号列表，续做时必须完全一致。</span></div>
+        <div class="col-row"><code>external_status</code><span><code>VARCHAR(32)</code><small>默认 'not_submitted'</small></span><span>外部提交状态，内部核验不自动变更。</span></div>
+        <div class="col-row"><code>reason</code><span><code>TEXT</code><small>可空</small></span><span>中断或整改原因。</span></div>
+        <div class="col-row"><code>created_at</code><span><code>DATETIME(6)</code><small>默认当前时间</small></span><span>批次创建时间。</span></div>
+      </div>
+    </details>
+
+    <details class="entity" id="db-output_delivery_part" data-table="output_delivery_part">
+      <summary><span class="identity"><strong>文件分片</strong><code>output_delivery_part</code><small>批次内分片台账 · 6 字段</small></span>
+      <span class="keys"><span><b>PK</b> <code>(batch_id, part_no)</code></span></span>
+      <span class="rule">记录写片状态与逐行回读核对后的行数、文件字节与 Token 汇总。</span></summary>
+      <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
+        <div class="col-row"><code>batch_id / part_no</code><span><code>BIGINT / INT UNSIGNED</code><small>PK</small></span><span>批次号与从 1 开始的片号，对应 <code>part-000001.jsonl</code>。</span></div>
+        <div class="col-row"><code>status</code><span><code>VARCHAR(32)</code><small>默认 'writing'</small></span><span>整批实片与配套文件全检通过后标 <code>complete</code>，此后不可覆写。</span></div>
+        <div class="col-row"><code>row_count</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>回读实测有效行数。</span></div>
+        <div class="col-row"><code>file_bytes</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>JSONL 净文件字节数（不含配套报告）。</span></div>
+        <div class="col-row"><code>total_tokens</code><span><code>BIGINT UNSIGNED</code><small>可空</small></span><span>本片各条最终正文复算 Token 之和。</span></div>
+      </div>
+    </details>
+
+    <details class="entity" id="db-output_delivery_sample" data-table="output_delivery_sample">
+      <summary><span class="identity"><strong>样本位置</strong><code>output_delivery_sample</code><small>唯一交付坐标 · 6 字段</small></span>
+      <span class="keys"><span><b>PK</b> <code>(item_id)</code></span><span class="uk"><b>UK</b> <code>(text_id)</code></span><span class="uk"><b>UK</b> <code>position(batch_id, part_no, line_no)</code></span></span>
+      <span class="rule">三重唯一锁死：一来源、一正文、一行位置均全球唯一；预留即固定，永不覆盖。</span></summary>
+      <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
+        <div class="col-row"><code>item_id</code><span><code>BIGINT UNSIGNED</code><small>PK</small></span><span>唯一来源原件编号。</span></div>
+        <div class="col-row"><code>text_id</code><span><code>BIGINT UNSIGNED</code><small>NOT NULL · UK</small></span><span>唯一正文编号，跨批次防同一正文重复出包。</span></div>
+        <div class="col-row"><code>batch_id</code><span><code>BIGINT UNSIGNED</code><small>NOT NULL</small></span><span>所属交付批次。</span></div>
+        <div class="col-row"><code>review_id</code><span><code>BIGINT UNSIGNED</code><small>NOT NULL</small></span><span>预留时锁定的独立质审通过编号，复验时核对新旧均有效。</span></div>
+        <div class="col-row"><code>part_no / line_no</code><span><code>INT UNSIGNED</code><small>UK position</small></span><span>从 1 开始的片号与行号，逐行回读精确反查。</span></div>
+      </div>
+    </details>
   </div>
-  <p class="note"><b>用登记冲突理解唯一键。</b> 同一个 GitHub 项目下，<code>kind = code</code> 且路径相同，就会命中 <code>native_object</code>。资料相符沿用旧编号，URL、许可地址、预期大小等资料或样本组有冲突时单条报错。另一个项目的相同正文可以登记为新候选，后续再判同文。</p>
 
-  <h3 id="table-states">现行状态图 <span class="tag">按实际写入路径</span></h3>
-  <p>先看状态属于哪张表。采集尝试回答“这次执行怎样结束”，候选回答“这份原件现在处于哪一步”，选样决定回答“它能否进入正式出包”。</p>
-  <figure class="schematic" id="table-state-diagram">
-    <figcaption>采集与恢复 <small>data_candidate.status · data_collection_attempt.outcome</small></figcaption>
-    <pre tabindex="0" aria-label="候选和采集尝试的状态转移">data_candidate.status
-  登记 → queued ── claim ──→ working
-  working
-    ├─ 异常 → failed ─────────── retry ──→ queued
-    ├─ 中断 → interrupted ────── retry ──→ queued
-    ├─ 进程失联 → 仍为 working ── 确认已停，recover ──→ queued
-    └─ 完成清洗与计数
-        ├─ 少于 32,000 Token → rejected
-        ├─ 32,000 至 32,767  → boundary
-        └─ 至少 32,768
-            ├─ 已有待审或入选的同文代表 → duplicate
-            └─ 其余 → pending_review
+  <h3 id="table-states">核心状态流转图 <span class="tag" id="pair-states">覆盖 11 表全部有状态实体</span></h3>
+  <p>来源级采集状态与正文级去重/复核状态完全分离：单份正文 <code>dedup_state='checked'</code> 仅表示签名已并入主库；必须同时满足无未结配对、<code>content_status</code> 无人工暂缓、且至少一个来源通过独立质审，才可写入 <code>data_selection</code> 并进入出包。</p>
 
-data_collection_attempt.outcome
-  每次领取新增 working
-    ├─ finish  → 本次的 failed / interrupted / rejected /
-    │            boundary / duplicate / pending_review
-    └─ recover → interrupted，重领另建一条尝试</pre>
-    <p>结案同时写候选、尝试结果和 <code>processing</code> 事件。同文代表须处于 <code>pending_review</code> 或 <code>selected</code>。旧执行者失去归属后不能结案，命令输出的 <code>superseded</code> 不入库。</p>
-    <p>显式重清洗只处理符合保护条件的待审、过短或边界件。新正文重新计数并回到上述三个长度分支，保留旧正文和尝试，更新 <code>text_location</code>。已分配、已有独立质审或存在同文依赖时需另行处理。</p>
+  <figure class="diagram-card" id="core-state-diagram">
+    <figcaption>核心状态流转图（当前 11 表架构） <small>来源候选 · 唯一正文 · 签名缓冲 · 配对任务 · 入选与出包</small></figcaption>
+    <div class="diagram-scroll">
+      <svg viewBox="0 0 1020 620" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="DataCollect 11 表核心状态流转图">
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M1,1.5 L8.5,5 L1,8.5 z" fill="#2d635b"/>
+          </marker>
+          <marker id="arr-sand" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M1,1.5 L8.5,5 L1,8.5 z" fill="#9a6318"/>
+          </marker>
+          <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M1,1.5 L8.5,5 L1,8.5 z" fill="#963128"/>
+          </marker>
+        </defs>
+        <style>
+          .lane{fill:#f7fbfa;stroke:#d2e1de;stroke-width:1.2}
+          .lane-alt{fill:#fcfaf5;stroke:#e5dcc7;stroke-width:1.2}
+          .lane-blue{fill:#f5f9fc;stroke:#cfe0ec;stroke-width:1.2}
+          .ltitle{font:700 13px -apple-system,"PingFang SC",sans-serif;fill:#162f39}
+          .lsub{font:500 11.5px ui-monospace,Menlo,monospace;fill:#516a72}
+          .node{fill:#fff;stroke:#07695d;stroke-width:1.5}
+          .node-ok{fill:#e8f5f1;stroke:#07695d;stroke-width:1.7}
+          .node-warn{fill:#fff5e0;stroke:#9a6318;stroke-width:1.5}
+          .node-err{fill:#fdeeed;stroke:#963128;stroke-width:1.5}
+          .node-blue{fill:#edf5fb;stroke:#1d4e78;stroke-width:1.5}
+          .nt{font:650 12px ui-monospace,Menlo,monospace;fill:#162f39;text-anchor:middle}
+          .ns{font:400 10.5px -apple-system,"PingFang SC",sans-serif;fill:#4a636b;text-anchor:middle}
+          .el{font:500 10.5px -apple-system,"PingFang SC",sans-serif;fill:#335057}
+          .edge{fill:none;stroke:#2d635b;stroke-width:1.4;marker-end:url(#arr)}
+          .edge-sand{fill:none;stroke:#9a6318;stroke-width:1.35;stroke-dasharray:4 3;marker-end:url(#arr-sand)}
+          .edge-red{fill:none;stroke:#963128;stroke-width:1.35;marker-end:url(#arr-red)}
+        </style>
+
+        <!-- Lane 1: data_candidate.status -->
+        <rect x="12" y="12" width="996" height="148" rx="8" class="lane"/>
+        <text x="26" y="34" class="ltitle">1. 来源原件状态</text>
+        <text x="148" y="34" class="lsub">data_candidate.status（重试沿用 item_id，每次领取在 data_collection_attempt 记一行）</text>
+
+        <rect x="26" y="56" width="96" height="44" rx="6" class="node"/>
+        <text x="74" y="75" class="nt">queued</text><text x="74" y="91" class="ns">已登记待领取</text>
+
+        <rect x="172" y="56" width="104" height="44" rx="6" class="node-blue"/>
+        <text x="224" y="75" class="nt">working</text><text x="224" y="91" class="ns">租约 10 分钟</text>
+
+        <rect x="150" y="114" width="148" height="34" rx="6" class="node-err"/>
+        <text x="224" y="135" class="nt">failed / interrupted</text>
+
+        <rect x="344" y="108" width="148" height="40" rx="6" class="node-warn"/>
+        <text x="418" y="125" class="nt">rejected / boundary</text><text x="418" y="140" class="ns">&lt;32K · 32K–32767 · 初筛淘汰</text>
+
+        <rect x="344" y="48" width="148" height="46" rx="6" class="node"/>
+        <text x="418" y="68" class="nt">pending_review</text><text x="418" y="84" class="ns">已绑 text_id · 待质审</text>
+
+        <rect x="572" y="44" width="128" height="40" rx="6" class="node-ok"/>
+        <text x="636" y="61" class="nt">selected</text><text x="636" y="76" class="ns">当前正式代表</text>
+
+        <rect x="572" y="98" width="128" height="40" rx="6" class="node-blue"/>
+        <text x="636" y="115" class="nt">duplicate</text><text x="636" y="130" class="ns">同文他源当选</text>
+
+        <rect x="772" y="44" width="136" height="40" rx="6" class="node-err"/>
+        <text x="840" y="61" class="nt">quality_rejected</text><text x="840" y="76" class="ns">独立质审拒绝</text>
+
+        <rect x="772" y="98" width="218" height="40" rx="6" class="node-warn"/>
+        <text x="881" y="115" class="nt">同文组重算 / 重清洗</text><text x="881" y="130" class="ns">原代表失格可改选同文合格源</text>
+
+        <path d="M122,78 L170,78" class="edge"/><text x="128" y="71" class="el">claim</text>
+        <path d="M224,100 L224,112" class="edge-red"/>
+        <path d="M150,131 L74,131 L74,102" class="edge-sand"/><text x="78" y="124" class="el">retry/recover</text>
+        <path d="M204,56 C204,36 74,36 74,54" class="edge-sand"/><text x="98" y="45" class="el">租约过期自动接管</text>
+        <path d="M276,72 L342,72" class="edge"/><text x="282" y="65" class="el">≥32768通过</text>
+        <path d="M276,88 L312,88 L312,128 L342,128" class="edge-sand"/>
+        <path d="M492,64 L570,64" class="edge"/><text x="500" y="57" class="el">质审通过选中</text>
+        <path d="M492,78 L532,78 L532,118 L570,118" class="edge"/><text x="504" y="112" class="el">未当选</text>
+        <path d="M700,64 L770,64" class="edge-red"/><text x="716" y="57" class="el">改拒</text>
+        <path d="M700,118 L770,118" class="edge-sand"/>
+
+        <!-- Lane 2: data_text + data_text_signature -->
+        <rect x="12" y="172" width="996" height="156" rx="8" class="lane-blue"/>
+        <text x="26" y="194" class="ltitle">2. 唯一正文与签名缓冲状态</text>
+        <text x="206" y="194" class="lsub">data_text (dedup_state + content_status) · data_text_signature</text>
+
+        <rect x="26" y="214" width="166" height="46" rx="6" class="node-blue"/>
+        <text x="109" y="233" class="nt">dedup: pending</text><text x="109" y="249" class="ns">已同事务写签名缓冲</text>
+
+        <rect x="248" y="214" width="166" height="46" rx="6" class="node-ok"/>
+        <text x="331" y="233" class="nt">dedup: checked</text><text x="331" y="249" class="ns">已并入 46 桶且删缓冲</text>
+
+        <rect x="26" y="274" width="388" height="40" rx="6" class="node"/>
+        <text x="220" y="291" class="nt">data_text_signature (PK text_id, 240–496B sig_blob)</text>
+        <text x="220" y="306" class="ns">新正文初筛通过 INSERT → 46 桶拉链归并 + OSS 备份 → 分 500 条 DELETE</text>
+
+        <rect x="466" y="212" width="144" height="46" rx="6" class="node"/>
+        <text x="538" y="231" class="nt">pending_review</text><text x="538" y="247" class="ns">无未决配对 · 可质审</text>
+
+        <rect x="664" y="212" width="136" height="46" rx="6" class="node-blue"/>
+        <text x="732" y="231" class="nt">pending_model</text><text x="732" y="247" class="ns">存在疑难配对任务</text>
+
+        <rect x="854" y="212" width="138" height="46" rx="6" class="node-warn"/>
+        <text x="923" y="231" class="nt">pending_human</text><text x="923" y="247" class="ns">建议重复/证据不足/热桶</text>
+
+        <rect x="466" y="274" width="144" height="40" rx="6" class="node-ok"/>
+        <text x="538" y="291" class="nt">selected</text><text x="538" y="306" class="ns">已写入 data_selection</text>
+
+        <rect x="664" y="274" width="328" height="40" rx="6" class="node-err"/>
+        <text x="828" y="291" class="nt">rejected（位图跳过，永不物理删 .bin）</text>
+        <text x="828" y="306" class="ns">人工裁定淘汰；若恢复 eligible 下轮位图自动重新纳入</text>
+
+        <path d="M192,237 L246,237" class="edge"/><text x="196" y="230" class="el">归并+备份</text>
+        <path d="M414,237 L464,237" class="edge"/>
+        <path d="M610,228 L662,228" class="edge"/><text x="615" y="221" class="el">派疑难对</text>
+        <path d="M664,246 L612,246" class="edge"/><text x="614" y="261" class="el">全部独立</text>
+        <path d="M800,235 L852,235" class="edge-sand"/><text x="802" y="228" class="el">dup/insuff</text>
+        <path d="M538,258 L538,272" class="edge"/>
+        <path d="M522,274 L522,260" class="edge-sand"/>
+        <path d="M923,258 L923,272" class="edge-red"/>
+
+        <!-- Lane 3: data_pair_review_task -->
+        <rect x="12" y="340" width="996" height="118" rx="8" class="lane-alt"/>
+        <text x="26" y="362" class="ltitle">3. 异步配对任务状态</text>
+        <text x="206" y="362" class="lsub">data_pair_review_task.status（UK(text_id_a, text_id_b), CHECK a &lt; b）</text>
+
+        <rect x="26" y="384" width="136" height="46" rx="6" class="node"/>
+        <text x="94" y="403" class="nt">queued_cpu</text><text x="94" y="419" class="ns">→ running_cpu</text>
+
+        <rect x="228" y="384" width="166" height="46" rx="6" class="node-blue"/>
+        <text x="311" y="403" class="nt">queued → running</text><text x="311" y="419" class="ns">attempt_no++ · 租约 600s</text>
+
+        <rect x="476" y="380" width="194" height="54" rx="6" class="node-ok"/>
+        <text x="573" y="400" class="nt">done (append review)</text><text x="573" y="416" class="ns">CPU 结案或模型意见</text><text x="573" y="429" class="ns">核对 attempt_no 与双方 sha256</text>
+
+        <rect x="736" y="380" width="256" height="54" rx="6" class="node-warn"/>
+        <text x="864" y="400" class="nt">异常与围栏处置</text><text x="864" y="416" class="ns">迟到/过期 → superseded 拒写</text><text x="864" y="429" class="ns">各阶段故障退避 30s..3600s</text>
+
+        <path d="M162,407 L226,407" class="edge"/><text x="169" y="400" class="el">差异回读</text>
+        <path d="M394,407 L474,407" class="edge"/><text x="404" y="400" class="el">有效结论</text>
+        <path d="M94,430 L94,447 L573,447 L573,435" class="edge"/><text x="150" y="443" class="el">纯模板直接结案，原文缺失或摘要异常结案转人工</text>
+        <path d="M670,407 L734,407" class="edge-sand"/>
+
+        <!-- Lane 4: data_selection & output_delivery_* -->
+        <rect x="12" y="470" width="996" height="138" rx="8" class="lane"/>
+        <text x="26" y="492" class="ltitle">4. 正式入选与出包回读状态</text>
+        <text x="206" y="492" class="lsub">data_selection (PK text_id, UK item_id) · output_delivery_batch / part / sample</text>
+
+        <rect x="26" y="514" width="166" height="46" rx="6" class="node-ok"/>
+        <text x="109" y="533" class="nt">data_selection</text><text x="109" y="549" class="ns">有行即入选（撤销即删行）</text>
+
+        <rect x="240" y="514" width="118" height="46" rx="6" class="node"/>
+        <text x="299" y="533" class="nt">planning</text><text x="299" y="549" class="ns">逐件预留位置</text>
+
+        <rect x="408" y="514" width="136" height="46" rx="6" class="node-blue"/>
+        <text x="476" y="533" class="nt">writing</text><text x="476" y="549" class="ns">流式写片 + 实片回读</text>
+
+        <rect x="598" y="514" width="168" height="46" rx="6" class="node-ok"/>
+        <text x="682" y="533" class="nt">internal_verified</text><text x="682" y="549" class="ns">全片 complete · 配套齐备</text>
+
+        <rect x="816" y="514" width="176" height="46" rx="6" class="node-err"/>
+        <text x="904" y="533" class="nt">correction_required</text><text x="904" y="549" class="ns">已分配改拒 · 不覆写旧片</text>
+
+        <rect x="26" y="570" width="966" height="28" rx="5" class="node"/>
+        <text x="509" y="588" class="ns">output_delivery_sample 固定 (item_id, text_id, batch_id, part_no, line_no, review_id) · external_status 独立记录（默认 not_submitted）</text>
+
+        <path d="M192,537 L238,537" class="edge"/><text x="195" y="530" class="el">限定清单</text>
+        <path d="M358,537 L406,537" class="edge"/><text x="364" y="530" class="el">预留完</text>
+        <path d="M544,537 L596,537" class="edge"/><text x="548" y="530" class="el">回读通过</text>
+        <path d="M766,537 L814,537" class="edge-red"/><text x="770" y="530" class="el">代表改拒</text>
+      </svg>
+    </div>
+    <p>说明：<code>data_review</code> 为只追加事实账，不承载任务流转状态；任一节点改判或暂缓均保留历史记录，不覆盖既有尝试与已发布分片。</p>
   </figure>
-  <figure class="schematic" id="quality-states">
-    <figcaption>审核与选样 <small>data_review 追加事件 · 同文组重算后同步两张表</small></figcaption>
-    <pre tabindex="0" aria-label="审核事件与候选和入选表的状态对应">data_review.check_name / result
-  有暂缓 → semantic_change / hold
-         → 按原 review_id 逐项解除 → hold_resolution / resolved
-         → 重新做独立质审
-  无暂缓 → 直接做独立质审
-  独立质审 → independent_quality / passed 或 rejected
 
-有正文且有独立决定            data_selection.status    data_candidate.status
-合格并选中                 → selected               → selected
-合格但未选中               → redundant              → duplicate
-独立质审拒绝               → rejected               → quality_rejected
-旧通过已不满足当前条件     → pending_review         → pending_review</pre>
-    <p>无正文时拒绝只追加审核事件。未分配时从当前合格者中选最小 <code>item_id</code>。已分配的代表失格时保留原位置并整改。长度不足的 <code>rejected</code> 与质审拒绝的 <code>quality_rejected</code> 分开统计。</p>
-    <p><b>例</b>　A 和 B 完全同文。B 采集时记为 <code>duplicate</code>。若尚未分配且只有 B 独立通过，B 的候选状态和选样状态都可改为 <code>selected</code>，原尝试的 <code>outcome</code> 仍为 <code>duplicate</code>。</p>
-  </figure>
-  <figure class="schematic" id="delivery-states">
-    <figcaption>正式出包 <small>批次与分片各有状态，样本位置一经预留就固定</small></figcaption>
-    <pre tabindex="0" aria-label="批次、分片、样本位置和外部提交状态">output_delivery_batch.status
-  planning ── 预留完成 ──→ writing ── 实片与配套核验 ──→ internal_verified
-  上述任一阶段 ── 已分配件改判拒绝 ────────────────────→ correction_required
-
-output_delivery_part.status
-  writing ── 全批回读并核对配套件 ──→ 逐片 complete ──→ 批次才可内部通过
-
-output_delivery_sample    未分配 → 预留 (batch_id, part_no, line_no) 与 review_id
-批次 external_status      not_submitted，独立于内部核验结果</pre>
-    <p>批次列默认值是 <code>writing</code>，实际命令显式从 <code>planning</code> 开始。没有合格件可分配时仍在规划阶段。普通中断记录原因，按原参数续做。<code>delivery-verify</code> 只读复验，不修改外部提交状态。</p>
-  </figure>
-  <p class="refs"><a href="sysdesign/表状态与任务调度.md">逐表状态与恢复 ↗</a><a href="../datacollect/store.py">登记与领取 ↗</a><a href="../datacollect/selection.py">复核与选样 ↗</a><a href="../datacollect/delivery.py">预留与回读 ↗</a></p>
-
-  <h3 id="target-schema">目标 11 表设计与核心键（全无外键、无 <code>sample_group</code>） <em>定稿待实施</em></h3>
-  <p>2026-12-18 晚定稿：将「来源原件」与「唯一正文」彻底解耦，在现行 8 表基础上新增 <code>data_text</code>、<code>data_text_signature</code>、<code>data_pair_review_task</code> 共 <b>11 张 MySQL 表</b>；<b>全表不建 <code>FOREIGN KEY</code></b>（引用一致性由短事务维护），取消 <code>pilot/test</code> 与 <code>sample_group</code>（本机 <code>dev</code> / 阿里云 RDS <code>prod</code> 物理隔离）。</p>
-  <div class="design-lines">
-    <div><strong>来源原件 · 压缩唯一键防亿级膨胀</strong><code>data_candidate　PK (item_id)　UK (source_id, kind, native_key_sha256)　IDX (text_id)</code>
-      <p>只存来源级采集状态、原件与许可对象键及关联的 <code>text_id</code>；不再重复存正文计数或充当假代表。原始路径保留在详情列。</p></div>
-    <div><strong>唯一正文 · 毫秒级全等去重与内容复用</strong><code>data_text（新增）　PK (text_id)　UK (text_sha256)　IDX (dedup_state, text_id)</code>
-      <p>清洗后 0.3 ms 内存算 SHA-256 点查此表，命中直接复用 <code>text_id</code> 与 <code>token_count</code> 跳过分词。同文多来源天然共享内容审核与近重复结论；单来源重清洗改指新 <code>text_id</code>，不牵连旧来源。<code>text_id</code> 即 <code>signatures/base/*.bin</code> 的 8 字节索引键。</p></div>
-    <div><strong>待归并签名缓冲 · 单条初筛同一事务写入</strong><code>data_text_signature（新增）　PK (text_id)　sig_blob VARBINARY(4096)</code>
-      <p>单条过低成本初筛后，与 <code>data_text</code> 在同一 MySQL 短事务写入 ~0.5–1 KB 紧凑签名包（14 逻辑 + 16 骨架 + ~32 稀有片段）。查重进程合并进本地 <code>base/*.bin</code> 并备份 OSS 后立即 <code>DELETE</code>，表常驻仅几百 MB。</p></div>
-    <div><strong>正式入选 · 取消 <code>status</code> 列</strong><code>data_selection　PK (text_id)　UK (item_id)</code>
-      <p>仅保留当前有效正式代表、<code>review_id</code> 与 <code>selected_at</code>。数据库直接锁死“每份正文至多选 1 个来源、每个来源至多入选 1 次”；撤销移出但保留审核与出包位置。</p></div>
-    <div><strong>疑难配对任务 · 按 <code>text_id</code> 持久化</strong><code>data_pair_review_task（新增）　PK (task_id)　UK (text_id_a, text_id_b)　IDX (status, next_run_at)</code>
-      <p>仅对 CPU 原文对齐后仍难判的正文对建任务，强制 <code>text_id_a &lt; text_id_b</code> 防反向重复派单；与具体来源解耦，改选代表不需迁移任务。</p></div>
-  </div>
-  <details id="task-columns">
-    <summary>配对复核任务的字段、领取索引与迟到回复</summary>
-    <dl class="spec">
-      <div><dt>定位正文</dt><dd><code>task_id</code> 标识任务，<code>text_id_a / text_id_b</code> 指向唯一正文主键，<code>sha_a / sha_b</code> 固定派单时的正文摘要，读取时联查 <code>data_text.text_location</code>。</dd></div>
-      <div><dt>复核依据</dt><dd><code>evidence_key</code> 指向 <code>pairs/&lt;text_id_a&gt;-&lt;text_id_b&gt;/&lt;hash&gt;.json</code>（仅差异与上下文），<code>evidence_sha256</code> 核对材料完整。先上传 OSS 核验再派单。</dd></div>
-      <div><dt>领取与恢复</dt><dd><code>status / worker / attempt_no / lease_until / next_run_at / last_error</code> 管理租约与重试，索引 <code>(status, next_run_at, task_id)</code> 与 <code>(status, lease_until)</code>。单件质量灰区 LLM 复核可复用同一套异步执行框架。</dd></div>
-      <div><dt>保存结果</dt><dd><code>result_review_id</code> 引用追加到 <code>data_review</code> 的建议。提交前核对当前 <code>attempt_no</code> 与两侧摘要，旧尝试迟到回复直接拒绝。</dd></div>
-    </dl>
-  </details>
-
-  <h3 id="pair-states">目标状态图（来源与正文解耦，无 ES 删特征状态机） <em>定稿待实施</em></h3>
-  <p>彻底取消复杂的 <code>es_state</code> 同步与凌晨删除状态机；所有状态归属清晰、互不耦合。</p>
-  <figure class="schematic planned" id="target-state-diagram">
-    <figcaption>来源、正文与正式入选 <small>data_candidate / data_text / data_selection</small></figcaption>
-    <pre tabindex="0" aria-label="目标来源、正文与正式入选状态流转">data_candidate.status（来源级：采集、原件边界与来源许可）
-  queued → working → rejected(过短或初筛淘汰) / boundary / failed(可重试)
-                   → pending_review（已绑 text_id，独立核验本来源许可）
-                        ├─ 许可拒绝 → source_rejected
-                        ├─ 正文入选且选中本来源 → selected
-                        ├─ 正文入选但选中同文他源 → redundant
-                        └─ 正文近重复落选或质审淘汰 → text_rejected
-
-data_text（正文级：全等唯一、归并查重与内容质量）
-  dedup_state:    pending（已写 data_text_signature）── 归并备份完成 ──→ checked
-  content_status: pending_dedup → pending_model → pending_human
-                  → eligible（关系与质量通过）
-                       ├─ 有许可合格来源 → selected（写 data_selection）
-                       └─ 确认近重复落选 → rejected（下轮归并由 6 MB 位图自动过滤，不删 .bin）
-
-data_selection（无 status 列 · PK(text_id), UK(item_id)）
-  未入选无行 → 入选新增 1 行 → 撤销移出，历史审核与出包位置永久保留</pre>
-    <p>入选、撤销和改选来源在同一 MySQL 短事务内更新相关行与 <code>data_review</code>。重清洗改变正文时只新建或改指新 <code>text_id</code>，旧 <code>text_id</code> 关联的其他同文来源与历史配对丝毫不受影响。</p>
-  </figure>
-  <figure class="schematic planned">
-    <figcaption>签名缓冲与异步模型任务 <small>两条极简技术队列</small></figcaption>
-    <pre tabindex="0" aria-label="签名缓冲清理与模型复核任务流转">data_text_signature（待归并签名缓冲）
-  单条初筛通过与 data_text 同事务 INSERT → 查重进程拉链归并并备份 OSS → 短事务 DELETE
-
-data_pair_review_task.status（每行一对疑难正文）
-  queued → running
-    ├─ 重复 / 独立 / 证据不足 → done，意见追加 data_review（证据不足转正文待人工）
-    ├─ 可恢复故障 → 退避重回 queued（租约到期可换机接管）
-    └─ 回执不明 → 核实历史请求后完成或重试，不盲目重复计费</pre>
-    <p>永不物理删除 <code>signatures/base/*.bin</code> 中的落选特征；每轮查重靠从 MySQL 构建的 ~6 MB 有效 <code>text_id</code> 内存位图动态过滤，既省去删特征状态机，又支持资格恢复自动生效。</p>
-  </figure>
-  <p class="refs"><a href="sysdesign/重复性比较.md">重复性比较 SSD ↗</a><a href="#db-keys">回到现行字段字典 ↑</a></p>
+  <h3 id="object-keys">统一相对对象键约定</h3>
+  <table>
+    <thead><tr><th>对象类别</th><th>相对对象键（<code>dev</code> 拼工作根 / <code>prod</code> 拼 OSS 前缀）</th><th>一致性与幂等规则</th></tr></thead>
+    <tbody>
+      <tr><th>原件与许可</th><td><code>raw/&lt;item_id&gt;/&lt;attempt_id&gt;.bin</code><br><code>rights/&lt;item_id&gt;/&lt;attempt_id&gt;.txt</code></td><td>按尝试号隔离，<code>x-oss-forbid-overwrite: true</code>（本地 <code>os.link</code>），重试不覆盖历史尝试。</td></tr>
+      <tr><th>唯一达长正文</th><td><code>text/&lt;sha256前2位&gt;/&lt;text_sha256&gt;.txt</code></td><td>内容寻址，256 分目录防单目录过深；同文并发写 409 后强制回读逐字节核对。</td></tr>
+      <tr><th>配对差异证据</th><td><code>pairs/&lt;text_id_a&gt;-&lt;text_id_b&gt;/&lt;evidence_sha256&gt;.json</code></td><td><code>a &lt; b</code>，仅存有界行区间、改名映射与冲突摘要，不含整篇正文。</td></tr>
+      <tr><th>46 桶主签名库</th><td><code>signatures/base/logic_band_00..13.bin</code><br><code>signatures/base/skel_band_00..15.bin</code><br><code>signatures/base/frag_shard_00..15.bin</code><br><code>signatures/base/state.json</code></td><td>本地 NVMe 热读写，<code>prod</code> 归并后逐桶覆盖备份 OSS 并回读核验 SHA-256，最后上传 <code>state.json</code>。</td></tr>
+      <tr><th>正式交付批次</th><td><code>delivery/&lt;batch_name&gt;/part-000001.jsonl</code><br><code>metadata.csv</code> / <code>质检抽检报告.md</code> / <code>readback.json</code> / <code>README.md</code></td><td>完成后禁止覆写；第五层独立回读直接消费实际 JSONL，不用 <code>text/</code> 顶替。</td></tr>
+    </tbody>
+  </table>
+  <p class="refs"><a href="sysdesign/表状态与任务调度.md">状态与锁细则 ↗</a><a href="sysdesign/重复性比较.md">重复性比较 SSD ↗</a><a href="../datacollect/schema.sql">查看 schema.sql ↗</a></p>
 </section>
+
 <section id="functions">
-  <h2><span>03</span>核心功能</h2>
-  <div class="jump"><a href="#claim-sequence">领取与结案</a><a href="#daily-schedule">判重与入选</a><a href="#multi-sequence">跨机复核</a><a href="#delivery-trace">出包与复验</a></div>
-  <p id="implementation"><b>当前实现</b>　GitHub 单文件、固定提交的归档成员和官方 RFC 通过十列清单逐件登记。采集按最终正文做全文比较，质审按同文组重选，出包预留位置后再写片。下面先看两个进程怎样处理同一份清单。</p>
-  <figure class="schematic" id="claim-sequence">
-    <figcaption>两进程并发领取 <small>示例编号 41、42，不代表真实样本</small></figcaption>
-    <pre tabindex="0" aria-label="清单登记、两进程领取、提交和重试时序">清单行    → MySQL   先登记来源，再登记候选。同一行事务提交或回滚
-进程 A    → MySQL   领取 queued 的 41，锁行，写 working 与尝试记录
-进程 B    → MySQL   SKIP LOCKED 跳过 41，领取 42 并提交
-进程 A    → MySQL   提交领取，释放行锁
-A、B      → 原站    各自下载、校验边界、清洗、脱敏并保存正文
-A、B      → 本机    查同文字节数和 LF 候选，读全文，复用计数或分词
-A、B      → MySQL   同组串行复查全文，核执行归属，分别提交结果
-             ├─ 41 达长先结案 → pending_review
-             └─ 42 正文相同且达长 → duplicate，duplicate_of = 41</pre>
-    <p>比较按真实或测试范围、正文 UTF-8 字节数和 LF 数分组。组内仍须逐字节相等。若 41 下载失败，A 记下失败原因再领其他件。B 处理 42 时找不到其他代表，达长后进入待审。</p>
+  <h2><span>04</span>核心流程与时序</h2>
+  <div class="jump">
+    <a href="#core-sequence-diagram">端到端核心时序图</a>
+    <a href="#daily-schedule">运行节奏与五环节</a>
+    <a href="#locks">事务、锁与恢复</a>
+    <a href="#sha256">全等判重四种情景</a>
+  </div>
+  <p id="implementation">采集、46 桶归并、异步模型复核与选样出包四个进程组通过 MySQL 与对象存储解耦，彼此无需互锁等待。下图展示端到端核心交互时序与关键崩溃保护点。</p>
+
+  <figure class="diagram-card" id="core-sequence-diagram">
+    <figcaption id="multi-sequence">核心时序图（采集入库 · 46 桶拉链归并 · 异步复核 · 入选出包） <small id="claim-sequence">dev 本地目录与 prod RDS/OSS 共用同一套协议</small></figcaption>
+    <div class="diagram-scroll">
+      <svg viewBox="0 0 1040 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="DataCollect 端到端核心时序图">
+        <defs>
+          <marker id="seq-a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M1,1.5 L8.5,5 L1,8.5 z" fill="#07695d"/>
+          </marker>
+          <marker id="seq-b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M1,1.5 L8.5,5 L1,8.5 z" fill="#1d4e78"/>
+          </marker>
+          <marker id="seq-s" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M1,1.5 L8.5,5 L1,8.5 z" fill="#86520f"/>
+          </marker>
+        </defs>
+        <style>
+          .actor{fill:#eef6f3;stroke:#07695d;stroke-width:1.6}
+          .actor-b{fill:#edf4fa;stroke:#1d4e78;stroke-width:1.6}
+          .actor-s{fill:#fff5e0;stroke:#86520f;stroke-width:1.6}
+          .at{font:700 13px -apple-system,"PingFang SC",sans-serif;fill:#162f39;text-anchor:middle}
+          .as{font:500 11px ui-monospace,Menlo,monospace;fill:#516a72;text-anchor:middle}
+          .life{stroke:#c6d7d4;stroke-width:1.4;stroke-dasharray:5 5}
+          .band{fill:#f7fbfa;stroke:#dce8e5;stroke-width:1}
+          .band-b{fill:#f5f9fc;stroke:#d5e4ef;stroke-width:1}
+          .band-s{fill:#fdfaf2;stroke:#eadec4;stroke-width:1}
+          .btag{font:700 11.5px -apple-system,"PingFang SC",sans-serif;fill:#07695d}
+          .btag-b{font:700 11.5px -apple-system,"PingFang SC",sans-serif;fill:#1d4e78}
+          .btag-s{font:700 11.5px -apple-system,"PingFang SC",sans-serif;fill:#86520f}
+          .msg{fill:none;stroke:#07695d;stroke-width:1.5;marker-end:url(#seq-a)}
+          .msg-b{fill:none;stroke:#1d4e78;stroke-width:1.5;marker-end:url(#seq-b)}
+          .msg-s{fill:none;stroke:#86520f;stroke-width:1.5;marker-end:url(#seq-s)}
+          .msg-ret{fill:none;stroke:#628085;stroke-width:1.3;stroke-dasharray:4 3;marker-end:url(#seq-a)}
+          .mt{font:500 11.5px -apple-system,"PingFang SC",sans-serif;fill:#162f39}
+          .mc{font:500 11px ui-monospace,Menlo,monospace;fill:#3b5a61}
+        </style>
+
+        <!-- 5 Actors -->
+        <rect x="20" y="14" width="160" height="48" rx="7" class="actor"/>
+        <text x="100" y="34" class="at">采集进程 Collect</text><text x="100" y="51" class="as">24×7 多进程/多机</text>
+
+        <rect x="225" y="14" width="160" height="48" rx="7" class="actor-b"/>
+        <text x="305" y="34" class="at">MySQL 11 表</text><text x="305" y="51" class="as">dev 本机 / prod RDS</text>
+
+        <rect x="430" y="14" width="160" height="48" rx="7" class="actor-s"/>
+        <text x="510" y="34" class="at">对象存储 Objects</text><text x="510" y="51" class="as">本地工作根 / OSS</text>
+
+        <rect x="635" y="14" width="168" height="48" rx="7" class="actor"/>
+        <text x="719" y="34" class="at">46 桶归并 Dedup</text><text x="719" y="51" class="as">单写入者 · 本地 SSD</text>
+
+        <rect x="848" y="14" width="172" height="48" rx="7" class="actor-b"/>
+        <text x="934" y="34" class="at">复核 / 选样 / 出包</text><text x="934" y="51" class="as">Model · Quality · Export</text>
+
+        <!-- Lifelines -->
+        <line x1="100" y1="62" x2="100" y2="704" class="life"/>
+        <line x1="305" y1="62" x2="305" y2="704" class="life"/>
+        <line x1="510" y1="62" x2="510" y2="704" class="life"/>
+        <line x1="719" y1="62" x2="719" y2="704" class="life"/>
+        <line x1="934" y1="62" x2="934" y2="704" class="life"/>
+
+        <!-- Phase 1: 24x7 Collect -->
+        <rect x="14" y="76" width="1012" height="176" rx="6" class="band"/>
+        <text x="24" y="95" class="btag">阶段一 · 24×7 原子采集、一包多件与 SHA-256 快路径（不设停写窗）</text>
+
+        <line x1="100" y1="116" x2="303" y2="116" class="msg"/>
+        <text x="112" y="110" class="mt">1. claim_batch: SKIP LOCKED 领取（同归档重锁全成员）+ 写租约</text>
+
+        <line x1="100" y1="146" x2="303" y2="146" class="msg"/>
+        <text x="112" y="140" class="mt">2. 事务外下载清洗脱敏 → 内存算 text_sha256 点查 data_text</text>
+
+        <line x1="305" y1="168" x2="102" y2="168" class="msg-ret"/>
+        <text x="112" y="162" class="mc">命中复用 text_id/token_count；未命中分词(≥32768)+低成本初筛+算 496B sig_blob</text>
+
+        <line x1="100" y1="202" x2="508" y2="202" class="msg-s"/>
+        <text x="112" y="196" class="mt">3. 先上传 raw/、rights/ 及新正文 text/&lt;2hex&gt;/&lt;sha256&gt;.txt 并回读校验</text>
+
+        <line x1="100" y1="234" x2="303" y2="234" class="msg"/>
+        <text x="112" y="228" class="mt">4. finish 短事务：核归属 → UK(text_sha256) 裁决 → 写 data_text + data_text_signature + candidate</text>
+
+        <!-- Phase 2: 46-Bucket Zipper Merge -->
+        <rect x="14" y="264" width="1012" height="170" rx="6" class="band-b"/>
+        <text x="24" y="283" class="btag-b">阶段二 · 46 桶 SSD 极速归并（单写入者 · 零 OSS 正文读盘 · 不阻塞采集）</text>
+
+        <line x1="719" y1="304" x2="307" y2="304" class="msg-b"/>
+        <text x="322" y="298" class="mt">5. GET_LOCK('dc:merge:*') → 分页拉取待合签名缓冲 + 一致性快照建有效 text_id 位图</text>
+
+        <path d="M719,324 L768,324 L768,348 L721,348" class="msg"/>
+        <text x="774" y="340" class="mt">6. 多进程 46 桶排序归并至 .tmp</text>
+        <text x="774" y="355" class="mc">位图过滤废弃 ID · 热桶&gt;200 记 hold</text>
+
+        <line x1="719" y1="378" x2="307" y2="378" class="msg-b"/>
+        <text x="322" y="372" class="mt">7. 跨桶去重产出候选对 (text_id_a, text_id_b) 与命中通道统计 → 批量入异步核对队列</text>
+
+        <line x1="719" y1="414" x2="512" y2="414" class="msg-s"/>
+        <text x="524" y="408" class="mt">8. 46 桶原子 replace + 备份 OSS base/ 与 state.json → RDS 分批标 checked 并删缓冲</text>
+
+        <!-- Phase 3: Async File Verification (CPU Template + LLM) -->
+        <rect x="14" y="446" width="1012" height="142" rx="6" class="band-s"/>
+        <text x="24" y="465" class="btag-s">阶段三 · 多机异步文件核对链路（读 OSS 原文 → CPU 模板/对齐快筛 → 灰区调大模型）</text>
+
+        <line x1="934" y1="486" x2="307" y2="486" class="msg-s"/>
+        <text x="322" y="480" class="mt">9. claim: SKIP LOCKED 领到期候选对（attempt_no++, lease_until=+600s）并核双方摘要</text>
+
+        <line x1="934" y1="516" x2="512" y2="516" class="msg-s"/>
+        <text x="524" y="510" class="mt">10. 按 LRU/OSS 读双方原文 → ① CPU 模板过滤与快速对齐（纯模板直接 pair_cpu 放行）</text>
+
+        <line x1="934" y1="544" x2="512" y2="544" class="msg-s"/>
+        <text x="524" y="538" class="mc">11. ② 仅语义灰区写有界 pairs/ 差异 JSON → 事务外仅传差异摘要调 LLM（大文件设护栏）</text>
+
+        <line x1="934" y1="572" x2="307" y2="572" class="msg-s"/>
+        <text x="322" y="566" class="mt">12. complete 锁双方正文核 attempt_no 与摘要 → 追加 data_review 置 done（dup/insuff 转人工）</text>
+
+        <!-- Phase 4: Selection & Delivery -->
+        <rect x="14" y="600" width="1012" height="100" rx="6" class="band"/>
+        <text x="24" y="619" class="btag">阶段四 · 统一选样、流式出包与第五层独立回读</text>
+
+        <line x1="934" y1="642" x2="307" y2="642" class="msg"/>
+        <text x="322" y="636" class="mt">13. quality: group_lock(text_id) 核实 checked + 无未决对 + 无暂缓 → 写 data_selection &amp; 同步 content_status='selected'</text>
+
+        <line x1="934" y1="670" x2="512" y2="670" class="msg-s"/>
+        <text x="524" y="664" class="mt">14. delivery: 预留 output_delivery_sample → 流式写 part-*.jsonl 与 4 类配套物料</text>
+
+        <line x1="934" y1="690" x2="307" y2="690" class="msg-ret"/>
+        <text x="322" y="685" class="mc">15. 第五层回读：逐行解码实片重洗、重算 Qwen2.5 Token、跨批全等复核 → 置 complete 与 internal_verified</text>
+      </svg>
+    </div>
+    <p><b>并发与不传递铁律</b>：A 与 B 确认独立、A 与 C 仍未决时，B 可正常独立入选，A 保持待审；即使 A≈B 且 B≈C，也必须直接核对 A 与 C 才可判重。</p>
   </figure>
-  <details id="locks">
-    <summary>事务、超时与重启后怎样续做</summary>
-    <dl class="spec">
-      <div><dt>注册与领取</dt><dd><code>register</code> 校验十列清单并按行登记。<code>run</code> 只从本次登记成功的编号按 <code>item_id</code> 升序执行 <code>LIMIT 1 FOR UPDATE SKIP LOCKED</code>。没有可领行时退出。单行冲突留因继续，清单表头错误或连接丢失仍会终止。</dd></div>
-      <div><dt>文件与结案</dt><dd>网络和分词在领取事务外。本机发布前重新锁行，检查候选、执行者、累计尝试数和当前尝试记录，再发布完整文件。结案单独核对归属并写候选、尝试和审核。集群目标改为先在事务外写 OSS，再用短事务登记有效位置。</dd></div>
-      <div><dt>等待与恢复</dt><dd>现行同文组和同批次出包用 <code>GET_LOCK(...,30)</code>，30 秒限制等待取锁。命名锁显式释放或随会话结束释放。断连不会撤销已经提交的 <code>working</code>。先确认旧进程已停，再按原执行者执行 <code>recover</code>。普通失败或中断用 <code>retry</code>，重领沿用原编号。</dd></div>
-    </dl>
-  </details>
-  <h3 id="daily-schedule">目标运行节奏与判重范围（24×7 无停写窗） <em>定稿待实施</em></h3>
-  <p>取消固定的凌晨 5 小时停写窗口。<b>增量全等</b>在单条清洗后实时完成，<b>增量近重复</b>按定时或攒满阈值拉链归并，<b>全量复验</b>在交付前对全部实际分片独立复算。</p>
+
+  <h3 id="daily-schedule">运行节奏与五环节职责</h3>
   <dl id="journey">
-    <div id="boundary"><dt>24×7 持续<small>采集、全等与初筛</small></dt><dd>清洗脱敏后先 0.3 ms 内存算 <code>text_sha256</code> 查 <code>data_text</code>，命中即跳过分词复用 <code>text_id</code>；未命中再 Qwen2.5 分词达长（暂 ≥32,768）并过 L1/明确拒收许可/CPU 轻量初筛，通过后本地算 ~1 KB <code>sig_blob</code>，先写 OSS/本地再同一 MySQL 短事务写入 <code>data_text</code> 与 <code>data_text_signature</code>。</dd></div>
-    <div id="es-dedup"><dt>每 2h / 满阈值<small>46 桶拉链归并</small></dt><dd id="similarity">不阻塞上游采集。查重进程分页拉取 <code>data_text_signature</code> 与 6 MB 有效 <code>text_id</code> 内存位图，本地 SSD 多核归并 <code>signatures/base/*.bin</code>（14 逻辑 + 16 骨架 + 16 稀有片段，热桶 &gt;200 单独分流），命中对读原文做 CPU 对齐，疑难对写 OSS <code>pairs/</code> 并登记 <code>data_pair_review_task</code>，备份 OSS 后清理已合缓冲行。</dd></div>
-    <div id="pair-flow"><dt>全天每分钟<small>异步模型复核</small></dt><dd id="pair-flow-diagram">有空位才从 MySQL 领取，按相对键读 OSS 差异。<b>重复</b>、<b>独立</b>、<b>证据不足</b>均结束任务并将意见追加 <code>data_review</code>，证据不足转人工。模型不直接改入选。</dd></div>
-    <div id="pair-state-diagram"><dt>持续汇总<small>统一入选（无删特征）</small></dt><dd>核清正文的全部直接关系、内容质量与至少 1 个合格来源许可后，由统一入口写入 <code>data_selection(PK text_id, UK item_id)</code>。落选正文永不物理删 <code>.bin</code>，由下轮有效位图自动过滤。</dd></div>
-    <div id="quality"><dt>按交付计划<small>出包与并行回读</small></dt><dd>唯一出包节点按 <code>data_selection</code> 写片上传 OSS <code>delivery/</code>，第五层按分片多核/多机并行回读并汇总全局 SHA-256、相似簇与四类交付物料。</dd></div>
+    <div id="boundary"><dt>24×7 持续<small>采集、全等与初筛</small></dt><dd>清洗脱敏后先算 <code>text_sha256</code> 点查 <code>data_text</code>，命中即跳过分词复用 <code>text_id</code>；未命中再跑 Qwen2.5 分词（暂 ≥32,768）与低成本初筛，通过后本地算 240–496B <code>sig_blob</code>，先写对象并回读再同事务写 <code>data_text</code> 与 <code>data_text_signature</code>。</dd></div>
+    <div id="es-dedup"><dt>单次或轮询<small>46 桶极速归并</small></dt><dd id="similarity">完全不阻塞上游采集。单写入者进程分页拉取 <code>data_text_signature</code> 与有效 ID 位图，本地 SSD 多进程归并 <code>signatures/base/*.bin</code>（14 逻辑 + 16 骨架 + 16 片段，热桶 &gt;200 隔离），产出候选对入队，完成原子替换与 <code>prod</code> OSS 备份后再删缓冲。</dd></div>
+    <div id="pair-flow"><dt>多机按租约<small>异步文件核对（CPU + 模型）</small></dt><dd id="pair-flow-diagram">消费者按 <code>task_id</code> 领对并从 OSS/LRU 读原文核对摘要：先走 <b>CPU 模板过滤与快速对齐</b>（仅纯模板直接 <code>pair_cpu</code> 放行，超大文件设对齐护栏），仅语义灰区写有界 <code>pairs/</code> 差异在事务外调模型。<code>CPU 结案或模型意见</code> 均结案记 <code>data_review</code>，建议重复与证据不足转人工，模型不直接选代表。</dd></div>
+    <div id="pair-state-diagram"><dt>同文组互斥<small>统一质审与入选</small></dt><dd>校验 <code>dedup_state='checked'</code>、无未结配对、无未解除暂缓、原件与许可完整及重洗一致后，提交 <code>data_selection(PK text_id, UK item_id)</code> 并同步 <code>data_text.content_status='selected'</code>。落选正文永不物理删 <code>.bin</code>。</dd></div>
+    <div id="quality"><dt>限定清单<small>流式出包与第五层回读</small></dt><dd>先逐件预留 <code>output_delivery_sample</code>，再流式写片并全包独立回读，核验逐条 Token、跨批全等与四类交付物料，已分配对象改拒触发批次 <code>correction_required</code>。</dd></div>
   </dl>
-  <figure id="multi-sequence" class="schematic planned">
-    <figcaption>跨机取证、拉链归并与异步复核 <small>定稿待实施 · 仅依赖 MySQL + OSS 两件套</small></figcaption>
-    <pre tabindex="0" aria-label="采集初筛、拉链归并、跨机模型复核与统一入选时序">24×7  采集机 A/B → OSS    写原件 raw/、许可 rights/、正文 text/ 并核验完整性
-      采集机 A/B → RDS    【同一短事务】写 data_text + data_text_signature + 更新 data_candidate
-定时  查重机 D   → RDS    分页拉取待合并 data_text_signature + 有效 text_id 内存位图 (~6 MB)
-      查重机 D   → SSD    46 桶多核拉链归并 signatures/base/*.bin（过滤废弃 ID、分流热桶）
-      查重机 D   → OSS    命中对读正文（本机 LRU 优先）跑 CPU 对齐，疑难对写 pairs/ 差异 JSON
-      查重机 D   → RDS    登记 data_pair_review_task(UK text_id_a, text_id_b)
-      查重机 D   → OSS    原子替换本地 base/*.bin 并覆盖备份至 OSS signatures/base/
-      查重机 D   → RDS    短事务标 dedup_state='checked' 并 DELETE 已合 data_text_signature
-全天  模型机 C   → RDS    短事务领任务（写 worker/attempt_no/lease_until）
-      模型机 C   → OSS    先取 pairs/ 差异，必要时补读正文，核对 text_sha256
-      模型机 C   → LLM    仅传差异与必要上下文（不持数据库锁等待）
-      模型机 C   → RDS    核对 attempt_no 与摘要，追加 data_review 并结束任务
-入选  入选进程   → RDS    核全直接关系、内容质量与来源许可，提交 data_selection</pre>
-    <p><b>一对有结论，一篇仍可能待审。</b> A 与 B 已确认独立，A 与 C 仍未决：B 若其余条件通过即可入选，A 继续待审。相似关系不传递：即使 A≈B 且 B≈C，也要直接核对 A 与 C 才能淘汰其中一份。</p>
-  </figure>
-  <details id="delivery-trace">
-    <summary>从出包位置反查质审依据，区分单批回读和全量复验</summary>
+
+  <details id="locks">
+    <summary>事务、锁、租约与崩溃恢复细则</summary>
     <dl class="spec">
-      <div><dt>预留示例</dt><dd>假设每片上限 1,000 行，第 1,001 个合格未分配件落在第 2 片第 1 行。预留它的 <code>item_id</code>、<code>review_id</code> 和位置。已分配、历史同文或资格异常的记录不占新行，异常逐件留因。</dd></div>
-      <div><dt>当前复验</dt><dd>从位置表反查候选、原质审与最新质审。预留时须引用最新独立通过，后续复验要求原判断和最新判断都通过、当前仍入选。逐行核对指定批次的 ID、正文、元数据、Token 和配套文件。跨批同文对照优先读历史实片，仅在历史批次尚处规划或写入且缺片时允许用登记正文比对。</dd></div>
-      <div><dt>交付与整改</dt><dd>核对 UTF-8 单行 JSONL 的 <code>id / text / meta</code> 与 <code>metadata.csv</code>、质检抽检报告、数据集 README。当前按数据库和批次号加出包锁，目标由全局一个写入者统一发布。原片已发布时禁止覆盖，缺失、改判或正文不一致须逐项定位并复验。</dd></div>
-      <div><dt>目标全量复验</dt><dd>从所有正式批次的实际分片重建交付集合，核缺片、缺行、重号、全等副本和近重复组，抽查未命中。不能用候选正文补已发布文件的缺口。100 条中 3 条同文时，多余副本率为 2%，涉重率为 3%，采购分母和相似组判法待确认。</dd></div>
+      <div><dt>目录与清单</dt><dd><a href="sysdesign/实际采集清洗前置补齐方案.md">GitHub 固定提交发现</a>按目录大小和工程路径提示选择文件，定位同提交的许可材料。先登记整仓再消费。目录未知或未测与实测零产分开核算。</dd></div>
+      <div><dt>注册与领取</dt><dd><code>register</code> 逐行校验十列清单并按单行事务登记，坏行进入 <code>manifest_errors</code> 不中断其余行。<code>run</code> 按 <code>item_id</code> 升序 <code>LIMIT 1 FOR UPDATE SKIP LOCKED</code> 领取，<code>--continuous</code> 空闲等待 2 秒；同归档多成员自动整包重锁（竞争失利自动循环下一件）。</dd></div>
+      <div><dt>重试与对账</dt><dd>瞬态失败在原编号退避重排，失败尝试保留。<code>daily_status.py</code>按发现清单对账。<code>review_text.py</code>逐条绑定人工结论，仍需复核双方其余疑点、来源与许可。</dd></div>
+      <div><dt>对象与结案</dt><dd>网络请求、归档解压、清洗分词与对象上传均在数据库事务外。先发布并回读对象，结案短事务校验 <code>worker / attempts / attempt_id</code>，再原子写入正文、签名缓冲、候选、尝试和审核。</dd></div>
+      <div><dt>命名锁与接管</dt><dd>单写入者归并用 <code>GET_LOCK('dc:merge:*', 0)</code> 立即互斥，同文组选样与同批次出包用 <code>GET_LOCK(..., 30)</code>。采集租约 10 分钟、CPU 与模型任务租约默认 10 分钟，过期自动接管或显式 <code>recover</code>，旧执行回写必获 <code>superseded</code> 拒收。</dd></div>
+      <div><dt>归并强杀恢复</dt><dd>若在逐桶 <code>os.replace</code> 中途崩溃，<code>state.tmp</code> 仍在且 <code>data_text_signature</code> 未删；下次启动先由 <code>finish_renames</code> 完成剩余桶替换，再重读未清理缓冲幂等重跑。<code>prod</code> 换机时从 OSS <code>signatures/base/</code> 校验全部 46 桶 SHA-256 后本地恢复。</dd></div>
     </dl>
   </details>
-  <p class="refs"><a href="sysdesign/重复性比较.md">重复性比较 SSD ↗</a><a href="需求与验收设计.md">验收与交付字段 ↗</a><a href="运行手册.md">现行命令 ↗</a></p>
+
+  <details id="delivery-trace">
+    <summary>正式出包预留、单批回读与全量复验边界</summary>
+    <dl class="spec">
+      <div><dt>预留规则</dt><dd>按 <code>rows_per_part</code> 依次分配 <code>(batch_id, part_no, line_no)</code> 并固定当前 <code>review_id</code>。单件预检失败记 <code>delivery_validation</code> 并继续其他候选，已分配或同正文已出包者不占新行。</dd></div>
+      <div><dt>内置与独立回读</dt><dd><code>delivery</code> 写完分片后执行完整 <code>scan()</code> 并用该统计生成配套物料、核校配套文件；<code>delivery-verify</code> 则脱离写片流程完全独立重读分片、原件、质审依据、跨批同长全文及全部配套文件。</dd></div>
+      <div><dt>独立重复率报告</dt><dd><a href="运行手册.md#分片独立判重复验">DataTrove 复验</a>只读实际分片，逐行复算 SHA-256，按 5-gram、14×8 另行聚类。分别报告全等、相似簇和两者合并后的多余副本率与涉重双侧率。默认多余副本率超过 2% 则返回 1，采购口径待确认。报告不写入选样与交付状态。</dd></div>
+      <div><dt>不可覆写与整改</dt><dd>已完成分片禁止覆写；任一已分配样本后续改判拒绝立即将批次置为 <code>correction_required</code>，保留原分片与位置明细以便正式整改。</dd></div>
+    </dl>
+  </details>
+
   <details id="sha256">
     <summary id="dedup">五层去重与全等判重的四种情景</summary>
     <div id="eqdemo-root">
-      <p class="small">检查顺序为来源登记 → 正文全等 → 同源关系 → 近重复 → 交付全局复验。第二层现用全文比较，以下演示拟采用的 SHA-256 方案。</p>
-      <div class="eqdemo-controls" aria-label="选择历史记录情景">
-    <button type="button" id="eqdemo-tab-hit" aria-controls="eqdemo-panel-hit" data-eqdemo-target="hit">命中可用代表</button>
-    <button type="button" id="eqdemo-tab-clear" aria-controls="eqdemo-panel-clear" data-eqdemo-target="clear">未命中 · 索引完整</button>
-    <button type="button" id="eqdemo-tab-gap" aria-controls="eqdemo-panel-gap" data-eqdemo-target="gap">部分历史缺摘要</button>
-    <button type="button" id="eqdemo-tab-race" aria-controls="eqdemo-panel-race" data-eqdemo-target="race">并发处理中或失败</button>
-  </div>
-  <div class="eqdemo-panel" id="eqdemo-panel-hit" aria-labelledby="eqdemo-tab-hit">
-    <p class="eqdemo-case">01 <strong>命中同一最终正文的可用代表</strong></p>
-    <div class="eqdemo-flow">
-      <div class="eqdemo-node"><span>输入</span><strong>清洗脱敏后先算摘要</strong><p>0.3 ms 内存算 <code>text_sha256</code>，点查 <code>data_text</code>。</p></div>
-      <div class="eqdemo-arrow" aria-hidden="true">→</div>
-      <div class="eqdemo-node"><span>命中</span><strong>复用 <code>text_id</code> 跳过分词</strong><p>直接复用已有计数与正文位置，跳过分词和签名计算。</p></div>
-      <div class="eqdemo-arrow" aria-hidden="true">→</div>
-      <div class="eqdemo-node eqdemo-success"><span>结果</span><strong>新增供给 +0</strong><p>保留此来源、许可与关联记录，同一正文只计一份。</p></div>
-    </div>
-    <p class="eqdemo-foot">来源与许可仍逐项核验。代表后续失败时，保留失败原因并从同文记录中重选可用代表。</p>
-  </div>
-  <div class="eqdemo-panel" id="eqdemo-panel-clear" aria-labelledby="eqdemo-tab-clear">
-    <p class="eqdemo-case">02 <strong>摘要未命中，历史索引覆盖完整</strong></p>
-    <div class="eqdemo-flow">
-      <div class="eqdemo-node"><span>输入</span><strong>查询全部历史</strong><p>索引覆盖所有待比较的最终正文，使用相同正文口径。</p></div>
-      <div class="eqdemo-arrow" aria-hidden="true">→</div>
-      <div class="eqdemo-node"><span>未命中</span><strong>跳过全等复比</strong><p>无需再逐份读取历史全文做完全相等比较。</p></div>
-      <div class="eqdemo-arrow" aria-hidden="true">→</div>
-      <div class="eqdemo-node eqdemo-success"><span>继续</span><strong>进入后续检查</strong><p>已达长，检查同源、近重复与质量，通过并写入最终文件后才计量。</p></div>
-    </div>
-    <p class="eqdemo-foot">摘要未命中仅解决这一层的完全重复判断，不直接增加合格样本数。</p>
-  </div>
-  <div class="eqdemo-panel" id="eqdemo-panel-gap" aria-labelledby="eqdemo-tab-gap">
-    <p class="eqdemo-case">03 <strong>摘要未命中，部分历史记录尚未建索引</strong></p>
-    <div class="eqdemo-flow">
-      <div class="eqdemo-node"><span>先查</span><strong>已有摘要的记录</strong><p>未命中仍有覆盖缺口，不能直接认定全局无完全重复。</p></div>
-      <div class="eqdemo-arrow" aria-hidden="true">→</div>
-      <div class="eqdemo-node"><span>仅补查缺项</span><strong>原有索引与全文兜底</strong><p>沿用字节数与 LF 索引找候选，再直接比较最终正文。</p></div>
-      <div class="eqdemo-arrow" aria-hidden="true">→</div>
-      <div class="eqdemo-node eqdemo-caution"><span>分流</span><strong>相等关联 · 不同继续</strong><p>缺少历史正文则记为未知，保留原因并待复核，不计入确定供给。</p></div>
-    </div>
-    <p class="eqdemo-foot">字节数与 LF 只帮助找候选。确认相等后保留来源许可，确认不同后仍需同源、近重复与质量检查。</p>
-  </div>
-  <div class="eqdemo-panel" id="eqdemo-panel-race" aria-labelledby="eqdemo-tab-race">
-    <p class="eqdemo-case">04 <strong>相同正文同时到达，首份代表尚未可用</strong></p>
-    <div class="eqdemo-flow">
-      <div class="eqdemo-node"><span>同文到达</span><strong>关联已有处理记录</strong><p>保留各自来源与许可，沿用原对象记录处理后续结果。</p></div>
-      <div class="eqdemo-arrow" aria-hidden="true">→</div>
-      <div class="eqdemo-node"><span>首份处理中</span><strong>等待代表结果</strong><p>待定期间不重复导出、不增加供给，其他独立对象继续处理。</p></div>
-      <div class="eqdemo-arrow" aria-hidden="true">→</div>
-      <div class="eqdemo-node eqdemo-caution"><span>按结果分流</span><strong>成功复用 · 失败重选</strong><p>成功后关联可用代表。失败保留原因，选取其他合格同文来源作为代表。</p></div>
-    </div>
-    <p class="eqdemo-foot">重选仍须完成来源、许可与质量核验。无可用代表则继续待定或记录失败，同文最终最多计一份。</p>
-  </div>
+      <p class="small">五层顺序：1 来源身份（<code>native_key_sha256</code>）→ 2 正文全等（<code>data_text.text_sha256</code>）→ 3 同源线索 → 4 近重复（46 桶拉链归并 + CPU 对齐 + 异步模型）→ 5 交付分片独立全量复验。</p>
+      <div class="eqdemo-controls" aria-label="选择全等判重情景">
+        <button type="button" id="eqdemo-tab-hit" aria-controls="eqdemo-panel-hit" data-eqdemo-target="hit">命中已有正文</button>
+        <button type="button" id="eqdemo-tab-clear" aria-controls="eqdemo-panel-clear" data-eqdemo-target="clear">未命中 · 新正文</button>
+        <button type="button" id="eqdemo-tab-gap" aria-controls="eqdemo-panel-gap" data-eqdemo-target="gap">命中但来源初筛拒收</button>
+        <button type="button" id="eqdemo-tab-race" aria-controls="eqdemo-panel-race" data-eqdemo-target="race">并发同文同时到达</button>
+      </div>
+      <div class="eqdemo-panel" id="eqdemo-panel-hit" aria-labelledby="eqdemo-tab-hit">
+        <p class="eqdemo-case">01 <strong>命中已有唯一正文，来源初筛通过</strong></p>
+        <div class="eqdemo-flow">
+          <div class="eqdemo-node"><span>输入</span><strong>内存计算 SHA-256</strong><p>清洗规范化后 0.1–0.2 ms 算出摘要，点查 <code>data_text</code>。</p></div>
+          <div class="eqdemo-arrow" aria-hidden="true">→</div>
+          <div class="eqdemo-node"><span>命中复用</span><strong>跳过分词与签名</strong><p>直接复用 <code>text_id</code>、<code>token_count</code> 与正文对象键，不重复写 <code>data_text_signature</code>。</p></div>
+          <div class="eqdemo-arrow" aria-hidden="true">→</div>
+          <div class="eqdemo-node"><span>结果</span><strong>新增正文 +0</strong><p>独立留存本来源 <code>raw/</code> 与 <code>rights/</code> 并绑定 <code>text_id</code>，独立参与许可与质审。</p></div>
+        </div>
+        <p class="eqdemo-foot">若先入选代表后续失格，可从同 <code>text_id</code> 的其他合格来源改选，无需重新分词或重建近重复签名。</p>
+      </div>
+      <div class="eqdemo-panel" id="eqdemo-panel-clear" aria-labelledby="eqdemo-tab-clear">
+        <p class="eqdemo-case">02 <strong>摘要未命中，进入分词、初筛与 46 桶归并</strong></p>
+        <div class="eqdemo-flow">
+          <div class="eqdemo-node"><span>分词达长</span><strong>Qwen2.5 全文计数</strong><p>&lt;32,000 标 <code>rejected</code>，32,000–32,767 标 <code>boundary</code>，均不入正文表。</p></div>
+          <div class="eqdemo-arrow" aria-hidden="true">→</div>
+          <div class="eqdemo-node"><span>低成本初筛</span><strong>过滤明显不合格</strong><p>通过后本地生成 240–496B <code>sig_blob</code>，先上传 <code>text/</code> 并回读校验。</p></div>
+          <div class="eqdemo-arrow" aria-hidden="true">→</div>
+          <div class="eqdemo-node"><span>原子入库</span><strong>同事务写正文与签名</strong><p>同一短事务写入 <code>data_text</code>（<code>pending</code>）与 <code>data_text_signature</code>，交归并进程查近重复。</p></div>
+        </div>
+        <p class="eqdemo-foot">摘要未命中仅排除完全重复，必须完成 46 桶近重复归并、质审与交付回读后才计入有效供给。</p>
+      </div>
+      <div class="eqdemo-panel" id="eqdemo-panel-gap" aria-labelledby="eqdemo-tab-gap">
+        <p class="eqdemo-case">03 <strong>命中已有正文，但当前来源许可/初筛拒收</strong></p>
+        <div class="eqdemo-flow">
+          <div class="eqdemo-node"><span>复用计数</span><strong>跳过分词复核来源</strong><p>命中 <code>data_text</code> 复用长度后，仍独立执行当前来源的 <code>screen(row, text, rights)</code>。</p></div>
+          <div class="eqdemo-arrow" aria-hidden="true">→</div>
+          <div class="eqdemo-node"><span>初筛拦截</span><strong>明确禁发许可拒收</strong><p>例如该转载来源含 <code>No redistribution permitted</code>，立即标 <code>rejected</code>。</p></div>
+          <div class="eqdemo-arrow" aria-hidden="true">→</div>
+          <div class="eqdemo-node"><span>解耦隔离</span><strong>不绑定、不牵连他源</strong><p>当前 <code>data_candidate.text_id</code> 保持 <code>NULL</code>，原合格来源与已有正文不受影响。</p></div>
+        </div>
+        <p class="eqdemo-foot">正文实体与来源合规完全分离：一份合法开源正文被其他网站违规转载时，违规来源直接落选而不污染原始正文。</p>
+      </div>
+      <div class="eqdemo-panel" id="eqdemo-panel-race" aria-labelledby="eqdemo-tab-race">
+        <p class="eqdemo-case">04 <strong>多进程并发采到同一新正文</strong></p>
+        <div class="eqdemo-flow">
+          <div class="eqdemo-node"><span>同时未命中</span><strong>事务外各自准备</strong><p>两进程可能分别分词与写 <code>text/&lt;2hex&gt;/&lt;sha256&gt;.txt</code>（内容寻址写幂等）。</p></div>
+          <div class="eqdemo-arrow" aria-hidden="true">→</div>
+          <div class="eqdemo-node"><span>唯一键裁决</span><strong>UK(text_sha256) 序列化</strong><p>先提交者写入 <code>data_text</code> + <code>data_text_signature</code>；冲突方捕获 1062 后 <code>FOR SHARE</code> 回读 <code>text_id</code>。</p></div>
+          <div class="eqdemo-arrow" aria-hidden="true">→</div>
+          <div class="eqdemo-node"><span>最终一致</span><strong>仅一份正文与签名</strong><p>两来源各自保留独立 <code>raw/</code> 与 <code>rights/</code>，共享同一 <code>text_id</code>，零重复签名行。</p></div>
+        </div>
+        <p class="eqdemo-foot">若冲突方核对字节数、换行数、Token 数或对象键不一致，直接报错阻断并转人工排查。</p>
+      </div>
     </div>
   </details>
+  <p class="refs"><a href="sysdesign/千万级验收指标与判重算法设计.md">1,600 万条验收指标与 46 路评估 ↗</a><a href="sysdesign/重复性比较.md">重复性比较 SSD ↗</a><a href="需求与验收设计.md">验收与交付字段 ↗</a><a href="运行手册.md">运行手册 ↗</a></p>
 </section>
 
 <section id="issues">
-  <h2><span>04</span>当前进度</h2>
-  <p id="field"><b>上一批 114 份预筛件中，112 份通过内部回读。</b> 人工抽检通过、许可核准、正式入选、正式分片回读通过、对外提交与客户验收均为 0。真实净日产尚未测得。</p>
+  <h2><span>05</span>当前进度与实测验证</h2>
+  <h3 id="merge-results">2026-12-19 · 审核修复与本地实测结果</h3>
+  <p class="note" id="supply-field"><b>50 个新上游实采。</b> 从 509,390 个目录文件选取 438 件，全部完整取回并计数。83 件不足 32,000，9 件边界，346 件达长。扣批内 2 件全等副本，预览回读 344 行、31,009,773 Token。扣已查历史同文 1 份、配对未决 198 份和仅有语义疑点 7 份，<b>138 份可进质审，建议先审 88 份</b>。正式入选仍为 0。<a href="sysdesign/实际采集清洗前置补齐方案.md#本轮实采与审核">逐档产量与损耗 ↗</a></p>
+  <p>网络中断后 112 件沿原编号恢复，另有两件编码示例误拒在本机重洗。479 对 CPU 核对后 478 对待复核。独立读取预览的 DataTrove 提名 4 对，均已在待办，按多余件计 1.16%，按涉及件计 2.33%。预览结果不作采购验收结论。11 表、0 外键、46 桶参数不变，<a href="运行手册.md#新上游发现真网采集与对账">已有库补到期字段和索引 ↗</a></p>
+  <p><b>脚本精简时的回归与第五层复验。</b> 精简 28 个历史脚本并移除 SQLite 外排后，空白 MySQL 8.4.9 实查 11 表、0 外键、0 旧隔离字段，249 项通过、零跳过。模拟 3 片 429 行，DataTrove 命中全部 6 个精确副本和 6 个改写。35 簇最大 5 件，多余 48 件（11.19%），涉重 83 件（19.35%），触发预期超限。真实正式包待验证。</p>
+  <p><b><a href="sysdesign/千万级验收指标与判重算法设计.md#九语言标定">九语言标定</a>。</b> 10,000 件中 4,510 件达到 32K，其余只用于 16K 档研究。基于提名对包含度的多余正文估计为 12.69%，达长子集为 18.03%。骨架 r=5 将提名从 222,081 对降至 110,196 对，受控命中从 503/540 降至 501/540。先复核差异，保留 r=4、全局 32 和大文件转复核。暂不引入滑窗、Tree-sitter 或 rensa。10 万篇验证尚未完成。</p>
+  <p><b>Step 1 本地完成。</b> 全新 MySQL 8.4.9 实查 11 张 InnoDB 表、0 外键、0 旧隔离字段。相同 100 份长文及 20 份镜像复跑，92 份正文归并 <b>0.252 秒</b>，0 次正文读盘。31 对异步核对含启动 2.696 秒，单对最大 173.0 ms，31 对模型桩消费 0.054 秒。留存 Java 原件 60,000 × 15,000 行受控对照耗时 125.2 ms，识别全部 15,000 行重合。</p>
+  <p>百万合成签名双进程复测 24.56 秒，重跑 38.85 秒，峰值 RSS 合计 3,267.94 MiB，46 桶校验和一致。<a href="sysdesign/千万级验收指标与判重算法设计.md#小样本参数对照">离线参数对照</a>覆盖留存 175 件与未见 336 件。未见集骨架 r=5 提名 427 → 150 对，受控召回均为 94/100，待独立核查减少的配对。生产参数未改。</p>
+  <p id="fragment-check"><b>12 月 19 日 · 首包建议保留全局 32 个片段。</b> 511 份原文重计后 417 份达长，固定 46 桶、逻辑 14×4 和骨架 16×4。独立枚举找到的 99 对连续重合至少 512 个词法词元的文件中，现行命中 82 对。漏掉的 17 对含 14 对公共模板或数据、1 对共用 Sizzle 实现和 2 对共用数据库结构。后 3 对涉及的 5 份原件已在历史 121 件疑点组。全局 64、滑窗和变长均找回这 3 对，净增 36、45、50 对复核。未据此判退或调整生产参数。<a href="sysdesign/千万级验收指标与判重算法设计.md#真实长文片段对照">五组召回、误报、存储与 CPU 成本 ↗</a></p>
+  <p><b>以下为拆解前基线。</b>完成 58 个变更文件的代码审核与 3 项缺陷修复（<code>claim_batch</code> 归档竞争重试、<code>record_quality</code> 同步 <code>data_text.content_status</code> 与缺项保护、<code>merge_pending</code> 空缓冲续完 <code>state.tmp</code> 及 <code>restore</code> 落盘 <code>fsync</code>），并直接废弃历史 8 表旧库及全部迁移代码，隔离 MySQL 8.4.9 全套回归 <b>435 项通过、零跳过</b>（14.249 秒）。</p>
+  <dl class="spec">
+    <div><dt>百万签名归并压测</dt><dd>本机 NVMe SSD 双进程跑 <b>1,000,000 份</b>合成签名（6,200 万条倒排、992 MB 磁盘、496 MB 输入）：首次归并 <b>24.77 秒</b>（~40,379 份/秒），重跑归并 <b>35.99 秒</b>，46 桶校验和 100% 一致，100 对预埋碰撞全命中、201 件热桶未展开；位图 125 KB，父子峰值 RSS 合计 <b>3,239.5 MiB</b>（单批 10 万份基线为首次 2.05 秒 / 重跑 3.14 秒 / RSS 434.2 MiB）。</dd></div>
+    <div><dt>真实长文端到端负载</dt><dd>隔离 MySQL 8.4.9 回放 <b>100 份真实 ≥120 KB 长文</b>（22.62 MB，92 份达 ≥32,768 Token，合计 <b>7,084,030 Token</b>，单篇 33,001–966,283 Token）：单进程采集入库 <b>17.99 秒</b>（5.56 篇/秒；中位耗时：清洗 28.6 ms、SHA-256 0.093 ms、点查 0.259 ms、Qwen2.5 分词 61.2 ms、签名 44.5 ms、写对象回读 0.65 ms）；<b>20 份同文镜像</b>耗时 <b>0.916 秒</b>（分词调用 <b>0 次</b>，100% 复用）；92 份 46 桶归并含 31 对真实长文 CPU 对齐耗时 <b>24.28 秒</b>（缓冲剩余 0），31 项模型任务桩消费 0.049 秒，峰值 RSS <b>851.0 MiB</b>。</dd></div>
+    <div><dt>近重复标注与阈值对照</dt><dd>① <b>175 件留存对照</b>（237 对提名 + 60 对分层未命中 = 297 对）：新增 172 对拆解为 <b>36 对真近重复</b>、<b>104 对实质逻辑局部重合</b>、<b>23 对仅公共模板</b>（已由 <code>pair_cpu</code> 自动过滤）与 <b>9 对偶发骨架碰撞</b>；未命中抽样 60 对中仅 1 对跨长度 SQL 漏检。对「真近重复 + 实质局部重合」口径，现行 <code>≥1 桶命中 + CPU 模板过滤</code> 达 <b>查准 95.79% / 召回 92.76% / F1 0.9425</b>（提至 ≥2 命中虽查准 100% 但召回跌至 51.58%）。② <b>独立未见留出集</b>（336 份未参调真实长文构建 100 正例 × 5 类扰动 + 100 真实负例）：现行方案 <b>查准 100%（0 误报）/ 召回 94.0% / F1 0.9691</b>（全变量改名 20/20、16% 裁边 20/20、10% 散改 20/20、改注释导入 19/20、30% 局部嵌入 15/20；去掉稀有片段仅用 MinHash 时局部嵌入召回跌至 0/20）。</dd></div>
+    <div><dt>瓶颈与中断围栏</dt><dd>真实长文对齐暴露 <code>compare_candidate_pair</code> 单线程 <code>difflib(autojunk=False)</code> 尾延迟瓶颈（175 件中位 458 ms、P95 2,165 ms，9/237 对超 3 秒，涉 1.5 万–6.1 万行大文件），本轮已拆出 CPU 消费者并设置护栏。第 18 桶强杀、归档竞争、备份失败、迟到拒收与摘要变化均已回归通过。</dd></div>
+  </dl>
+  <p class="refs"><a href="项目进度.md#第三里程碑验证结果">实测分母与证据 ↗</a><a href="运行手册.md#归并与异步复核">复跑命令 ↗</a></p>
+  <p id="field"><b>既有业务分母口径不变</b>：上一批 114 份预筛件中 <b>112 份</b>通过内部回读（6,122,197 Token）；人工抽检通过、许可核准、正式入选、真实正式分片通过、对外提交与客户验收均为 <b>0</b>。本地工程回归与压测不代表千万级持续净日产或采购验收通过。</p>
   <table class="progress" id="schedule">
-    <thead><tr><th>工作</th><th>已有证据</th><th>下一步</th></tr></thead>
+    <thead><tr><th>核心工作</th><th>已有证据</th><th>下一步</th></tr></thead>
     <tbody>
-      <tr><th>数据供给</th><td>新一批 629 件达长，剔除 13 件批内副本和 5 件历史同文，余 611 件，其中 244 件路径待查、121 件重合或质量待查、34 件材料待核、212 件优先复核。</td><td>分开校验归档包与解压文件的大小，再核查 244 件来源路径。</td></tr>
-      <tr><th>重复性比较</th><td>121 件疑点与 40 件对照查得 58 对字面重合，另加 14 件共 175 件，RFC 已纳入筛查；12-18 晚已定稿 <code>data_text</code> + 46 桶拉链归并架构。</td><td>补 175 件独立标注，在 <code>dev</code> 落地新表、46 桶拉链归并、有效位图与断电幂等压测。</td></tr>
-      <tr><th>质量与许可</th><td>344 件机器回放已含上述 212 件。343 件材料待核，1 件缺证。</td><td>先从 9 个项目各抽 1 件人工核质量和许可并记工时；达长后前置低成本初筛。</td></tr>
-      <tr><th>量产验证</th><td>单机中断恢复验证 4 行 2 片；50 行 5 片合成纯出包均值 3.25 秒；全套隔离回归 394 项通过。</td><td>先修归档审计误报并产出首份真实单机正式样包，再做 <code>prod</code>（RDS + 2 ECS + OSS）24 小时双机对照。</td></tr>
+      <tr><th>数据供给</th><td>新 50 仓已回读 344 行。此前 629 件达长，扣 13 件批内副本与 5 件历史同文余 611 件（244 路径待查、121 重合/质量、34 材料、212 优先复核）；三类入口隔离实采与归档一包多件已通过回归。</td><td>核查旧批 244 件路径组。新批先核 88 件，主档尚有 425 件无路径提示未测。</td></tr>
+      <tr><th>重复性比较</th><td>175 件留存 297 对对照（现行 + CPU 模板过滤：逻辑重合查准 95.79%、召回 92.76%）；独立未见留出集 200 对（查准 100%、召回 94.0%，全改名 20/20、30% 嵌入 15/20）；百万签名归并 24.77 秒（重跑 35.99 秒）。</td><td><a href="#fragment-check">片段复测已完成</a>。优先核对首包疑点、实际分片残留和相似组，随新增批次观察热桶及复核量。</td></tr>
+      <tr><th>质量与许可</th><td>344 件复核计划（72 存量 + 272 新候选，含 212 优先）已完成机器回放，343 件有待核许可材料，1 件缺证。</td><td>先从 9 个上游各抽 1 件做真实人工复核与许可核准并记录工时，配合 D01 确认单收口边界。</td></tr>
+      <tr><th>量产验证</th><td>11 表无外键新库、对象存储抽象与 46 桶归并全套 273 项隔离回归通过（旧表与迁移逻辑已废弃删除）；100 份真实长文（708 万 Token）端到端采集 17.99 秒、20 份同文 0 次分词复用 0.92 秒、92 份归并复测 0.252 秒，异步核对 2.696 秒；百万签名复测 24.56 秒。</td><td>先完成首份真实正式样包独立回读，再在 <code>prod</code>（RDS + 2 ECS + OSS）跑 24 小时双机联调与断机恢复。</td></tr>
     </tbody>
   </table>
-  <p class="refs"><a href="项目进度.md#四项核心工作">项目记录 ↗</a><a id="baseline" href="300个上游实采与净留存.md">上游基线 ↗</a><a id="empirical" href="Maven全模块实采与118份复核.md">Maven 实采 ↗</a><a id="joint" href="需求方确认单.md">待确认事项 ↗</a></p>
+  <p class="refs"><a href="项目进度.md#四项核心工作">项目记录 ↗</a><a id="baseline" href="300个上游实采与净留存.md">上游基线 ↗</a><a id="empirical" href="Maven全模块实采与118份复核.md">Maven 实采 ↗</a><a id="joint" href="需求方确认单.md">需求方确认单 ↗</a></p>
+
   <details id="verification">
     <summary>四项工作下一轮的验证数据与通过条件</summary>
     <dl class="spec">
-      <div><dt>供给</dt><dd>同一归档做首次下载、重复利用和成员损坏对照。压缩传输量和解压成员大小分别校验，保留失败原因。用未参与调参的上游复测，统计零产、未测、失败、达长、合规及实际入包净增。</dd></div>
-      <div><dt>去重</dt><dd>补齐 175 件对照与 8 对合成集独立标签，验证先 SHA-256 跳过分词、并发同文不双写 <code>data_text_signature</code>、重清洗改指 <code>text_id</code>、46 桶拉链归并、有效位图过滤与断电重跑幂等性。</dd></div>
-      <div><dt>质量与许可</dt><dd>先逐项记录 9 个上游的人工结论、许可依据、暂缓原因和工时，再做分层抽查；达长后前置 L1/许可/CPU 轻量初筛。机器提示、人工抽检与正式入选分列。</dd></div>
-      <div><dt>量产</dt><dd>先在 <code>dev</code> 完成 11 表无外键结构、归档一包多件与首份真实正式样包独立回读，再在 <code>prod</code>（阿里云 RDS + 2 ECS + OSS）验证空缓存跨机取证、查重机从 OSS 恢复 <code>base/</code> 与 24 小时净日产。</dd></div>
+      <div><dt>供给</dt><dd>用未参与调参的独立上游复测，分列零产、未测、失败、达长、去重、许可核准与实际入包净增。</dd></div>
+      <div><dt>去重</dt><dd>区分开发集、参与调参留存集与独立标注/留出集，分报召回率、查准率、不同命中阈值权衡、漏检、热桶与百万签名归并耗时/内存。</dd></div>
+      <div><dt>质量与许可</dt><dd>逐项记录首轮 9 个上游的人工结论、许可依据、暂缓原因与工时，再做分层抽查；机器提示、人工抽检与正式入选严格分账。</dd></div>
+      <div><dt>量产</dt><dd>先在 <code>dev</code> 完成首份真实正式样包独立回读，再在 <code>prod</code>（阿里云 RDS + 2 ECS + OSS）验证跨机取证、查重机换机从 OSS 恢复与连续 24 小时净日产。</dd></div>
     </dl>
   </details>
+
   <details id="capacity">
     <summary>试算供给规模与生产天数</summary>
     <p class="small">默认参数为演示假设，尚无实测净产支持。更改后在本地重算。</p>
     <div class="calc">
-<div class="calc-grid">
-<label for="target">目标净样本数<input id="target" type="number" min="1" max="1000000000" step="1" value="16000000"></label>
-<label for="days">计划生产日（假设）<input id="days" type="number" min="1" max="10000" step="1" value="60"></label>
-<label for="yield">候选文件最终净合格率 %（假设）<input id="yield" type="number" min="0.01" max="100" step="0.01" value="5"></label>
-<label for="upstream">每上游净合格件数（假设）<input id="upstream" type="number" min="0.01" max="1000000" step="0.01" value="10"></label>
-<label for="throughput">全链路每日净出包能力（假设）<input id="throughput" type="number" min="1" max="100000000" step="1" value="10000"></label>
-<label for="tokens">每条 Token 下限（内部算例）<input id="tokens" type="number" min="32000" max="10000000" step="1" value="32768"></label>
-</div>
-<div id="calc-output" class="calc-output" aria-live="polite">
-<p>需覆盖上游约 <strong>1,600,000</strong> 个，需处理候选文件约 <strong>320,000,000</strong> 件。</p>
-<p>每日需净出包 <strong>266,667</strong> 条，每日需处理候选约 <strong>5,333,334</strong> 件。</p>
-<p>按假设每日净能力需要 <strong>1,600</strong> 个生产日，目标期内所需能力为假设能力的 <strong>26.67</strong> 倍。</p>
-<p>最终正文 Token 下限约 <strong>524,288,000,000</strong>。JSONL 字节、原件、索引、复核材料和工作空间需另测。</p>
-</div>
-<p class="small">上游数 = 目标 / 每上游净件数，候选数 = 目标 / 净合格率，目标日产量 = 目标 / 天数。按全链路净能力计算工期，所需能力倍数不能直接换算机器台数。关闭脚本时显示上述默认假设的静态结果。</p>
-</div>
+      <div class="calc-grid">
+        <label for="target">目标净样本数<input id="target" type="number" min="1" max="1000000000" step="1" value="16000000"></label>
+        <label for="days">计划生产日（假设）<input id="days" type="number" min="1" max="10000" step="1" value="60"></label>
+        <label for="yield">候选文件最终净合格率 %（假设）<input id="yield" type="number" min="0.01" max="100" step="0.01" value="5"></label>
+        <label for="upstream">每上游净合格件数（假设）<input id="upstream" type="number" min="0.01" max="1000000" step="0.01" value="10"></label>
+        <label for="throughput">全链路每日净出包能力（假设）<input id="throughput" type="number" min="1" max="100000000" step="1" value="10000"></label>
+        <label for="tokens">每条 Token 下限（内部算例）<input id="tokens" type="number" min="32000" max="10000000" step="1" value="32768"></label>
+      </div>
+      <div id="calc-output" class="calc-output" aria-live="polite">
+        <p>需覆盖上游约 <strong>1,600,000</strong> 个，需处理候选文件约 <strong>320,000,000</strong> 件。</p>
+        <p>每日需净出包 <strong>266,667</strong> 条，每日需处理候选约 <strong>5,333,334</strong> 件。</p>
+        <p>按假设每日净能力需要 <strong>1,600</strong> 个生产日，目标期内所需能力为假设能力的 <strong>26.67</strong> 倍。</p>
+        <p>最终正文 Token 下限约 <strong>524,288,000,000</strong>。JSONL 字节、原件、索引、复核材料和工作空间需另测。</p>
+      </div>
+      <p class="small">上游数 = 目标 / 每上游净件数，候选数 = 目标 / 净合格率，目标日产量 = 目标 / 天数。按全链路净能力计算工期，所需能力倍数不能直接换算机器台数。</p>
+    </div>
   </details>
+
   <details id="night-estimate">
     <summary>试算 46 桶签名库容量、拉链归并扫盘与全天模型用时</summary>
-    <p class="small">输入均为假设。每条定长 16 字节（8 B 哈希 + 8 B <code>text_id</code>），取消 ES 集群后按本地 NVMe 顺序归并与 OSS 备份测算。</p>
+    <p class="small">每条定长 16 字节（8 B 哈希 + 8 B <code>text_id</code>），按本地 NVMe 顺序归并与 OSS 备份测算。</p>
     <div class="calc" id="index-sizing">
-<div class="calc-grid">
-<label for="es-docs">累计唯一正文数（含待审与历史）<input id="es-docs" type="number" min="1" max="10000000000" step="1" value="16000000"></label>
-<label for="es-kib">每篇签名记录数（14逻辑+16骨架+32片段）<input id="es-kib" type="number" min="1" max="1000" step="1" value="62"></label>
-<label for="es-reserve">NVMe 顺序读写综合带宽（MB/s）<input id="es-reserve" type="number" min="50" max="10000" step="10" value="1000"></label>
-</div>
-<div id="index-output" class="calc-output" aria-live="polite">
-<p>46 桶有序主库 <code>signatures/base/*.bin</code> 约 <strong>15.9 GB</strong>（14.8 GiB），内存有效位图约 <strong>2.0 MB</strong>，全量单遍顺序归并纯 I/O 仅需约 <strong>32 秒</strong>。</p>
-</div>
-<p class="small">主库字节 = 正文数 × 每篇记录数 × 16 字节；有效位图 = 正文数 ÷ 8 字节；读写合计按 2× 主库 ÷ 带宽估算，不含 CPU 原文对齐与 OSS 异步备份耗时。</p>
-</div>
-<p><strong>采集 24×7 不停机，查重按批触发，模型全天运行。</strong>以下估算单轮归并对齐处理量与全天模型队列容量。</p>
-<div class="calc" id="night-sizing">
-<div class="calc-grid">
-<label for="night-new">本轮新增待查正文（件）<input id="night-new" type="number" min="0" max="1000000000" step="1" value="500000"></label>
-<label for="night-backlog">重查正文（去重后另计）<input id="night-backlog" type="number" min="0" max="1000000000" step="1" value="0"></label>
-<label for="night-rate">归并+CPU 对齐综合速度（件/秒）<input id="night-rate" type="number" min="0.01" max="10000000" step="any" value="500"></label>
-<label for="night-calls">全天模型请求数（含重试）<input id="night-calls" type="number" min="0" max="10000000000" step="1" value="10000"></label>
-<label for="night-seconds">模型每轮平均耗时（秒）<input id="night-seconds" type="number" min="0.01" max="86400" step="any" value="5"></label>
-<label for="night-parallel">模型有效并发数<input id="night-parallel" type="number" min="1" max="1000000" step="1" value="2"></label>
-</div>
-<div id="night-output" class="calc-output" aria-live="polite">
-<p>本轮查重 <strong>500,000</strong> 件（<code>data_text_signature</code> 缓冲约 <strong>500 MB</strong>），按综合 500 件/秒需约 <strong>0 时 16 分 40 秒</strong>，不阻塞上游 24×7 采集。</p>
-<p>模型独立服务约 <strong>6 时 56 分 40 秒</strong>，全天理论容量 <strong>34,560</strong> 次。请求量在理论容量内。</p>
-</div>
-<p class="small">本轮耗时 = 待查正文数 ÷ 综合速度；模型服务时间 = 向上取整请求轮数 × 每轮耗时。实际耗时需以 10 万→100 万份压测校准。<a href="sysdesign/交付集去重调研.md">详细原理与容量对照</a></p>
-</div>
+      <div class="calc-grid">
+        <label for="es-docs">累计唯一正文数（含待审与历史）<input id="es-docs" type="number" min="1" max="10000000000" step="1" value="16000000"></label>
+        <label for="es-kib">每篇签名记录数（14逻辑+16骨架+32片段）<input id="es-kib" type="number" min="1" max="1000" step="1" value="62"></label>
+        <label for="es-reserve">NVMe 顺序读写综合带宽（MB/s）<input id="es-reserve" type="number" min="50" max="10000" step="10" value="1000"></label>
+      </div>
+      <div id="index-output" class="calc-output" aria-live="polite">
+        <p>46 桶有序主库 <code>signatures/base/*.bin</code> 约 <strong>15.9 GB</strong>（14.8 GiB），内存有效位图约 <strong>2.0 MB</strong>，全量单遍顺序归并纯 I/O 约需 <strong>0 时 00 分 32 秒</strong>。</p>
+      </div>
+      <p class="small">主库字节数按正文数 × 每篇记录数 × 16 估算；位图按最大编号每 8 个占 1 字节估算；读写合计按两倍主库大小除以带宽，未计 CPU 对齐与 OSS 备份。</p>
+    </div>
+    <p><strong>采集与模型全天运行，查重按批触发。</strong>以下估算单轮纯索引归并量与全天模型队列容量，CPU 核对吞吐另测。</p>
+    <div class="calc" id="night-sizing">
+      <div class="calc-grid">
+        <label for="night-new">本轮新增待查正文（件）<input id="night-new" type="number" min="0" max="1000000000" step="1" value="500000"></label>
+        <label for="night-backlog">重查正文（去重后另计）<input id="night-backlog" type="number" min="0" max="1000000000" step="1" value="0"></label>
+        <label for="night-rate">纯索引归并速度（件/秒）<input id="night-rate" type="number" min="0.01" max="10000000" step="any" value="500"></label>
+        <label for="night-calls">全天模型请求数（含重试）<input id="night-calls" type="number" min="0" max="10000000000" step="1" value="10000"></label>
+        <label for="night-seconds">模型每轮平均耗时（秒）<input id="night-seconds" type="number" min="0.01" max="86400" step="any" value="5"></label>
+        <label for="night-parallel">模型有效并发数<input id="night-parallel" type="number" min="1" max="1000000" step="1" value="2"></label>
+      </div>
+      <div id="night-output" class="calc-output" aria-live="polite">
+        <p>本轮查重 <strong>500,000</strong> 件（<code>data_text_signature</code> 签名净载荷约 <strong>248 MB</strong>），按综合 500 件/秒需约 <strong>0 时 16 分 40 秒</strong>，不阻塞上游 24×7 采集。</p>
+        <p>模型独立服务约 <strong>6 时 56 分 40 秒</strong>，全天理论容量 <strong>34,560</strong> 次。请求量在理论容量内。</p>
+      </div>
+      <p class="small">按实测每份 496 字节估算签名净载荷，未计 MySQL 行与索引开销。实际吞吐须以真实负载压测校准。<a href="sysdesign/交付集去重调研.md">原理与容量对照 ↗</a></p>
+    </div>
   </details>
 </section>
 </main>
-<footer class="wrap"><span>DataCollect　·　技术方案</span><a href="#summary">回到顶部 ↑</a></footer>
+<footer class="wrap"><span>DataCollect · 原生代码长文采集与交付当前方案</span><a href="#summary">回到顶部 ↑</a></footer>
 
 <script>
 (function(){
@@ -805,27 +1114,27 @@ A、B      → MySQL   同组串行复查全文，核执行归属，分别提交
     panel.addEventListener('input',refresh);
     refresh();
   }
+  function duration(s){
+    const pair=n=>String(n).padStart(2,'0');
+    return Math.floor(s/3600)+' 时 '+pair(Math.floor(s/60)%60)+' 分 '+pair(s%60)+' 秒';
+  }
   bindEstimate('index',(docs,recs,mbs)=>{
     const bytes=docs*recs*16;
     const gb=bytes/1e9, gib=bytes/(1024*1024*1024);
-    const bm=docs/8/(1024*1024);
+    const bm=(Math.floor(docs/8)+1)/1e6;
     const ioSec=Math.ceil((bytes*2)/(mbs*1e6));
     const space=n=>n<0.05?'不足 0.05 GB':n.toFixed(1)+' GB';
     const bmText=bm<0.1?'不足 0.1 MB':bm.toFixed(1)+' MB';
     return '<p>46 桶有序主库 <code>signatures/base/*.bin</code> 约 <strong>'+space(gb)+'</strong>（'+gib.toFixed(1)+' GiB），内存有效位图约 <strong>'+bmText+'</strong>，全量单遍顺序归并纯 I/O 约需 <strong>'+duration(ioSec)+'</strong>。</p>';
   });
-  function duration(s){
-    const pair=n=>String(n).padStart(2,'0');
-    return Math.floor(s/3600)+' 时 '+pair(Math.floor(s/60)%60)+' 分 '+pair(s%60)+' 秒';
-  }
   bindEstimate('night',(added,carry,rate,calls,latency,parallel)=>{
     const count=added+carry;
     const regular=Math.ceil(count/rate);
-    const bufMb=Math.max(1,Math.round(count/1000));
+    const bufMb=count*496/1e6;
     const model=Math.ceil(Math.ceil(calls/parallel)*latency);
     const capacity=Math.floor(86400/latency)*parallel;
     const queue=calls>capacity?'超过理论日容量 '+strong(calls-capacity)+' 次。':'请求量在理论容量内。';
-    const batch=count?'<p>本轮查重 '+strong(count)+' 件（<code>data_text_signature</code> 缓冲约 <strong>'+nf.format(bufMb)+' MB</strong>），按综合 '+rate+' 件/秒需约 <strong>'+duration(regular)+'</strong>，不阻塞上游 24×7 采集。</p>':'<p>本轮没有待查重正文。</p>';
+    const batch=count?'<p>本轮查重 '+strong(count)+' 件（<code>data_text_signature</code> 签名净载荷约 <strong>'+(bufMb<0.1?'不足 0.1':bufMb.toLocaleString('zh-CN',{maximumFractionDigits:2}))+' MB</strong>），按综合 '+rate+' 件/秒需约 <strong>'+duration(regular)+'</strong>，不阻塞上游 24×7 采集。</p>':'<p>本轮没有待查重正文。</p>';
     return batch+'<p>模型独立服务约 <strong>'+duration(model)+'</strong>，全天理论容量 '+strong(capacity)+' 次。'+queue+'</p>';
   });
 })();
@@ -862,20 +1171,20 @@ A、B      → MySQL   同组串行复查全文，核执行归属，分别提交
   root.classList.add('eqdemo-ready');
   select(0, false);
 })();
-// 只演示已启用角色的目标值，浏览器不读写运行配置。
 (() => {
   const get = id => document.getElementById(id);
   const role = get('worker-role');
   const initial = () => Array.from(role.options, o => Number(o.dataset.initial || 1));
   let counts = initial();
   const timing = {
-    collect:'24×7 逐件领取、SHA-256 查重复用分词、达长初筛并同事务写 data_text 与签名缓冲。',
-    discover:'24×7 按不同上游目录分页推进，错行留因。',
-    dedup:'定时或满阈值唤醒，本地 SSD 跑 46 桶拉链归并、CPU 对齐与 OSS 备份，不阻塞上游采集。',
-    model:'全天每分钟检查待办，按空闲并发位领取。每进程默认 2 线程，受 API 总额度限制。',
-    verify:'按交付计划多核/多机并行回读不同分片，汇总核对全局唯一性与分布。',
-    select:'汇总直接关系、内容质量与来源许可后统一提交 data_selection。',
-    export:'按交付计划统一分配位置、写片并上传 OSS delivery/。'
+    collect:'24×7 逐件领取、归档一包多件、SHA-256 查重复用分词、达长初筛并同事务写 data_text 与签名缓冲。',
+    discover:'24×7 按不同上游目录分页推进，单行错误留因继续。',
+    dedup:'单次或间隔轮询，单个归并写入者调度多进程，处理 46 桶拉链归并、批量派单与 OSS 备份。',
+    cpu:'按租约核验原文，模板结案，灰区写差异包并回读后转模型。',
+    model:'按租约领取待办，事务外调模型，核对 attempt_no 与双方摘要后回写 data_review。',
+    verify:'按分片多核/多机并行独立回读，汇总核对全局唯一性、Token 分布与四类配套物料。',
+    select:'同文组锁内核清直接关系、内容质量与来源许可后提交 data_selection。',
+    export:'按限定清单预留位置、流式写片并发布至 delivery/。'
   };
   function render(delta = 0) {
     const o = role.selectedOptions[0], index = role.selectedIndex;
@@ -888,12 +1197,12 @@ A、B      → MySQL   同组串行复查全文，核执行归属，分别提交
     get('less').disabled = next === 0;
     get('more').disabled = single && next === 1;
     let msg = '';
-    if (next === 0) msg = '暂停该角色。在途任务完成并提交后退出，未领任务保留在 MySQL 队列。';
-    else if (delta < 0) msg = '发送 SIGTERM 优雅停领，待在途任务结案后退出。';
-    else if (delta > 0) msg = '可按需通过 systemd / 启动脚本增加该角色实例数。';
-    if (single) msg += '全局只允许 1 个执行节点（随时可换机恢复）。';
+    if (next === 0) msg = '演示值已设为 0，实际进程未变。';
+    else if (delta < 0) msg = '减少一个演示进程，实际进程未变。';
+    else if (delta > 0) msg = '可按需增加该角色进程数。';
+    if (single) msg += '设计为全局单写入节点。';
     if (next) msg += timing[o.value];
-    if (o.value === 'model' && next) msg += '本机最多同时发出 '+(2 * next)+' 个请求。';
+    if (o.value === 'model' && next) msg += '按此设置可并行消费 '+next+' 个配对任务。';
     get('worker-result').textContent = msg;
   }
   role.addEventListener('change',() => render());
@@ -903,7 +1212,6 @@ A、B      → MySQL   同组串行复查全文，核执行归属，分别提交
   render();
   get('workers').hidden=false;
 })();
-
 (() => {
   const dictionary = document.getElementById('dictionary');
   const entities = Array.from(dictionary.querySelectorAll('.entity'));
@@ -918,13 +1226,6 @@ A、B      → MySQL   同组串行复查全文，核执行归属，分别提交
     entities.forEach(e=>e.open=expand);
     labelButton();
   });
-  const diagrams = Array.from(document.querySelectorAll('.schematic pre'));
-  function checkWidth(){
-    diagrams.forEach(pre=>pre.toggleAttribute('data-wide',pre.scrollWidth>pre.clientWidth+1));
-  }
-  window.addEventListener('resize',checkWidth);
-  document.addEventListener('toggle',checkWidth,true);
-  checkWidth();
   const links = [...document.querySelectorAll('nav a')];
   const sections = links.map(a=>document.getElementById(a.hash.slice(1)));
   function update(){

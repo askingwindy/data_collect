@@ -1,19 +1,28 @@
 import csv
 import json
 import os
+import re
 import tempfile
 import time
+from hashlib import sha256
+from http.client import IncompleteRead
+from threading import Event
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request
 
 from pymysql import err
 from pymysql.constants import ER
 
-from .origins import archive_source, check_rfc, path_parts, read_archive_members, reused_boundary, rfc_source
+from .http_client import MAX_WAIT, HostDeferred, Opener as build_opener, retry_delay
+from .objects import text_key
+from .signatures import signature
+from .origins import archive_source, check_rfc, path_parts, read_archive_targets, reused_boundary, rfc_source, MAX_RIGHTS_BYTES
 from .store import ROOT, WORK, TaskOwnershipError
 from .text import clean, length_status, same_text
 
+ARCHIVE_FETCH = 'full HTTP 200 and verified gzip/tar end, source and rights members'
+ARCHIVE_REUSE = 'reuse checked archive member and rights witness; no network request'
 FIELDS = ['channel', 'project', 'kind', 'native_key', 'url', 'rights_url', 'domain',
           'primary_language', 'type', 'expected_bytes']
 
@@ -28,7 +37,7 @@ def _manifest_rows(path, errors=None):
     with Path(path).open(newline='', encoding='utf-8', errors='surrogateescape') as stream:
         reader = csv.reader(iter(stream.readline, ''), strict=True)
         if next(reader, None) != FIELDS:
-            raise ValueError('Manifest header must match the documented pilot columns')
+            raise ValueError('Manifest header must match the documented columns')
         offset = 0
         while True:
             line = offset + reader.line_num + 1
@@ -102,7 +111,7 @@ def validate_origin(row):
             or url.netloc != 'raw.githubusercontent.com' or url.query or url.fragment
             or not path.startswith(prefix) or not path.endswith(suffix)
             or len(path) <= len(prefix) + len(suffix)):
-        raise ValueError('Pilot accepts original GitHub raw native code files only')
+        raise ValueError('Manifest accepts original GitHub raw native code files only')
     path_parts(path[1:])
     rights = urlsplit(row['rights_url'])
     rights_path = unquote(rights.path)
@@ -117,7 +126,10 @@ class RawRedirect(HTTPRedirectHandler):
         target = urlsplit(newurl)
         if target.scheme != 'https' or target.netloc != 'raw.githubusercontent.com':
             raise ValueError('Redirect is not a GitHub raw origin')
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        request = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if hasattr(self, 'on_redirect'):
+            self.on_redirect()
+        return request
 
 
 class ExactOriginRedirect(HTTPRedirectHandler):
@@ -126,8 +138,7 @@ class ExactOriginRedirect(HTTPRedirectHandler):
 
 
 def open_native(url, redirect):
-    headers = {'User-Agent': 'DataCollect-internal-pilot', 'Accept-Encoding': 'identity'}
-    return build_opener(redirect).open(Request(url, headers=headers), timeout=45)
+    return build_opener(redirect).open(Request(url), timeout=45)
 
 
 def check_response(response, content_types):
@@ -139,49 +150,31 @@ def check_response(response, content_types):
         raise ValueError('Unexpected native response content type')
 
 
-def record_request(store, row):
-    store.execute('UPDATE data_collection_attempt SET requests=requests+1 WHERE attempt_id=%s', (row['attempt_id'],))
+def request_native(store, row, url, redirect, *, rights=False):
+    column = 'rights_requests' if rights else 'requests'
+
+    def record(delta=1):
+        store.execute(f'UPDATE data_collection_attempt SET {column}={column}+%s WHERE attempt_id=%s',
+                      (delta, row['attempt_id']))
+
+    redirect.on_redirect = record
+    record()
+    try:
+        return open_native(url, redirect)
+    except HostDeferred as error:
+        record(-1)  # A previous response already deferred this host. No GET was issued.
+        error.no_request = not rights
+        raise
 
 
-def record_bytes(store, row, size):
-    store.execute('UPDATE data_collection_attempt SET bytes_in=%s WHERE attempt_id=%s', (size, row['attempt_id']))
-
-
-def fetch_archive(store, row, target):
-    url, key, witness = archive_source(row)
-    rights_path = store.work / 'raw' / 'rights' / f'{row["item_id"]}.txt'
-    if target.exists() and row.get('raw_location'):
-        note = reused_boundary(row, 'archive')
-        raw = target.read_bytes()
-        if (len(raw) != row['expected_bytes'] or note.get('rights_url') != row['rights_url']
-                or note.get('rights_member') != witness or not rights_path.is_file()
-                or rights_path.stat().st_size != note.get('rights_bytes')):
-            raise ValueError('Retained archive member or accompanying licence evidence is incomplete')
-        note['retrieval'] = 'reuse checked archive member and rights witness; no network request'
-    else:
-        archive_root = row['project'].split('/')[1] + '-' + url.rsplit('/', 1)[1]
-        record_request(store, row)
-        with open_native(url, ExactOriginRedirect()) as response:
-            check_response(response, ('application/x-gzip', 'application/gzip', 'application/octet-stream'))
-            if response.url != url:
-                raise ValueError('Unexpected final archive source URL')
-            raw, rights, compressed_bytes = read_archive_members(
-                response, key, witness, row['expected_bytes'], archive_root,
-                on_read=lambda n: record_bytes(store, row, n))
-            length = response.headers.get('Content-Length')
-            if length is not None and int(length) != compressed_bytes:
-                raise ValueError('Incomplete archive transfer')
-        store.publish(row, rights_path, rights)
-        note = dict(origin='archive', url=row['url'], final_url=url, native_key=key,
-                    expected_bytes=row['expected_bytes'], received_bytes=len(raw),
-                    compressed_bytes=compressed_bytes, content_length=length, archive_root=archive_root,
-                    scope='whole archive transport checked; one complete native member retained',
-                    semantic_completeness='pending_review', rights_url=row['rights_url'],
-                    rights_member=witness, rights_location=str(rights_path.relative_to(store.work)),
-                    rights_bytes=len(rights), rights_status='candidate_unreviewed',
-                    retrieval='full HTTP 200 and verified gzip/tar end, source and rights members')
-    store.publish(row, target, raw, boundary=note)
-    return raw, target, note
+def check_length(response, received):
+    length = response.headers.get('Content-Length')
+    if length is not None:
+        if received < int(length):
+            raise IncompleteRead(b'', int(length) - received)
+        if received != int(length):
+            raise ValueError('Received more than Content-Length')
+    return length
 
 
 def write_once(path, data):
@@ -204,148 +197,313 @@ def write_once(path, data):
             temporary.unlink(missing_ok=True)
 
 
-def fetch(store, row):
+class Progress:
+    """Throttle intermediate updates, always flush the final count on exit."""
+    def __init__(self, store, rows):
+        self.store, self.rows = store, rows
+        self.size = self.saved = 0
+        self.last = self.renewed = time.monotonic()
+
+    def __call__(self, size):
+        self.size = size
+        now = time.monotonic()
+        if size - self.saved >= 1024 ** 2 or now - self.last >= 1:
+            self.flush()
+        if now - self.renewed >= 60:
+            self.store.renew(self.rows)
+            self.renewed = now
+
+    def flush(self):
+        if self.size != self.saved:
+            self.store.execute('UPDATE data_collection_attempt SET bytes_in=%s WHERE attempt_id=%s',
+                               (self.size, self.rows[0]['attempt_id']))
+            self.saved, self.last = self.size, time.monotonic()
+
+
+def archive_download(store, rows):
+    first = rows[0]
+    url = archive_source(first)[0]
+    root = first['project'].split('/')[1] + '-' + url.rsplit('/', 1)[1]
+    targets = {}
+    for row in rows:
+        source, key, witness = archive_source(row)
+        if source != url:
+            raise ValueError('Mixed pinned archives')
+        targets[key] = max(targets.get(key, 0), row['expected_bytes'])
+        targets[witness] = max(targets.get(witness, 0), MAX_RIGHTS_BYTES)
+    progress = Progress(store, rows)
+    try:
+        with request_native(store, first, url, ExactOriginRedirect()) as response:
+            check_response(response, ('application/x-gzip', 'application/gzip', 'application/octet-stream'))
+            if response.url != url:
+                raise ValueError('Unexpected final archive source URL')
+            try:
+                files, size = read_archive_targets(response, targets, root, progress)
+            except EOFError:
+                check_length(response, progress.size)
+                raise
+            length = check_length(response, size)
+    finally:
+        progress.flush()
+    proof = dict(origin='archive', final_url=url, archive_root=root, compressed_bytes=size,
+                 content_length=length, archive_attempt_id=first['attempt_id'], retrieval=ARCHIVE_FETCH)
+    # An invalid source member can own a valid transport for other members.
+    store.execute('UPDATE data_collection_attempt SET boundary_note=%s WHERE attempt_id=%s',
+                  (json.dumps(proof), first['attempt_id']))
+    return files, proof
+
+
+def archive_member(row, bundle):
+    files, proof = bundle
+    _, key, witness = archive_source(row)
+    if key not in files or len(files[key]) != row['expected_bytes']:
+        raise ValueError('Missing, repeated or wrong-sized archive member')
+    if witness not in files or not 0 < len(files[witness]) <= MAX_RIGHTS_BYTES:
+        raise ValueError('Invalid archive rights witness')
+    return files[key], files[witness], dict(proof, rights_member=witness)
+
+
+def read_rights(store, row):
+    url = row['rights_url']
+    if row['channel'] == 'GitHub':
+        url = url.replace('https://github.com/', 'https://raw.githubusercontent.com/', 1).replace('/blob/', '/', 1)
+    with request_native(store, row, url, ExactOriginRedirect(), rights=True) as response:
+        check_response(response, ('text/plain', 'application/octet-stream', 'text/html'))
+        data = bytearray()
+        try:
+            while chunk := response.read(min(65536, MAX_RIGHTS_BYTES + 1 - len(data))):
+                data.extend(chunk)
+                if len(data) > MAX_RIGHTS_BYTES:
+                    raise ValueError('Invalid source rights response')
+        finally:
+            store.execute('UPDATE data_collection_attempt SET rights_bytes_in=%s WHERE attempt_id=%s',
+                          (len(data), row['attempt_id']))
+        rights = bytes(data)
+        check_length(response, len(rights))
+        if (response.url != url or not rights.strip()
+                or (row['channel'] == 'GitHub' and response.headers.get_content_type() == 'text/html')):
+            raise ValueError('Invalid source rights response')
+    return rights
+
+
+def fetch(store, row, bundle=None):
     origin = validate_origin(row)
-    target = Path(row['raw_location']) if row.get('raw_location') else store.work / 'raw' / f'{row["item_id"]}.txt'
-    if origin == 'archive':
-        return fetch_archive(store, row, target)
-    evidence = {'origin': origin, 'url': row['url'], 'native_key': row['native_key'],
-                'expected_bytes': row['expected_bytes'], 'scope': 'HTTP transport and single-file boundary only',
-                'semantic_completeness': 'pending_review'}
-    if target.exists() and (origin != 'rfc' or row.get('raw_location')):
-        raw = target.read_bytes()
-        if len(raw) != row['expected_bytes']:
-            raise ValueError('Stored raw bytes do not match registered original size')
-        if origin == 'rfc':
-            evidence = reused_boundary(row, origin)
-            evidence.update(check_rfc(raw, rfc_source(row)))
-        evidence['retrieval'] = 'reuse saved full original; no network request'
+    reused = row.get('raw_location') and row.get('rights_location')
+    if reused:
+        note = reused_boundary(row, origin)
+        raw = store.objects.read(row['raw_location'])
+        rights = store.objects.read(row['rights_location'])
+        if (note.get('rights_url') != row['rights_url'] or note.get('rights_bytes') != len(rights)
+                or note.get('rights_location') != row['rights_location'] or len(raw) != row['expected_bytes']
+                or (origin == 'archive' and note.get('rights_member') != archive_source(row)[2])):
+            raise ValueError('Incomplete retained source or rights evidence')
+        note['retrieval'] = ARCHIVE_REUSE if origin == 'archive' else 'reuse saved full original; no network request'
+    elif origin == 'archive':
+        raw, rights, note = archive_member(row, bundle or archive_download(store, [row]))
     else:
-        record_request(store, row)
         redirect = ExactOriginRedirect() if origin == 'rfc' else RawRedirect()
-        with open_native(row['url'], redirect) as response:
-            content_types = ('text/plain',) if origin == 'rfc' else ('text/plain', 'application/octet-stream')
-            check_response(response, content_types)
-            final_row = dict(row, url=response.url)
-            if validate_origin(final_row) != origin:
-                raise ValueError('Unexpected final native source type')
-            # Preserve bytes already received on interrupted downloads, never as a complete original.
-            partial = target.with_suffix(f'.{row["attempt_id"]}.partial')
-            partial.parent.mkdir(parents=True, exist_ok=True)
-            size = 0
-            with partial.open('wb') as stream:
-                while chunk := response.read(65536):
-                    stream.write(chunk)
-                    size += len(chunk)
-                    record_bytes(store, row, size)
-                    if size > row['expected_bytes']:
-                        raise ValueError('Received more bytes than the registered original')
-            length = response.headers.get('Content-Length')
-            if size != row['expected_bytes'] or (length is not None and size != int(length)):
-                raise ValueError(f'Incomplete/changed original: received {size}, expected {row["expected_bytes"]}')
-            raw = partial.read_bytes()
-            if origin == 'rfc':
-                evidence.update(check_rfc(raw, rfc_source(row)), rights_url=row['rights_url'],
-                                rights_status='candidate_unreviewed')
-            evidence.update(received_bytes=size, content_length=length, final_url=response.url,
+        progress = Progress(store, [row])
+        partial = store.work / 'raw' / f'{row["item_id"]}.{row["attempt_id"]}.partial'
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with request_native(store, row, row['url'], redirect) as response:
+                check_response(response, ('text/plain',) if origin == 'rfc' else ('text/plain', 'application/octet-stream'))
+                if validate_origin(dict(row, url=response.url)) != origin:
+                    raise ValueError('Unexpected final native source type')
+                with partial.open('wb') as stream:
+                    while chunk := response.read(65536):
+                        stream.write(chunk)
+                        progress(stream.tell())
+                        if progress.size > row['expected_bytes']:
+                            raise ValueError('Received more bytes than the registered original')
+                length = check_length(response, progress.size)
+                if length is None and progress.size < row['expected_bytes']:
+                    raise IncompleteRead(b'', row['expected_bytes'] - progress.size)
+                if progress.size != row['expected_bytes']:
+                    raise ValueError(f'Incomplete/changed original: received {progress.size}, expected {row["expected_bytes"]}')
+                note = dict(origin=origin, content_length=length, final_url=response.url,
                             retrieval='full HTTP 200; expected source bytes match')
-            store.publish(row, target, raw, boundary=evidence)
-            partial.unlink()
-    # Reused originals also require the current attempt before publishing location evidence.
-    if evidence['retrieval'].startswith('reuse'):
-        store.publish(row, target, raw, boundary=evidence)
-    return raw, target, evidence
+        finally:
+            progress.flush()
+        raw = partial.read_bytes()
+        row['_partial'] = partial
+    if origin == 'rfc':
+        note.update(check_rfc(raw, rfc_source(row)))
+    if origin != 'archive' and not reused:
+        rights = read_rights(store, row)
+    note.update(native_key=row['native_key'], url=row['url'], expected_bytes=row['expected_bytes'],
+                received_bytes=len(raw), semantic_completeness='pending_review', rights_url=row['rights_url'],
+                rights_status='candidate_unreviewed', rights_bytes=len(rights))
+    return raw, rights, note
 
 
-def exact_matches(store, text, item_id, sample_group, metrics=None):
+def screen(row, text, rights):
+    if not rights.strip() or b'\0' in rights:
+        return 'Missing licence material'
+    if re.search(rb'(?im)^\s*(?:proprietary and confidential|no redistribution permitted|'
+                 rb'redistribution (?:is )?(?:strictly )?prohibited|for internal use only)[.!\s]*$', rights):
+        return 'Explicitly restricted source licence'
+    header = text[:4096]
+    if re.search(r'(?im)^[\s/*#-]*(?:proprietary and confidential|confidential [–-] internal use only)\b', header):
+        return 'Explicit confidential source header'
+    if (re.search(r'(^|/)gen-java/|_pb2\.py$|\.min\.js$', row['native_key'])
+            and re.search(r'(?i)do not edit|generated by', header)
+            and not re.search(r'(?i)begin (?:user|manual|handwritten)|hand[- ]written', text)):
+        return 'Generated path and generator header'
+    if re.search(r'(?im)^[ \t]*(?:#|//|/\*)[ \t]*(?:malware payload|ransomware payload|credential stealer)'
+                 r'[ \t]*[:=-][ \t]*(?:deploy|infect|exfiltrate)\b', header):
+        return 'Explicit malicious payload declaration'
+    if len(text) > 32000 and (len(set(text)) < 4 or re.fullmatch(r'[\s\d,.;\[\]{}+-]+', text)):
+        return 'Constant padding or numeric data without logic'
+    return None
+
+
+def prepare(store, row, text, rights, counter):
     data = text.encode('utf-8')
-    scope = " AND sample_group='test'" if sample_group == 'test' else " AND sample_group<>'test'"
-    candidates = store.query('SELECT item_id,text_location,token_count,status FROM data_candidate '
-                             'WHERE text_bytes=%s AND line_breaks=%s AND text_location IS NOT NULL '
-                             'AND item_id<>%s' + scope + ' ORDER BY item_id', (len(data), text.count('\n'), item_id))
-    matches = []
-    for row in candidates:
-        body = Path(row['text_location']).read_bytes()
-        if metrics is not None:
-            metrics['candidate_body_reads'] += 1
-            metrics['candidate_body_read_bytes'] += len(body)
-        if same_text(body, data):
-            matches.append(row)
-    return matches
+    start = time.perf_counter()
+    digest = sha256(data).digest()
+    hashed = time.perf_counter()
+    match = store.find_text(digest)
+    found = time.perf_counter()
+    count = match['token_count'] if match else counter.count(text)
+    timing = dict(hash_s=hashed-start, exact_lookup_s=found-hashed, tokenize_s=time.perf_counter()-found,
+                  tokenization_calls=int(not match), same_body_count_reused=bool(match),
+                  candidate_body_reads=0, candidate_body_read_bytes=0)
+    metrics = dict(text_bytes=len(data), line_breaks=text.count('\n'), token_count=count)
+    status = length_status(count)
+    reason = {'rejected': 'Final body below 32000 tokens', 'boundary': '32000–32767 tokens: counting boundary',
+              'pending_review': 'Source and content reviews pending'}[status]
+    if status == 'pending_review':
+        reject = screen(row, text, rights)
+        if reject:
+            status, reason = 'rejected', reject
+    note = dict(stage_metrics=timing, count_s=timing['tokenize_s'])
+    plan = None
+    if status != 'pending_review':
+        note['screened_out'] = metrics
+    elif match:
+        if any(match[k] != v for k, v in metrics.items()) or match['text_location'] != text_key(digest):
+            raise ValueError('Stored text metadata conflicts with digest')
+        plan = match
+    else:
+        started = time.perf_counter()
+        plan = dict(metrics, text_sha256=digest, text_location=text_key(digest),
+                    sig_blob=signature(text, row['primary_language']))
+        timing['signature_s'] = time.perf_counter() - started
+    return status, reason, plan, note
+
+
+def retain(store, row, raw, rights, boundary):
+    item, attempt = row['item_id'], row['attempt_id']
+    raw_key = store.objects.put(f'raw/{item}/{attempt}.bin', raw)
+    rights_key = store.objects.put(f'rights/{item}/{attempt}.txt', rights)
+    boundary.update(rights_location=rights_key, rights_bytes=len(rights))
+    row['_retained'] = dict(raw_location=raw_key, rights_location=rights_key,
+                            boundary_note=json.dumps(boundary, ensure_ascii=False))
 
 
 def process(store, row, counter, fetcher=None):
-    processing_start = time.perf_counter()
-    raw, raw_path, boundary = (fetcher or fetch)(store, row)
+    start = time.perf_counter()
+    raw, rights, boundary = (fetcher or fetch)(store, row)
     fetched = time.perf_counter()
-    text, note = clean(raw, row.get('primary_language'))
-    cleaned = time.perf_counter()
-    timing = {'fetch_s': fetched - processing_start, 'clean_s': cleaned - fetched,
-              'candidate_body_reads': 0, 'candidate_body_read_bytes': 0,
-              'tokenization_calls': 0, 'tokenize_s': 0.0, 'exact_lookup_s': 0.0}
-    text_path = Path(row['text_location']) if row.get('text_location') else store.work / 'text' / f'{row["item_id"]}.txt'
-    store.publish(row, text_path, text.encode('utf-8'))
-    timing['text_publish_s'] = time.perf_counter() - cleaned
-    # Expensive tokenization is outside the group lock. Recheck final equality while publishing.
-    started = time.perf_counter()
-    lookup_start = time.perf_counter()
-    matches = exact_matches(store, text, row['item_id'], row['sample_group'], timing)
-    timing['exact_lookup_s'] += time.perf_counter() - lookup_start
-    reusable = [r for r in matches if r['token_count'] is not None]
-    tokenize_start = time.perf_counter()
-    count = reusable[0]['token_count'] if reusable else counter.count(text)
-    timing['tokenize_s'] = time.perf_counter() - tokenize_start if not reusable else 0.0
-    timing['tokenization_calls'] = int(not reusable)
-    timing['same_body_count_reused'] = bool(reusable)
-    note['count_s'] = time.perf_counter() - started
-    with store.group_lock(len(text.encode('utf-8')), text.count('\n'), row['sample_group']) as metrics:
-        lookup_start = time.perf_counter()
-        matches = exact_matches(store, text, row['item_id'], row['sample_group'], timing)
-        timing['exact_lookup_s'] += time.perf_counter() - lookup_start
-        status = length_status(count)
-        representative = next((r for r in matches if r['status'] in ('pending_review', 'selected')), None)
-        reason = {'rejected': 'Final body below 32000 tokens',
-                  'boundary': '32000–32767 tokens: counting boundary requires confirmation',
-                  'pending_review': 'Length passed; rights, privacy, prohibited content, depth and near duplicates pending'}[status]
-        duplicate_of = None
-        if status == 'pending_review' and representative:
-            status, duplicate_of = 'duplicate', representative['item_id']
-            reason = 'Final UTF-8 body directly equals pending independent candidate; representative not yet accepted'
-        note['token_count_reused_from'] = reusable[0]['item_id'] if reusable else None
-        note.update(metrics)
-        timing['processing_before_finish_s'] = time.perf_counter() - processing_start
-        note['stage_metrics'] = timing
-        store.finish(row, status, reason, raw_location=str(raw_path), text_location=str(text_path),
-                     boundary_note=json.dumps(boundary, ensure_ascii=False),
-                     processing_note=json.dumps(note, ensure_ascii=False), text_bytes=len(text.encode('utf-8')),
-                     line_breaks=text.count('\n'), token_count=count, duplicate_of=duplicate_of)
-
-
-def run(store, ids, worker, counter, fetcher=None):
-    results = []
-    while row := store.claim(ids, worker):
-        superseded = False
+    if len(raw) != row['expected_bytes']:
+        raise ValueError('Retained original differs from registered length')
+    try:
+        text, note = clean(raw, row.get('primary_language'))
+        cleaned = time.perf_counter()
+        status, reason, plan, stats = prepare(store, row, text, rights, counter)
+    except Exception:
+        retain(store, row, raw, rights, boundary)
+        raise
+    retain(store, row, raw, rights, boundary)
+    before = time.perf_counter()
+    if plan and not plan.get('text_id'):
+        store.objects.put(plan['text_location'], text.encode())
+    stats['stage_metrics'].update(fetch_s=fetched-start, clean_s=cleaned-fetched, text_publish_s=time.perf_counter()-before)
+    note.update(stats)
+    store.finish(row, status, reason, plan=plan, processing_note=json.dumps(note, ensure_ascii=False),
+                 **row['_retained'])
+    if row.get('_partial'):
         try:
-            if fetcher is None:
-                process(store, row, counter)
-            else:
-                process(store, row, counter, fetcher=fetcher)
+            row['_partial'].unlink(missing_ok=True)
+        except OSError:
+            pass  # The complete source is already committed. A spare local partial is harmless.
+
+
+def interrupt_batch(store, rows):
+    for pending in rows:
+        try:
+            store.finish(pending, 'interrupted', 'Operator interrupt', **pending.get('_retained', {}))
         except TaskOwnershipError:
-            superseded = True
-        except KeyboardInterrupt:
+            pass
+
+
+def download_failed(store, rows, error):
+    reason = f'{type(error).__name__}: {str(error)[:500]}'
+    deferred = isinstance(error, HostDeferred) and error.no_request
+    counts = {} if deferred or retry_delay(error, 1) is None else store.failed_download_counts(rows)
+    delays = {r['item_id']: retry_delay(error, counts.get(r['item_id'], 0) + 1) for r in rows}
+    return store.fail_downloads(rows, reason, delays, deferred=deferred)
+
+
+def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
+    results = []
+    stop = stop or Event()
+    while not stop.is_set():
+        rows = store.claim_batch(ids, worker, bundle=fetcher is None)
+        if not rows:
+            delay = store.queued_delay(ids) if ids and not once else None
+            if delay is None or not 0 < delay <= MAX_WAIT:
+                break
+            stop.wait(delay)
+            continue
+        downloads = [r for r in rows if not (r.get('raw_location') and r.get('rights_location'))]
+        bundle, failed, stale = None, set(), set()
+        if downloads and fetcher is None and downloads[0]['url'].startswith('https://codeload.github.com/'):
             try:
-                store.finish(row, 'interrupted', 'Operator interrupt; retry original item explicitly')
-            except TaskOwnershipError:
-                pass
-            break
-        except Exception as exc:
-            # Avoid copying URLs or personal text from an exception into distributable reports.
+                bundle = archive_download(store, downloads)
+            except KeyboardInterrupt:
+                interrupt_batch(store, rows)
+                if once:
+                    raise
+                return results
+            except Exception as exc:
+                failed = {r['item_id'] for r in downloads}
+                stale = download_failed(store, downloads, exc)
+        renewed = time.monotonic()
+        for index, row in enumerate(rows):
+            superseded = False
             try:
-                store.finish(row, 'failed', f'{type(exc).__name__}: {str(exc)[:500]}')
+                if time.monotonic() - renewed > 60:
+                    store.renew(rows[index:])
+                    renewed = time.monotonic()
+                if row['item_id'] in failed:
+                    superseded = row['item_id'] in stale
+                elif bundle:
+                    process(store, row, counter, lambda db, item: fetch(db, item, bundle))
+                elif fetcher:
+                    process(store, row, counter, fetcher)
+                else:
+                    process(store, row, counter)
             except TaskOwnershipError:
                 superseded = True
-        result = store.items([row['item_id']])[0]
-        results.append({'item_id': result['item_id'], 'status': 'superseded' if superseded else result['status'],
-                        'token_count': None if superseded else result['token_count']})
-        print(json.dumps(results[-1], ensure_ascii=False), flush=True)
+            except KeyboardInterrupt:
+                interrupt_batch(store, rows[index:])
+                if once:
+                    raise
+                return results
+            except Exception as exc:
+                try:
+                    if not row.get('_retained') and retry_delay(exc, 1) is not None:
+                        superseded = row['item_id'] in download_failed(store, [row], exc)
+                    else:
+                        store.finish(row, 'failed', f'{type(exc).__name__}: {str(exc)[:500]}', **row.get('_retained', {}))
+                except TaskOwnershipError:
+                    superseded = True
+            result = store.items([row['item_id']])[0]
+            results.append({'item_id': row['item_id'], 'status': 'superseded' if superseded else result['status'],
+                            'token_count': None if superseded else result['token_count']})
+            print(json.dumps(results[-1], ensure_ascii=False), flush=True)
+        if once:
+            break
     return results

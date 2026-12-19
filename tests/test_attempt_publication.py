@@ -38,12 +38,12 @@ class AttemptPublicationTests(unittest.TestCase):
             primary_language='Python',type='fixture',expected_bytes=len(self.raw))
 
     def register(self,key='body.py'):
-        return self.db.register(self.manifest_row(key), sample_group='test')
+        return self.db.register(self.manifest_row(key))
 
     def test_run_preserves_conflict_and_continues_other_rows_across_restart(self):
         class FixtureStore(Store):
             def register(self, row):
-                return super().register(row, sample_group='test')
+                return super().register(row)
 
         item = self.register('owner.py')
         worker = Store()
@@ -79,8 +79,8 @@ class AttemptPublicationTests(unittest.TestCase):
         error, = first['manifest_errors']
         self.assertEqual((error['line'], error['native_key'], error['stage']), (3, 'owner.py', 'register'))
         good = self.db.items([self.db.lookup(entries[i]) for i in (0, 2)])
-        self.assertEqual([r['status'] for r in good], ['pending_review', 'duplicate'])
-        self.assertEqual(good[1]['duplicate_of'], good[0]['item_id'])
+        self.assertEqual([r['status'] for r in good], ['pending_review', 'pending_review'])
+        self.assertEqual(good[1]['text_id'], good[0]['text_id'])
         row = self.db.items([item])[0]
         self.assertEqual((row['status'], row['worker'], row['attempts'], row['expected_bytes']),
                          ('working', 'stopped', 1, len(self.raw)))
@@ -91,7 +91,7 @@ class AttemptPublicationTests(unittest.TestCase):
         with self.assertRaises(TaskOwnershipError):
             self.db.finish(stale, 'failed', 'Old attempt')
         attempts = self.db.query('SELECT outcome FROM data_collection_attempt WHERE item_id=%s ORDER BY attempt_id', (item,))
-        self.assertEqual([r['outcome'] for r in attempts], ['interrupted', 'duplicate'])
+        self.assertEqual([r['outcome'] for r in attempts], ['interrupted', 'pending_review'])
 
     def response(self,row,body,callback=None):
         class Response:
@@ -116,37 +116,43 @@ class AttemptPublicationTests(unittest.TestCase):
             current.append(self.db.claim([item],'same-worker'))
         response=self.response(old,self.raw,callback=recover)
         with patch('datacollect.pipeline.build_opener') as opener:
-            opener.return_value.open.return_value=response
-            with self.assertRaises(TaskOwnershipError):fetch(self.db,old)
+            opener.return_value.open.side_effect=[response,self.response({'url': old['rights_url'].replace('github.com','raw.githubusercontent.com').replace('/blob/','/')}, b'Licence')]
+            with self.assertRaises(TaskOwnershipError):process(self.db,old,Counter())
         target=self.root/'raw'/f'{item}.txt'
         self.assertFalse(target.exists())
         partial=target.with_suffix(f'.{old["attempt_id"]}.partial')
         self.assertEqual(partial.read_bytes(),self.raw)
         newbody=self.raw.replace(b'x = 1',b'x = 2')
         with patch('datacollect.pipeline.build_opener') as opener:
-            opener.return_value.open.return_value=self.response(current[0],newbody)
+            opener.return_value.open.side_effect=[self.response(current[0],newbody),self.response(
+                {'url': old['rights_url'].replace('github.com','raw.githubusercontent.com').replace('/blob/','/')}, b'Licence')]
             process(self.db,current[0],Counter())
+        current_item=self.db.items([item])[0]
+        target=self.root/current_item['raw_location']
         self.assertEqual(target.read_bytes(),newbody)
-        final=self.root/'text'/f'{item}.txt'
+        final=self.root/current_item['text_location']
         self.assertEqual(final.read_bytes(),newbody)
         with self.assertRaises(TaskOwnershipError):
-            process(self.db,old,Counter(),fetcher=lambda db,row:(self.raw,target,{}))
+            process(self.db,old,Counter(),fetcher=lambda db,row:(self.raw,b'Licence',{}))
         self.assertEqual(final.read_bytes(),newbody)
         self.assertEqual(partial.read_bytes(),self.raw)
 
     def test_registered_original_location_reused_and_stale_text_cannot_preempt(self):
         item=self.register();old=self.db.claim([item],'worker')
-        legacy=self.root/'retained-original.txt';write_once(legacy,self.raw)
-        self.db.execute('UPDATE data_candidate SET raw_location=%s WHERE item_id=%s',(str(legacy),item))
-        self.db.retry(item,'Recovery retains full original','worker')
+        from datacollect.pipeline import retain
+        note = dict(origin='github_raw',native_key=old['native_key'],url=old['url'],
+                    expected_bytes=len(self.raw), rights_url=old['rights_url'])
+        retain(self.db,old,self.raw,b'Licence',note)
+        self.db.finish(old,'failed','Post-fetch failure',**old['_retained'])
+        self.db.retry(item,'Recovery retains full original')
         new=self.db.claim([item],'worker')
-        target=self.root/'text'/f'{item}.txt'
-        with self.assertRaises(TaskOwnershipError):self.db.publish(old,target,b'bad')
-        self.assertFalse(target.exists())
+        with self.assertRaises(TaskOwnershipError):self.db.finish(old,'failed','Late failure')
         with patch('datacollect.pipeline.build_opener',side_effect=AssertionError('Must reuse saved original')):
             process(self.db,new,Counter())
-        self.assertEqual(self.db.items([item])[0]['raw_location'],str(legacy))
-        self.assertEqual(target.read_bytes(),self.raw)
+        current=self.db.items([item])[0]
+        self.assertNotEqual(current['raw_location'],old['_retained']['raw_location'])
+        for key in (current['text_location'], current['raw_location'], old['_retained']['raw_location']):
+            self.assertEqual(self.db.objects.read(key),self.raw)
 
     def test_finish_losing_ownership_after_error_does_not_stop_independent_objects(self):
         one,two=self.register(),self.register('other.py')
@@ -156,7 +162,7 @@ class AttemptPublicationTests(unittest.TestCase):
                 db.retry(one,'Synthetic recovery while old fetch fails',row['worker'])
                 db.claim([one],row['worker'])
                 raise ValueError('Synthetic transport failure after recovery')
-            return self.raw,saved,{}
+            return self.raw,b'Licence',{}
         with patch('builtins.print'):
             results=run(self.db,[one,two],'same-worker',Counter(),fetcher=fetching)
         self.assertEqual([r['status'] for r in results],['superseded','pending_review'])

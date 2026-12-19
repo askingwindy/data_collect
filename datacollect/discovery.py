@@ -183,7 +183,42 @@ def _manifest_row(stats, item):
     return row
 
 
-def _select(stats, inventory, limits, objects):
+def history_keys(paths):
+    """Read previous selected locators, never interpret directory discovery as download proof."""
+    found = set()
+    for path in paths:
+        path = Path(path)
+        path = path / 'objects.jsonl' if path.is_dir() else path
+        report = json.loads(path.with_name('discovery.json').read_text())
+        commits = {r['project']: r['commit'] for r in report['projects'] if r.get('commit')}
+        with path.open(encoding='utf-8') as stream:
+            for line in stream:
+                row = json.loads(line)
+                if row.get('reason') != 'selected':
+                    continue
+                commit = row.get('commit') or commits.get(row['project'])
+                if not re.fullmatch('[a-f0-9]{40}', commit or ''):
+                    raise ValueError('Historical selected object lacks a fixed commit')
+                found.add((row['project'].casefold(), commit, row['native_key']))
+    return found
+
+
+def select_band(group, band, limit, strategy='baseline', hinted_controls=1):
+    """Keep baseline order or reserve explicit hinted controls within the same byte band."""
+    ordered = sorted(group, key=lambda row: (len(row['flags']),
+                     row['expected_bytes'] * (1 if band == 'large' else -1), row['native_key']))
+    if strategy == 'baseline':
+        return ordered[:limit]
+    if strategy != 'clean_controls' or type(hinted_controls) is not int or hinted_controls < 0:
+        raise ValueError('Invalid discovery selection strategy or control count')
+    clean = [r for r in ordered if not r['flags']]
+    hinted = [r for r in ordered if r['flags']]
+    controls = min(hinted_controls, len(hinted), max(0, limit - 1))
+    # Hinted objects never consume all positions; no padding if clean supply is insufficient.
+    return clean[:max(0, limit-controls)] + hinted[:controls]
+
+
+def _select(stats, inventory, limits, objects, strategy='baseline', hinted_controls=1, excluded_keys=()):
     blobs = inventory['blobs']
     truncated = inventory['truncated']
     by_parent = _rights(blobs)
@@ -193,6 +228,10 @@ def _select(stats, inventory, limits, objects):
                  declarations=sorted(path for paths in by_parent.values() for path in paths))
     for path, (size, regular) in blobs.items():
         item = _candidate(stats['project'], path, size, regular, truncated, by_parent, blobs)
+        if strategy != 'baseline' or excluded_keys:
+            item['commit'] = stats['commit']
+        if (stats['project'].casefold(), stats['commit'], path) in excluded_keys:
+            item['reason'] = 'historical_selected'
         if item['reason'] == 'limit':
             groups[item['band']].append(item)
         else:
@@ -203,10 +242,13 @@ def _select(stats, inventory, limits, objects):
         group = groups[band]
         group.sort(key=lambda row: (len(row['flags']), row['expected_bytes'] * (1 if band == 'large' else -1),
                                     row['native_key']))
+        picked = {r['native_key'] for r in select_band(group, band, limits[band], strategy, hinted_controls)}
         for index, item in enumerate(group):
-            if index < limits[band]:
+            if item['native_key'] in picked:
                 chosen.append(item)
                 item['reason'] = 'selected'
+                if strategy != 'baseline':
+                    item['selection_role'] = 'hinted_control' if item['flags'] else 'clean_priority'
             else:
                 excluded['limit'] += 1
             objects.write(json.dumps(item, ensure_ascii=False) + '\n')
@@ -218,7 +260,7 @@ def _select(stats, inventory, limits, objects):
     return [_manifest_row(stats, item) for item in chosen]
 
 
-def _scan(row, folder, stats, limits, objects, seen):
+def _scan(row, folder, stats, limits, objects, seen, strategy='baseline', hinted_controls=1, excluded_keys=()):
     project = stats['project']
     if not re.fullmatch(r'[\w.-]+/[\w.-]+', project, re.ASCII):
         raise ValueError('Expected GitHub owner/repository')
@@ -240,7 +282,7 @@ def _scan(row, folder, stats, limits, objects, seen):
     stats['commit'] = _pin(folder / key, project, supplied, stats)
     seen[key] = stats
     inventory = _directory(folder / key, stats)
-    return _select(stats, inventory, limits, objects)
+    return _select(stats, inventory, limits, objects, strategy, hinted_controls, excluded_keys)
 
 
 def _write_report(path, result):
@@ -282,14 +324,19 @@ def _publish(output, result):
     return report
 
 
-def discover(projects, output, *, transport='raw', tree_source='api', limits=None, register=False):
+def discover(projects, output, *, transport='raw', tree_source='api', limits=None, register=False,
+             strategy='baseline', hinted_controls=1, history_objects=()):
     """Finish and validate the whole manifest before requesting any MySQL writes."""
+    if strategy not in ('baseline', 'clean_controls') or type(hinted_controls) is not int or hinted_controls < 0:
+        raise ValueError('Invalid strategy or hinted control count')
+    excluded_keys = history_keys(history_objects)
     limits = LIMITS if limits is None else limits
     if limits.keys() != LIMITS.keys() or any(type(n) is not int or n < 0 for n in limits.values()):
         raise ValueError('Each sample limit must be a non-negative integer')
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    result = dict(projects=[], limits=limits, register_errors=[], ids=[], registered=False)
+    result = dict(projects=[], limits=limits, register_errors=[], ids=[], registered=False,
+                  strategy=strategy, hinted_controls=hinted_controls, historical_selected=len(excluded_keys))
     rows, seen = [], {}
     with Path(projects).open(encoding='utf-8-sig', newline='') as stream, \
             (output / 'objects.jsonl.partial').open('w', encoding='utf-8') as objects:
@@ -305,7 +352,7 @@ def discover(projects, output, *, transport='raw', tree_source='api', limits=Non
                          blobs=0, selected=0, excluded={}, git_lookups=0, cached=False)
             start, before = time.monotonic(), http_client.stats()
             try:
-                rows.extend(_scan(row, output / 'trees', stats, limits, objects, seen))
+                rows.extend(_scan(row, output / 'trees', stats, limits, objects, seen, strategy, hinted_controls, excluded_keys))
             except (OSError, ValueError, TypeError, KeyError, EOFError, zlib.error, tarfile.TarError,
                     subprocess.SubprocessError) as exc:
                 stats.update(status='error', reason=f'{type(exc).__name__}: {exc}'[:500])

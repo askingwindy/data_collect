@@ -182,7 +182,7 @@ def eligible(store, row, require_fresh_quality=True):
     return check_eligibility(store, row, require_fresh_quality).text
 
 
-def record_quality(store, item_id, decision, reviewer, basis, counter):
+def record_quality(store, item_id, decision, reviewer, basis, counter, *, review_precondition=None):
     if decision not in ('passed', 'rejected') or not reviewer.strip() or not basis.strip():
         raise ValueError('Quality decision requires passed/rejected, independent reviewer and basis')
     rows = store.items([item_id])
@@ -233,6 +233,10 @@ def record_quality(store, item_id, decision, reviewer, basis, counter):
                 raise ValueError('Source changed body during review')
             if decision == 'passed' and text_issues(store, text_id)[1] != text_cutoff:
                 raise QualityHoldError('Text decision changed during quality review')
+            if review_precondition is not None:
+                # The human importer rechecks its separate source decisions
+                # after locking the current body and source group.
+                review_precondition()
             review_id = store.execute("INSERT INTO data_review(item_id,text_id,check_name,result,reason) "
                                       "VALUES(%s,%s,'independent_quality',%s,%s)", (item_id,text_id,decision,reason))
             passed, decisions = [], {}

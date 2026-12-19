@@ -17,7 +17,8 @@ from pymysql.constants import ER
 from .http_client import MAX_WAIT, HostDeferred, Opener as build_opener, retry_delay
 from .objects import text_key
 from .signatures import signature
-from .origins import archive_source, check_rfc, path_parts, read_archive_targets, reused_boundary, rfc_source, MAX_RIGHTS_BYTES
+from .origins import (archive_source, check_rfc, path_parts, read_archive_targets, reused_boundary,
+                      rfc_source, MAX_RIGHTS_BYTES, RFC_RIGHTS, RFC_RIGHTS_FETCH)
 from .store import ROOT, WORK, TaskOwnershipError
 from .text import clean, length_status, same_text
 
@@ -263,10 +264,14 @@ def archive_member(row, bundle):
     return files[key], files[witness], dict(proof, rights_member=witness)
 
 
-def read_rights(store, row):
+def read_rights(store, row, proof=None):
     url = row['rights_url']
     if row['channel'] == 'GitHub':
         url = url.replace('https://github.com/', 'https://raw.githubusercontent.com/', 1).replace('/blob/', '/', 1)
+    elif row['channel'] == 'RFC Editor' and url == RFC_RIGHTS:
+        # The original RFC and business record keep the published reference;
+        # fetch its now-canonical official terms page without arbitrary redirects.
+        url = RFC_RIGHTS_FETCH
     with request_native(store, row, url, ExactOriginRedirect(), rights=True) as response:
         check_response(response, ('text/plain', 'application/octet-stream', 'text/html'))
         data = bytearray()
@@ -283,6 +288,8 @@ def read_rights(store, row):
         if (response.url != url or not rights.strip()
                 or (row['channel'] == 'GitHub' and response.headers.get_content_type() == 'text/html')):
             raise ValueError('Invalid source rights response')
+        if proof is not None:
+            proof.update(rights_reference_url=row['rights_url'],rights_final_url=response.url)
     return rights
 
 
@@ -330,7 +337,7 @@ def fetch(store, row, bundle=None):
     if origin == 'rfc':
         note.update(check_rfc(raw, rfc_source(row)))
     if origin != 'archive' and not reused:
-        rights = read_rights(store, row)
+        rights = read_rights(store, row, note)
     note.update(native_key=row['native_key'], url=row['url'], expected_bytes=row['expected_bytes'],
                 received_bytes=len(raw), semantic_completeness='pending_review', rights_url=row['rights_url'],
                 rights_status='candidate_unreviewed', rights_bytes=len(rights))

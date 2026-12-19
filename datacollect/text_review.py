@@ -58,7 +58,8 @@ def _refresh(store, row, review, rejected):
                 unresolved=[r['review_id'] for r in pending])
 
 
-def resolve_text(store, text_id, decision, reviewer, basis, *, review_id=None, task_id=None):
+def resolve_text(store, text_id, decision, reviewer, basis, *, review_id=None, task_id=None,
+                 expected_task=None, elapsed_seconds=None):
     if (not reviewer.strip() or not basis.strip() or decision not in ('independent', 'reject')
             or (review_id is None) == (task_id is None)):
         raise ValueError('Specify one review or queued model task, decision, reviewer and basis')
@@ -84,6 +85,8 @@ def resolve_text(store, text_id, decision, reviewer, basis, *, review_id=None, t
             raise ValueError('No matching queued model task with CPU evidence')
         task = tasks[0]
         a, b = task['text_id_a'], task['text_id_b']
+    if expected_task is not None and task != expected_task:
+        raise ValueError('Task changed from the explicitly reviewed evidence')
     numbers = [a, b] if b else [a]
     # Read immutable objects outside the transaction, then recheck their bindings under row locks.
     sql = ('SELECT text_id,text_sha256,text_location,content_status FROM data_text '
@@ -110,6 +113,10 @@ def resolve_text(store, text_id, decision, reviewer, basis, *, review_id=None, t
                  check_name=finding['check_name'] if finding else 'queued_pair',
                  task_id=task['task_id'] if task else None, evidence_key=task['evidence_key'] if task else None,
                  sha256=[d.hex() for d in digests], rejected_text_id=text_id if decision == 'reject' else None)
+    if elapsed_seconds is not None:
+        if not isinstance(elapsed_seconds, (int, float)) or not 0 <= elapsed_seconds < float('inf'):
+            raise ValueError('Expected nonnegative finite review duration')
+        proof['elapsed_seconds'] = elapsed_seconds
     with transaction(store):
         if store.query(sql + ' FOR UPDATE', (numbers,)) != texts:
             raise ValueError('Text changed during review')

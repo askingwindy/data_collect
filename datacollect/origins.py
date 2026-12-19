@@ -18,6 +18,7 @@ MAX_TAR_BYTES = 512 * 1024 * 1024
 MAX_MEMBER_BYTES = 8 * 1024 * 1024
 MAX_RIGHTS_BYTES = 1 * 1024 * 1024
 RFC_RIGHTS = 'https://trustee.ietf.org/license-info'
+RFC_RIGHTS_FETCH = 'https://trustee.ietf.org/documents/trust-legal-provisions/'
 
 
 def path_parts(name):

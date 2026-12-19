@@ -16,13 +16,17 @@ def main():
     parser.add_argument('--output', required=True, help='Batch directory, including reusable pinned inventories')
     parser.add_argument('--tree-source', choices=['api', 'archive'], default='api')
     parser.add_argument('--transport', choices=['raw', 'archive', 'auto'], default='raw')
+    parser.add_argument('--strategy', choices=['baseline', 'clean_controls'], default='baseline')
+    parser.add_argument('--hinted-controls', type=int, default=1, help='At most this many hinted controls per project and byte band')
+    parser.add_argument('--history-objects', action='append', default=[], help='Previous objects.jsonl or discovery directory; exclude selected fixed commit+path')
     parser.add_argument('--register', action='store_true', help='Register after full validation, without consuming')
     for band, count in LIMITS.items():
         parser.add_argument(f'--{band}-limit', type=int, default=count)
     args = parser.parse_args()
     limits = {band: getattr(args, band + '_limit') for band in LIMITS}
     result = discover(args.projects, args.output, transport=args.transport, tree_source=args.tree_source,
-                      limits=limits, register=args.register)
+                      limits=limits, register=args.register, strategy=args.strategy,
+                      hinted_controls=args.hinted_controls, history_objects=args.history_objects)
     projects = result['projects']
     print(json.dumps(dict(projects=len(projects), complete=sum(p['status'] == 'complete' for p in projects),
                           selected=sum(p['selected'] for p in projects), registered=len(result['ids']),

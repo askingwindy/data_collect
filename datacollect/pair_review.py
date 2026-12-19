@@ -95,7 +95,7 @@ def check_hashes(store, task, *, lock=False):
         raise InvalidBody('Current text differs from pair task')
 
 
-def complete(store, task, answer):
+def complete(store, task, answer, *, human_only=False):
     decision = answer['decision']
     reason = answer['reason']
     if decision not in ('duplicate', 'independent', 'insufficient') or not isinstance(reason, str) or not reason.strip():
@@ -106,9 +106,11 @@ def complete(store, task, answer):
         require_current(store, task)
         proof = dict(task_id=task['task_id'], attempt_no=task['attempt_no'], worker=task['worker'],
                      evidence_key=task['evidence_key'], basis=reason)
+        if human_only:
+            proof.update(advice=decision, human_required=True)
         review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
-                               "VALUES(%s,%s,'pair_model',%s,%s)", (a, b, decision, json.dumps(proof, ensure_ascii=False)))
-        finish(store, task, review, hold=decision != 'independent')
+                               "VALUES(%s,%s,'pair_model',%s,%s)", (a, b, 'hold' if human_only else decision, json.dumps(proof, ensure_ascii=False)))
+        finish(store, task, review, hold=human_only or decision != 'independent')
     return review
 
 
@@ -145,6 +147,8 @@ def retry(store, task, error):
 
 def consume(store, worker, model, lease_seconds=600, *, priority='fifo'):
     """Adapter receives a stable task ID for receipt lookup and a changing attempt number."""
+    if callable(getattr(type(model), 'consume', None)):
+        return model.consume(store, worker, lease_seconds, priority=priority)
     task = claim(store, worker, lease_seconds, priority=priority)
     if not task:
         return None

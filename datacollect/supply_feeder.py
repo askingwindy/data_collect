@@ -3,10 +3,12 @@ import csv
 import json
 import re
 import time
-from urllib.parse import urlencode
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from threading import Event, Lock
+from urllib.parse import urlencode
 
 from . import http_client
 from .discovery import HINTS, LANGUAGES, _archive_url, _auto_transport, _manifest_row, _write_report, apply_batch_transport, discover
@@ -43,10 +45,11 @@ def history_keys(paths):
     return keys
 
 
-def inventory(directory, excluded, errors, *, min_bytes=100000):
+def inventory(directory, excluded, errors, *, min_bytes=100000, report=None):
     """Read pinned discovery outputs, retaining native source and licence paths."""
     directory = Path(directory)
-    report = json.loads((directory / 'discovery.json').read_bytes())
+    if report is None:
+        report = json.loads((directory / 'discovery.json').read_bytes())
     projects = {p['project']: p for p in report['projects'] if p['status'] == 'complete'
                 and not (p.get('origin') in ('search', 'catalog') and NON_ENGINEERING.search(p['project']))}
     rows = directory / 'eligible.jsonl'
@@ -57,19 +60,21 @@ def inventory(directory, excluded, errors, *, min_bytes=100000):
                 if (obj['reason'] != 'limit' or obj.get('channel', 'GitHub') != 'GitHub'
                         or obj['flags'] or obj['expected_bytes'] < min_bytes):
                     continue
-                if PROHIBITED.search(obj['project'] + '/' + obj['native_key']):
-                    errors.append(dict(source=obj['project'], line=line, reason='prohibited_source_or_path'))
-                    continue
-                # Cached eligible rows may have been scanned before the static asset hint.
-                if HINTS['static_asset'].search(obj['native_key'].lower()):
-                    continue
                 project = projects.get(obj['project'])
                 if not project:
                     continue
-                row = _manifest_row(dict(project, transport='raw'), obj)
-                key = identity(row)
+                # Check the identity before building URLs for thousands of already registered files.
+                key = identity(dict(obj, channel='GitHub'))
                 if key in excluded:
                     continue
+                if PROHIBITED.search(obj['project'] + '/' + obj['native_key']):
+                    errors.append(dict(source=obj['project'], line=line, reason='prohibited_source_or_path'))
+                    continue
+                # Apply new discovery hints even to previously inventoried rows with no flags.
+                path = obj['native_key'].lower()
+                if HINTS['static_asset'].search(path) or HINTS['generated'].search(path):
+                    continue
+                row = _manifest_row(dict(project, transport='raw'), obj)
                 excluded.add(key)
                 yield row, dict(obj, commit=project['commit'], channel='GitHub', reason='selected',
                                 tree_source=project.get('tree_source'), blob_bytes=project.get('blob_bytes'),
@@ -223,7 +228,7 @@ def search_page(cursor):
 
 
 def new_projects(output, seeds, excluded, count, search, errors, *, continuous=False, domain_rates=None,
-                 diagnostics=None, catalog=(), language_counts=None):
+                 diagnostics=None, catalog=(), language_counts=None, scans=None):
     """Persist unscanned search hits and cooldown across polling cycles and restarts."""
     path = output / 'search.json'
     state = json.loads(path.read_bytes()) if path.exists() else dict(cursor=0, pending=[], retry_at=0)
@@ -251,12 +256,14 @@ def new_projects(output, seeds, excluded, count, search, errors, *, continuous=F
     if (search and sum(license_priority(r) < 2 for r in pool.values()) < reserve
             and time.time() >= state['retry_at']):
         try:
-            for row in search_page(state['cursor']):
-                if relevant(row):
-                    current = pool.setdefault(row['project'].casefold(), row)
-                    current.update({k: row[k] for k in ('spdx', 'language') if row.get(k)})
-            state['cursor'] += 1
-            state['retry_at'] = time.time() + 10
+            page = scans.page(state['cursor']) if scans else search_page(state['cursor'])
+            if page is not None:
+                for row in page:
+                    if relevant(row):
+                        current = pool.setdefault(row['project'].casefold(), row)
+                        current.update({k: row[k] for k in ('spdx', 'language') if row.get(k)})
+                state['cursor'] += 1
+                state['retry_at'] = time.time() + 10
         except (OSError, ValueError, KeyError, TypeError) as exc:
             delay = getattr(exc, 'retry_after', None)
             state['retry_at'] = time.time() + max(60, delay or 0)
@@ -267,12 +274,16 @@ def new_projects(output, seeds, excluded, count, search, errors, *, continuous=F
         if diagnostics is not None:
             diagnostics.update(search_pending=len(pool), search_cursor=state['cursor'], search_retry_at=state['retry_at'])
     # Keep source hints even when a repository occurs on more than one list.
+    # In-flight search hits must stay in search.json until their directory is published.
+    active = {identity(dict(project=p, channel='GitHub', native_key=''))[1] for p in scans.jobs} if scans else set()
     available = {}
     for source, group in [('seed', curated), ('catalog', catalog), ('search', pool.values())]:
         for row in group:
             if source == 'catalog' and not relevant(row):
                 continue
             key = identity(dict(channel='GitHub', project=row['project'], native_key=''))[1]
+            if key in active:
+                continue
             entry = available.setdefault(key, dict(row, origin=source))
             for field in ('spdx', 'language'):
                 if row.get(field):
@@ -282,8 +293,10 @@ def new_projects(output, seeds, excluded, count, search, errors, *, continuous=F
         diagnostics['copyleft_last'] = sum(license_priority(r)==2 for r in available.values())
     # Soft quotas spread a round across domains and known languages. Reuse free places.
     selected, domains, languages = [], Counter(), Counter()
+    lanes = ('seed', 'search', 'catalog', 'search')
+    start = scans.lane if scans else 0
     for index in range(min(count, len(available))):
-        lane = ('seed', 'search', 'catalog', 'search')[index % 4] if continuous else 'search'
+        lane = lanes[(start + index) % len(lanes)] if continuous else 'search'
         def priority(row):
             lang, domain = row.get('language'), row.get('domain')
             return (license_priority(row), domains[domain], languages[lang] if lang else 0,
@@ -294,10 +307,12 @@ def new_projects(output, seeds, excluded, count, search, errors, *, continuous=F
         domains[row.get('domain')] += 1
         languages[row.get('language')] += 1
         selected.append(row)
+    if scans:
+        scans.lane = (start + len(selected)) % len(lanes)
     return selected
 
 
-def scan(output, project, tree_source, errors):
+def scan(output, project, tree_source, errors, *, stop=None):
     """One upstream per scan. A rate-limited tree can use its own public pinned archive."""
     folder = output / 'inventory' / project['project'].casefold()
     folder.mkdir(parents=True, exist_ok=True)
@@ -312,9 +327,14 @@ def scan(output, project, tree_source, errors):
     sources = ['api', 'archive'] if tree_source == 'auto' else [tree_source]
     if tree_source == 'auto' and http_client.github_wait('core') > http_client.MAX_WAIT:
         sources = ['archive']
+    report = None
     for source in sources:
-        report = discover(seeds, folder, tree_source=source, transport='raw',
-                          limits=dict(main=0, small=0, large=0))
+        # API workers may both need archive fallback. Keep archive scans serial.
+        with _archive_scan if source == 'archive' else nullcontext():
+            if stop and stop.is_set():
+                break
+            report = discover(seeds, folder, tree_source=source, transport='raw',
+                              limits=dict(main=0, small=0, large=0))
         stats = report['projects'][0]
         for field in ('spdx', 'language', 'origin'):
             if project.get(field):
@@ -334,10 +354,15 @@ def scan(output, project, tree_source, errors):
                            requests=stats['requests'], bytes_in=stats['bytes_in']))
         if not stats.get('commit') or 'HTTP 301' in stats['reason']:
             break
+    if report is None:
+        return None
     # Keep failed pins and inputs. Make at most two additional attempts, spaced out.
     if _requires_tree_api(project):
         report['projects'][0]['requires_tree_api'] = True
-    report.update(scan_attempts=attempts+1, retry_at=time.time()+1800*(attempts+1))
+    if stop and stop.is_set():
+        report.update(scan_attempts=attempts, retry_at=time.time())
+    else:
+        report.update(scan_attempts=attempts+1, retry_at=time.time()+1800*(attempts+1))
     _write_report(report_path, report)
     return None
 
@@ -348,6 +373,98 @@ def _requires_tree_api(project):
             project.get('tree_source') == 'archive' and project.get('status') == 'error'
             and ('exceeds the transport bound' in project.get('reason', '')
                  or 'Archive root differs from pinned repository' in project.get('reason', '')))
+
+
+_archive_scan = Lock()
+
+
+def _inspect(output, row, tree_source, stop):
+    if stop and stop.is_set():
+        return None
+    errors = []
+    try:
+        folder = scan(output, row, 'api' if _requires_tree_api(row) else tree_source, errors, stop=stop)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        errors.append(dict(source=row['project'], reason=str(exc)[:300]))
+        folder = None
+    return row, folder, errors
+
+
+def _record_scan(event, result):
+    if not result:
+        return
+    row, folder, errors = result
+    event['scanned'].append(row['project'])
+    event['errors'].extend(errors)
+    if folder:
+        event['completed_projects'] = event.get('completed_projects', 0) + 1
+    return folder
+
+
+class RollingScans:
+    """Keep bounded directory reads alive across polls. Only the caller touches MySQL and search.json."""
+
+    def __init__(self, workers, stop):
+        self.stop = stop
+        self.pool = ThreadPoolExecutor(max_workers=workers, initializer=http_client.discovery_worker,
+                                       initargs=(stop,))
+        self.jobs = {}
+        self.lane = 0
+        self.search = None
+        self.wake = Event()
+        self.before = http_client.stats()
+
+    def _submit(self, fn, *args):
+        future = self.pool.submit(fn, *args)
+        future.add_done_callback(lambda _: self.wake.set())
+        return future
+
+    def page(self, cursor):
+        if self.search is None:
+            self.search = self._submit(search_page, cursor)
+        if self.search.done():
+            future, self.search = self.search, None
+            return future.result()
+
+    def launch(self, output, projects, tree_source, event):
+        event['submitted'] = []
+        for row in projects:
+            name = row['project'].casefold()
+            if self.stop.is_set() or name in self.jobs:
+                continue
+            self.jobs[name] = self._submit(_inspect, output, row, tree_source, self.stop)
+            event['submitted'].append(row['project'])
+
+    def collect(self, event):
+        self.wake.clear()
+        for name, future in list(self.jobs.items()):
+            if future.done():
+                del self.jobs[name]
+                if not future.cancelled():
+                    _record_scan(event, future.result())
+
+    def measure(self, event):
+        # Include transfers while the coordinator slept or the ready queue was full.
+        now = http_client.stats()
+        event['network'] = {k: v - self.before[k] for k, v in now.items()}
+        self.before = now
+        event['scanning'] = sorted(self.jobs)
+        event['search_inflight'] = self.search is not None and not self.search.done()
+
+    def wait(self, seconds):
+        deadline = time.monotonic() + seconds
+        while not self.stop.is_set() and not self.wake.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            self.wake.wait(min(.25, left))
+
+    def close(self):
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        event = dict(status='stopped', scanned=[], registered=0, errors=[])
+        self.collect(event)
+        self.measure(event)
+        return event
 
 
 def register_batch(store, directory):
@@ -362,7 +479,7 @@ def register_batch(store, directory):
 
 def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, tree_source='auto',
          low_water=100, batch_size=100, project_limit=4, min_bytes=100000, continuous=False, stop=None,
-         catalog=(), scan_workers=1, max_per_project=128, max_raw_per_project=12):
+         catalog=(), scan_workers=1, max_per_project=128, max_raw_per_project=12, scans=None):
     """Inspect the live queue, then make at most one finite registration batch."""
     if min(low_water, batch_size, project_limit, min_bytes, scan_workers, max_per_project, max_raw_per_project) < 1:
         raise ValueError('Positive feed limits required')
@@ -370,6 +487,8 @@ def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, 
     output.mkdir(parents=True, exist_ok=True)
     queued = store.query("SELECT COUNT(*) AS n FROM data_candidate WHERE status='queued' AND next_run_at<=NOW(6)")[0]['n']
     event = dict(queued=queued, low_water=low_water, registered=0, errors=[], scanned=[])
+    if scans:
+        scans.collect(event)
     if stop and stop.is_set():
         return dict(event, status='stopped')
     if queued >= low_water:
@@ -386,9 +505,9 @@ def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, 
     known = {p for channel, p, _ in keys if channel == 'GitHub'}
     targets = []
 
-    def add(folder):
+    def add(folder, report=None):
         try:
-            for row, obj in inventory(folder, keys, event['errors'], min_bytes=min_bytes):
+            for row, obj in inventory(folder, keys, event['errors'], min_bytes=min_bytes, report=report):
                 if _archive_url(row['project'], obj['commit']) in oversized:
                     obj['archive_unavailable'] = True
                 targets.append((row, obj))
@@ -399,9 +518,13 @@ def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, 
     for folder in inventories:
         add(folder)
     retry = []
+    active = scans.jobs if scans else {}
     for report in sorted((output / 'inventory').glob('*/*/discovery.json')):
         folder = report.parent
-        known.add(f'{folder.parent.name}/{folder.name}')
+        name = f'{folder.parent.name}/{folder.name}'
+        if name in active:  # Its files may be between atomic publishes. Read after collect().
+            continue
+        known.add(identity(dict(project=name, channel='GitHub', native_key=''))[1])
         saved = json.loads(report.read_bytes())
         saved_project = saved['projects'][0]
         if (PROHIBITED.search(saved_project['project']) or
@@ -416,58 +539,53 @@ def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, 
             else:
                 retry.append(failed)
         if saved['projects'][0]['status'] == 'complete':
-            add(folder)
+            add(folder, saved)
 
     def choose():
         return schedule(targets, rates, outstanding, batch_size, max_per_project, max_raw_per_project)
 
-    if (len(targets) < batch_size or len(choose()) < batch_size) and not (stop and stop.is_set()):
+    # Submit only into free slots. Never wait for discovery before releasing local stock.
+    room = project_limit - len(active)
+    if room > 0 and (len(targets) < batch_size or len(choose()) < batch_size) and not (stop and stop.is_set()):
         event['discovery'] = dict(tree_wait_seconds=round(http_client.github_wait('core'), 1))
         projects = retry[:1]
-        if len(projects) < project_limit:
-            projects.extend(new_projects(output, seeds, known, project_limit-len(projects), search, event['errors'],
+        if len(projects) < room:
+            projects.extend(new_projects(output, seeds, known, room-len(projects), search, event['errors'],
                                          continuous=continuous, domain_rates=domain_rates,
                                          diagnostics=event['discovery'], catalog=catalog,
-                                         language_counts=language_counts))
+                                         language_counts=language_counts, scans=scans))
         # One coordinator owns the cursor, history and registration. Scans have disjoint directories.
         # Keep archive fallback serial during a long API cooldown.
         workers = min(scan_workers, len(projects)) or 1
         if tree_source == 'archive' or (tree_source == 'auto' and http_client.github_wait('core') > http_client.MAX_WAIT):
             workers = 1
-        event['scan_workers'] = workers
-
-        def inspect_project(row):
-            if stop and stop.is_set():
-                return None
-            errors = []
-            try:
-                folder = scan(output, row, 'api' if _requires_tree_api(row) else tree_source, errors)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                errors.append(dict(source=row['project'], reason=str(exc)[:300]))
-                folder = None
-            return row, folder, errors
-
-        def consume(results):
-            for result in results:
-                if result is None:
-                    continue
-                row, folder, errors = result
-                event['scanned'].append(row['project'])
-                event['errors'].extend(errors)
-                if folder:
-                    event['completed_projects'] = event.get('completed_projects', 0) + 1
-                    add(folder)
-        if workers == 1:
-            consume(map(inspect_project, projects))
+        if scans:
+            event['scan_workers'] = scan_workers
+            scans.launch(output, projects, tree_source, event)
         else:
-            with ThreadPoolExecutor(max_workers=workers) as executor:
-                consume(executor.map(inspect_project, projects))
+            # Bounded --once retains a single ordered, complete manifest.
+            event['scan_workers'] = workers
+            def inspect_project(row):
+                return _inspect(output, row, tree_source, stop)
+
+            def consume(results):
+                for result in results:
+                    folder = _record_scan(event, result)
+                    if folder:
+                        add(folder)
+            if workers == 1:
+                consume(map(inspect_project, projects))
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    consume(executor.map(inspect_project, projects))
     event['network'] = {k: v - before[k] for k, v in http_client.stats().items()}
     event['available'] = len(targets)
     if stop and stop.is_set():
         return dict(event, status='stopped')
     if not targets:
-        if event['scanned']:
+        if scans and (scans.jobs or scans.search):
+            event['idle_reason'] = 'scanning'
+        elif event['scanned']:
             event['idle_reason'] = 'no_new_files'
         elif event['discovery'].get('search_retry_at', 0) > time.time():
             event['idle_reason'] = 'search_wait'

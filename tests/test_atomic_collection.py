@@ -216,6 +216,16 @@ class AtomicTests(unittest.TestCase):
             self.assertEqual((current['status'],current['token_count'],current['text_id']),(status,count,None))
             self.assertIsNone(self.db.find_text(sha256(body).digest()))
 
+    def test_export_marker_retains_source_licence_and_count_without_entering_index(self):
+        body = b'// export by github.com/goplus/ixgo/cmd/qexp\npackage syscall\n// ' + self.prefix.encode()
+        item = self.db.register(dict(self.source('src/other.go', body), primary_language='Go'))
+        with patch('datacollect.pipeline.signature', side_effect=AssertionError('unexpected signature')):
+            saved = self.collect(self.db.claim([item], 'worker'), body)
+        self.assertEqual((saved['status'], saved['token_count'], saved['text_id']), ('rejected', 32768, None))
+        self.assertIn('qexp', saved['reason'])
+        self.assertEqual(self.db.objects.read(saved['raw_location']), body)
+        self.assertEqual(self.db.objects.read(saved['rights_location']), b'Fixture permission')
+
     def test_pair_order_and_opaque_digests(self):
         a,b = [self.collect(self.take(f'{i}.py',self.body+str(i).encode()),self.body+str(i).encode())
                for i in (1,2)]

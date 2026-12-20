@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 
 from . import http_client
+from .generated import GENERATED_PATH
 from .license_evidence import RIGHTS_NAME
 from .origins import (BoundedTarStream, CountedArchiveStream,
                       MAX_MEMBER_BYTES, MAX_RIGHTS_BYTES, path_parts)
@@ -29,9 +30,11 @@ LIMITS = {'main': 8, 'small': 2, 'large': 1}
 HINTS = {
     'test': re.compile(r'(^|[/_.-])(tests?|testing|testdata|fixtures?|specs?|benchmarks?)([/_.-]|$)|tests?\.\w+$'),
     'vendor': re.compile(r'(^|/)(vendor|third[_-]?party|node_modules|deps|external|vendored)/'),
-    'generated': re.compile(r'(^|[/_.-])(generated|autogen|min|pb|g|gen)([/_.-]|$)|\.d\.ts$'),
+    'generated': GENERATED_PATH,
     # Hint on distributed browser scripts, not every source file under e.g. Unity's Assets/.
     'static_asset': re.compile(r'(?:^|/)(?:(?:_?static|assets|public/js|ace-builds)/.+|'
+                               r'dist/plotly(?:-basic|-cartesian|-finance|-geo(?:-assets)?|-gl[23]d|-map)?|'
+                               r'swagger-ui/swagger-ui(?:-es-bundle(?:-core)?|-bundle|-standalone-preset)?|'
                                r'ace/(?:ace|(?:mode|worker|theme|ext|keybinding)-[^/]+))\.m?js$'),
     'header': re.compile(r'\.h(h|pp|xx)?$'),
 }

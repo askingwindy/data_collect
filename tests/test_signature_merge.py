@@ -412,11 +412,76 @@ merge_pending(Store(), workers=1, after_rename=kill)
         for i in range(201):
             self.add(str(i), bytes(8) + rng.randbytes(232))
         self.add('safe', rng.randbytes(240))
+        # Stop after one committed chunk. Retrying should only write the missing tail.
+        first = self.db.executemany
+        def interrupted(sql, values):
+            nonlocal first
+            if first is None:
+                raise OSError('interrupted')
+            first(sql, values)
+            first = None
+        with patch.object(self.db, 'executemany', side_effect=interrupted), self.assertRaises(OSError):
+            self.merge()
+        written = self.db.query("SELECT COUNT(*) n FROM data_review WHERE check_name='hot_bucket'")[0]['n']
+        self.assertTrue(0 < written < 201)
         result = self.merge()
+        self.assertEqual(result['new_hot_holds'], 201 - written)
         self.assertEqual((result['malformed'], result['hot_buckets'], result['pairs']), ([1], 1, 0))
         self.assertEqual(self.statuses(), ['pending_human'] * 202 + ['pending_review'])
         self.assertEqual(len(self.db.query("SELECT * FROM data_review WHERE check_name='hot_bucket'")), 201)
         self.assertEqual(len(self.db.query('SELECT * FROM data_text_signature')), 1)
+
+    @patch('datacollect.signature_index.HOT_LIMIT', 2)
+    def test_hot_growth_replay_and_resolution_do_not_duplicate_the_same_finding(self):
+        from datacollect.text_review import resolve_text, text_issues
+        rng = random.Random(15)
+        def add_member(n):
+            return self.add(str(n), b'\xff' * 8 + rng.randbytes(232))
+        a, b, c = map(add_member, range(3))
+        self.assertEqual(self.merge()['new_hot_holds'], 3)
+        old = text_issues(self.db, a)[0][0]
+        self.assertEqual(json.loads(old['reason'])['hash_u64'], 2**64 - 1)
+        resolve_text(self.db, a, 'independent', 'reviewer', 'verified', review_id=old['review_id'])
+        dedup.hold(self.db, a, None, 'hot_bucket', json.dumps(dict(json.loads(old['reason']), active=30)))
+        # A second historical receipt for b remains open even after the first is resolved.
+        first = text_issues(self.db, b)[0][0]
+        self.db.execute("INSERT INTO data_review(text_id,check_name,result,reason) "
+                        "VALUES(%s,'hot_bucket','hold',%s)",
+                        (b, json.dumps(dict(json.loads(first['reason']), active=7))))
+        resolve_text(self.db, b, 'independent', 'reviewer', 'verified', review_id=first['review_id'])
+        self.db.execute("UPDATE data_text SET content_status='eligible' WHERE text_id=%s", (b,))
+        d = add_member(4)
+        with patch.object(self.db.objects, 'backup_index', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                self.merge()
+        self.assertEqual(self.statuses(), ['pending_review'] + ['pending_human'] * 3)
+        self.assertEqual(self.merge()['new_hot_holds'], 0)
+        self.assertEqual(text_issues(self.db, a)[0], [])
+        self.assertEqual(len(text_issues(self.db, b)[0]), 1)
+        self.assertEqual(json.loads(text_issues(self.db, c)[0][0]['reason'])['active'], 3)
+        self.assertEqual(json.loads(text_issues(self.db, d)[0][0]['reason'])['active'], 4)
+        self.assertEqual(self.db.query("SELECT COUNT(*) n FROM data_review WHERE check_name='hot_bucket'"),
+                         [{'n': 5}])
+
+    def test_hot_keys_distinguish_band_and_hash_and_rollback_with_state(self):
+        from datacollect.text_review import text_issues
+        a, b = self.add('a'), self.add('b')
+        keys = [(BUCKETS[0], 0, [a, b]), (BUCKETS[1], 0, [a]), (BUCKETS[0], 1, [a])]
+        with patch.object(self.db, 'executemany', side_effect=OSError('write failed')):
+            with self.assertRaises(OSError):
+                dedup.hold_hot_buckets(self.db, keys)
+        self.assertEqual(self.statuses(), ['pending_review'] * 2)
+        self.assertEqual(text_issues(self.db, a)[0], [])
+        def submit():
+            db = Store()
+            try:
+                return dedup.hold_hot_buckets(db, keys)
+            finally:
+                db.close()
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sorted(job.result() for job in [pool.submit(submit) for _ in range(2)]), [0, 4])
+        self.assertEqual(dedup.hold_hot_buckets(self.db, keys), 0)
+        self.assertEqual([len(text_issues(self.db, n)[0]) for n in [a, b]], [3, 1])
 
     def test_missing_body_is_unresolved(self):
         self.add('a')

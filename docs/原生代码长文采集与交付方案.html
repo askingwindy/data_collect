@@ -228,7 +228,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
   <p id="acceptance"><a href="../request/03_文本-原生代码长文_技术规范书.pdf#page=8">交付目标</a>　至少 <b>1,600 万条</b>完整原生长文，每条 <b>≥ 32K Token</b>，全局文本重复率 <b>≤ 2%</b>，无大规模高度相似内容。</p>
   <div class="milestones" aria-label="三个进度口径">
     <a href="#manual"><b>01　首包复核 ↘</b><strong>30 份已回读</strong><span>1,800,642 Token · 独立人工抽检待回执</span></a>
-    <a href="#base-stock"><b>02　基础库存 ↘</b><strong>5,617 份唯一正文</strong><span>00:14 · 五进程运行，排队 110 件</span></a>
+    <a href="#base-stock"><b>02　基础库存 ↘</b><strong>5,702 份唯一正文</strong><span>00:23 · 采集已停，排队和在途均为 0</span></a>
     <a href="#customer-cases"><b>03　等待甲方确认 ↘</b><strong>终审与入选暂停</strong><span>保留原件和许可 · 暂不裁决近重复</span></a>
   </div>
   <p>保留原件与许可，逐件计数、按全文去重。<b>基础库存仍须核对许可、近重复和质量。</b> <a href="需求方确认单.md">查看 D01 确认单 ↗</a></p>
@@ -236,7 +236,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
 
 <section id="architecture">
   <h2><span>01</span>总体架构</h2>
-  <p><b>12 月 20 日 23:59 已恢复采集。</b> 补队、两路采集、归并与分钟读账持续运行。首日含主动暂停时段。近重复裁决、模型、机器终审与自动入选继续暂停，等待 D01 确认。<a href="#p0-live">查看真网对照 ↓</a> · <a href="#p0-replay">查看离线回放 ↓</a></p>
+  <p><b>12 月 21 日 00:23 已全部停机。</b> 五个后台进程已退出，首日读账 14.02 小时，含暂停时段。<a href="#rolling">查看三项提效改动 ↓</a>。近重复裁决、模型、机器终审与自动入选继续暂停，等待 D01 确认。<a href="#p0-live">查看真网对照 ↓</a> · <a href="#p0-replay">查看离线回放 ↓</a></p>
   <div class="inline-refs">
     <a href="#tech-solution">核心技术方案 ↓</a>
     <a href="#db-keys">11 表字段字典 ↓</a>
@@ -261,23 +261,23 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
   <p class="note">两套环境物理隔离，均使用 11 张无外键表。清洗后按 SHA-256 查全等，首次达标正文与签名在同一事务登记。<a href="sysdesign/运行模式与跨机复核.md">查看存储与跨机规则 ↗</a></p>
 
   <h3 id="python-schedule">角色进程分工与并发边界 <em class="ok">已落地核心进程</em></h3>
-  <p>本机 23:35 暂停补队和采集，23:59 恢复为 5 个常驻进程。归并任务临时使用的子进程和 MySQL 服务单列。</p>
+  <p>本机当前运行 0 个业务进程。下表说明停机前的五个进程如何分工。MySQL 服务继续保留。</p>
   <dl class="spec">
-    <div><dt>发现与采集</dt><dd>1 个补货进程查库存。2 个采集进程各自领取、下载、清洗和计数。访问同一主机时共同遵守 1 秒请求间隔和服务端冷却期限。</dd></div>
-    <div><dt>签名归并</dt><dd>1 个归并进程更新 46 桶索引，写入候选对。2 个全文核对进程、低重合复核和机器质审均已正常退出。普通全文核对也可直接判定公共上下文，因此一并暂停。</dd></div>
-    <div><dt>每分钟读账</dt><dd>1 个统计进程分开记录待下载、待核对和待决定三类任务。<a href="#reading">导入本机读数</a>可查看采集速度、全等唯一库存、待归并和待核对数量。</dd></div>
+    <div><dt>发现与采集</dt><dd>1 个补货进程查库存并统一登记。2 个采集进程分别领取、下载、清洗和计数。访问同一主机时共同遵守 1 秒请求间隔和服务端冷却期限。</dd></div>
+    <div><dt>签名归并</dt><dd>1 个归并进程更新 46 桶索引，写入候选对。全文核对和低重合复查可能直接结案，已提前暂停。机器质审也已暂停。</dd></div>
+    <div><dt>每分钟读账</dt><dd>1 个统计进程分开记录待下载、待核对和待决定三类任务。末次读数包含当时仍在收尾的统计进程。<a href="#reading">导入本机读数</a>可查看采集速度、全等唯一库存、待归并和待核对数量。</dd></div>
   </dl>
   <div class="workers" id="workers" hidden>
     <div class="adjust">
       <label for="worker-role">角色演示</label>
       <select id="worker-role" aria-label="选择处理角色">
-        <option value="collect" data-initial="2">采集与初筛</option>
-        <option value="discover" data-initial="1" data-single>发现与补货</option>
-        <option value="dedup" data-single>46 桶拉链查重</option>
+        <option value="collect" data-initial="0">采集与初筛</option>
+        <option value="discover" data-initial="0" data-single>发现与补货</option>
+        <option value="dedup" data-initial="0" data-single>46 桶拉链查重</option>
         <option value="cpu" data-initial="0">异步 CPU 文件核对</option>
         <option value="low" data-initial="0" data-single>低重合复查</option>
         <option value="quality" data-initial="0" data-single>机器质审与入选</option>
-        <option value="metrics" data-single>分钟读账</option>
+        <option value="metrics" data-initial="0" data-single>分钟读账</option>
         <option value="model" data-initial="0">模型复核（本轮停用）</option>
         <option value="verify" data-initial="0">第五层并行回读</option>
         <option value="select" data-initial="0" data-single>独立人工入选操作</option>
@@ -285,10 +285,10 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
       </select>
       <div class="stepper" role="group" aria-label="建议并发数">
         <button type="button" id="less" aria-label="减少一个进程">−</button>
-        <output id="worker-count" for="worker-role less more">2</output>
+        <output id="worker-count" for="worker-role less more">0</output>
         <button type="button" id="more" aria-label="增加一个进程">+</button>
       </div>
-      <code id="worker-key">workers.collect = 2</code>
+      <code id="worker-key">workers.collect = 0</code>
       <button type="button" id="restore">重置</button>
     </div>
     <div class="worker-result" id="worker-result" role="status"></div>
@@ -1057,14 +1057,22 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
     <div><dt>开始填写</dt><dd>本机打开 <code>work/首包审核/人工复核/开始复核.html</code>。独立审核人直接打开同目录的 <code>独立盲抽.html</code>。<a href="sysdesign/实际采集清洗前置补齐方案.md#首包独立抽检与随附核对">抽样依据与回执处理 ↗</a></dd></div>
   </dl>
 
-  <h3 id="base-stock">现在积累了多少可复用的正文？ <em>12 月 21 日 00:14:07</em></h3>
-  <p>原件和许可按来源分别保留，待甲方答复后可按原编号重新核对。以下为本机 dev 库。首包所在的独立库另计。</p>
+  <h3 id="base-stock">停机时留下了多少正文？ <em>12 月 21 日 00:23</em></h3>
+  <p>本机 dev 库按清洗后的全文计算。原件和许可按来源保留，可在甲方答复后按原编号复核。首包另库统计。</p>
   <dl class="spec">
-    <div><dt>登记 9,259 件</dt><dd>9,142 件登记了原件和许可的存储位置。完成计数 9,109 件，2,994 件低于 32,000 Token，223 件在 32,000 至 32,767 之间。</dd></div>
-    <div><dt>达长 5,892 件</dt><dd>按暂定的 32,768 Token 逐件检查。5,887 件通过基础筛查，扣除 270 件全等副本，留下 <b>5,617 份唯一正文</b>。</dd></div>
-    <div><dt>归并 5,613 份</dt><dd>待归并 4 份。待 CPU 初核 86,996 对，后续待复核 12,120 对。同一正文可能关联多对，提名不能直接计作重复。</dd></div>
-    <div><dt>终审已暂停</dt><dd>历史入选表保留 71 条。新配对可能使当前有效数下降，可在本页<a href="#reading">导入分钟读数</a>查看。该库分片分配、对外提交和客户验收均为 0。</dd></div>
+    <div><dt>登记 9,312 件</dt><dd>9,307 件有原件和许可的存储记录。完成计数 9,263 件，其中 3,055 件低于 32,000 Token，223 件在 32,000 至 32,767 之间。失败 44 件。</dd></div>
+    <div><dt>达长 5,985 件</dt><dd>按暂定的 32,768 Token 检查。5,980 件通过基础筛查，扣除 278 件全等副本，留下 <b>5,702 份唯一正文</b>，全部完成签名归并。</dd></div>
+    <div><dt>未结 112,847 对</dt><dd>100,727 对待 CPU 初核，12,120 对待后续复核，共涉及 4,651 份正文。提名本身不能证明重复。</dd></div>
+    <div><dt>终审已暂停</dt><dd>历史入选表保留 71 条，按停机时的依据仍有效 50 份。该库分片分配、对外提交和客户验收均为 0。<a href="#reading">导入末次读数</a></dd></div>
   </dl>
+  <h3 id="rolling">怎样让采集少等、少做无用功？ <em>停机后离线验证</em></h3>
+  <p>从 23:59 恢复到 00:19:53 最后一件完成，平均<b>每分钟新登记 13.7 件，完成计数 55.1 件</b>。消耗了 869 件旧任务，只补进 285 件。队列用完时，补队还在等目录。</p>
+  <dl class="spec">
+    <div><dt>先发已经备好的文件</dt><dd>原来一个慢仓会拖住整批，最长等了约 239 秒。现在主进程先登记已有库存，哪个仓先完成就先补哪一仓。用三批历史任务回放，慢仓返回前能发出的文件从 0 增到 <b>38/56 件</b>。最终清单一致，重复登记 0 件。</dd></div>
+    <div><dt>少下载批量生成的文件</dt><dd>停机前这一段净增 766 份，其中 <b>402 份</b>来自同一仓库的 Go 自动导出，均命中热桶。现在先看路径，跳过这类导出、特定 GPU 数据和打包脚本。取回后再核对文件头的生成声明。历史正文仍留在库内。</dd></div>
+    <div><dt>同一热桶问题只记一次</dt><dd>相同正文命中同一个桶键，成员数增加时不重复挂起。隔离库重放 26 批，写入从 107,409 行降到 <b>7,621 行</b>，用时从 47.98 秒降到 1.38 秒。402 份待确认正文全部保留。</dd></div>
+  </dl>
+  <p class="note">这些回放验证了发放顺序、筛选范围和写账耗时。真网下每分钟能多得到多少合格正文，仍需恢复后另测。<a href="供给与产能验证.md#停机与离线回放">核对三批清单、目录耗时和统计范围 ↗</a></p>
   <h3 id="p0-live">分仓取件后，供给跟得上采集吗？ <em>真网各 15 分钟</em></h3>
   <p>12 月 20 日 23:20 至 23:35 与 23:59 至次日 00:14 对照。两段都用 GitHub 认证和两路采集。恢复时有 869 件在排队，窗末有 <b>110 件排队</b>，另有 2 件处理中。</p>
   <dl class="spec">
@@ -1076,7 +1084,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
   <p class="note"><b>基础库存中有多少需要单独复核？</b>　00:10:07 首次在本库触发热桶。到 00:14:07，22 个超限键涉及 345 份不同正文，其中 345 份为本窗新增，均来自旧队列 goplus/ixgo。逐一回读对应原件开头，345 份包含 qexp 导出标记。 同一正文可能命中多个键，按正文编号只统计一次。<a href="sysdesign/重复性比较.md#12-月-21-日本库首次热桶">查看热桶原因 ↗</a></p>
   <p class="note"><b>两路采集怎样避免重复计数？</b>　领取时用行锁分工，提交时再核对尝试编号。同一份清洗正文只登记一个 SHA-256 和一个正文编号。两路进程分别处理了 ixgo 的原件 8298 和 8299，两份原件内容相同，正文都指向 5192，只增加一份库存。近重复仍待核对。</p>
   <h3 id="p0-replay">多开采集进程会更快吗？ <em>本机离线回放</em></h3>
-  <p><b>共享每秒一次的直取额度时，当前使用两路。</b> 用留存的真实原件和许可在独立库中重复处理，归档由成员重新打包。以下时间包含进程启动，未访问外网。</p>
+  <p><b>停机前用两路采集，共享每秒一次的直取额度。</b> 用留存的真实原件和许可在独立库中重复处理，归档由成员重新打包。以下时间包含进程启动，未访问外网。</p>
   <dl class="spec">
     <div><dt>137 件 · 不等待网络</dt><dd>1、2、4 个进程分别用时 27.90、14.61、9.73 秒。各档都得到 80 份达长唯一正文，未发现漏领、重领或内容差异。</dd></div>
     <div><dt>31 件 · 共享请求间隔</dt><dd>两路 23.57 秒，四路 23.80 秒。改为轮流选仓后，两路首次取到后排归档从 22.57 秒提前至 <b>5.49 秒</b>，其他仓不用等大仓全部取完。</dd></div>
@@ -1407,7 +1415,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
     low:'只复查已完成全文核对且满足低重合条件的任务，保留抽检和未决疑点。',
     quality:'按正文复查证据。合格时直接写入正式入选，后续遇到新疑点可以撤回。',
     metrics:'分别统计初始 900 件和全库。每分钟记录请求、供给、配对积压和当前有效入选。',
-    discover:'24×7 按不同上游目录分页推进，单行错误留因继续。',
+    discover:'同一进程管理搜索和登记。先发已有库存，任一仓完成后即可补队，归档目录串行读取。',
     dedup:'单次或间隔轮询，单个归并写入者调度多进程，处理 46 桶拉链归并、批量派单与 OSS 备份。',
     cpu:'核验原文、逻辑窗口及一致改名，写带行号片段和抽检标记。D01 等待期暂停此项。',
     model:'默认按到期顺序领取，可按预计释放正文数与风险排序。核租约和双方摘要后记账。',

@@ -5,10 +5,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Barrier
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from datacollect import discovery, supply_feeder as feeder
+from datacollect.http_client import get_stream
 from datacollect.pipeline import manifest
 from scripts.supply_feeder import next_wait, read_queue
 from scripts.catalog_projects import catalog_rows
@@ -299,6 +300,28 @@ class FeederTests(unittest.TestCase):
             read_queue(self.queue,event,history,3)
             self.assertEqual(next_wait(event,15),15)
 
+    def test_frequent_wakeups_keep_one_minute_of_claims(self):
+        history = []
+        event = dict(registered=0, low_water=5000)
+        with patch('scripts.supply_feeder.time.monotonic', side_effect=range(0, 121, 5)):
+            for i in range(25):
+                self.queue.pending = 250 - 10*i
+                read_queue(self.queue, event, history, 3)
+        self.assertEqual((event['estimated_claims_per_minute'], event['refill_water']), (120, 360))
+        self.assertEqual(len(history), 13)
+
+    def test_one_free_slot_still_rotates_discovery_sources(self):
+        scans = feeder.RollingScans(2, Event())
+        self.addCleanup(scans.close)
+        pending = [dict(project=f'Org/Search{i}') for i in range(28)]
+        (self.root/'search.json').write_text(json.dumps(dict(cursor=1, pending=pending, retry_at=0)))
+        origins = []
+        for _ in range(4):
+            picked = feeder.new_projects(self.root, self.seeds, set(), 1, True, [], continuous=True,
+                                         catalog=[dict(project='Org/Lib')], scans=scans)
+            origins.append(picked[0]['origin'])
+        self.assertEqual(origins, ['seed', 'search', 'catalog', 'search'])
+
     def test_spdx_priorities_keep_unknowns_and_do_not_promote_duplicate_copyleft(self):
         self.api.return_value=json.dumps(dict(items=[
             dict(full_name='Org/Demo',license={'spdx_id':'GPL-3.0-only'}),
@@ -328,6 +351,141 @@ class FeederTests(unittest.TestCase):
         self.assertEqual(result['transports'],{'archive':6})
         self.assertEqual((result['batch'],result['registered']),('000001',6))
         self.assertEqual(len({r['url'].split('#')[0] for r in self.queue.rows}),2)
+
+    def test_rolling_publishes_old_and_ready_stock_while_first_directory_waits(self):
+        self.api.return_value = tree(('weight.dat', 190*1024**2), *[(f'{i}.py', 132000) for i in range(3)])
+        self.cycle(max_raw_per_project=1)
+        self.queue.rows[0]['status'] = 'working'
+        self.seeds.write_text('project,domain,commit\n' + ''.join(
+            f'Org/{name},D,{REF}\n' for name in ('Slow', 'Fast', 'Next')))
+        stop, release, slow_started = Event(), Event(), Event()
+        scans = feeder.RollingScans(2, stop)
+        self.addCleanup(scans.close)
+        self.addCleanup(release.set)
+
+        def read(url):
+            if '/Slow/' in url:
+                slow_started.set()
+                self.assertTrue(release.wait(6))
+            return tree(('a.py', 150000))
+        self.api.side_effect = read
+        def run():
+            return self.cycle(continuous=True, stop=stop, scans=scans, project_limit=2, scan_workers=2,
+                              max_raw_per_project=2)
+        first = run()
+        self.assertTrue(slow_started.wait(3))
+        self.assertEqual(first['project_counts'], {'org/demo': 1})
+        self.queue.rows[1]['status'] = 'queued'
+        scans.jobs['org/fast'].result(3)
+        second = run()
+        self.assertEqual(second['project_counts'], {'org/fast': 1})
+        self.assertEqual(second['submitted'], ['Org/Next'])
+        self.assertFalse(scans.jobs['org/slow'].done())
+        scans.jobs['org/next'].result(3)
+        self.queue.rows[0]['status'] = 'pending_review'
+        self.assertEqual(run()['project_counts'], {'org/demo': 1, 'org/next': 1})
+        release.set()
+        scans.jobs['org/slow'].result(3)
+        self.assertEqual(run()['project_counts'], {'org/slow': 1})
+        self.assertEqual(len({feeder.identity(r) for r in self.queue.rows}), 6)
+        self.assertEqual(run()['registered'], 0)
+        self.assertEqual(self.api.call_count, 4)
+
+    def test_pending_search_hit_remains_durable_until_scan_has_published(self):
+        self.output.mkdir()
+        pending = self.output / 'search.json'
+        project = dict(project='Org/Slow', domain='D')
+        pending.write_text(json.dumps(dict(cursor=4, retry_at=feeder.time.time()+600, pending=[project])))
+        stop, release, started = Event(), Event(), Event()
+        scans = feeder.RollingScans(1, stop)
+        self.addCleanup(scans.close)
+        self.addCleanup(release.set)
+        def blocked(*args, **kwargs):
+            started.set()
+            self.assertTrue(release.wait(6))
+        with patch.object(feeder, 'scan', side_effect=blocked):
+            self.cycle(continuous=True, scans=scans, search=True, seeds=None, stop=stop)
+            self.assertTrue(started.wait(3))
+            event = self.cycle(continuous=True, scans=scans, search=True, seeds=None, stop=stop)
+            self.assertEqual(event['submitted'], [])
+            self.assertEqual(json.loads(pending.read_text())['pending'], [project])
+            stop.set()
+            release.set()
+            scans.jobs['org/slow'].result(3)
+        self.api.return_value = tree(('kept.py', 155000))
+        self.assertEqual(self.cycle(search=True, seeds=None)['registered'], 1)
+        self.assertEqual(self.queue.rows[0]['project'], 'Org/Slow')
+
+    def test_slow_search_does_not_serialize_directory_or_advance_cursor_early(self):
+        stop, release = Event(), Event()
+        scans = feeder.RollingScans(2, stop)
+        self.addCleanup(scans.close)
+        self.addCleanup(release.set)
+        self.api.return_value = tree(('a.py', 154000))
+        def search_page(cursor):
+            self.assertTrue(release.wait(6))
+            return [dict(project='Org/Cached', domain='C')]
+        def run():
+            return self.cycle(search=True, continuous=True, scans=scans, stop=stop, scan_workers=2)
+        with patch.object(feeder, 'search_page', side_effect=search_page) as search:
+            run()
+            scans.jobs['org/demo'].result(3)
+            self.assertEqual(run()['registered'], 1)
+            state = self.output / 'search.json'
+            self.assertEqual(json.loads(state.read_text())['cursor'], 0)
+            release.set()
+            scans.search.result(3)
+            self.assertEqual(run()['submitted'], ['Org/Cached'])
+            self.assertEqual(json.loads(state.read_text())['cursor'], 1)
+            scans.jobs['org/cached'].result(3)
+            self.assertEqual(run()['registered'], 1)
+            search.assert_called_once_with(0)
+
+    def test_interrupted_directory_remains_retryable_on_the_same_pin(self):
+        stop = Event()
+        def interrupted(*args, **kwargs):
+            stop.set()
+            raise InterruptedError('stopped')
+        self.api.side_effect = interrupted
+        result = self.cycle(stop=stop, tree_source='auto')
+        self.assertEqual(result['status'], 'stopped')
+        self.archive.assert_not_called()
+        self.api.side_effect = None
+        self.api.return_value = tree(('main.py', 174000))
+        self.assertEqual(self.cycle()['registered'], 1)
+        self.assertEqual(self.api.call_count, 2)
+        self.assertTrue(all(REF in c.args[0] for c in self.api.call_args_list))
+
+    def test_stopped_directory_threads_do_not_retry_or_sleep_during_cooldown(self):
+        stop = Event()
+        scans = feeder.RollingScans(1, stop)
+        self.addCleanup(scans.close)
+        stop.set()
+        with patch.object(feeder.http_client, '_pool') as pool, patch.object(
+                feeder.http_client, '_host_delay', return_value=0):
+            future = scans.pool.submit(get_stream, 'https://example.invalid/tree', bytes)
+            with self.assertRaises(InterruptedError):
+                future.result(3)
+            pool.return_value.request.assert_not_called()
+
+    def test_directory_download_checks_stop_between_chunks_and_releases_connection(self):
+        stop = Event()
+        scans = feeder.RollingScans(1, stop)
+        self.addCleanup(scans.close)
+        raw = Mock(status=200, headers={})
+        def consume(response):
+            response.read(16)
+            stop.set()
+            response.read(16)
+        raw.read.return_value = b'a'*16
+        with patch.object(feeder.http_client, '_pool') as pool, patch.object(
+                feeder.http_client, '_host_delay', return_value=0):
+            pool.return_value.request.return_value = raw
+            future = scans.pool.submit(get_stream, 'https://example.invalid/tree', consume)
+            with self.assertRaises(InterruptedError):
+                future.result(3)
+        raw.read.assert_called_once_with(16)
+        raw.release_conn.assert_called_once()
 
     def test_failed_inventory_cools_down_and_retries_same_pin_at_most_twice(self):
         self.api.side_effect=OSError('network')

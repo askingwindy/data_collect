@@ -22,6 +22,25 @@ _totals = dict(requests=0, bytes_in=0)
 _thread = threading.local()
 
 
+def discovery_worker(stop):
+    """Only directory threads stop early. Claimed collection jobs finish as usual."""
+    _thread.discovery_stop = stop
+
+
+def _check_stop():
+    stop = getattr(_thread, 'discovery_stop', None)
+    if stop is not None and stop.is_set():
+        raise InterruptedError('Discovery stopped')
+
+
+def _wait(seconds):
+    stop = getattr(_thread, 'discovery_stop', None)
+    if stop is None:
+        time.sleep(seconds)
+    elif stop.wait(seconds):
+        raise InterruptedError('Discovery stopped')
+
+
 def stats(*, local=False):
     if local:
         return dict(requests=getattr(_thread, 'requests', 0), bytes_in=getattr(_thread, 'bytes_in', 0))
@@ -149,6 +168,7 @@ def _pace(url):
     if not 0 <= interval <= MAX_WAIT:
         raise ValueError('DATACOLLECT_HTTP_INTERVAL must be between 0 and 60 seconds')
     while True:
+        _check_stop()
         delay = _host_delay(host + '.' + resource) if resource else 0
         if delay <= 0:
             delay = _host_delay(host, interval)
@@ -156,7 +176,7 @@ def _pace(url):
             return
         if delay > MAX_WAIT:
             raise HostDeferred(url, delay)
-        time.sleep(delay)
+        _wait(delay)
 
 
 @lru_cache(maxsize=8)
@@ -180,6 +200,7 @@ class Response:
         self.raw.release_conn()
 
     def read(self, size=-1):
+        _check_stop()
         data = self.raw.read(size)
         self.size += len(data)
         _count('bytes_in', len(data))
@@ -238,12 +259,13 @@ def get_stream(url, consume):
                     raise IncompleteRead(b'')
                 return result
         except (OSError, IncompleteRead, urllib3.exceptions.HTTPError) as error:
+            _check_stop()
             delay = retry_delay(error, attempt)
             if delay is None or delay > MAX_WAIT:
                 if isinstance(error, OSError):
                     raise
                 raise OSError(str(error)) from error
-            time.sleep(delay)
+            _wait(delay)
 
 
 def get_bytes(url, *, max_bytes=32 * 1024 * 1024):

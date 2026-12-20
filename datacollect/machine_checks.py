@@ -5,6 +5,7 @@ import re
 from urllib.parse import unquote, urlsplit
 
 from .discovery import HINTS, LANGUAGES, LICENSE
+from .generated import generated_header
 from .license_evidence import member_scope
 from .origins import archive_source, reused_boundary
 from .pair_triage import source_context
@@ -146,7 +147,8 @@ def assess(row, text, rights, note):
         reasons.append('license_conflict')
     elif family == 'Apache-2.0' and not re.search(r'(?i)\bcopyright\b.+\w', text[:4096]):
         reasons.append('attribution_missing')
-    if _RESTRICTION.search(text[:4096]) or _PROHIBITED.search(text) or screen(row, text, rights):
+    if (_RESTRICTION.search(text[:4096]) or _PROHIBITED.search(text)
+            or screen(row, text, rights, check_generated=False)):
         reasons.append('restricted_or_prohibited')
     if (note.get('semantic_change_review_required') is not False
             or any(e['line'] <= 30 or e['context'] != 'comment' for e in note['anonymization_events'])):
@@ -163,7 +165,8 @@ def assess(row, text, rights, note):
     path = row['native_key'].lower()
     if not source_context([row])['trusted'] or _BUNDLED.search(path):
         reasons.append('unconfirmed_origin_or_third_party')
-    if HINTS['generated'].search(path) or _GENERATED.search(text[:8192]):
+    if (HINTS['generated'].search(path) or HINTS['static_asset'].search(path)
+            or _GENERATED.search(text[:8192]) or generated_header(path, text)):
         reasons.append('generated_or_bundled')
     if LANGUAGES.get(PurePosixPath(row['native_key']).suffix) != language or HINTS['header'].search(path):
         reasons.append('language_or_header_review')

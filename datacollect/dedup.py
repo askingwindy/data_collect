@@ -1,4 +1,5 @@
 """Single index writer, independent of the collection queue and model consumers."""
+from collections import defaultdict
 from contextlib import contextmanager
 from hashlib import file_digest
 import json
@@ -7,6 +8,7 @@ import shutil
 
 from .pair_review import transaction
 from .signature_index import BASE, BUCKETS, finish_renames, stage, publish, sync_dir, valid_blob
+from .text_review import parse_text_issues
 
 ACTIVE = ('pending_review', 'pending_dedup', 'pending_model', 'pending_human', 'eligible', 'selected')
 
@@ -62,8 +64,21 @@ def pending(store, limit, page=1000):
     return rows, malformed
 
 
+def _hot_key(reason):
+    try:
+        proof = json.loads(reason)
+        if isinstance(proof['bucket'], str) and type(proof['hash_u64']) is int:
+            return proof['bucket'], proof['hash_u64']
+    except (ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
 def hold(store, a, b, check, reason):
     """Keep an unresolved issue visible without blocking unrelated texts."""
+    if check == 'hot_bucket' and b is None and (key := _hot_key(reason)) is not None:
+        _record_hot(store, {a: {key: reason}})
+        return
     with transaction(store):
         store.execute("UPDATE data_text SET content_status='pending_human' WHERE text_id IN (%s,%s) "
                       "AND content_status IN ('pending_dedup','pending_review','eligible','selected','pending_model')",
@@ -72,6 +87,55 @@ def hold(store, a, b, check, reason):
                            'AND check_name=%s AND reason=%s LIMIT 1', (a, b, check, reason)):
             store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
                           "VALUES(%s,%s,%s,'hold',%s)", (a, b, check, reason))
+
+
+def hold_hot_buckets(store, hot):
+    """Keep one finding per text and bucket key. The first active count is evidence only."""
+    by_text = defaultdict(dict)
+    for name, key, members in hot:
+        reason = json.dumps(dict(bucket=name, hash_u64=key, active=len(members)))
+        for number in members:
+            by_text[number][name, key] = reason
+    return _record_hot(store, by_text)
+
+
+def _record_hot(store, by_text):
+    numbers = sorted(by_text)
+    added = 0
+    for start in range(0, len(numbers), 128):
+        batch = numbers[start:start + 128]
+        with transaction(store):
+            # Serialize with text resolutions, using the same row order as pair dispatch.
+            texts = store.query("SELECT text_id,content_status FROM data_text WHERE text_id IN %s "
+                                "ORDER BY text_id FOR UPDATE", (batch,))
+            ledger = store.query(
+                "SELECT review_id,text_id,related_text_id,check_name,result,reason "
+                "FROM data_review FORCE INDEX (by_text) WHERE text_id IN %s "
+                "AND item_id IS NULL AND related_text_id IS NULL "
+                "AND ((check_name='hot_bucket' AND result='hold') OR check_name='text_resolution') "
+                "ORDER BY review_id", (batch,))
+            # Previously resolved keys also count as seen. Keep every earlier receipt,
+            # including multiple still-open findings for the same key.
+            for row in ledger:
+                if row['check_name'] == 'hot_bucket':
+                    by_text[row['text_id']].pop(_hot_key(row['reason']), None)
+            pending = {r['text_id'] for r in parse_text_issues(ledger)[0]}
+            changed, values = [], []
+            for text in texts:
+                number, status = text['text_id'], text['content_status']
+                if status not in ACTIVE:
+                    continue
+                if status != 'pending_human' and (by_text[number] or number in pending):
+                    changed.append(number)
+                values.extend((number, 'hot_bucket', 'hold', reason) for reason in by_text[number].values())
+            if changed:
+                store.execute("UPDATE data_text SET content_status='pending_human' WHERE text_id IN %s",
+                              (changed,))
+            if values:
+                store.executemany("INSERT INTO data_review(text_id,check_name,result,reason) "
+                                  "VALUES(%s,%s,%s,%s)", values)
+                added += len(values)
+    return added
 
 
 def dispatch(store, pairs):
@@ -158,10 +222,7 @@ def merge_pending(store, *, limit=100000, workers=2, cache_size=16, after_rename
         bits = bitmap(store)
         state, pairs, hot = stage(folder, rows, bits, workers)
         state['malformed'] = malformed
-        for name, key, members in hot:
-            reason = json.dumps(dict(bucket=name, hash_u64=key, active=len(members)))
-            for number in members:
-                hold(store, number, None, 'hot_bucket', reason)
+        state['new_hot_holds'] = hold_hot_buckets(store, hot)
         state['queued_cpu'] = dispatch(store, pairs)
         state['existing'] = len(pairs) - state['queued_cpu']
         publish(folder, state, after_rename)

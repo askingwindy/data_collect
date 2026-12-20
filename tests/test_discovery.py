@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from datacollect import http_client as http
-from datacollect.discovery import discover
+from datacollect.discovery import apply_batch_transport, discover
 from datacollect.pipeline import manifest, validate_origin
 
 REF = 'a' * 40
@@ -69,6 +69,46 @@ class DiscoveryTest(unittest.TestCase):
         self.git.assert_called_once()
         self.api.assert_called_once()
 
+    def test_batch_transport_uses_actual_subset_commit_and_tree_origin(self):
+        self.api.return_value = tree(('LICENSE', 20), ('src/a #.py', 230000), ('b.py', 200000),
+                                     ('c.py', 140000), ('d.py', 150000))
+        p, = self.scan()['projects']
+        objects = self.objects()
+        rows = manifest(self.out / 'manifest.csv')
+        targets = [(row, dict(objects[row['native_key']], commit=REF, tree_source='api',
+                              blob_bytes=p['blob_bytes'])) for row in rows]
+        apply_batch_transport(targets[:2])
+        self.assertEqual([validate_origin(row) for row in rows], ['github_raw'] * 4)
+        targets[-1][1]['commit'] = 'b' * 40
+        with self.assertRaisesRegex(ValueError, 'fixed commit'):
+            apply_batch_transport(targets[-1:])
+        for key in ('url', 'rights_url'):
+            targets[-1][0][key] = targets[-1][0][key].replace(REF, 'b' * 40)
+        apply_batch_transport(targets)
+        self.assertEqual([validate_origin(row) for row in rows], ['archive'] * 3 + ['github_raw'])
+        self.assertTrue(rows[0]['url'].endswith('#src/a%20%23.py'))
+        self.assertTrue(rows[0]['rights_url'].endswith('#LICENSE'))
+        for row, obj in targets:
+            for key in ('url', 'rights_url'):
+                row[key] = row[key].replace('b' * 40, REF)
+            obj.update(commit=REF, blob_bytes=49*1024**2)
+        apply_batch_transport(targets)
+        self.assertTrue(all(validate_origin(row) == 'github_raw' for row in rows))
+        targets[0][1]['tree_source'] = 'archive'
+        apply_batch_transport(targets[:1])
+        self.assertEqual(validate_origin(rows[0]), 'archive')
+        self.assertEqual(rows[0]['expected_bytes'], 230000)
+
+    def test_archive_inventory_default_and_auto_preserve_exported_lengths_for_one_member(self):
+        self.stream.side_effect = lambda url, consumer: consumer(io.BytesIO(archive()))
+        for mode in (None, 'auto'):
+            p, = self.scan(tree_source='archive', transport=mode)['projects']
+            self.assertEqual(p['transport'], 'archive')
+            row, = manifest(self.out / 'manifest.csv')
+            self.assertEqual(validate_origin(row), 'archive')
+            self.assertEqual(row['expected_bytes'], '128001')
+        self.stream.assert_called_once()
+
     def test_stratification_limits_and_hints(self):
         self.api.return_value = tree(('LICENSE', 3), ('src/logic.py', 128000), ('src/worker.cc', 511999),
                                      ('test/demo.py', 500000), ('vendor/b.js', 500000), ('src/header.h', 510000),
@@ -79,7 +119,8 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(p['blobs'], sum(p['excluded'].values()) + 4)
         rows = manifest(self.out / 'manifest.csv')
         self.assertEqual([r['native_key'] for r in rows], ['src/worker.cc', 'src/logic.py', 'b.go', 'd.c'])
-        self.assertTrue(all(validate_origin(r) == 'archive' for r in rows))
+        # Four targets save three slots, but the unselected 9 MiB object makes this export too expensive.
+        self.assertTrue(all(validate_origin(r) == 'github_raw' for r in rows))
         objs = self.objects()
         self.assertEqual(objs['test/demo.py']['flags'], ['test'])
         self.assertEqual(objs['vendor/b.js']['flags'], ['vendor'])

@@ -1,18 +1,18 @@
 import argparse
+from contextlib import closing, nullcontext
 import json
 import os
 import socket
-import signal
-from threading import Event
 
 from .pipeline import manifest, register_manifest, run
 from .preview import export, verify
 from .store import ROOT, WORK, Store
 from .text import CounterTokens
+from .worker import stop_on_signal
 
 
 def main():
-    parser = argparse.ArgumentParser(description='DataCollect 未审核内部小样 CLI')
+    parser = argparse.ArgumentParser(allow_abbrev=False, description='DataCollect 未审核内部小样 CLI')
     parser.add_argument('command', choices=['init', 'register', 'run', 'status', 'retry', 'recover',
                                            'export', 'verify', 'quality', 'holds', 'resolve-hold',
                                            'semantic-review', 'delivery', 'delivery-verify'])
@@ -21,6 +21,7 @@ def main():
     parser.add_argument('--directory', help='Preview directory, or a separate directory for a delivery batch')
     parser.add_argument('--worker')
     parser.add_argument('--continuous', action='store_true', help='Poll registered tasks until stopped')
+    parser.add_argument('--max-batches', type=int, help='Run up to N registered queue claims, stopping when idle')
     parser.add_argument('--item', type=int)
     parser.add_argument('--reason')
     parser.add_argument('--decision', choices=['passed', 'rejected'])
@@ -32,6 +33,8 @@ def main():
     args = parser.parse_args()
     if args.continuous and (args.command != 'run' or args.manifest):
         parser.error('--continuous consumes the registered queue only. Register a manifest separately')
+    if args.max_batches is not None and (args.command != 'run' or args.manifest or args.continuous or args.max_batches < 1):
+        parser.error('run --max-batches requires a positive limit and a previously registered queue, without --manifest or --continuous')
     args.manifest = args.manifest or str(ROOT / 'examples/pilot.csv')
     if args.command in ('export', 'verify') and not args.directory:
         args.directory = str(WORK / 'preview')
@@ -39,13 +42,7 @@ def main():
         stats = verify(args.directory, CounterTokens(args.tokenizer))
         print(json.dumps(stats, ensure_ascii=False))
         return
-    store = Store()
-    stop = Event()
-    handlers = {}
-    try:
-        if args.command == 'run':
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                handlers[sig] = signal.signal(sig, lambda *_: stop.set())
+    with stop_on_signal() if args.command == 'run' else nullcontext() as stop, closing(Store()) as store:
         if args.command == 'init':
             try:
                 store.init()
@@ -102,13 +99,18 @@ def main():
             store.retry(args.item, args.reason, args.worker if args.command == 'recover' else None)
             print(json.dumps({'item_id': args.item, 'status': 'queued'}))
             return
-        if args.continuous:
+        if args.continuous or args.max_batches is not None:
             worker = args.worker or f'{socket.gethostname()}:{os.getpid()}'
             counter = CounterTokens(args.tokenizer)
+            batches = 0
             try:
-                while not stop.is_set():
-                    if not run(store, None, worker, counter, once=True, stop=stop):
+                while not stop.is_set() and (args.continuous or batches < args.max_batches):
+                    if run(store, None, worker, counter, once=True, stop=stop):
+                        batches += 1
+                    elif args.continuous:
                         stop.wait(2)
+                    else:
+                        break
                 return
             except KeyboardInterrupt:
                 return
@@ -133,10 +135,6 @@ def main():
                               for r in items], ensure_ascii=False, indent=2))
         else:
             print(json.dumps(export(store, ids, CounterTokens(args.tokenizer), args.directory), ensure_ascii=False))
-    finally:
-        for sig, handler in handlers.items():
-            signal.signal(sig, handler)
-        store.close()
 
 
 if __name__ == '__main__':

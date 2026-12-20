@@ -227,6 +227,104 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(self.merge()['queued_cpu'], 1)
         self.assertEqual(pair_review.verify_one(self.db, 'cpu')['status'], 'queued')
 
+    def low_overlap_fixture(self, count=2):
+        # One shared skeleton band, independent bodies and two distinct, complete source records.
+        for i in range(1, count+1):
+            body = ''.join(f'int x_{i}_{j} = {i*200+j};\n' for j in range(110))
+            blob = bytearray([i]*240)
+            blob[112:120] = bytes(8)
+            number = self.add(str(i), body=body, blob=bytes(blob))
+            project = f'fixture/repo-{i}'
+            url = f'https://raw.githubusercontent.com/{project}/main/file.c'
+            rights = f'https://github.com/{project}/blob/main/LICENSE'
+            item = self.db.register(dict(channel='GitHub', project=project, native_key='file.c', kind='code',
+                url=url, rights_url=rights, expected_bytes=len(body), primary_language='C', domain='test', type='code'))
+            key = self.db.objects.put(f'raw/{item}', body.encode())
+            licence = self.db.objects.put(f'rights/{item}', b'fixture')
+            note = dict(origin='github_raw', url=url, native_key='file.c', expected_bytes=len(body),
+                        rights_url=rights, rights_location=licence, rights_bytes=7)
+            self.db.execute("UPDATE data_candidate SET text_id=%s,status='pending_review',raw_location=%s,"
+                            "rights_location=%s,boundary_note=%s WHERE item_id=%s",
+                            (number, key, licence, json.dumps(note), item))
+        self.assertEqual(self.merge()['queued_cpu'], count*(count-1)//2)
+
+    def test_queued_low_overlap_preserves_observation_and_other_open_pairs(self):
+        self.low_overlap_fixture(3)
+        for rate in (0, 1, 0):
+            pair_review.verify_one(self.db, 'cpu', audit_rate=rate)
+        one, audit, three = self.tasks()
+        self.assertEqual(pair_review.queued_low_overlap_ids(self.db), [1,3])
+        self.assertEqual(pair_review.queued_low_overlap_ids(self.db,after=1,limit=1), [3])
+        self.assertEqual(pair_review.queued_low_overlap(self.db, 1, 'cpu')['status'], 'eligible')
+        self.assertEqual(pair_review.queued_low_overlap(self.db, 2, 'cpu', apply=True)['status'], 'skipped')
+        self.assertEqual(self.tasks(), [one, audit, three])
+        result = pair_review.queued_low_overlap(self.db, 1, 'cpu', apply=True)
+        self.assertEqual(result['decision'], 'low_overlap')
+        self.assertEqual(self.statuses(), ['pending_model']*3)
+        self.assertEqual(pair_review.queued_low_overlap(self.db, 1, 'cpu', apply=True)['status'], 'superseded')
+        self.assertEqual(pair_review.queued_low_overlap(self.db, 3, 'cpu', apply=True)['status'], 'done')
+        self.assertEqual(self.statuses(), ['pending_model','pending_review','pending_model'])
+        self.assertEqual(self.tasks()[1], audit)
+        self.assertFalse(pair_review.queued_low_overlap_ids(self.db))
+        self.assertEqual(self.tasks()[0]['evidence_key'], one['evidence_key'])
+        self.assertFalse(pair_review.evidence(self.db, one)['differences']['triage']['auto_closed'])
+        rows = self.db.query("SELECT * FROM data_review WHERE check_name='pair_cpu' ORDER BY review_id")
+        self.assertEqual(len(rows), 2)
+        proof = json.loads(rows[0]['reason'])
+        self.assertEqual(proof['source_item_ids'], [1,2])
+        self.assertEqual(proof['worker'], 'cpu')
+        self.assertTrue(proof['auto_closed'])
+        self.assertEqual(proof['evidence_key'], one['evidence_key'])
+        self.assertFalse(self.db.query("SELECT * FROM data_selection"))
+
+    def test_queued_low_overlap_rechecks_material_aliases_history_and_current_task(self):
+        self.low_overlap_fixture()
+        pair_review.verify_one(self.db, 'cpu', audit_rate=0)
+        task = self.tasks()[0]
+        def close():
+            return pair_review.queued_low_overlap(self.db, 1, 'cpu', apply=True)['status']
+        for location in ('raw/1', 'rights/2', task['evidence_key'], text_key(task['sha_b'])):
+            path = self.db.work / location
+            original = path.read_bytes()
+            path.unlink()
+            self.assertEqual(close(), 'skipped')
+            path.write_bytes(original)
+        self.db.execute("UPDATE data_candidate SET text_id=1 WHERE item_id=2")
+        self.assertEqual(close(), 'skipped')
+        self.db.execute("UPDATE data_candidate SET text_id=2 WHERE item_id=2")
+        original = pair_review._verified_aliases
+        def race(*args):
+            aliases = original(*args)
+            self.db.execute("UPDATE data_pair_review_task SET attempt_no=1 WHERE task_id=1")
+            return aliases
+        with patch.object(pair_review, '_verified_aliases', side_effect=race):
+            self.assertEqual(close(), 'superseded')
+        self.db.execute("UPDATE data_pair_review_task SET attempt_no=0 WHERE task_id=1")
+        self.db.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
+                        "VALUES(1,2,'pair_human','deferred','{}')")
+        self.assertEqual(close(), 'skipped')
+        self.assertEqual(self.tasks()[0], task)
+        self.assertFalse(self.db.query("SELECT * FROM data_review WHERE check_name='pair_cpu'"))
+
+    def test_new_cpu_auto_closure_requires_bound_original_and_rights(self):
+        self.low_overlap_fixture(3)
+        result = pair_review.verify_one(self.db, 'cpu', allow_low_overlap=True, audit_rate=0)
+        self.assertEqual(result['decision'], 'low_overlap')
+        (self.db.work/'rights/3').unlink()
+        result = pair_review.verify_one(self.db, 'cpu', allow_low_overlap=True, audit_rate=0)
+        self.assertEqual(result['status'], 'queued')
+        self.assertEqual(result['triage']['review_route'], 'human_source')
+        self.assertFalse(pair_review.queued_low_overlap_ids(self.db))
+
+    def test_new_cpu_auto_closure_does_not_rely_on_stale_body_cache(self):
+        self.low_overlap_fixture(3)
+        pair_review.verify_one(self.db, 'cpu', audit_rate=0)
+        first = self.tasks()[0]
+        (self.db.work/text_key(first['sha_a'])).unlink()
+        result = pair_review.verify_one(self.db, 'cpu', allow_low_overlap=True, audit_rate=0)
+        self.assertEqual(result['decision'], 'hold')
+        self.assertFalse(self.db.query("SELECT * FROM data_review WHERE check_name='pair_cpu'"))
+
     def test_new_old_new_new_and_lru(self):
         self.add('a')
         self.merge()
@@ -385,7 +483,7 @@ merge_pending(Store(), workers=1, after_rename=kill)
         self.assertEqual(pair_review.consume(self.db, 'model', model)['status'], 'done')
         self.assertEqual(self.statuses(), ['pending_review'] * 4)
         self.assertEqual([r['check_name'] for r in self.db.query('SELECT * FROM data_review ORDER BY review_id')],
-                         ['pair_cpu', 'pair_triage', 'pair_model'])
+                         ['pair_triage', 'pair_cpu', 'pair_triage', 'pair_model'])
 
     def test_cpu_retry_expiry_and_late_result(self):
         self.add('a')

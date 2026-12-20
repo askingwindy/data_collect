@@ -7,6 +7,7 @@ from itertools import combinations
 import json
 import os
 from pathlib import Path
+import signal
 from struct import Struct
 
 import numpy as np
@@ -144,6 +145,13 @@ def finish_renames(folder, after_rename=None):
     sync_dir(folder)
 
 
+def _finish_bucket():
+    # Ctrl-C reaches the whole terminal group. The parent owns the merge and
+    # handles shutdown after publishing; child processes must finish their jobs.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+
 def stage(folder, rows, bitmap, workers):
     """Merge one bounded batch with the entire historical index, without dropping inactive IDs."""
     folder = Path(folder)
@@ -172,7 +180,7 @@ def stage(folder, rows, bitmap, workers):
         for job in jobs:
             collect(stage_bucket(*job))
     else:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
+        with ProcessPoolExecutor(max_workers=workers, initializer=_finish_bucket) as pool:
             pending = []
             for job in jobs:
                 pending.append(pool.submit(stage_bucket, *job))

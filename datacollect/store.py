@@ -1,15 +1,18 @@
 """InnoDB task store for a single physical environment."""
-import os
 import json
+import os
+from collections import deque
 from datetime import date
 from hashlib import sha256
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 import pymysql
 
 from .objects import Objects
+from .origins import archive_source
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / 'work'
@@ -60,6 +63,7 @@ class Store:
             raise ValueError('prod requires RDS TCP and an explicit local working root')
         self.work = runtime_work()
         self.simulation = self.mode == 'dev'
+        self._source_turns = deque()
         if self.database == 'datacollect_engine_test' and (
                 not self.simulation or not self.work.is_relative_to(WORK / 'engine-test')):
             raise ValueError('Use an isolated local engine test directory')
@@ -163,6 +167,20 @@ class Store:
             raise
 
     def register(self, row):
+        return self.register_group([row])[0]
+
+    def register_group(self, rows):
+        """Publish the members of a pinned archive together, before collectors see any new row."""
+        self.conn.begin()
+        try:
+            ids = [self._register(row) for row in rows]
+            self.conn.commit()
+            return ids
+        except BaseException:
+            self.conn.rollback()
+            raise
+
+    def _register(self, row):
         # Binary business keys preserve case and the entire supported native path.
         channel, project, kind, native = (row[k].encode('utf-8') for k in
                                           ('channel', 'project', 'kind', 'native_key'))
@@ -170,32 +188,39 @@ class Store:
             if not value or len(value) > limit:
                 raise ValueError('Empty or too-long business key; never truncate native paths')
         digest = sha256(native).digest()
-        self.conn.begin()
-        try:
-            self.execute('INSERT INTO data_source_registry(channel,project) VALUES(%s,%s) '
-                         'ON DUPLICATE KEY UPDATE source_id=LAST_INSERT_ID(source_id)', (channel, project))
-            source_id = self.query('SELECT source_id FROM data_source_registry WHERE channel=%s AND project=%s',
-                                   (channel, project))[0]['source_id']
-            fields = ('url', 'rights_url', 'domain', 'primary_language', 'type', 'expected_bytes')
-            existing = self.query('SELECT * FROM data_candidate WHERE source_id=%s AND kind=%s AND native_key_sha256=%s FOR UPDATE',
-                                  (source_id, kind, digest))
-            values = [row[k] for k in fields]
-            values[-1] = int(values[-1])
-            if existing:
-                old = existing[0]
-                if any(old[k] != v for k, v in zip(fields, values)) or old['native_key'] != row['native_key']:
-                    raise ValueError(f'Existing object {old["item_id"]} has different registration; review explicitly')
-                item_id = old['item_id']
-            else:
-                item_id = self.execute(
-                    'INSERT INTO data_candidate(source_id,kind,native_key,url,rights_url,domain,primary_language,type,'
-                    'expected_bytes,native_key_sha256) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
-                    (source_id, kind, native, *values, digest))
-            self.conn.commit()
-            return item_id
-        except BaseException:
-            self.conn.rollback()
-            raise
+        self.execute('INSERT INTO data_source_registry(channel,project) VALUES(%s,%s) '
+                     'ON DUPLICATE KEY UPDATE source_id=LAST_INSERT_ID(source_id)', (channel, project))
+        source_id = self.query('SELECT source_id FROM data_source_registry WHERE channel=%s AND project=%s',
+                               (channel, project))[0]['source_id']
+        fields = ('url', 'rights_url', 'domain', 'primary_language', 'type', 'expected_bytes')
+        existing = self.query('SELECT * FROM data_candidate WHERE source_id=%s AND kind=%s AND native_key_sha256=%s FOR UPDATE',
+                              (source_id, kind, digest))
+        values = [row[k] for k in fields]
+        values[-1] = int(values[-1])
+        if existing:
+            old = existing[0]
+            if (old['url'] != row['url'] and old['native_key'] == row['native_key']
+                    and all(old[k] == v for k, v in zip(fields[2:], values[2:]))):
+                # A registration replay after a crash must not undo a documented fallback.
+                change = self.query("SELECT reason FROM data_review WHERE item_id=%s AND "
+                                    "check_name='origin_transport' AND result='queued' ORDER BY review_id DESC LIMIT 1",
+                                    (old['item_id'],))
+                if change:
+                    proof = json.loads(change[0]['reason'])
+                    if all(proof.get('previous_' + k) == row[k] and proof.get(k) == old[k]
+                           for k in ('url', 'rights_url')):
+                        return old['item_id']
+            if any(old[k] != v for k, v in zip(fields, values)) or old['native_key'] != row['native_key']:
+                raise ValueError(f'Existing object {old["item_id"]} has different registration; review explicitly')
+            item_id = old['item_id']
+        else:
+            item_id = self.execute(
+                'INSERT INTO data_candidate(source_id,kind,native_key,url,rights_url,domain,primary_language,type,'
+                'expected_bytes,native_key_sha256) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                (source_id, kind, native, *values, digest))
+            if row.get('_api_archive'):
+                self.event(item_id, 'origin_plan', 'api_archive', row['url'])
+        return item_id
 
     def lookup(self, row):
         keys = ('channel', 'project', 'kind', 'native_key')
@@ -235,19 +260,38 @@ class Store:
                          ','.join(['%s'] * len(ids)) + ')', ids)[0]
         return None if row['remaining'] is None else row['remaining'] / 1_000_000
 
+    def _next_source(self, ready):
+        # Hints only. No ownership or item reservation outside the locking transaction.
+        if not self._source_turns:
+            projects = self.query("SELECT source_id, MIN(item_id) AS first_item FROM data_candidate WHERE "
+                                  + ready + " GROUP BY source_id ORDER BY first_item")
+            self._source_turns.extend(p['source_id'] for p in projects)
+        return self._source_turns.popleft() if self._source_turns else None
+
     def claim_batch(self, ids, worker, bundle=True):
         if ids is not None and not ids:
             return []
         scope = '1' if ids is None else 'item_id IN (' + ','.join(['%s'] * len(ids)) + ')'
         ids = ids or ()
         ready = "((status='queued' AND next_run_at<=NOW(6)) OR (status='working' AND lease_until<NOW(6)))"
+        rotate = scope == '1' and bundle
         while True:
+            source = self._next_source(ready) if rotate else None
+            if rotate and source is None:
+                return []
+            where = 'source_id=%s' if rotate else scope
             self.conn.begin()
             try:
-                rows = self.query('SELECT item_id,url,status,source_id FROM data_candidate WHERE ' + ready + ' AND ' + scope +
-                                  ' ORDER BY item_id LIMIT 1 FOR UPDATE SKIP LOCKED', ids)
+                rows = self.query('SELECT item_id,url,status,source_id FROM data_candidate WHERE ' + ready + ' AND ' + where +
+                                  ' ORDER BY item_id LIMIT 1 FOR UPDATE SKIP LOCKED', (source,) if rotate else ids)
                 if not rows:
                     self.conn.commit()
+                    if rotate and self._source_turns:
+                        continue
+                    if rotate:
+                        # All hints were stale or locked. Try the ordinary queue once.
+                        rotate = False
+                        continue
                     return []
                 first = rows[0]
                 if bundle and first['url'].startswith('https://codeload.github.com/'):
@@ -362,6 +406,35 @@ class Store:
                             ") GROUP BY item_id", ids)
         return {r['item_id']: r['failures'] for r in counts}
 
+    def _fallback_to_raw(self, row, reason):
+        """Only a failed automatic Git-tree export may return to the measured blob."""
+        if (reason not in (
+                'ValueError: Compressed archive exceeds the transport bound',
+                'ValueError: Expanded tar exceeds the transport bound',
+                'ValueError: Archive root does not match the pinned repository',
+                'ValueError: Missing, repeated or wrong-sized archive member',
+                'ValueError: Invalid archive rights witness')
+                or row.get('raw_location') or row.get('rights_location') or row.get('_retained')
+                or not row['url'].startswith('https://codeload.github.com/')):
+            return False
+        original = self.query("SELECT reason FROM data_review WHERE item_id=%s AND "
+                              "check_name='origin_plan' AND result='api_archive' LIMIT 1", (row['item_id'],))
+        if not original or original[0]['reason'] != row['url']:
+            return False
+        base, key, witness = archive_source(row)
+        commit = base.rsplit('/', 1)[1]
+        project = row['project']
+        proof = dict(project=project, native_key=key, expected_bytes=row['expected_bytes'],
+                     witness=witness, commit=commit, tree_source='api',
+                     attempt_id=row['attempt_id'], failure=reason,
+                     previous_url=row['url'], previous_rights_url=row['rights_url'],
+                     url=f'https://raw.githubusercontent.com/{project}/{commit}/{quote(key)}',
+                     rights_url=f'https://github.com/{project}/blob/{commit}/{quote(witness)}')
+        self.execute('UPDATE data_candidate SET url=%s,rights_url=%s WHERE item_id=%s',
+                     (proof['url'], proof['rights_url'], row['item_id']))
+        self.event(row['item_id'], 'origin_transport', 'queued', json.dumps(proof, ensure_ascii=False))
+        return True
+
     def fail_downloads(self, rows, reason, delays, *, deferred=False):
         """Close failed attempts together. One database deadline keeps an archive intact."""
         stale = set()
@@ -377,7 +450,8 @@ class Store:
                 except TaskOwnershipError:
                     stale.add(item)
                     continue
-                status = 'queued' if delays[item] is not None else 'failed'
+                switched = not deferred and self._fallback_to_raw(row, reason)
+                status = 'queued' if switched or delays[item] is not None else 'failed'
                 self.execute("UPDATE data_candidate SET status=%s,reason=%s,lease_until=NULL,worker=NULL,"
                              "next_run_at=%s WHERE item_id=%s", (status, reason, due, item))
                 self.execute("UPDATE data_collection_attempt SET outcome=%s,reason=%s,ended_at=NOW(6) "

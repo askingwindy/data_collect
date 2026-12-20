@@ -6,6 +6,7 @@ import tempfile
 import time
 from hashlib import sha256
 from http.client import IncompleteRead
+from io import BytesIO
 from threading import Event
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -14,11 +15,13 @@ from urllib.request import HTTPRedirectHandler, Request
 from pymysql import err
 from pymysql.constants import ER
 
+from .archive import ArchiveCopy
 from .http_client import MAX_WAIT, HostDeferred, Opener as build_opener, retry_delay
 from .objects import text_key
 from .signatures import signature
 from .origins import (archive_source, check_rfc, path_parts, read_archive_targets, reused_boundary,
-                      rfc_source, MAX_RIGHTS_BYTES, RFC_RIGHTS, RFC_RIGHTS_FETCH)
+                      rfc_source, MAX_ARCHIVE_BYTES, MAX_RIGHTS_BYTES, RFC_RIGHTS, RFC_RIGHTS_FETCH)
+from .rights_cache import cached_rights, pinned_rights
 from .store import ROOT, WORK, TaskOwnershipError
 from .text import clean, length_status, same_text
 
@@ -82,19 +85,41 @@ def manifest(path):
     return [row for _, row in _manifest_rows(path)]
 
 
-def register_manifest(store, path):
+def register_manifest(store, path, *, api_archives=()):
     """Only successfully registered objects may be claimed by this invocation."""
-    ids, errors = [], []
+    groups, ids, errors = {}, {}, []
     for line, row in _manifest_rows(path, errors):
+        url = row['url']
+        key = url.split('#', 1)[0] if url.startswith('https://codeload.github.com/') else line
+        if key in api_archives:
+            row['_api_archive'] = True
+        groups.setdefault(key, []).append((line, row))
+
+    def publish(group):
         try:
-            ids.append(store.register(row))
+            if len(group) == 1:
+                ids[group[0][0]] = store.register(group[0][1])
+            else:
+                numbers = store.register_group([row for _, row in group])
+                ids.update((line, number) for (line, _), number in zip(group, numbers, strict=True))
         except (ValueError, err.DataError, err.IntegrityError, err.OperationalError) as exc:
-            # Store.register rolls back its own row. Propagate connection/schema failures.
             if isinstance(exc, err.OperationalError) and (
                     not exc.args or exc.args[0] not in (ER.LOCK_WAIT_TIMEOUT, ER.LOCK_DEADLOCK)):
                 raise
-            errors.append(_manifest_error(line, row, 'register', exc))
-    return ids, errors
+            # The transaction rolled back. Isolate a conflicting path and publish its peers.
+            if len(group) > 1:
+                for entry in group:
+                    publish([entry])
+            else:
+                errors.append(_manifest_error(*group[0], 'register', exc))
+
+    for group in groups.values():
+        if len(group) > 1 and not callable(getattr(type(store), 'register_group', None)):
+            for entry in group:
+                publish([entry])
+        else:
+            publish(group)
+    return [ids[line] for line in sorted(ids)], sorted(errors, key=lambda e: e['line'])
 
 
 def validate_origin(row):
@@ -232,14 +257,23 @@ def archive_download(store, rows):
             raise ValueError('Mixed pinned archives')
         targets[key] = max(targets.get(key, 0), row['expected_bytes'])
         targets[witness] = max(targets.get(witness, 0), MAX_RIGHTS_BYTES)
+    cached = ArchiveCopy.load(store, url, first, MAX_ARCHIVE_BYTES)
+    if cached:
+        payload, proof = cached
+        # Parse only this claim's targets, with the same native boundary checks.
+        files, _ = read_archive_targets(BytesIO(payload), targets, root)
+        return files, dict(proof, archive_cache_hit=True)
     progress = Progress(store, rows)
+    copy = None
     try:
         with request_native(store, first, url, ExactOriginRedirect()) as response:
             check_response(response, ('application/x-gzip', 'application/gzip', 'application/octet-stream'))
             if response.url != url:
                 raise ValueError('Unexpected final archive source URL')
             try:
-                files, size = read_archive_targets(response, targets, root, progress)
+                if len(rows) >= 64:
+                    copy = ArchiveCopy(response)
+                files, size = read_archive_targets(copy or response, targets, root, progress)
             except EOFError:
                 check_length(response, progress.size)
                 raise
@@ -248,19 +282,27 @@ def archive_download(store, rows):
         progress.flush()
     proof = dict(origin='archive', final_url=url, archive_root=root, compressed_bytes=size,
                  content_length=length, archive_attempt_id=first['attempt_id'], retrieval=ARCHIVE_FETCH)
+    if copy is not None:
+        proof['archive_sha256'] = sha256(copy.data).hexdigest()
     # An invalid source member can own a valid transport for other members.
     store.execute('UPDATE data_collection_attempt SET boundary_note=%s WHERE attempt_id=%s',
                   (json.dumps(proof), first['attempt_id']))
+    if copy is not None:
+        copy.publish(store.work, url, first['attempt_id'])
     return files, proof
+
+
+class ArchiveMemberError(ValueError):
+    """An exported original or its licence does not match the inventory."""
 
 
 def archive_member(row, bundle):
     files, proof = bundle
     _, key, witness = archive_source(row)
     if key not in files or len(files[key]) != row['expected_bytes']:
-        raise ValueError('Missing, repeated or wrong-sized archive member')
+        raise ArchiveMemberError('Missing, repeated or wrong-sized archive member')
     if witness not in files or not 0 < len(files[witness]) <= MAX_RIGHTS_BYTES:
-        raise ValueError('Invalid archive rights witness')
+        raise ArchiveMemberError('Invalid archive rights witness')
     return files[key], files[witness], dict(proof, rights_member=witness)
 
 
@@ -272,6 +314,16 @@ def read_rights(store, row, proof=None):
         # The original RFC and business record keep the published reference;
         # fetch its now-canonical official terms page without arbitrary redirects.
         url = RFC_RIGHTS_FETCH
+    if pinned_rights(row, url, proof):
+        rights, hit = cached_rights(store.work, url, lambda: _download_rights(store, row, url))
+    else:
+        rights, hit = _download_rights(store, row, url), False
+    if proof is not None:
+        proof.update(rights_reference_url=row['rights_url'], rights_final_url=url, rights_cache_hit=hit)
+    return rights
+
+
+def _download_rights(store, row, url):
     with request_native(store, row, url, ExactOriginRedirect(), rights=True) as response:
         check_response(response, ('text/plain', 'application/octet-stream', 'text/html'))
         data = bytearray()
@@ -288,8 +340,6 @@ def read_rights(store, row, proof=None):
         if (response.url != url or not rights.strip()
                 or (row['channel'] == 'GitHub' and response.headers.get_content_type() == 'text/html')):
             raise ValueError('Invalid source rights response')
-        if proof is not None:
-            proof.update(rights_reference_url=row['rights_url'],rights_final_url=response.url)
     return rights
 
 
@@ -305,6 +355,8 @@ def fetch(store, row, bundle=None):
                 or (origin == 'archive' and note.get('rights_member') != archive_source(row)[2])):
             raise ValueError('Incomplete retained source or rights evidence')
         note['retrieval'] = ARCHIVE_REUSE if origin == 'archive' else 'reuse saved full original; no network request'
+        if origin == 'github_raw':
+            note['rights_cache_hit'] = False  # The previous attempt owns any cache hit.
     elif origin == 'archive':
         raw, rights, note = archive_member(row, bundle or archive_download(store, [row]))
     else:
@@ -446,7 +498,8 @@ def interrupt_batch(store, rows):
 
 
 def download_failed(store, rows, error):
-    reason = f'{type(error).__name__}: {str(error)[:500]}'
+    kind = 'ValueError' if isinstance(error, ArchiveMemberError) else type(error).__name__
+    reason = f'{kind}: {str(error)[:500]}'
     deferred = isinstance(error, HostDeferred) and error.no_request
     counts = {} if deferred or retry_delay(error, 1) is None else store.failed_download_counts(rows)
     delays = {r['item_id']: retry_delay(error, counts.get(r['item_id'], 0) + 1) for r in rows}
@@ -501,7 +554,8 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
                 return results
             except Exception as exc:
                 try:
-                    if not row.get('_retained') and retry_delay(exc, 1) is not None:
+                    if not row.get('_retained') and (retry_delay(exc, 1) is not None or
+                            (bundle and isinstance(exc, ArchiveMemberError))):
                         superseded = row['item_id'] in download_failed(store, [row], exc)
                     else:
                         store.finish(row, 'failed', f'{type(exc).__name__}: {str(exc)[:500]}', **row.get('_retained', {}))

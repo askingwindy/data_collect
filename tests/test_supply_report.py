@@ -1,5 +1,6 @@
 """No network, isolated MySQL. Exercise discovery, first losses and one-at-a-time adjudication."""
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 import json
 import os
 from pathlib import Path
@@ -8,11 +9,11 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from datacollect import dedup, discovery, pair_review
+from datacollect import dedup, discovery, pair_review, machine_review
 from datacollect.pipeline import process
 from datacollect.selection import QualityHoldError, eligible, record_quality
 from datacollect.store import Store
-from datacollect.supply_report import supply_report
+from datacollect.supply_report import _review_routes, supply_report
 from datacollect.text_review import list_text_reviews, resolve_text, text_issues
 
 
@@ -82,6 +83,15 @@ class SupplyTests(unittest.TestCase):
         self.assertEqual((total['attempts'], total['retries'], total['network_requests'], total['network_bytes'],
                           total['retry_bytes']), (7, 1, 3, 17519, 17019))
         self.assertEqual(total['deferred_attempts'], 1)
+        self.assertEqual(total['rights_cache_hits'], 0)
+        # A retry using existing raw material is not a new cache hit, even with inherited evidence.
+        self.db.execute("UPDATE data_collection_attempt SET boundary_note=JSON_OBJECT('rights_cache_hit',true), "
+                        "requests=IF(item_id=%s,1,0) WHERE item_id IN (%s,%s)", (ids[1], ids[1], ids[2]))
+        updated = supply_report(self.db, self.folder)
+        self.assertEqual(updated['total']['rights_cache_hits'], 1)
+        self.assertEqual(updated['total']['rights_requests'], 1)
+        self.assertEqual(updated['total']['network_requests'], 4)
+        self.assertEqual(sum(a['rights_cache_hit'] for t in updated['targets'] for a in t['attempts']), 1)
         self.assertEqual(total['pending_merge'], 1)
         for axis in ('channels', 'languages', 'bands'):
             for field in ('discovered', 'unique_texts', 'network_bytes', 'counted'):
@@ -140,6 +150,100 @@ class SupplyTests(unittest.TestCase):
         result = pair_review.verify_one(self.db, 'cpu')
         self.assertEqual(result['status'], 'queued')
         return result['task_id']
+
+    @patch('datacollect.machine_checks.assess')
+    def test_machine_selection_rechecks_new_pairs_and_never_counts_as_human(self, assess):
+        from datacollect.delivery import export_delivery, verify_delivery
+        from datacollect.observation import supply_metrics
+        assess.side_effect = lambda *args: dict(passed=True, reasons=[], license_family='fixture')
+        item, a = self.add('first')
+        history = machine_review.History([])
+        def run(apply, items=None):
+            return machine_review.run_batch(self.db, history, self.counter, Event(), items=items, apply=apply)
+        self.assertEqual(run(False)['counts'], {'would_select': 1})
+        self.assertFalse(self.db.query('SELECT * FROM data_selection'))
+        self.assertEqual(run(True)['counts'], {'selected': 1})
+        self.assertFalse(run(True)['items'])
+        metrics = supply_metrics(supply_report(self.db))
+        self.assertEqual((metrics['selected_sources'], metrics['machine_selected'], metrics['independent_selected']),
+                         (1, 1, 0))
+        self.assertFalse(self.db.query("SELECT * FROM data_review WHERE check_name='independent_quality'"))
+        q = self.db.query("SELECT * FROM data_review WHERE check_name='machine_quality'")[0]
+        self.assertEqual(json.loads(q['reason'])['machine_checks']['license_family'], 'fixture')
+        second, b = self.add('second','other')
+        dedup.dispatch(self.db, {(a,b): dict(logic=1)})
+        self.assertEqual(run(True)['suspended'], 1)
+        self.assertFalse(self.db.query('SELECT * FROM data_selection'))
+        self.assertEqual(run(True, [item])['counts'], {'blocked': 1})
+        self.db.execute("UPDATE data_pair_review_task SET status='done'")
+        self.assertEqual(run(True, [item])['counts'], {'selected': 1})
+        export_delivery(self.db, 'machine', [item], self.folder/'delivery'/'machine', 10, self.counter)
+        verify_delivery(self.db, 'machine', self.counter)
+        self.assertEqual(supply_report(self.db)['total']['internal_verified'], 1)
+
+    @patch('datacollect.machine_checks.assess')
+    def test_machine_screen_defers_history_and_respects_rejection(self, assess):
+        assess.side_effect = lambda *args: dict(passed=True, reasons=[])
+        first, a = self.add('one')
+        second, b = self.add('two', 'other')
+        self.quality(second, 'rejected')
+        history = machine_review.History([])
+        history.exact.add(self.db.items([first])[0]['text_sha256'])
+        r = machine_review.run_batch(self.db, history, self.counter, Event(), apply=True)
+        self.assertEqual(r['counts'], {'needs_review': 1})
+        self.assertEqual(r['items'][0]['reasons'], ['historical_exact'])
+        self.assertFalse(machine_review.candidates(self.db, 5))
+        self.assertFalse(self.db.query('SELECT * FROM data_selection'))
+        self.assertEqual(supply_report(self.db)['total']['quality_rejected'], 1)
+        self.assertEqual(supply_report(self.db)['total']['machine_deferred'], 1)
+
+    @patch('datacollect.machine_checks.assess')
+    def test_machine_review_one_bad_source_does_not_stop_others(self, assess):
+        assess.side_effect = lambda *args: dict(passed=True, reasons=[])
+        bad, a = self.add('bad')
+        good, b = self.add('good', 'other')
+        self.db.event(bad, 'semantic_change', 'hold', 'unresolved')
+        result = machine_review.run_batch(self.db, machine_review.History([]), self.counter, Event(), apply=True)
+        self.assertEqual(result['counts'], {'blocked': 1, 'selected': 1})
+        self.assertEqual(self.db.query('SELECT item_id FROM data_selection'), [{'item_id': good}])
+        self.assertFalse(machine_review.candidates(self.db, 3))
+
+    def test_all_registered_counts_source_aliases_and_cross_batch_pairs_once(self):
+        first, a = self.add('first')
+        alias, alias_body = self.add('alias')
+        other, b = self.add('other','other')
+        self.assertEqual(a, alias_body)
+        dedup.dispatch(self.db, {(a,b): dict(logic=1)})
+        total = supply_report(self.db)['total']
+        self.assertEqual((total['target'], total['registered'], total['unique_texts']), (3, 3, 2))
+        self.assertEqual(total['llm_recommendation']['total_pairs'], 1)
+
+    def test_full_comparison_is_a_marker_without_model_dispatch(self):
+        first, a = self.add('first')
+        second, b = self.add('second', 'second')
+        dedup.dispatch(self.db, {(a, b): dict(logic=5)})
+        def summary():
+            tasks = self.db.query("SELECT p.*, r.check_name FROM data_pair_review_task p "
+                                  "LEFT JOIN data_review r ON r.review_id=p.result_review_id")
+            return _review_routes(self.db, {a: tasks, b: tasks})
+        self.assertEqual(summary()['routes'], {'awaiting_cpu': 1})
+        self.assertIsNone(summary()['recommended_fraction'])
+        result = pair_review.verify_one(self.db, 'cpu')
+        self.assertEqual(result['status'], 'queued')
+        self.assertEqual(result['triage']['review_route'], 'llm_candidate')
+        self.assertEqual(summary()['recommended_fraction'], 1)
+        self.assertEqual(summary()['pending_recommended'], 1)
+        self.assertFalse(self.db.query("SELECT * FROM data_review WHERE check_name IN ('pair_llm_call','pair_model')"))
+        for row in self.db.items([first, second]):
+            with self.assertRaises(QualityHoldError):
+                eligible(self.db, row, require_fresh_quality=False)
+        # A note from unrelated evidence must neither double count nor override the current suggestion.
+        proof = dict(task_id=result['task_id'], evidence_key='stale', review_route='low_overlap', metrics_complete=True)
+        self.db.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
+                        "VALUES(%s,%s,'pair_triage','low_overlap',%s)", (a,b,json.dumps(proof)))
+        self.assertEqual(summary()['routes'], {'llm_candidate': 1})
+        resolve_text(self.db, a, 'independent', 'fixture', 'synthetic test', task_id=result['task_id'])
+        self.assertEqual((summary()['recommended'], summary()['pending_recommended']), (1,0))
 
     def test_model_and_hot_bucket_require_separate_decisions_and_new_quality_for_both_sources(self):
         first, a = self.add('a')

@@ -15,7 +15,8 @@ def main():
     parser.add_argument('--projects', required=True, help='CSV: project,domain[,commit,upstream,tree_source,transport]')
     parser.add_argument('--output', required=True, help='Batch directory, including reusable pinned inventories')
     parser.add_argument('--tree-source', choices=['api', 'archive'], default='api')
-    parser.add_argument('--transport', choices=['raw', 'archive', 'auto'], default='raw')
+    parser.add_argument('--transport', choices=['raw', 'archive', 'auto'],
+                        help='Default follows directory source (raw for API, archive for archive trees)')
     parser.add_argument('--strategy', choices=['baseline', 'clean_controls'], default='baseline')
     parser.add_argument('--hinted-controls', type=int, default=1, help='At most this many hinted controls per project and byte band')
     parser.add_argument('--history-objects', action='append', default=[], help='Previous objects.jsonl or discovery directory; exclude selected fixed commit+path')

@@ -1,6 +1,6 @@
 # 原生代码长文系统设计图解
 
-2026-12-19 · 新库已按十一表运行，历史八表旧库与迁移代码已直接废弃。[435 项隔离回归通过](../项目进度.md#12-月-19-日--代码审核修复与本地实测验证)，归并和复核进程详见[运行手册](../运行手册.md#归并与异步复核)。[统一方案](../原生代码长文采集与交付方案.html)仅阐述当前 11 表方案并含五章总览与交互试算，[项目进度](../项目进度.md)保留各轮实测。
+2026-12-20 · [首包独立抽检](实际采集清洗前置补齐方案.md#首包独立抽检与随附核对)已备料。[单机 24 小时观测](../运行手册.md#本机-24-小时观测)已启动。[全文核对后的分流](重复性比较.md#全文核对后的分流)先统计模型候选比例，暂停模型。见[统一方案](../原生代码长文采集与交付方案.html)及[四项核心工作](../项目进度.md#四项核心工作)。
 
 **定稿架构一句话**：只用 **MySQL + 文件/OSS** 两件套（本机 MySQL/本地目录 = `dev`，阿里云 RDS/OSS = `prod`，取消 `pilot`/`test`、`sample_group` 与全部 `FOREIGN KEY`）；拆出 **`data_text`** 正文表与 **`data_text_signature`** 待归并签名缓冲表，24×7 单条初筛后先写 OSS 再同一 MySQL 短事务提交；专用查重进程在本地 NVMe SSD 跑 **46 桶紧凑二进制拉链归并**（OSS 存冷备、6 MB 有效 `text_id` 位图过滤废弃 ID），彻底取代 Elasticsearch 与凌晨停写窗。
 
@@ -26,12 +26,12 @@
 | **数据库表** | 8 张 MySQL 表，含 9 个外键与 `sample_group` | **11 张 MySQL 表，全无 `FOREIGN KEY`，无 `sample_group`**（新增 `data_text`、`data_text_signature`、`data_pair_review_task`，`data_selection` 去 `status`） |
 | **环境隔离** | 单机 MySQL + `pilot`/`test` 逻辑分组 | 本机 MySQL/本地目录 = `dev`，阿里云 RDS/OSS = `prod` 物理隔离 |
 | **全等判重** | `(text_bytes, line_breaks)` + 逐字节比全文 | 清洗后 0.3 ms 内存算 `text_sha256` 点查 `data_text` 命中跳过分词，未命中再分词达长并过低成本初筛 |
-| **近重复检索** | 离线 `screen_candidates.py`（临时 SQLite 字面外排，已含 RFC） | 单条同事务写 `data_text_signature`（~1 KB）→ 本地 SSD 46 桶拉链归并 `signatures/base/*.bin`（OSS 备份）+ 6 MB 有效位图 + CPU 对齐 + `data_pair_review_task` |
+| **近重复检索** | 离线 `screen_candidates.py`（临时 SQLite 字面外排，已含 RFC） | 单条同事务写 `data_text_signature`（240–496 字节）→ 本地 SSD 46 桶拉链归并 `signatures/base/*.bin`（OSS 备份）+ 6 MB 有效位图 → 派单 `data_pair_review_task` → CPU 核对全文 |
 | **存储与交付** | 本机绝对路径、硬链接、串行单批回读 | 统一相对对象键（`raw/`、`rights/`、`text/`、`pairs/`、`signatures/base/`、`delivery/`）、第五层分片并行回读 |
 
-## 历史过程图（保留作现行路径对照）
+## 现行流程图
 
-- [现行数据流.svg](现行数据流.svg) · [并发与恢复时序.svg](并发与恢复时序.svg) · [复核与出包流程.svg](复核与出包流程.svg)（对应历史 8 表代码路径）
-- 早期设想图 [增量判重设计.svg](增量判重设计.svg)、[分时去重与异步复核.svg](分时去重与异步复核.svg) 保留作历史讨论对照，**研发实施以本文及 [重复性比较 SSD](重复性比较.md) 的文字设计为准**。
+- [从原件到交付](现行数据流.svg) · [并发与恢复时序](并发与恢复时序.svg) · [复核与出包流程](复核与出包流程.svg)
+- [增量判重](增量判重设计.svg) · [46 桶归并与异步复核](分时去重与异步复核.svg)。保留原文件名。图中 CPU 读取全文，模型候选留队，未决只影响有关正文。
 
 [进入核查与实施计划](核查与实施计划.md) · [本轮收口方案](../dot/收口方案.md) · [newPlan 五大专题总纲](../antigravity/newPlan/README.md)

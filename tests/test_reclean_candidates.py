@@ -63,7 +63,7 @@ class FakeStore:
             item_id, check = args
             return [dict(reason=e['reason']) for e in reversed(self.events)
                     if e['item_id'] == item_id and e['check_name'] == check][:1]
-        if "check_name='independent_quality'" in sql:
+        if "check_name IN ('independent_quality','machine_quality')" in sql:
             kind = 'quality'
         elif 'FROM data_selection' in sql:
             kind = 'selection'

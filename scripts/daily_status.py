@@ -13,7 +13,9 @@ from datacollect.supply_report import supply_report
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--discovery', required=True, type=Path)
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument('--discovery', type=Path)
+    scope.add_argument('--registered', action='store_true', help='Count the whole MySQL queue once across batches')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     store = Store()

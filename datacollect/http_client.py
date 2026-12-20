@@ -7,8 +7,9 @@ from email.message import Message
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from http.client import IncompleteRead
+from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 from urllib.request import Request, getproxies, proxy_bypass
 
 import urllib3
@@ -18,10 +19,20 @@ MAX_WAIT = 60
 _next = {}
 _lock = threading.Lock()
 _totals = dict(requests=0, bytes_in=0)
+_thread = threading.local()
 
 
-def stats():
-    return _totals.copy()
+def stats(*, local=False):
+    if local:
+        return dict(requests=getattr(_thread, 'requests', 0), bytes_in=getattr(_thread, 'bytes_in', 0))
+    with _lock:
+        return _totals.copy()
+
+
+def _count(field, amount):
+    setattr(_thread, field, getattr(_thread, field, 0) + amount)
+    with _lock:
+        _totals[field] += amount
 
 
 def server_delay(headers):
@@ -70,18 +81,79 @@ class HostDeferred(HTTPError):
         self.retry_after = math.ceil(delay)
 
 
+def _host_delay(host, interval=None, *, cooldown=False):
+    """Claim a due slot or extend a server cooldown. Never sleep under the lock."""
+    directory = os.getenv('DATACOLLECT_HTTP_PACE_DIR')
+    if not directory:
+        with _lock:
+            now = time.monotonic()
+            delay = _next.get(host, 0) - now
+            if interval is not None and (delay <= 0 or (cooldown and delay < interval)):
+                _next[host] = now + interval
+            return delay
+
+    # The shared deadline must survive a restart, including a host reboot.
+    from fcntl import LOCK_EX, flock
+    folder = Path(directory)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / (quote(host, safe='') + '.pace')
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o600), 'r+b') as slot:
+        flock(slot, LOCK_EX)
+        now = time.time()
+        delay = float(slot.read() or 0) - now
+        if interval is not None and (delay <= 0 or (cooldown and delay < interval)):
+            slot.seek(0)
+            slot.write(str(now + interval).encode('ascii'))
+            slot.truncate()
+        return delay
+
+
+def _resource(url):
+    """Only the two REST resources used by the source feeder have distinct primary quotas."""
+    target = urlsplit(url)
+    if target.hostname == 'api.github.com':
+        if target.path == '/search/repositories':
+            return 'search'
+        if target.path.startswith('/repos/') and '/git/trees/' in target.path:
+            return 'core'
+    return None
+
+
+def _remember_limit(url, response):
+    """Honor an explicit primary quota even on the last successful response."""
+    headers = response.headers
+    delay = server_delay(headers)
+    if not delay:
+        return delay
+    resource = _resource(url)
+    if (resource and headers.get('X-RateLimit-Resource') == resource
+            and headers.get('X-RateLimit-Remaining') == '0'
+            and (headers.get('X-RateLimit-Reset') or '').isdecimal()
+            and not headers.get('Retry-After') and response.status in (200, 403, 429)):
+        _host_delay('api.github.com.' + resource, delay, cooldown=True)
+    elif response.status in (200, 403, 408, 429, 500, 502, 503, 504):
+        # Unknown limits and explicit Retry-After apply to the whole host.
+        _host_delay(urlsplit(url).hostname, delay, cooldown=True)
+    return delay
+
+
+def github_wait(resource):
+    """Seconds until the feeder may request a tree or a search page. No slot consumed."""
+    return max(0, _host_delay('api.github.com'), _host_delay('api.github.com.' + resource))
+
+
 def _pace(url):
     host = urlsplit(url).hostname
+    resource = _resource(url)
     interval = float(os.environ.get('DATACOLLECT_HTTP_INTERVAL', '1'))
     if not 0 <= interval <= MAX_WAIT:
         raise ValueError('DATACOLLECT_HTTP_INTERVAL must be between 0 and 60 seconds')
     while True:
-        with _lock:
-            now = time.monotonic()
-            delay = _next.get(host, 0) - now
-            if delay <= 0:
-                _next[host] = now + interval
-                return
+        delay = _host_delay(host + '.' + resource) if resource else 0
+        if delay <= 0:
+            delay = _host_delay(host, interval)
+        if delay <= 0:
+            return
         if delay > MAX_WAIT:
             raise HostDeferred(url, delay)
         time.sleep(delay)
@@ -110,7 +182,7 @@ class Response:
     def read(self, size=-1):
         data = self.raw.read(size)
         self.size += len(data)
-        _totals['bytes_in'] += len(data)
+        _count('bytes_in', len(data))
         return data
 
 
@@ -134,11 +206,13 @@ class Opener:
             proxy = None if proxy_bypass(target.hostname) else getproxies().get('https')
             pool = _pool(proxy)
             _pace(url)
-            _totals['requests'] += 1
+            _count('requests', 1)
             raw = pool.request('GET', url, headers=headers, timeout=timeout, retries=False,
                                redirect=False, preload_content=False, decode_content=False)
             response = Response(raw, url)
             if raw.status == 200:
+                if target.hostname == 'api.github.com':
+                    _remember_limit(url, response)
                 return response
             with response:
                 if (self.redirect and raw.status in (301, 302, 303, 307, 308)
@@ -148,10 +222,7 @@ class Opener:
                     continue
                 error = HTTPError(url, raw.status, raw.reason, response.headers, None)
                 error.close()
-                error.retry_after = server_delay(response.headers)
-                if error.retry_after and retry_delay(error, 1):
-                    with _lock:
-                        _next[target.hostname] = max(_next[target.hostname], time.monotonic() + error.retry_after)
+                error.retry_after = _remember_limit(url, response)
                 raise error
 
 

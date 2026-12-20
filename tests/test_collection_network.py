@@ -1,5 +1,8 @@
 """Transport and queue faults. Synthetic responses only, no public network."""
 import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import os
 import signal
 import threading
@@ -13,7 +16,7 @@ from urllib.error import HTTPError, URLError
 
 from datacollect import http_client as http
 from datacollect.__main__ import main
-from datacollect.pipeline import run
+from datacollect.pipeline import run, register_manifest, FIELDS
 from datacollect.store import Store, TaskOwnershipError
 
 
@@ -166,6 +169,71 @@ class RetryTests(unittest.TestCase):
               self.assertRaisesRegex(ValueError, 'next_run_at')):
             self.db.init()
         ddl.assert_not_called()
+
+    def test_auto_archive_bound_requeues_same_ids_as_raw_and_preserves_failure(self):
+        from datacollect.discovery import transport_change
+        from datacollect.supply_feeder import ledger
+        import csv
+        path = Path(self.enterContext(TemporaryDirectory())) / 'manifest.csv'
+        prefix = f'https://codeload.github.com/{self.project}/tar.gz/' + 'a' * 40
+        sources = [dict(channel='GitHub', project=self.project, kind='code', native_key=f'{i}.py',
+                        url=f'{prefix}#{i}.py', rights_url=prefix+'#LICENSE', primary_language='Python',
+                        domain='Test', type='完整源码', expected_bytes=4) for i in range(3)]
+        with path.open('w', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=FIELDS)
+            writer.writeheader()
+            writer.writerows(sources)
+        ids, errors = register_manifest(self.db, path, api_archives={prefix})
+        self.assertFalse(errors)
+        with patch('datacollect.pipeline.archive_download',
+                   side_effect=ValueError('Compressed archive exceeds the transport bound')) as archive:
+            run(self.db, ids, 'worker', self.counter, once=True)
+            archive.assert_called_once()
+        for old, row in zip(sources, self.db.items(ids), strict=True):
+            self.assertEqual(row['status'], 'queued')
+            self.assertEqual(self.history(row['item_id'])[0]['outcome'], 'failed')
+            proof, = self.db.query("SELECT reason FROM data_review WHERE item_id=%s AND check_name='origin_transport'",
+                                   (row['item_id'],))
+            self.assertTrue(transport_change(old, row, json.loads(proof['reason'])))
+        self.assertEqual(register_manifest(self.db, path, api_archives={prefix}), (ids, []))
+        bad = set()
+        ledger(self.db, oversized=bad)
+        self.assertIn(prefix, bad)
+        self.assertEqual(register_manifest(self.db, path), (ids, []))
+        with patch('datacollect.pipeline.open_native',
+                   side_effect=lambda url, redirect: body(url, b'a=1\n' if url.endswith('.py') else b'LICENSE')):
+            run(self.db, ids, 'fallback-worker', self.counter)
+        for item in ids:
+            self.assertEqual([a['outcome'] for a in self.history(item)], ['failed', 'rejected'])
+        self.assertTrue(all(r['raw_location'] and r['rights_location'] for r in self.db.items(ids)))
+
+    def test_archive_listing_never_silently_switches_to_raw(self):
+        item = self.register('native.py', archive=True)
+        with patch('datacollect.pipeline.archive_download', return_value=({}, {})):
+            run(self.db, [item], 'worker', self.counter, once=True)
+        row, = self.db.items([item])
+        self.assertEqual(row['status'], 'failed')
+        self.assertTrue(row['url'].startswith('https://codeload.github.com/'))
+
+    def test_unscoped_claim_rotates_preexisting_sources_without_splitting_archive(self):
+        a = self.register('first.py')
+        b = self.register('second.py')
+        self.project += '-other'
+        c = self.register('third.py', archive=True)
+        d = self.register('last.py', archive=True)
+        sources = {r['source_id'] for r in self.db.items([a,b,c,d])}
+        real_query = self.db.query
+        def isolated(sql, args=()):
+            if sql.startswith('SELECT source_id, MIN(item_id)'):
+                sql = sql.replace(' GROUP BY', ' AND source_id IN (%s,%s) GROUP BY')
+                args = tuple(sources)
+            return real_query(sql,args)
+        with patch.object(self.db, 'query', side_effect=isolated):
+            for expected in ([a], [c,d], [b]):
+                got = self.db.claim_batch(None, 'round-robin')
+                self.assertEqual([r['item_id'] for r in got], expected)
+                for row in got:
+                    self.db.finish(row, 'rejected', 'fixture')
 
     def test_archive_one_request_one_deadline_and_retry_ceiling(self):
         ids = [self.register(key, archive=True) for key in ('one.py', 'two.py')]

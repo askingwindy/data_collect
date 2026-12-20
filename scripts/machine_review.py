@@ -1,0 +1,57 @@
+"""Run deterministic quality checks. Writes are opt-in. This command never submits a delivery."""
+import argparse
+from contextlib import closing
+import json
+from pathlib import Path
+import sys
+import time
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from datacollect.machine_review import History, run_batch
+from datacollect.store import Store, WORK
+from datacollect.text import CounterTokens
+from datacollect.worker import stop_on_signal
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--tokenizer', default=str(WORK / 'models/qwen2.5.json'))
+    parser.add_argument('--history-root', action='append', type=Path, default=[],
+                        help='Fixed read-only prior object directory, including text/ and signatures/base/')
+    parser.add_argument('--apply', action='store_true', help='Record machine-only decisions and select eligible texts')
+    parser.add_argument('--limit', type=int, default=100)
+    parser.add_argument('--interval', type=float, default=30)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--items', type=Path, help='One pass over a JSON list of item IDs')
+    mode.add_argument('--continuous', action='store_true')
+    parser.add_argument('--recheck', action='store_true', help='Reassess previous machine deferrals in --items')
+    args = parser.parse_args()
+    if args.interval <= 0 or args.limit <= 0 or (args.recheck and not args.items):
+        parser.error('Positive interval and limit required. Use --recheck with --items only.')
+    ids = None
+    if args.items:
+        ids = json.loads(args.items.read_bytes())
+        if not isinstance(ids, list) or not ids or any(type(i) is not int or i <= 0 for i in ids):
+            parser.error('Expected a nonempty JSON array of positive item IDs')
+        ids = list(dict.fromkeys(ids))
+    with stop_on_signal() as stop:
+        history = History(args.history_root)
+        counter = CounterTokens(args.tokenizer)
+        while not stop.is_set():
+            try:
+                with closing(Store()) as store:
+                    result = run_batch(store, history, counter, stop, apply=args.apply,
+                                       items=ids, limit=args.limit, recheck=args.recheck)
+            except Exception as exc:
+                if not args.continuous:
+                    raise
+                result = dict(error=type(exc).__name__)
+            print(json.dumps(dict(result, applied=args.apply, at=time.time()), ensure_ascii=False), flush=True)
+            if not args.continuous:
+                return int(bool(result['counts'].get('error')))
+            stop.wait(args.interval)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

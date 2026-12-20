@@ -18,11 +18,14 @@ from unittest.mock import Mock, patch
 import pymysql
 
 from datacollect.objects import Objects, pair_key, text_key
-from datacollect.pipeline import FIELDS, Progress, process, run
+from datacollect.discovery import discover
+from datacollect.pipeline import FIELDS, Progress, process, register_manifest, run, validate_origin
+from datacollect.supply_report import _load_rows
 from datacollect.store import Store, TaskOwnershipError
 from datacollect.selection import record_quality, QualityHoldError
 from scripts.audit_survey import audit
 from scripts.reclean_candidates import reclean
+from scripts.repair_transport import repair
 
 
 class ObjectTests(unittest.TestCase):
@@ -227,6 +230,94 @@ class AtomicTests(unittest.TestCase):
         with self.assertRaises(pymysql.IntegrityError):
             self.db.execute(insert,args)
 
+    def test_publish_archive_members_together_and_isolate_invalid_peer(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'manifest.csv'
+        other = Store()
+        self.addCleanup(other.close)
+        def register(row):
+            number = original(row)
+            self.assertEqual(other.items([number]), [], 'Member visible before the group was committed')
+            return number
+        def publish(entries):
+            with path.open('w', newline='') as stream:
+                writer = csv.DictWriter(stream, fieldnames=FIELDS)
+                writer.writeheader()
+                writer.writerows(entries)
+            return register_manifest(self.db, path)
+        original = self.db._register
+        entries = [self.source('first.py'), self.source('second.py')]
+        with patch.object(self.db, '_register', side_effect=register):
+            ids, errors = publish(entries)
+        self.assertFalse(errors)
+        self.assertEqual([r['item_id'] for r in other.items(ids)], ids)
+        conflict = dict(entries[0], expected_bytes=4)
+        more, errors = publish([self.source('third.py'), conflict, self.source('fourth.py')])
+        self.assertEqual([r['native_key'] for r in other.items(more)], ['third.py', 'fourth.py'])
+        self.assertEqual([e['line'] for e in errors], [3])
+
+    def exercise_transport_repair(self, tree_source):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        projects = root / 'projects.csv'
+        projects.write_text(f'project,domain,commit\n{self.project},Fixture,{"e"*40}\n')
+        raw = b'x = 11\n' * 20000
+        exported = raw.replace(b'\n', b'\r\n')
+        size = len(exported if tree_source == 'archive' else raw)
+        tree = dict(truncated=False, tree=[dict(type='blob', path=key, size=n, mode='100644')
+                                            for key, n in [('a.py', size), ('LICENSE', 6)]])
+        with (patch('datacollect.discovery.http_client.get_bytes', return_value=json.dumps(tree).encode()),
+              patch('datacollect.discovery.http_client.get_stream', return_value=tree)):
+            report = discover(projects, root, tree_source=tree_source,
+                              transport='raw' if tree_source == 'archive' else 'archive', register=True)
+        number, = report['ids']
+        before, = self.db.items([number])
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w:gz') as tar:
+            for key, body in [('a.py', exported), ('LICENSE', b'rights')]:
+                entry = tarfile.TarInfo(self.prefix + '-' + 'e'*40 + '/' + key)
+                entry.size = len(body)
+                tar.addfile(entry, io.BytesIO(body))
+        def response(url, redirect):
+            body = data.getvalue() if url == self.url else b'rights' if url.endswith('/LICENSE') else raw
+            stream = io.BytesIO(body)
+            stream.status, stream.url, stream.headers = 200, url, Message()
+            stream.headers['Content-Type'] = 'application/gzip' if url == self.url else 'text/plain'
+            stream.headers['Content-Length'] = str(len(body))
+            return stream
+        with patch('datacollect.pipeline.open_native', side_effect=response):
+            run(self.db, [number], 'first', self.counter)
+            failed, = self.db.items([number])
+            self.assertEqual(failed['status'], 'failed')
+            history = 'SELECT * FROM data_collection_attempt WHERE item_id=%s ORDER BY attempt_id'
+            previous, = self.db.query(history, (number,))
+            self.assertEqual(repair(self.db, root, [number])[0]['result'], 'eligible')
+            self.assertEqual(self.db.items([number]), [failed])
+            pin = root/'trees'/self.project/'commit.txt'
+            pin.write_text('b'*40)
+            with self.assertRaisesRegex(ValueError, 'inventory'):
+                repair(self.db, root, [number], apply=True)
+            pin.write_text('e'*40)
+            results = repair(self.db, root, [number, number, 999999999], apply=True)
+            self.assertEqual([r['result'] for r in results], ['queued','ineligible'])
+            self.assertEqual(repair(self.db, root, [number], apply=True)[0]['result'], 'ineligible')
+            run(self.db, [number], 'second', self.counter)
+        row, = self.db.items([number])
+        self.assertEqual(row['expected_bytes'], before['expected_bytes'])
+        self.assertEqual(validate_origin(row), 'archive' if tree_source == 'archive' else 'github_raw')
+        self.assertEqual(self.db.objects.read(row['raw_location']), exported if tree_source == 'archive' else raw)
+        self.assertEqual(self.db.objects.read(row['rights_location']), b'rights')
+        first, second = self.db.query(history, (number,))
+        self.assertEqual(first, previous)
+        self.assertEqual(second['outcome'], 'pending_review')
+        _, scoped, failed = _load_rows(self.db, root, report)
+        self.assertFalse(failed)
+        self.assertEqual(scoped[self.project, 'a.py']['item_id'], number)
+
+    def test_archive_tree_failed_raw_retry_uses_original_id_and_keeps_crlf(self):
+        self.exercise_transport_repair('archive')
+
+    def test_api_tree_failed_archive_retry_uses_original_id_and_keeps_lf(self):
+        self.exercise_transport_repair('api')
+
     def bundle(self, cut=False):
         raw = io.BytesIO()
         with tarfile.open(mode='w',fileobj=raw) as tar:
@@ -273,6 +364,48 @@ class AtomicTests(unittest.TestCase):
             with patch.object(self.db,'items',return_value=rows[1:]), patch('scripts.audit_survey.CounterTokens',return_value=self.counter):
                 report=audit(self.db,[path],tmp)
             self.assertTrue(report['checks_passed'],report['objects'])
+
+    def test_separate_claims_verify_cached_archive_and_redownload_corrupt_copy(self):
+        from datacollect.archive import ArchiveCopy
+        raw = io.BytesIO()
+        with tarfile.open(mode='w', fileobj=raw) as tar:
+            for i in range(67):
+                name = f'{i}.py' if i < 66 else 'LICENSE'
+                payload = self.body if i < 66 else b'fixture terms'
+                entry = tarfile.TarInfo(self.prefix + '-' + 'e'*40 + '/' + name)
+                entry.size = len(payload)
+                tar.addfile(entry, io.BytesIO(payload))
+        archive = gzip.compress(raw.getvalue())
+        def open_bundle(*args):
+            response = io.BytesIO(archive)
+            response.status, response.url, response.headers = 200, self.url, Message()
+            response.headers['Content-Type'] = 'application/gzip'
+            response.headers['Content-Length'] = str(len(archive))
+            return response
+        ids = self.db.register_group([self.source(f'{i}.py') for i in range(66)])
+        with patch('datacollect.pipeline.open_native', side_effect=open_bundle) as fetch:
+            run(self.db, ids[:64], 'first', self.counter)
+            run(self.db, ids[64:65], 'next', self.counter)
+            fetch.assert_called_once()
+            cached, = self.db.items(ids[64:65])
+            self.assertTrue(json.loads(cached['boundary_note'])['archive_cache_hit'])
+            self.assertEqual(self.db.objects.read(cached['raw_location']), self.body)
+            with tempfile.TemporaryDirectory(dir=self.db.work) as tmp:
+                path = Path(tmp)/'manifest.csv'
+                with path.open('w') as stream:
+                    writer = csv.DictWriter(stream, fieldnames=FIELDS)
+                    writer.writeheader()
+                    writer.writerow(self.source('64.py'))
+                with patch.object(self.db,'items',return_value=[cached]), patch('scripts.audit_survey.CounterTokens',return_value=self.counter):
+                    report = audit(self.db, [path], tmp)
+                self.assertTrue(report['checks_passed'], report['objects'])
+            path, _ = ArchiveCopy.slot(self.db.work, self.url)
+            data = bytearray(path.read_bytes())
+            data[-1] ^= 1
+            path.write_bytes(data)
+            run(self.db, ids[65:], 'after-corruption', self.counter)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(self.db.items(ids[65:])[0]['status'], 'pending_review')
 
     def test_truncated_pack_publishes_nothing(self):
         rows,_ = self.bundle(True)

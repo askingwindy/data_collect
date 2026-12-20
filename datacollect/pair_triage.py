@@ -31,10 +31,11 @@ def source_context(rows):
                     or re.search(r'(^|/)(lib|libs|libraries)/(librdkafka|zstd)([-/]|$)', path)
                     or re.search(r'(^|/)(cmake/)?utilities/cm[^/]+(/|$)', path)):
                 trusted = False
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, AttributeError):
             trusted = False
             aliases_valid = False
-    return dict(origins=sorted(origins), trusted=trusted and len(origins) == 1,
+    return dict(origins=sorted(origins), trusted=trusted and len(origins) == 1 and len(languages) == 1
+                and 'unknown' not in languages,
                 languages=sorted(languages), primary=primary, aliases_valid=aliases_valid)
 
 
@@ -90,7 +91,7 @@ def observe(task, left, right, proof, metrics, *, large, audit_rate=.1, audit_se
     hit = task.get('hit_summary') or {}
     if isinstance(hit, str):
         hit = json.loads(hit)
-    single = hit == dict(logic=0, skel=1, frag=0)
+    single = hit == dict(logic=0, skel=1, frag=0) and all(type(n) is int for n in hit.values())
     contexts = [c.source.get('pair_source', {}) for c in (left, right)]
     cross = bool(all(c.get('primary') for c in contexts) and contexts[0]['primary'] != contexts[1]['primary'])
     auto_trusted = bool(cross and all(c.get('trusted') for c in contexts)
@@ -107,7 +108,9 @@ def observe(task, left, right, proof, metrics, *, large, audit_rate=.1, audit_se
     # Positive local evidence remains useful even if another full scan exhausted its budget.
     strong = bool(proof.get('strong') or proof.get('rename') or signal('logic_containment', .5)
                   or signal('rename_longest', 64) or signal('rename_overlap24', .1))
-    eligible = bool(single and cross and measured and not proof.get('shared') and not general_risk
+    eligible = bool(single and cross and measured and proof.get('shared') == [] and not general_risk
+                    and proof.get('strong') is False and proof.get('rename') is False
+                    and proof.get('mode') != 'python_unresolved' and 0 <= metrics['logic_jaccard'] <= 1
                     and 0 <= metrics['logic_containment'] < .05 and metrics['literal20'] == 0
                     and 0 <= metrics['rename_longest'] < 64 and 0 <= metrics['rename_overlap24'] < .01
                     and valid_snippets(proof.get('snippets'), left, right))
@@ -122,3 +125,14 @@ def observe(task, left, right, proof, metrics, *, large, audit_rate=.1, audit_se
                 audit_selected=selected, audit_rate=audit_rate, audit_seed=audit_seed,
                 audit_draw=draw, audit_method='deterministic_bernoulli_within_stratum',
                 result='audit' if selected else 'low_overlap' if eligible else 'risk' if strong else 'ordinary')
+
+
+def review_route(triage):
+    """Propose the next review after a full comparison. Never close a task here."""
+    if not triage['metrics_complete']:
+        return 'human_incomplete'
+    if triage['audit_selected']:
+        return 'human_audit'
+    if triage['eligible']:
+        return 'low_overlap' if triage['auto_source_eligible'] else 'human_source'
+    return 'llm_candidate'

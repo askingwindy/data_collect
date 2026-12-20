@@ -113,7 +113,7 @@ def record_semantic_review(store, item_id, reviewer, basis):
 
 def latest_quality(store, item_id):
     rows = store.query("SELECT r.* FROM data_review r JOIN data_candidate c USING(item_id) "
-                       "WHERE r.item_id=%s AND r.text_id=c.text_id AND check_name='independent_quality' "
+                       "WHERE r.item_id=%s AND r.text_id=c.text_id AND check_name IN ('independent_quality','machine_quality') "
                        'ORDER BY review_id DESC LIMIT 1', (item_id,))
     return rows[0] if rows else None
 
@@ -182,7 +182,7 @@ def eligible(store, row, require_fresh_quality=True):
     return check_eligibility(store, row, require_fresh_quality).text
 
 
-def record_quality(store, item_id, decision, reviewer, basis, counter, *, review_precondition=None):
+def record_quality(store, item_id, decision, reviewer, basis, counter, *, review_precondition=None, machine_evidence=None):
     if decision not in ('passed', 'rejected') or not reviewer.strip() or not basis.strip():
         raise ValueError('Quality decision requires passed/rejected, independent reviewer and basis')
     rows = store.items([item_id])
@@ -200,7 +200,17 @@ def record_quality(store, item_id, decision, reviewer, basis, counter, *, review
         replay = check_eligibility(store, row, require_fresh_quality=False)
         if counter.count(replay.text) != row['token_count']:
             raise ValueError('Final body count changed; reprocess original object before review')
+    check = 'independent_quality'
+    if machine_evidence is not None:
+        if (decision != 'passed' or machine_evidence.get('passed') is not True
+                or machine_evidence.get('reasons') != [] or review_precondition is None
+                or machine_evidence.get('rights_sha256') != replay.rights_sha256
+                or machine_evidence.get('text_id') != text_id
+                or machine_evidence.get('item_id') != item_id):
+            raise QualityHoldError('Machine evidence no longer matches this source')
+        check = 'machine_quality'
     reason = json.dumps(dict(reviewer=reviewer, basis=basis, scope=store.mode,
+                             **({'machine_checks': machine_evidence} if machine_evidence is not None else {}),
                              rights_sha256=replay.rights_sha256 if replay else None, rights_url=row['rights_url'],
                              covers='rights, privacy, prohibited content, completeness, depth, near duplicates'),
                         ensure_ascii=False)
@@ -234,11 +244,11 @@ def record_quality(store, item_id, decision, reviewer, basis, counter, *, review
             if decision == 'passed' and text_issues(store, text_id)[1] != text_cutoff:
                 raise QualityHoldError('Text decision changed during quality review')
             if review_precondition is not None:
-                # The human importer rechecks its separate source decisions
+                # Each path rechecks its own evidence and decisions
                 # after locking the current body and source group.
                 review_precondition()
             review_id = store.execute("INSERT INTO data_review(item_id,text_id,check_name,result,reason) "
-                                      "VALUES(%s,%s,'independent_quality',%s,%s)", (item_id,text_id,decision,reason))
+                                      "VALUES(%s,%s,%s,%s,%s)", (item_id,text_id,check,decision,reason))
             passed, decisions = [], {}
             for current in store.items(locked_ids):
                 key = current['item_id']
@@ -284,7 +294,7 @@ def record_quality(store, item_id, decision, reviewer, basis, counter, *, review
                 status = ('quality_rejected' if q['result'] != 'passed' else 'selected' if key == chosen
                           else 'duplicate' if chosen and key in passed else 'pending_review')
                 store.execute('UPDATE data_candidate SET status=%s,reason=%s WHERE item_id=%s',
-                              (status, 'Independent source review: ' + status, key))
+                              (status, q['check_name'] + ': ' + status, key))
                 store.event(key, 'selection', status, 'Qualified representative for this text', chosen)
             store.conn.commit()
             return dict(review_id=review_id, selected_item_id=chosen,

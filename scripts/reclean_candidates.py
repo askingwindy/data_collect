@@ -33,7 +33,7 @@ def key(row):
 def protected(store, row):
     item_id = row['item_id']
     checks = [
-        ("SELECT review_id FROM data_review WHERE item_id=%s AND check_name='independent_quality' LIMIT 1", 'Object has an independent quality decision'),
+        ("SELECT review_id FROM data_review WHERE item_id=%s AND check_name IN ('independent_quality','machine_quality') LIMIT 1", 'Object has an independent quality decision'),
         ('SELECT item_id FROM data_selection WHERE item_id=%s LIMIT 1', 'Object has a selection record'),
         ('SELECT item_id FROM output_delivery_sample WHERE item_id=%s LIMIT 1', 'Object has an assigned delivery position'),
         ("SELECT attempt_id FROM data_collection_attempt WHERE item_id=%s AND outcome='working' LIMIT 1", 'Object has an active processing attempt'),

@@ -30,6 +30,9 @@ HINTS = {
     'test': re.compile(r'(^|[/_.-])(tests?|testing|testdata|fixtures?|specs?|benchmarks?)([/_.-]|$)|tests?\.\w+$'),
     'vendor': re.compile(r'(^|/)(vendor|third[_-]?party|node_modules|deps|external|vendored)/'),
     'generated': re.compile(r'(^|[/_.-])(generated|autogen|min|pb|g|gen)([/_.-]|$)|\.d\.ts$'),
+    # Hint on distributed browser scripts, not every source file under e.g. Unity's Assets/.
+    'static_asset': re.compile(r'(?:^|/)(?:(?:_?static|assets|public/js|ace-builds)/.+|'
+                               r'ace/(?:ace|(?:mode|worker|theme|ext|keybinding)-[^/]+))\.m?js$'),
     'header': re.compile(r'\.h(h|pp|xx)?$'),
 }
 LICENSE = re.compile(r'^(?:licen[cs]es?|copying)(?:[._-].*)?$', re.I)
@@ -45,8 +48,10 @@ def _pin(folder, project, supplied, stats):
         value = supplied
     else:
         stats['git_lookups'] += 1
+        git_env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+        git_env.pop('DATACOLLECT_GITHUB_TOKEN', None)
         response = subprocess.run(['git', 'ls-remote', '--exit-code', f'https://github.com/{project}.git', 'HEAD'],
-                                  env=dict(os.environ, GIT_TERMINAL_PROMPT='0'), timeout=45,
+                                  env=git_env, timeout=45,
                                   check=True, capture_output=True, text=True)
         heads = re.findall(r'^([a-f0-9]{40})\tHEAD$', response.stdout, re.M)
         if len(heads) != 1:
@@ -183,6 +188,70 @@ def _manifest_row(stats, item):
     return row
 
 
+def _auto_transport(stats, count, selected_bytes):
+    """Estimate compressed transfer cost per pinned commit, after filtering and quotas."""
+    if stats.get('tree_source') == 'archive':
+        return 'archive'  # Exported members can differ from Git blobs.
+    size = stats.get('blob_bytes')
+    if (stats.get('tree_source') != 'api' or count < 3 or not isinstance(size, int)
+            or size <= 0 or stats.get('archive_unavailable')):
+        return 'raw'
+    # Observed compressed/blob ratio at p70 was 0.33. Budget up to 1 MiB per
+    # avoided raw request. Leave room below the actual 64 MiB stream limit.
+    estimate = (size + 2) // 3
+    if estimate > 48 * 1024**2 or estimate > selected_bytes + (count - 1) * 1024**2:
+        return 'raw'
+    # Dense groups can amortize an export across subsequent local cache hits.
+    if size > 48 * 1024**2 and (count < 12 or selected_bytes * (16 if count >= 64 else 8) < size):
+        return 'raw'
+    return 'archive'
+
+
+def apply_batch_transport(targets):
+    """Bind the final scheduled subset, never the unfiltered inventory, to one pinned transport."""
+    counts, volumes = Counter(), Counter()
+    for row, obj in targets:
+        if row['channel'] == 'GitHub':
+            key = row['project'], obj['commit']
+            counts[key] += 1
+            volumes[key] += int(row['expected_bytes'])
+    for row, obj in targets:
+        if row['channel'] != 'GitHub':
+            continue
+        key = row['project'], obj['commit']
+        transport = _auto_transport(obj, counts[key], volumes[key])
+        project = dict(project=row['project'], commit=obj['commit'], domain=row['domain'], transport=transport)
+        bound = _manifest_row(project, obj)
+        if any(str(bound[k]) != str(row[k]) for k in FIELDS if k not in ('url', 'rights_url')):
+            raise ValueError('Scheduled object differs from its pinned inventory')
+        if row['url'] != bound['url'] or row['rights_url'] != bound['rights_url']:
+            previous = _manifest_row(dict(project, transport='raw' if transport == 'archive' else 'archive'), obj)
+            if row['url'] != previous['url'] or row['rights_url'] != previous['rights_url']:
+                raise ValueError('Scheduled source or licence differs from the fixed commit')
+        row.update(bound)
+        obj['transport'] = transport
+
+
+def transport_change(before, after, evidence):
+    """Reconstruct both locators from a single commit and licence witness for reconciliation."""
+    try:
+        archive_tree = evidence['tree_source'] == 'archive'
+        if (evidence['tree_source'] not in ('archive', 'api')
+                or not re.fullmatch('[a-f0-9]{40}', evidence['commit'])):
+            return False
+        project = dict(project=before['project'], domain=before['domain'], commit=evidence['commit'])
+        obj = dict(before, witness=evidence['witness'])
+        raw = _manifest_row(dict(project, transport='raw'), obj)
+        archive = _manifest_row(dict(project, transport='archive'), obj)
+        old, new = (raw, archive) if archive_tree else (archive, raw)
+        return (all(str(old[k]) == str(before[k]) and str(new[k]) == str(after[k]) for k in FIELDS)
+                and all(str(evidence[k]) == str(before[k]) for k in ('project', 'native_key', 'expected_bytes'))
+                and all(evidence[k] == new[k] and evidence['previous_' + k] == old[k]
+                        for k in ('url', 'rights_url')))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def history_keys(paths):
     """Read previous selected locators, never interpret directory discovery as download proof."""
     found = set()
@@ -194,7 +263,7 @@ def history_keys(paths):
         with path.open(encoding='utf-8') as stream:
             for line in stream:
                 row = json.loads(line)
-                if row.get('reason') != 'selected':
+                if row.get('reason') != 'selected' or row.get('channel', 'GitHub') != 'GitHub':
                     continue
                 commit = row.get('commit') or commits.get(row['project'])
                 if not re.fullmatch('[a-f0-9]{40}', commit or ''):
@@ -253,7 +322,8 @@ def _select(stats, inventory, limits, objects, strategy='baseline', hinted_contr
                 excluded['limit'] += 1
             objects.write(json.dumps(item, ensure_ascii=False) + '\n')
     if stats['transport'] == 'auto':
-        stats['transport'] = 'archive' if len(chosen) >= 3 and stats['blob_bytes'] <= 48 * 1024**2 else 'raw'
+        stats['transport'] = _auto_transport(stats, len(chosen), sum(x['expected_bytes'] for x in chosen))
+        stats['auto_transport'] = True
     stats.update(selected=len(chosen), excluded=dict(excluded),
                  status='truncated' if truncated else 'complete',
                  reason='truncated' if truncated else '' if chosen else 'zero_selected')
@@ -324,7 +394,7 @@ def _publish(output, result):
     return report
 
 
-def discover(projects, output, *, transport='raw', tree_source='api', limits=None, register=False,
+def discover(projects, output, *, transport=None, tree_source='api', limits=None, register=False,
              strategy='baseline', hinted_controls=1, history_objects=()):
     """Finish and validate the whole manifest before requesting any MySQL writes."""
     if strategy not in ('baseline', 'clean_controls') or type(hinted_controls) is not int or hinted_controls < 0:
@@ -345,12 +415,13 @@ def discover(projects, output, *, transport='raw', tree_source='api', limits=Non
             raise ValueError('Project CSV requires project,domain')
         for row in reader:
             original = (row['project'] or '').strip()
+            source = (row.get('tree_source') or '').strip() or tree_source
+            default_transport = 'archive' if source == 'archive' else 'raw'
             stats = dict(input_project=original, project=(row.get('upstream') or '').strip() or original,
                          domain=(row['domain'] or '').strip(), commit='', status='error', reason='',
-                         tree_source=(row.get('tree_source') or '').strip() or tree_source,
-                         transport=(row.get('transport') or '').strip() or transport,
+                         tree_source=source, transport=(row.get('transport') or '').strip() or transport or default_transport,
                          blobs=0, selected=0, excluded={}, git_lookups=0, cached=False)
-            start, before = time.monotonic(), http_client.stats()
+            start, before = time.monotonic(), http_client.stats(local=True)
             try:
                 rows.extend(_scan(row, output / 'trees', stats, limits, objects, seen, strategy, hinted_controls, excluded_keys))
             except (OSError, ValueError, TypeError, KeyError, EOFError, zlib.error, tarfile.TarError,
@@ -361,7 +432,7 @@ def discover(projects, output, *, transport='raw', tree_source='api', limits=Non
                         stats['reason'] = ('HTTP 301: redirect not followed. Verify the canonical GitHub '
                                            'owner/repository, set the upstream CSV column and retry the pinned commit.')
                     exc.close()
-            after = http_client.stats()
+            after = http_client.stats(local=True)
             stats.update(seconds=round(time.monotonic() - start, 3), requests=after['requests'] - before['requests'],
                          bytes_in=after['bytes_in'] - before['bytes_in'])
             result['projects'].append(stats)
@@ -376,7 +447,9 @@ def discover(projects, output, *, transport='raw', tree_source='api', limits=Non
     if register:
         store = Store()
         try:
-            result['ids'], result['register_errors'] = register_manifest(store, path)
+            api_archives = {_archive_url(p['project'], p['commit']) for p in result['projects']
+                            if p.get('auto_transport') and p['tree_source'] == 'api' and p['transport'] == 'archive'}
+            result['ids'], result['register_errors'] = register_manifest(store, path, api_archives=api_archives)
             result['registered'] = True
             # Registration after a dry run keeps the original tree request counters.
             recorded = json.loads(report.read_bytes())

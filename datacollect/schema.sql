@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS data_review (
  related_item_id BIGINT UNSIGNED,
  check_name VARCHAR(64) NOT NULL,
  result VARCHAR(32) NOT NULL,
- reason TEXT NOT NULL,
+ reason MEDIUMTEXT NOT NULL,
  checked_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
  KEY by_item (item_id),
  KEY by_text (text_id),

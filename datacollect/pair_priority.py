@@ -71,7 +71,7 @@ def rank_tasks(tasks, texts, candidates, reviews, open_pairs):
             # Match the report's current-body quality and resolution cutoff rules.
             # A current rejection is never a pending-quality yield; a fresh pass
             # is already reviewed. Historical-body and stale passes need recheck.
-            quality = next((r for r in reversed(rows) if r['check_name'] == 'independent_quality'
+            quality = next((r for r in reversed(rows) if r['check_name'] in ('independent_quality','machine_quality')
                             and r['text_id'] == number), None)
             quality_state = None
             if quality and (quality['result'] == 'rejected' or (not holds and
@@ -98,7 +98,7 @@ def rank_tasks(tasks, texts, candidates, reviews, open_pairs):
         result.append(dict(task_id=task['task_id'], text_id_a=task['text_id_a'], text_id_b=task['text_id_b'],
                            status=task['status'], evidence_key=task.get('evidence_key'), due_at=task.get('due_at'), release_count=len(release),
                            release_text_ids=release, release_tokens=tokens, strong_risk=strong,
-                           low_overlap=low, audit_selected=audit, sides=sides,
+                           low_overlap=low, audit_selected=audit, review_route=proof.get('review_route'), sides=sides,
                            reason=('strong_risk' if strong else 'single_pair_release' if release else 'remaining_blockers'),
                            _order=(task['status'] not in ('running', 'running_cpu'), tier, -len(release), not audit, -tokens,
                                    min((s['open_pairs'] for s in sides), default=0),

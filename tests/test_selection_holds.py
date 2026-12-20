@@ -101,6 +101,21 @@ class SelectionHoldTests(unittest.TestCase):
         self.hold(item, 'hold', 'semantic_change')
         with self.assertRaises(QualityHoldError): self.quality(item)
 
+    def test_large_semantic_hold_preserves_every_anonymization_event(self):
+        item = self.fixture(raw=b'email = "person@example.org"\n' * 1300)
+        _, blocks, _ = review_state(self.store, item)
+        semantic, = [r for r in blocks if r['check_name'] == 'semantic_change']
+        self.assertGreater(len(semantic['reason'].encode('utf-8')), 65535)
+        evidence = json.loads(semantic['reason'])['processing_note']
+        self.assertEqual(len(evidence['anonymization_events']), 1300)
+        note = json.loads(self.store.items([item])[0]['processing_note'])
+        self.assertEqual(evidence['anonymization_events'], note['anonymization_events'])
+        with self.assertRaises(QualityHoldError):
+            self.quality(item)
+        resolve_hold(self.store, item, semantic['review_id'], 'fixture-reviewer', 'Verified all fixture events')
+        self.quality(item)
+        eligible(self.store, self.store.items([item])[0])
+
     def test_historical_semantic_risk_has_an_operable_evidence_resolution_path(self):
         item = self.fixture()
         # Simulate a legacy observation without a hold while keeping original/final consistent.

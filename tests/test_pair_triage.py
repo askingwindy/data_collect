@@ -7,7 +7,7 @@ from hashlib import sha256
 from unittest.mock import MagicMock, patch
 
 from datacollect import pair_review as review
-from datacollect.pair_triage import source_context, context_snippets, valid_snippets, observe
+from datacollect.pair_triage import source_context, context_snippets, valid_snippets, observe, review_route
 from datacollect.screening import Candidate
 
 
@@ -44,6 +44,15 @@ class TriageTests(unittest.TestCase):
 
     def observe(self, metrics=None, **kw):
         return observe(task(), self.left, self.right, self.proof, metrics or metric(), large=True, **kw)
+
+    def test_review_route_marks_candidates_after_full_comparison_only(self):
+        low = self.observe(audit_rate=0)
+        self.assertEqual(review_route(low), 'low_overlap')
+        self.assertEqual(review_route(dict(low, auto_source_eligible=False)), 'human_source')
+        self.assertEqual(review_route(self.observe(audit_rate=1)), 'human_audit')
+        self.assertEqual(review_route(self.observe(dict(metric(), logic_containment=.8))), 'llm_candidate')
+        self.assertEqual(review_route(self.observe(dict(metric(), literal20=1))), 'llm_candidate')
+        self.assertEqual(review_route(self.observe(dict(metric(), complete=False, literal20=1))), 'human_incomplete')
 
     def test_thresholds_strict_and_uncertainty_preserved(self):
         self.assertTrue(self.observe()['eligible'])
@@ -124,6 +133,7 @@ class TriageTests(unittest.TestCase):
 class CpuIntegrationTests(unittest.TestCase):
     def run_cpu(self, *, large=True, refresh=False, audit_rate=0, allow=False, auto_source=True, superseded=False, snippet_case="valid", previous=None):
         self.store = MagicMock()
+        self.store.execute.return_value = 17
         self.store.objects.put.side_effect = lambda key, raw: key
         self.task = task()
         if previous:
@@ -145,6 +155,8 @@ class CpuIntegrationTests(unittest.TestCase):
                 setattr(self, name, stack.enter_context(patch.object(review, name)))
             stack.enter_context(patch.object(review,'reader', return_value=None))
             stack.enter_context(patch.object(review,'original', side_effect=[left,right]))
+            stack.enter_context(patch.object(review,'_verified_aliases',return_value=[dict(item_id=1),dict(item_id=2)]))
+            stack.enter_context(patch.object(review,'_aliases',return_value=[dict(item_id=1),dict(item_id=2)]))
             stack.enter_context(patch.object(review,'measure_pair', return_value=self.metrics))
             self.anchors = stack.enter_context(patch.object(review,'anchor_difference', return_value=proof()))
             self.full = stack.enter_context(patch.object(review,'compare_candidate_pair', return_value={}))
@@ -185,10 +197,10 @@ class CpuIntegrationTests(unittest.TestCase):
         self.store.objects.put.assert_not_called()
         self.check_hashes.assert_called_once()
 
-    def test_opt_in_only_large_non_audit_and_trusted(self):
+    def test_opt_in_large_and_ordinary_require_non_audit_and_trusted(self):
         self.assertEqual(self.run_cpu(allow=True)['decision'],'low_overlap')
         self.assertEqual(self.run_cpu(allow=True,audit_rate=1)['status'],'queued')
-        self.assertEqual(self.run_cpu(allow=True,large=False)['status'],'queued')
+        self.assertEqual(self.run_cpu(allow=True,large=False)['decision'],'low_overlap')
         self.assertEqual(self.run_cpu(allow=True,auto_source=False)['status'],'queued')
         self.assertEqual(self.run_cpu(allow=True,refresh=True)['status'],'queued')
 

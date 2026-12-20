@@ -9,6 +9,7 @@ from pathlib import Path
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from datacollect.discovery import transport_change
 from datacollect.origins import archive_source
 from datacollect.pipeline import ARCHIVE_FETCH, ARCHIVE_REUSE, FIELDS, manifest, validate_origin
 from datacollect.preview import sample, verify
@@ -182,7 +183,9 @@ def audit(store, paths, model_path, preview_path=None):
                                "JSON_UNQUOTE(JSON_EXTRACT(boundary_note,'$.final_url')) AS archive_url,"
                                'reason=%s AS clean_failed_after_fetch FROM data_collection_attempt ORDER BY attempt_id',
                                ('ValueError: Empty, binary or replacement-character text',))
-        corrections = store.query("SELECT item_id,reason FROM data_review WHERE check_name='origin_size_reconcile' AND result='corrected' ORDER BY review_id")
+        corrections = store.query("SELECT item_id,check_name,reason FROM data_review WHERE "
+                                  "(check_name='origin_size_reconcile' AND result='corrected') OR "
+                                  "(check_name='origin_transport' AND result='queued') ORDER BY review_id")
     finally:
         store.conn.rollback()
     counter = CounterTokens(model_path)
@@ -192,8 +195,12 @@ def audit(store, paths, model_path, preview_path=None):
     transfers = {a['attempt_id']: a for a in attempts}
     for attempt in attempts:
         attempts_by_id[attempt['item_id']].append(attempt)
+    transports = {}
     for correction in corrections:
-        corrections_by_id[correction['item_id']].append(correction['reason'])
+        if correction['check_name'] == 'origin_transport':
+            transports[correction['item_id']] = json.loads(correction['reason'])
+        else:
+            corrections_by_id[correction['item_id']].append(correction['reason'])
     manifests, selected, registration_errors = {}, {}, []
     for path in paths:
         rows = manifest(path)
@@ -208,7 +215,7 @@ def audit(store, paths, model_path, preview_path=None):
                 registration_errors.append(dict(manifest=str(path), csv_line=row_number, error='Original business key not registered', native_key=row['native_key']))
                 continue
             differences = [f for f in FIELDS if (int(row[f]) if f == 'expected_bytes' else row[f]) != item[f]]
-            if differences:
+            if differences and not transport_change(row, item, transports.get(item['item_id'], {})):
                 registration_errors.append(dict(manifest=str(path), csv_line=row_number, item_id=item['item_id'], fields=differences))
             ids.append(item['item_id'])
             selected[item['item_id']] = item

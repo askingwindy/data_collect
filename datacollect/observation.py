@@ -18,19 +18,37 @@ def failure_kind(text):
     return 'command_error'
 
 
+def pair_metrics(states):
+    """Use ledger states for both live and replayed readbacks."""
+    if not isinstance(states,dict) or not all(type(n) is int and n>=0 for n in states.values()):
+        return dict(pair_tasks=None,pair_backlog=None,cpu_backlog=None,review_backlog=None)
+    total=sum(states.values())
+    return dict(pair_tasks=total,pair_backlog=total-states.get('done',0),
+                cpu_backlog=states.get('queued_cpu',0)+states.get('running_cpu',0),
+                review_backlog=states.get('queued',0)+states.get('running',0))
+
+
 def supply_metrics(report):
     """Keep unique quality-ready bodies separate from source selections and pack assignments."""
     total, targets = report.get('total', {}), report.get('targets', [])
     reviewed = {r['text_id'] for r in targets if r.get('text_id') and r.get('quality') is not None}
     selected = {r['text_id'] for r in targets if r.get('text_id') and
                 (r.get('status') == 'selected' or r.get('content_status') == 'selected')}
-    ready = {r['text_id'] for r in targets if r.get('text_id') and r.get('token_count', 0) >= 32768
+    clear = [r for r in targets if r.get('text_id') and r.get('token_count', 0) >= 32768
              and r.get('dedup_state') == 'checked' and not r.get('open_pair')
              and not r.get('text_holds') and not r.get('source_holds') and not r.get('rights_issue')
              and r.get('content_status') == 'pending_review' and r.get('status') == 'pending_review'
-             and r.get('quality') is None} - reviewed - selected
+             and r['text_id'] not in reviewed and r['text_id'] not in selected]
+    ready = {r['text_id'] for r in clear}
+    # A deferred origin does not rule out a different, as yet unscreened origin of the same body.
+    unscreened = {r['text_id'] for r in clear if not r.get('machine_deferred')}
+    # Each body can have multiple origins and many pending relations. Count it once
+    # among merged bodies, independently of any later quality or selection state.
+    checked_open = {r['text_id'] for r in targets if r.get('text_id')
+                    and r.get('dedup_state') == 'checked' and r.get('open_pair')}
     states = total.get('pair_states')
-    pair_count = sum(states.values()) if isinstance(states, dict) else None
+    pair_counts=pair_metrics(states)
+    pair_count=pair_counts['pair_tasks']
     retry_items, recovered, network_retry, network_recovered = set(), set(), set(), set()
     for row in targets:
         attempts = row.get('attempts', [])
@@ -47,18 +65,31 @@ def supply_metrics(report):
             if complete:
                 network_recovered.add(number)
     return dict(ready_text_ids=sorted(ready), ready_unique_bodies=len(ready),
+                unscreened_ready_bodies=len(unscreened), deferred_ready_bodies=len(ready - unscreened),
                 reviewed_unique_bodies=len(reviewed),selected_unique_bodies=len(selected),
-                unique_bodies=total.get('unique_texts'),pair_states=states,pair_tasks=pair_count,
+                complete=total.get('complete'), screen_passed=total.get('screen_passed'),
+                exact_excess=total.get('exact_excess'), pending_merge=total.get('pending_merge'),
+                checked=total.get('checked'), checked_open_pair_bodies=len(checked_open),
+                unique_bodies=total.get('unique_texts'),pair_states=states,**pair_counts,
+                llm_recommendation=total.get('llm_recommendation'),
+                target=total.get('target'),registered=total.get('registered'),counted=total.get('counted'),
+                qualified=total.get('qualified'),failed=total.get('statuses',{}).get('failed',0),
+                failed_attempts=total.get('failed_attempts'),statuses=total.get('statuses'),
                 pairs_per_thousand_unique_bodies=pair_count/total['unique_texts']*1000
                     if pair_count is not None and total.get('unique_texts',0)>0 else None,
                 selected_sources=total.get('selected', 0),assigned_sources=total.get('assigned', 0),
+                machine_selected=total.get('machine_selected', 0),
+                independent_selected=total.get('independent_selected', 0),
+                machine_deferred=total.get('machine_deferred', 0),
                 internally_verified_sources=total.get('internal_verified', 0),
                 retry_items=len(retry_items),recovered_items=len(recovered),
                 retry_recovery_rate=len(recovered)/len(retry_items) if retry_items else None,
                 network_retry_items=len(network_retry),network_recovered_items=len(network_recovered),
                 network_recovery_rate=len(network_recovered)/len(network_retry) if network_retry else None,
                 attempts=total.get('attempts'), network_requests=total.get('network_requests'),
-                limitations='内部清单。待审仅含pending_review且无已有质审或选中、无阻塞的唯一正文。配对累计量为真实pair_states各状态任务数之和，按批内unique_texts换算。入包分片须独立回读。恢复分母按有失败尝试的原对象。')
+                source_requests=total.get('requests'), rights_requests=total.get('rights_requests'),
+                rights_cache_hits=total.get('rights_cache_hits'),
+                limitations='内部清单。complete 统计原件和许可均有存储位置的来源，unique_bodies 按清洗正文全等去重，待终审。checked 仅指已归并，checked_open_pair_bodies 按其中涉及未结配对的正文去重。待审仅含 pending_review 且无已有质审或选中、无阻塞的唯一正文。配对累计量为 pair_states 各状态任务数之和，按批内 unique_texts 换算。入包分片须独立回读。恢复分母按有失败尝试的原对象。')
 
 
 def parse_output(text):
@@ -75,28 +106,25 @@ def parse_output(text):
     return rows
 
 
-def run_cycle(config, output, *, runner=subprocess.run, now=time.time):
+def run_cycle(config, output, *, runner=subprocess.run, now=time.time, stop=None):
     """Run explicitly supplied existing one-pass commands, continuing independent stages."""
     if os.getenv('DATACOLLECT_MODE','dev') != 'dev':
         raise ValueError('Single-machine dev only')
     for spec in config['commands']:
         argv=spec.get('argv')
         if (not isinstance(argv,list) or not argv or not all(isinstance(v,str) for v in argv)
-                or any(v in argv for v in ('--allow-low-overlap','--continuous'))
+                or any(v.split('=',1)[0] in ('--allow-low-overlap','--continuous','--interval') for v in argv)
                 or not re.fullmatch('[A-Za-z0-9_-]+',spec.get('name',''))):
             raise ValueError('Use named one-pass argv commands with automatic closure disabled')
     output=Path(output)
     output.mkdir(parents=True,exist_ok=True)
     cycle=dict(start=now(),stages=[],interval_seconds=config.get('interval_seconds'))
     for spec in config['commands']:
+        if stop is not None and stop.is_set():
+            cycle['interrupted']=True
+            break
         argv=spec['argv']
-        if not isinstance(argv,list) or not argv or not all(isinstance(v,str) for v in argv):
-            raise ValueError('Each command requires a literal argv array')
-        if any(v in argv for v in ('--allow-low-overlap','--continuous')):
-            raise ValueError('Use one-pass commands with automatic closure disabled')
         name=spec['name']
-        if not re.fullmatch('[A-Za-z0-9_-]+',name):
-            raise ValueError('Use a simple stage name')
         stage=dict(name=name,start=now())
         try:
             process=runner(argv,cwd=config.get('cwd'),capture_output=True,text=True,
@@ -114,9 +142,12 @@ def run_cycle(config, output, *, runner=subprocess.run, now=time.time):
         stage['end']=now()
         stage['seconds']=max(0,stage['end']-stage['start'])
         rows=parse_output(stdout)
-        # Commands may emit JSON errors while exiting zero; retain their failure state.
+        # A task-level retry is a ledger outcome, not a failure of the poll itself.
         logical_errors=[r for r in rows if isinstance(r,dict) and r.get('error')]
-        if logical_errors:
+        failed_ids=[r['task_id'] for r in logical_errors if r.get('task_id')]
+        if failed_ids:
+            stage['failed_pair_ids']=failed_ids
+        if len(logical_errors)>len(failed_ids):
             stage['ok']=False
         if not stage['ok']:
             stage['failure_kind']=failure_kind(stderr+'\n'+stdout)
@@ -131,7 +162,8 @@ def run_cycle(config, output, *, runner=subprocess.run, now=time.time):
             else:
                 stage.update(ok=False,failure_kind='missing_supply_readback')
         if spec.get('kind')=='cpu':
-            pairs=[r for r in rows if isinstance(r,dict) and r.get('task_id') and not r.get('error')]
+            pairs=[r for r in rows if isinstance(r,dict) and r.get('task_id')
+                   and not r.get('error') and r.get('status')!='superseded']
             stage['pairs_observed']=len(pairs)
             stage['pair_elapsed_ms']=sum(r.get('elapsed_ms',0) for r in pairs)
             stage['milliseconds_per_thousand_pairs']=stage['pair_elapsed_ms']/len(pairs)*1000 if pairs else None
@@ -149,6 +181,33 @@ def run_cycle(config, output, *, runner=subprocess.run, now=time.time):
         stream.flush()
         os.fsync(stream.fileno())
     return cycle
+
+
+def recent_throughput(samples, times, duration=900):
+    """Compare the two ledger readings nearest the window boundaries, using actual time."""
+    if len(times) < 2 or times[-1] <= times[0]:
+        return None
+    i = min(range(len(times)-1), key=lambda k: abs(times[-1]-times[k]-duration))
+    start, end = samples[i], samples[-1]
+    span = times[-1] - times[i]
+
+    def change(key):
+        if all(type(s.get(key)) is int for s in (start, end)):
+            return end[key] - start[key]
+        return None
+
+    counted = change('counted')
+    cpu = [s['cpu_backlog'] for s in samples[i:] if type(s.get('cpu_backlog')) is int]
+    return dict(start=times[i], end=times[-1], seconds=span,
+                registered=change('registered'), complete=change('complete'), counted=counted,
+                qualified=change('qualified'), exact_excess=change('exact_excess'),
+                counted_per_minute=60*counted/span if span > 0 and counted is not None else None,
+                unique_bodies=change('unique_bodies'), selected=change('selected_sources'),
+                network_requests=change('network_requests'), source_requests=change('source_requests'),
+                rights_requests=change('rights_requests'), rights_cache_hits=change('rights_cache_hits'),
+                cpu_backlog_peak=max(cpu, default=None), cpu_change=change('cpu_backlog'),
+                review_change=change('review_backlog'), failed_attempts=change('failed_attempts'),
+                longest_interval=max(b-a for a,b in zip(times[i:],times[i+1:])))
 
 
 def summarize(events, interval, duration=86400, malformed_lines=0):
@@ -175,24 +234,42 @@ def summarize(events, interval, duration=86400, malformed_lines=0):
                 failed.setdefault(name,stage['start'])
             elif name in failed:
                 recoveries.append(dict(stage=name,failure_start=failed.pop(name),recovered_at=stage['end']))
-            last[name]=stage
             if 'supply' in stage and stage['ok']:
-                samples.append(stage['supply'])
+                sample=stage['supply']
+                if 'pair_states' in sample:
+                    sample={k:v for k,v in sample.items() if not k.endswith('_backlog')}
+                    sample.update(pair_metrics(sample['pair_states']))
+                samples.append(sample)
                 timed_samples.append(stage)
+                last[name]=dict(stage,supply=sample)
+            else:
+                last[name]=stage
     start=samples[0] if samples else {}
     latest=samples[-1] if samples else {}
+    interrupted=sum(bool(e.get('interrupted')) for e in events)
+    span=timed_samples[-1]['end']-timed_samples[0]['end'] if samples else 0
+    # A successful first readback may finish seconds after the process started.
+    # If an endpoint failed, still end the run at its deadline and flag coverage.
+    first_ok=bool(samples and timed_samples[0] in events[0]['stages'])
+    last_ok=bool(samples and timed_samples[-1] in events[-1]['stages'])
+    baseline=timed_samples[0]['end'] if first_ok else events[0]['start']
+    endpoint=timed_samples[-1]['end'] if last_ok else events[-1]['end']
     readback_gaps=[]
     for a,b in zip(timed_samples,timed_samples[1:]):
         if b['end']-a['end']>interval*1.5:
             readback_gaps.append(dict(start=a['end'],end=b['end'],seconds=b['end']-a['end']))
-    valid_endpoints=bool(timed_samples and timed_samples[0] in events[0]['stages']
-                         and timed_samples[-1] in events[-1]['stages']
-                         and timed_samples[-1]['end']-timed_samples[0]['end']>=duration
+    valid_endpoints=bool(first_ok and last_ok and span>=duration
                          and all(type(s['supply'].get(k)) is int and s['supply'][k]>=0
                                  for s in (timed_samples[0],timed_samples[-1])
                                  for k in ('unique_bodies','pair_tasks')))
-    delta_unique = latest.get('unique_bodies',0)-start.get('unique_bodies',0) if samples and all(s.get('unique_bodies') is not None for s in (start,latest)) else None
-    delta_pairs = latest.get('pair_tasks',0)-start.get('pair_tasks',0) if samples and all(s.get('pair_tasks') is not None for s in (start,latest)) else None
+    def delta(key):
+        return latest[key]-start[key] if all(s.get(key) is not None for s in (start,latest)) else None
+
+    def per_hour(change):
+        return change*3600/span if span>0 and change is not None else None
+
+    delta_unique,delta_pairs=delta('unique_bodies'),delta('pair_tasks')
+    delta_ready,delta_backlog=delta('ready_unique_bodies'),delta('pair_backlog')
     pair_generation = delta_pairs/delta_unique*1000 if delta_unique is not None and delta_unique>0 and delta_pairs is not None and delta_pairs>=0 else None
     cpu=[s for e in events for s in e['stages'] if 'pairs_observed' in s]
     count=sum(s['pairs_observed'] for s in cpu)
@@ -200,17 +277,23 @@ def summarize(events, interval, duration=86400, malformed_lines=0):
     return dict(scope='single_machine_observation_not_production_acceptance', cycles=len(events),
         window_start=events[0]['start'],window_end=events[-1]['end'],elapsed_seconds=elapsed,
         observed_seconds=max(0,elapsed-missing),uncovered_seconds=missing,gaps=gaps,malformed_lines=malformed_lines,
-        target_seconds=duration,remaining_seconds=max(0,duration-elapsed),
+        readback_elapsed_seconds=span,target_seconds=duration,remaining_seconds=max(0,duration-(endpoint-baseline)),
         coverage_complete=elapsed>=duration and len(events)>1 and not gaps and not malformed_lines
-                          and not failed_stages and valid_endpoints and not readback_gaps,
+                          and not interrupted and not failed_stages and valid_endpoints and not readback_gaps,
+        interrupted_cycles=interrupted,
         valid_initial_final_readbacks=valid_endpoints,readback_gaps=readback_gaps,failed_stage_observations=failed_stages,
         stable_production_claim=False,unresolved_command_failures=failed,command_recoveries=recoveries,
         latest_stages=last,latest_supply=latest,
-        net_ready_body_change=latest.get('ready_unique_bodies',0)-start.get('ready_unique_bodies',0) if samples else None,
+        recent_throughput=recent_throughput(samples,[stage['end'] for stage in timed_samples]),
+        net_ready_body_change=delta_ready,net_ready_bodies_per_hour=per_hour(delta_ready),
         newly_ready_text_ids=sorted(set(latest.get('ready_text_ids',[]))-set(start.get('ready_text_ids',[]))) if samples else [],
         selected_source_change=latest.get('selected_sources',0)-start.get('selected_sources',0) if samples else None,
         assigned_source_change=latest.get('assigned_sources',0)-start.get('assigned_sources',0) if samples else None,
         new_unique_body_delta=delta_unique,new_pair_task_delta=delta_pairs,
+        new_pair_tasks_per_hour=per_hour(delta_pairs),pair_backlog_change=delta_backlog,
+        pair_backlog_change_per_hour=per_hour(delta_backlog),
+        cpu_backlog_change=delta('cpu_backlog'),review_backlog_change=delta('review_backlog'),
+        failed_pair_attempts=sum(len(s.get('failed_pair_ids',[])) for e in events for s in e['stages']),
         pairs_per_thousand_new_unique_bodies=pair_generation,
         pair_generation_derivation='(末次pair_states合计-初次pair_states合计)/(末次批内unique_texts-初次批内unique_texts)*1000。分母不为正或任务量回退时为未知。CPU观察数和耗时另报。',
         pair_observations=count,pair_elapsed_ms=milliseconds,
@@ -222,9 +305,12 @@ def summarize(events, interval, duration=86400, malformed_lines=0):
 def read_events(path):
     events, malformed=[],0
     if Path(path).exists():
-        for line in Path(path).read_text(encoding='utf-8').splitlines():
+        for line in Path(path).read_bytes().splitlines():
             try:
-                events.append(json.loads(line))
+                event=json.loads(line)
+                if not isinstance(event,dict) or not isinstance(event.get('stages'),list) or not {'start','end'}<=event.keys():
+                    raise ValueError('Incomplete observation')
+                events.append(event)
             except ValueError:
                 malformed+=1
     return events,malformed

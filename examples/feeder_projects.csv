@@ -1,0 +1,371 @@
+project,domain
+ImageMagick/ImageMagick,Image Processing
+libvips/libvips,Image Processing
+AcademySoftwareFoundation/openexr,Image Processing
+libjpeg-turbo/libjpeg-turbo,Image Processing
+videolan/vlc,Multimedia
+mpv-player/mpv,Multimedia
+libsdl-org/SDL,Multimedia
+obsproject/obs-studio,Multimedia
+freetype/freetype,Typography
+harfbuzz/harfbuzz,Typography
+GNOME/glib,System Libraries
+GNOME/gimp,Image Processing
+GNOME/libxml2,XML Processing
+sqlite/sqlite,Storage
+MariaDB/server,Storage
+valkey-io/valkey,Storage
+apache/datafusion,Data Processing
+pola-rs/polars,Data Processing
+duckdb/duckdb-spatial,Geospatial Computing
+PostGIS/postgis,Geospatial Computing
+shapely/shapely,Geospatial Computing
+geopandas/geopandas,Geospatial Computing
+OpenMathLib/OpenBLAS,Scientific Computing
+Reference-LAPACK/lapack,Scientific Computing
+pytorch/vision,Scientific Computing
+pytorch/audio,Scientific Computing
+ziglang/zig,Language Runtime
+JuliaLang/julia,Language Runtime
+rust-lang/rust-analyzer,Developer Tools
+emacs-mirror/emacs,Developer Tools
+vim/vim,Developer Tools
+JetBrains/intellij-community,Developer Tools
+dotnet/runtime,Language Runtime
+v8/v8,Language Runtime
+nats-io/nats-server,Distributed Systems
+alibaba/druid,Data Processing
+sqlalchemy/sqlalchemy,Storage
+dotnet/efcore,Storage
+openxla/xla,Scientific Computing
+sympy/sympy,Scientific Computing
+google/or-tools,Scientific Computing
+cockroachdb/pebble,Storage
+ggml-org/llama.cpp,Scientific Computing
+PowerShell/PowerShell,Language Runtime
+netty/netty,Networking
+vitejs/vite,Developer Tools
+apache/arrow-rs,Data Processing
+alibaba/fastjson2,Data Processing
+microsoft/LightGBM,Scientific Computing
+golang/tools,Developer Tools
+spring-projects/spring-framework,Web Engineering
+microsoft/playwright,Developer Tools
+memcached/memcached,Storage
+triton-lang/triton,Developer Tools
+tokio-rs/tokio,Language Runtime
+opensearch-project/OpenSearch,Storage
+dotnet/winforms,User Interfaces
+dask/dask,Data Processing
+OpenPrinting/cups,System Libraries
+rollup/rollup,Developer Tools
+grpc/grpc-go,Networking
+apple/foundationdb,Storage
+apache/tvm,Developer Tools
+dotnet/aspnetcore,Web Engineering
+KhronosGroup/SPIRV-Tools,Developer Tools
+dask/distributed,Distributed Systems
+LuaJIT/LuaJIT,Language Runtime
+AvaloniaUI/Avalonia,User Interfaces
+microsoft/pyright,Developer Tools
+apache/kvrocks,Storage
+bevyengine/bevy,Graphics
+google/guava,System Libraries
+libexpat/libexpat,XML Processing
+NuGet/NuGet.Client,Developer Tools
+networkx/networkx,Scientific Computing
+golang/net,Networking
+grpc/grpc-java,Networking
+KhronosGroup/SPIRV-Cross,Developer Tools
+jupyterlab/jupyterlab,Developer Tools
+containerd/containerd,Distributed Systems
+google/brotli,Data Processing
+vitessio/vitess,Storage
+pixijs/pixijs,Graphics
+spring-projects/spring-boot,Web Engineering
+google/closure-compiler,Developer Tools
+biomejs/biome,Developer Tools
+oxc-project/oxc,Developer Tools
+dotnet/msbuild,Developer Tools
+dotnet/wpf,User Interfaces
+cupy/cupy,Scientific Computing
+facebook/hermes,Language Runtime
+keras-team/keras,Deep Learning
+microsoft/typescript-go,Compiler
+ibis-project/ibis,Data Processing
+cython/cython,Developer Tools
+pymc-devs/pytensor,Scientific Computing
+dotnet/fsharp,Language Runtime
+modin-project/modin,Data Processing
+huggingface/transformers,Deep Learning
+pydata/xarray,Scientific Computing
+bytecodealliance/wasmtime,Compiler
+google/zetasql,Data Processing
+astropy/astropy,Scientific Computing
+risingwavelabs/risingwave,Distributed Systems
+facebookincubator/velox,Storage
+graalvm/graalpython,Language Runtime
+vllm-project/vllm,Deep Learning
+swiftlang/swift,Compiler
+casadi/casadi,Scientific Computing
+microsoft/winget-cli,Developer Tools
+OpenMM/openmm,Scientific Computing
+pylint-dev/astroid,Developer Tools
+numba/llvmlite,Scientific Computing
+rust-lang/cargo,Language Runtime
+onnx/onnx,Deep Learning
+pion/webrtc,Networking
+WebAssembly/wabt,Language Runtime
+pybind/pybind11,Scientific Computing
+tikv/pd,Distributed Systems
+oracle/graal,Language Runtime
+python/mypy,Developer Tools
+iree-org/iree,Compiler
+datafuselabs/databend,Data Processing
+microsoft/onnxruntime,Deep Learning
+tobymao/sqlglot,Developer Tools
+dimitri/pgcopydb,Storage
+apache/age,Storage
+ipython/ipython,Scientific Computing
+tensorflow/probability,Deep Learning
+dotnet/maui,User Interfaces
+mongodb/mongo-c-driver,Storage
+jmcnamara/libxlsxwriter,Storage
+mozilla/pdf.js,Data Processing
+lightning-ai/pytorch-lightning,Deep Learning
+temporalio/temporal,Distributed Systems
+pganalyze/libpg_query,Storage
+confluentinc/librdkafka,Storage
+pyvista/pyvista,Scientific Computing
+bloomberg/comdb2,Storage
+Chakra-Core/ChakraCore,Compiler
+dantti/QXlsx,Storage
+citusdata/postgresql-hll,Storage
+twisted/twisted,Networking
+facebookresearch/faiss,Scientific Computing
+dapr/dapr,Distributed Systems
+luceneplusplus/LucenePlusPlus,Storage
+Linaro/vixl,Developer Tools
+sphinx-doc/sphinx,Developer Tools
+maplibre/maplibre-gl-js,Graphics
+ml-explore/mlx,Deep Learning
+ldc-developers/ldc,Developer Tools
+rui314/mold,Developer Tools
+sqlfluff/sqlfluff,Developer Tools
+pymc-devs/pymc,Scientific Computing
+apache/druid,Data Processing
+spyder-ide/spyder,Developer Tools
+KDE/heaptrack,Developer Tools
+tornadoweb/tornado,Networking
+Tencent/ncnn,Deep Learning
+wasmerio/wasmer,Compiler
+KhronosGroup/glslang,Developer Tools
+davea42/libdwarf-code,Developer Tools
+facebook/react-native,Web Engineering
+lancedb/lance,Storage
+bokeh/bokeh,Scientific Computing
+PCRE2Project/pcre2,Developer Tools
+fonttools/fonttools,Developer Tools
+dotnet/razor,User Interfaces
+mongodb/mongo-python-driver,Storage
+huggingface/accelerate,Deep Learning
+P403n1x87/austin,Developer Tools
+mozilla/rhino,Language Runtime
+facebook/fbthrift,Distributed Systems
+antlr/antlr4,Compiler
+conan-io/conan,Developer Tools
+gnudatalanguage/gdl,Language Runtime
+ROCm/rocRAND,Scientific Computing
+microsoft/DeepSpeed,Deep Learning
+BabylonJS/Babylon.js,Graphics
+nuxt/nuxt,Web Engineering
+ROCm/rocBLAS,Scientific Computing
+flame/libflame,Scientific Computing
+google/jaxopt,Scientific Computing
+openlayers/openlayers,Web Engineering
+pytorch/tensordict,Deep Learning
+esa/pagmo2,Scientific Computing
+flame/blis,Scientific Computing
+facebook/zstd,System Libraries
+dotnet/interactive,Language Runtime
+eclipse-mosquitto/mosquitto,Networking
+root-project/veccore,Scientific Computing
+oneapi-src/oneDNN,Scientific Computing
+square/wire,Distributed Systems
+pytorch/torchrec,Scientific Computing
+typescript-eslint/typescript-eslint,Developer Tools
+FlowsheetSimulation/Dyssol-open,Scientific Computing
+m-a-d-n-e-s-s/madness,Scientific Computing
+eclipse-lsp4j/lsp4j,Developer Tools
+grpc/grpc-dotnet,Distributed Systems
+mrdoob/three.js,Graphics
+NGSolve/ngsPETSc,Scientific Computing
+DTolm/VkFFT,Scientific Computing
+apache/beam,Data Processing
+scikit-learn-contrib/imbalanced-learn,Scientific Computing
+NVIDIA/cutlass,Accelerated Computing
+ecmwf/atlas,Scientific Computing
+auto-07p/auto-07p,Scientific Computing
+nats-io/nats.go,Networking
+google-deepmind/dm-haiku,Scientific Computing
+openvinotoolkit/openvino,Deep Learning
+xtensor-stack/xtensor-blas,Scientific Computing
+ARM-software/ComputeLibrary,Scientific Computing
+plotly/plotly.js,Web Engineering
+apache/arrow-go,Data Processing
+open-telemetry/opentelemetry-go,Distributed Systems
+libxsmm/libxsmm,Scientific Computing
+mfem/mfem,Scientific Computing
+ggml-org/ggml,Deep Learning
+StarRocks/starrocks,Storage
+tree-sitter/tree-sitter,Developer Tools
+NGSolve/netgen,Scientific Computing
+stevengj/nlopt,Scientific Computing
+jashkenas/coffeescript,Language Runtime
+visgl/deck.gl,Graphics
+python-pillow/Pillow,Image Processing
+google/sentencepiece,Data Processing
+facebookresearch/fastText,Data Processing
+sunpy/sunpy,Scientific Computing
+petsc/petsc,Scientific Computing
+vaexio/vaex,Data Processing
+ornladios/ADIOS2,Data Processing
+lemire/simdjson,Data Processing
+PaddlePaddle/Paddle,Deep Learning
+apache/arrow-java,Data Processing
+pycaret/pycaret,Scientific Computing
+googlei18n/libphonenumber,Data Processing
+google/double-conversion,Data Processing
+aio-libs/aiohttp,Web Engineering
+nats-io/nats.py,Networking
+openjdk/nashorn,Language Runtime
+kspalaiologos/bzip3,Data Processing
+rrthomas/recode,Data Processing
+NVIDIA/TensorRT,Accelerated Computing
+rapidsai/dask-cuda,Data Processing
+microsoft/microsoft-ui-xaml,User Interfaces
+libkml/libkml,Data Processing
+google/draco,Graphics
+google/googletest,Developer Tools
+pgjdbc/pgjdbc,Storage
+vert-x3/vertx-web,Networking
+ARM-software/astc-encoder,Graphics
+jcelaya/hdrmerge,Graphics
+cocos/cocos-engine,Graphics
+mongodb/mongo-java-driver,Storage
+pallets/werkzeug,Web Engineering
+google/filament,Graphics
+AOMediaCodec/libavif,Graphics
+pallets/jinja,Web Engineering
+encode/django-rest-framework,Web Engineering
+git-lfs/git-lfs,Developer Tools
+team-charls/charls,Graphics
+intel/media-driver,Graphics
+open-telemetry/opentelemetry-python,Distributed Systems
+Automattic/mongoose,Storage
+encode/httpx,Networking
+libvips/nip2,Graphics
+linebender/resvg,Graphics
+angular/components,Web Engineering
+pnpm/pnpm,Developer Tools
+google-deepmind/optax,Scientific Computing
+HappySeaFox/sail,Graphics
+3MFConsortium/lib3mf,Graphics
+lancedb/lancedb,Storage
+pnggroup/libpng,System Libraries
+chartjs/Chart.js,Web Engineering
+libsixel/libsixel,Graphics
+KhronosGroup/Vulkan-Loader,Graphics
+PlantUML/plantuml,Developer Tools
+pytorch/ignite,Deep Learning
+temporalio/sdk-go,Distributed Systems
+Samsung/rlottie,Graphics
+guillaumechereau/goxel,Graphics
+pjsip/pjproject,Networking
+prometheus/alertmanager,Distributed Systems
+grafana/tempo,Distributed Systems
+syoyo/tinyexr,Graphics
+fcitx/libime,User Interfaces
+jaegertracing/jaeger,Distributed Systems
+apache/superset,Data Processing
+OpenAPITools/openapi-generator,Web Engineering
+OpenBoard-org/OpenBoard,User Interfaces
+linuxdeepin/dtkwidget,User Interfaces
+swagger-api/swagger-core,Web Engineering
+python-poetry/poetry,Developer Tools
+pydata/sparse,Scientific Computing
+linuxdeepin/deepin-image-viewer,User Interfaces
+libpinyin/libpinyin,User Interfaces
+chainer/chainer,Deep Learning
+dotnet/aspire,Web Engineering
+mlflow/mlflow,Deep Learning
+linuxdeepin/dtkdeclarative,User Interfaces
+maliit/keyboard,User Interfaces
+open-telemetry/opentelemetry-java,System Libraries
+assimp/assimp,Graphics
+delta-io/delta,Data Processing
+githubuser0xFFFF/Qt-Advanced-Docking-System,User Interfaces
+shundhammer/qdirstat,User Interfaces
+NVIDIA/cccl,Accelerated Computing
+llvm/torch-mlir,Compiler
+scala/scala3,Language Runtime
+fcitx/fcitx,User Interfaces
+fcitx/fcitx5,User Interfaces
+Lightning-AI/torchmetrics,Deep Learning
+pyro-ppl/pyro,Scientific Computing
+pypa/setuptools,Developer Tools
+xournalpp/xournalpp,User Interfaces
+ibus/ibus,User Interfaces
+sqlalchemy/alembic,Data Processing
+sqlalchemy/dogpile.cache,Web Engineering
+astropy/photutils,Scientific Computing
+linuxdeepin/deepin-terminal,User Interfaces
+sddm/sddm,User Interfaces
+milvus-io/pymilvus,Storage
+DataDog/datadog-agent,Observability
+xuri/excelize,Data Processing
+lxde/lxpanel,User Interfaces
+linuxmint/cinnamon,User Interfaces
+NVIDIA/nccl,Distributed Systems
+NixOS/nix,Developer Tools
+microsoft/onnxscript,Scientific Computing
+buddiesofbudgie/budgie-desktop,User Interfaces
+espeak-ng/espeak-ng,System Libraries
+pythonnet/pythonnet,Language Runtime
+jupyter/nbconvert,Data Processing
+python-websockets/websockets,Networking
+snapcore/snapd,System Libraries
+pedrolcl/sonivox,System Libraries
+PaddlePaddle/PaddleNLP,Deep Learning
+Textualize/textual,Web Engineering
+astral-sh/uv,Developer Tools
+analogdevicesinc/libm2k,System Libraries
+util-linux/util-linux,System Libraries
+zed-industries/zed,Developer Tools
+NVIDIA/TensorRT-LLM,Deep Learning
+astropy/regions,Scientific Computing
+intel/vpl-gpu-rt,System Libraries
+jupyter-xeus/xeus,System Libraries
+gradio-app/gradio,Web Engineering
+ROCm/HIP,Accelerated Computing
+mysql/mysql-connector-python,Storage
+openSUSE/libzypp,System Libraries
+simd-everywhere/simde,System Libraries
+libjxl/libjxl,Image Processing
+pylint-dev/pylint,Developer Tools
+dask/dask-gateway,Data Processing
+mackron/miniaudio,System Libraries
+libhangul/libhangul,System Libraries
+unoplatform/uno,User Interfaces
+elastic/logstash,Data Processing
+grafana/pyroscope,Observability
+rpm-software-management/libcomps,System Libraries
+AppImageCommunity/libappimage,System Libraries
+dask/dask-ml,Scientific Computing
+tinygrad/tinygrad,Deep Learning
+google/highway,System Libraries
+ROCm/clr,System Libraries
+ostreedev/ostree,System Libraries
+eProsima/Fast-CDR,Distributed Systems
+eProsima/Fast-DDS,Distributed Systems
+quickfix/quickfix,Distributed Systems

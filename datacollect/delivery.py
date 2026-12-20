@@ -46,7 +46,7 @@ def current_qualified(store, mapping):
     row['_verified_text'] = eligible(store, row)
     decision = latest_quality(store, row['item_id'])
     original_review = store.query("SELECT result FROM data_review WHERE review_id=%s AND item_id=%s "
-                                  "AND check_name='independent_quality'", (mapping['review_id'], row['item_id']))
+                                  "AND check_name IN ('independent_quality','machine_quality')", (mapping['review_id'], row['item_id']))
     selected = store.query('SELECT * FROM data_selection WHERE item_id=%s', (row['item_id'],))
     if (not decision or decision['result'] != 'passed' or not original_review
             or original_review[0]['result'] != 'passed' or not selected or selected[0]['text_id'] != mapping['text_id']

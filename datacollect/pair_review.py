@@ -7,7 +7,7 @@ import json
 from .objects import pair_key, text_key
 from .screening import Candidate, compare_candidate_pair, compare_candidates, physical_lines
 from .pair_metrics import measure_pair
-from .pair_triage import source_context, context_snippets, valid_snippets, observe
+from .pair_triage import source_context, context_snippets, valid_snippets, observe, review_route
 from .store import TaskOwnershipError
 
 
@@ -83,7 +83,7 @@ def require_current(store, task, *, lock=True):
                        "AND worker=%s AND attempt_no=%s AND lease_until>NOW(6)" + (" FOR UPDATE" if lock else ""),
                        (task['task_id'], task['status'], task['worker'], task['attempt_no']))
     if not rows or any(rows[0][k] != task[k] for k in
-                       ('text_id_a', 'text_id_b', 'sha_a', 'sha_b', 'evidence_key', 'evidence_sha256')):
+                       ('text_id_a', 'text_id_b', 'sha_a', 'sha_b', 'evidence_key', 'evidence_sha256', 'hit_summary')):
         raise TaskOwnershipError('Expired or superseded pair attempt')
 
 
@@ -239,6 +239,50 @@ def anchor_difference(left, right):
                 identifier_occurrences=[], limitations=['No full line alignment; full lexical metrics recorded separately'])
 
 
+def _aliases(store, task, *, lock=False):
+    return store.query(
+        "SELECT c.item_id,c.text_id,c.primary_language,c.kind,c.native_key,c.url,c.rights_url,c.expected_bytes,"
+        "c.raw_location,c.rights_location,c.boundary_note,s.channel,s.project,t.text_location "
+        "FROM data_candidate c JOIN data_text t USING(text_id) LEFT JOIN data_source_registry s USING(source_id) "
+        "WHERE c.text_id IN (%s,%s) ORDER BY c.text_id,c.item_id" + (" FOR SHARE" if lock else ""),
+        (task['text_id_a'],task['text_id_b']))
+
+
+def _verified_aliases(store, task, left, right):
+    """Check all source bindings outside the write transaction, without re-fetching."""
+    from .origins import reused_boundary
+    from .pipeline import validate_origin
+    from .selection import checked_rights
+    rows = _aliases(store, task)
+    for side, body in zip('ab', (left, right)):
+        aliases = [r for r in rows if r['text_id'] == task['text_id_' + side]]
+        context = source_context(aliases)
+        if (not context['trusted'] or context != body.source['pair_source']
+                or aliases[0]['text_location'] != text_key(task['sha_' + side])):
+            raise ValueError('Missing, changed or untrusted aliases')
+        for row in aliases:
+            note = reused_boundary(row, validate_origin(row))
+            if (not row['raw_location'] or note.get('rights_url') != row['rights_url']
+                    or len(store.objects.read(row['raw_location'])) != row['expected_bytes']):
+                raise ValueError('Incomplete retained source')
+            checked_rights(store, row)
+    return rows
+
+
+def _finish_low_overlap(store, task, aliases, triage, key, triage_id, worker):
+    """Write a CPU decision only. Other open pairs and holds remain in force."""
+    if _aliases(store, task, lock=True) != aliases:
+        raise ValueError('Source aliases changed while checking this pair')
+    reason = dict(triage, evidence_key=key, triage_review_id=triage_id, worker=worker,
+                  source_item_ids=[r['item_id'] for r in aliases],
+                  auto_closed=True, allow_low_overlap=True, review_route='cpu_closed')
+    review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
+                           "VALUES(%s,%s,'pair_cpu','low_overlap',%s)",
+                           (task['text_id_a'], task['text_id_b'], json.dumps(reason, ensure_ascii=False)))
+    finish(store, task, review, hold=False)
+    return dict(status='done', decision='low_overlap', review_id=review, triage=reason)
+
+
 def verify_cpu(store, task, cache_size, *, metric_cache_bytes=134217728, audit_rate=.1,
                audit_seed='pair-audit', allow_low_overlap=False, refresh=False):
     a, b = task['text_id_a'], task['text_id_b']
@@ -249,7 +293,9 @@ def verify_cpu(store, task, cache_size, *, metric_cache_bytes=134217728, audit_r
                            (task['task_id'],))
         if not rows or rows[0] != task:
             raise TaskOwnershipError('Queued pair changed during evidence refresh')
-    read = reader(store.objects, cache_size)
+    # An automatic decision needs the current files, even if an earlier pair
+    # using one of these bodies is still resident in this worker's LRU.
+    read = reader(store.objects, 0 if allow_low_overlap and not refresh else cache_size)
     left, right = (original(store, task, side, read) for side in 'ab')
     metrics = dict(measure_pair(left, right, cache_bytes=metric_cache_bytes))
     snippets = metrics.pop('snippets', [])
@@ -267,9 +313,15 @@ def verify_cpu(store, task, cache_size, *, metric_cache_bytes=134217728, audit_r
     shared = bool(proof['shared'] and all(p['relation'] == 'shared_context_only' for p in proof['shared'])
                   and not proof['strong'] and not proof['identifier_correspondences']
                   and not proof['mapping_conflicts'] and proof['mode'] not in ('python_unresolved', 'bounded_anchor_fallback'))
-    low_overlap = bool(allow_low_overlap and large and triage['eligible'] and triage['auto_source_eligible']
-                       and not triage['audit_selected'] and not refresh)
-    triage.update(allow_low_overlap=allow_low_overlap, auto_closed=low_overlap)
+    low_overlap = bool(allow_low_overlap and not refresh and review_route(triage) == 'low_overlap')
+    if low_overlap:
+        try:
+            aliases = _verified_aliases(store, task, left, right)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            low_overlap = False
+            triage.update(auto_source_eligible=False, source_issue=type(exc).__name__)
+    triage.update(allow_low_overlap=allow_low_overlap, auto_closed=low_overlap,
+                  review_route='cpu_closed' if low_overlap or (shared and not refresh) else review_route(triage))
     proof['triage'] = triage
     # Refresh retains a decision-free evidence trail even for shared-context pairs.
     persist = not shared or refresh
@@ -289,11 +341,11 @@ def verify_cpu(store, task, cache_size, *, metric_cache_bytes=134217728, audit_r
         current()
         if persist and refresh and reuse:
             return dict(status='queued', mode=proof['mode'], triage=triage, evidence_reused=True)
-        if persist:
-            triage_record = dict(triage, evidence_key=key, previous_evidence_key=task.get('evidence_key'))
-            store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
-                          "VALUES(%s,%s,'pair_triage',%s,%s)",
-                          (a, b, triage['result'], json.dumps(triage_record, ensure_ascii=False)))
+        triage_record = dict(triage, evidence_key=key if persist else None,
+                             previous_evidence_key=task.get('evidence_key'))
+        triage_id = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
+                                  "VALUES(%s,%s,'pair_triage',%s,%s)",
+                                  (a, b, triage['result'], json.dumps(triage_record, ensure_ascii=False)))
         if shared and not refresh:
             review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
                                    "VALUES(%s,%s,'pair_cpu','shared_context',%s)", (a, b, json.dumps(proof['shared'])))
@@ -302,11 +354,7 @@ def verify_cpu(store, task, cache_size, *, metric_cache_bytes=134217728, audit_r
         if low_overlap:
             store.execute("UPDATE data_pair_review_task SET evidence_key=%s,evidence_sha256=%s WHERE task_id=%s",
                           (key, digest, task['task_id']))
-            review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
-                                   "VALUES(%s,%s,'pair_cpu','low_overlap',%s)",
-                                   (a, b, json.dumps(dict(triage, evidence_key=key))))
-            finish(store, task, review, hold=False)
-            return dict(status='done', decision='low_overlap', review_id=review, triage=triage)
+            return _finish_low_overlap(store, task, aliases, triage, key, triage_id, task['worker'])
         if refresh:
             store.execute('UPDATE data_pair_review_task SET evidence_key=%s,evidence_sha256=%s WHERE task_id=%s',
                           (key, digest, task['task_id']))
@@ -315,6 +363,68 @@ def verify_cpu(store, task, cache_size, *, metric_cache_bytes=134217728, audit_r
                           "lease_until=NULL,next_run_at=NOW(6),worker=NULL,attempt_no=0 WHERE task_id=%s",
                           (key, digest, task['task_id']))
         return dict(status='queued', mode=proof['mode'], triage=triage)
+
+
+def queued_low_overlap_ids(store, after=0, limit=256):
+    """Only queued decisions, never a CPU claim or a model retry."""
+    rows = store.query(
+        "SELECT p.task_id FROM data_pair_review_task p JOIN data_review r ON r.review_id=("
+        "SELECT MAX(o.review_id) FROM data_review o WHERE o.text_id=p.text_id_a "
+        "AND o.related_text_id=p.text_id_b AND o.check_name='pair_triage') "
+        "WHERE p.task_id>%s AND p.status='queued' AND p.result_review_id IS NULL "
+        "AND p.attempt_no=0 AND p.worker IS NULL AND p.lease_until IS NULL AND p.next_run_at<=NOW(6) "
+        "AND r.result='low_overlap' AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(r.reason),r.reason,'{}'),"
+        "'$.review_route'))='low_overlap' ORDER BY p.task_id LIMIT %s", (after, limit))
+    return [row['task_id'] for row in rows]
+
+
+def _prior_triage(store, task):
+    rows = store.query("SELECT review_id,check_name,result,reason FROM data_review WHERE text_id=%s "
+                       "AND related_text_id=%s ORDER BY review_id DESC", (task['text_id_a'],task['text_id_b']))
+    if not rows or any(row['check_name'] != 'pair_triage' or row['result'] != 'low_overlap' for row in rows):
+        raise ValueError('Missing observation or previous review, audit or risk on this pair')
+    return rows[0]
+
+
+def queued_low_overlap(store, task_id, worker, *, apply=False):
+    """Re-evaluate the original audit draw and current evidence. Preserve the original observation."""
+    result = dict(task_id=task_id)
+    try:
+        rows = store.query("SELECT * FROM data_pair_review_task WHERE task_id=%s AND status='queued' "
+                           "AND result_review_id IS NULL AND worker IS NULL AND attempt_no=0 "
+                           "AND lease_until IS NULL AND next_run_at<=NOW(6)", (task_id,))
+        if not rows:
+            return dict(result, status='superseded')
+        task = rows[0]
+        prior = _prior_triage(store, task)
+        bound = json.loads(prior['reason'])
+        proof = evidence(store, task, require_snippets=True)['differences']
+        saved = proof['triage']
+        if (saved['review_route'] != 'low_overlap' or saved['auto_closed'] is not False
+                or bound.get('evidence_key') != task['evidence_key']
+                or any(bound.get(k) != v for k, v in saved.items())):
+            raise ValueError('Observation does not match the current low-overlap evidence')
+        read = reader(store.objects, 0)
+        left, right = (original(store, task, side, read) for side in 'ab')
+        large = len(physical_lines(left.text)) * len(physical_lines(right.text)) > 16_000_000
+        observed = observe(task, left, right, proof, proof['full_metrics'], large=large,
+                           audit_rate=saved['audit_rate'], audit_seed=saved['audit_seed'])
+        if (review_route(observed) != 'low_overlap' or any(saved.get(k) != v for k, v in observed.items())
+                or not any(s['kind'] in ('difference','literal_match','rename_match') for s in proof['snippets'])):
+            raise ValueError('Current sources, evidence or audit conditions do not qualify')
+        aliases = _verified_aliases(store, task, left, right)
+        if not apply:
+            return dict(result, status='eligible', triage_review_id=prior['review_id'])
+        with transaction(store):
+            check_hashes(store, task, lock=True)
+            if (store.query("SELECT * FROM data_pair_review_task WHERE task_id=%s FOR UPDATE", (task_id,)) != rows
+                    or _prior_triage(store, task) != prior):
+                return dict(result, status='superseded')
+            outcome = _finish_low_overlap(store, task, aliases, observed, task['evidence_key'],
+                                          prior['review_id'], worker)
+            return dict(result, **outcome)
+    except Exception as exc:
+        return dict(result, status='skipped', error=type(exc).__name__, reason=str(exc)[:240])
 
 
 def refresh_one(store, task_id, worker, lease_seconds=600, cache_size=32, **options):

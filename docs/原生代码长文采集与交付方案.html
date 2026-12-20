@@ -228,7 +228,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
   <p id="acceptance"><a href="../request/03_文本-原生代码长文_技术规范书.pdf#page=8">交付目标</a>　至少 <b>1,600 万条</b>完整原生长文，每条 <b>≥ 32K Token</b>，全局文本重复率 <b>≤ 2%</b>，无大规模高度相似内容。</p>
   <div class="milestones" aria-label="三个进度口径">
     <a href="#manual"><b>01　首包复核 ↘</b><strong>30 份已回读</strong><span>1,800,642 Token · 独立人工抽检待回执</span></a>
-    <a href="#base-stock"><b>02　基础库存 ↘</b><strong>5,702 份唯一正文</strong><span>00:23 · 采集已停，排队和在途均为 0</span></a>
+    <a href="#base-stock"><b>02　基础库存 ↘</b><strong>5,702 份唯一正文</strong><span>00:48 起只补队，取件和清洗暂停</span></a>
     <a href="#customer-cases"><b>03　等待甲方确认 ↘</b><strong>终审与入选暂停</strong><span>保留原件和许可 · 暂不裁决近重复</span></a>
   </div>
   <p>保留原件与许可，逐件计数、按全文去重。<b>基础库存仍须核对许可、近重复和质量。</b> <a href="需求方确认单.md">查看 D01 确认单 ↗</a></p>
@@ -236,7 +236,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
 
 <section id="architecture">
   <h2><span>01</span>总体架构</h2>
-  <p><b>12 月 21 日 00:23 已全部停机。</b> 五个后台进程已退出，首日读账 14.02 小时，含暂停时段。<a href="#rolling">查看三项提效改动 ↓</a>。近重复裁决、模型、机器终审与自动入选继续暂停，等待 D01 确认。<a href="#p0-live">查看真网对照 ↓</a> · <a href="#p0-replay">查看离线回放 ↓</a></p>
+  <p><b>12 月 21 日夜间只补充待采清单。</b> 00:48 启动一个补队进程，计划 08:00 通知退出。首两批登记 144 件，全部待采。<a href="供给与产能验证.md#夜间仅补队">查看登记与取件的区别 ↗</a> · <a href="#rolling">查看三项提效改动 ↓</a>。近重复裁决、模型、机器终审与自动入选继续暂停，等待 D01 确认。<a href="#p0-live">查看真网对照 ↓</a> · <a href="#p0-replay">查看离线回放 ↓</a></p>
   <div class="inline-refs">
     <a href="#tech-solution">核心技术方案 ↓</a>
     <a href="#db-keys">11 表字段字典 ↓</a>
@@ -261,7 +261,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
   <p class="note">两套环境物理隔离，均使用 11 张无外键表。清洗后按 SHA-256 查全等，首次达标正文与签名在同一事务登记。<a href="sysdesign/运行模式与跨机复核.md">查看存储与跨机规则 ↗</a></p>
 
   <h3 id="python-schedule">角色进程分工与并发边界 <em class="ok">已落地核心进程</em></h3>
-  <p>本机当前运行 0 个业务进程。下表说明停机前的五个进程如何分工。MySQL 服务继续保留。</p>
+  <p>夜间只启动发现与补货，其他进程全部暂停。下表说明原来五个进程的分工。分钟读账于 00:23 停止，不包含本轮补货。</p>
   <dl class="spec">
     <div><dt>发现与采集</dt><dd>1 个补货进程查库存并统一登记。2 个采集进程分别领取、下载、清洗和计数。访问同一主机时共同遵守 1 秒请求间隔和服务端冷却期限。</dd></div>
     <div><dt>签名归并</dt><dd>1 个归并进程更新 46 桶索引，写入候选对。全文核对和低重合复查可能直接结案，已提前暂停。机器质审也已暂停。</dd></div>
@@ -272,7 +272,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
       <label for="worker-role">角色演示</label>
       <select id="worker-role" aria-label="选择处理角色">
         <option value="collect" data-initial="0">采集与初筛</option>
-        <option value="discover" data-initial="0" data-single>发现与补货</option>
+        <option value="discover" data-initial="1" data-single>发现与补货</option>
         <option value="dedup" data-initial="0" data-single>46 桶拉链查重</option>
         <option value="cpu" data-initial="0">异步 CPU 文件核对</option>
         <option value="low" data-initial="0" data-single>低重合复查</option>

@@ -7,12 +7,11 @@ from hashlib import sha256
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import quote
 
 import pymysql
 
 from .objects import Objects
-from .origins import archive_source
+from .github_native import normalize
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / 'work'
@@ -39,7 +38,10 @@ class TaskOwnershipError(ValueError):
 
 
 def runtime_work():
-    return Path(os.environ.get('DATACOLLECT_WORK_ROOT', str(WORK))).resolve()
+    path = Path(os.environ.get('DATACOLLECT_WORK_ROOT', WORK / 'dev' / 'native')).resolve()
+    if os.getenv('DATACOLLECT_MODE', 'dev') == 'dev' and path in (WORK, WORK / 'dev'):
+        raise ValueError('Use work/dev/native for dev, separate from historical objects and signatures')
+    return path
 
 
 def decode(row):
@@ -60,7 +62,7 @@ class Store:
         if self.mode == 'dev' and host and not local_host:
             raise ValueError('dev requires a local database')
         if self.mode == 'prod' and (not host or local_host or not os.getenv('DATACOLLECT_WORK_ROOT')):
-            raise ValueError('prod requires RDS TCP and an explicit local working root')
+            raise ValueError('prod requires shared MySQL over TCP and an explicit local working root')
         self.work = runtime_work()
         self.simulation = self.mode == 'dev'
         self._source_turns = deque()
@@ -112,7 +114,10 @@ class Store:
         rows = self.query(
             'SELECT TABLE_NAME,TABLE_TYPE,ENGINE, EXISTS(SELECT 1 FROM information_schema.COLUMNS '
             "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='data_candidate' AND COLUMN_NAME='next_run_at') "
-            'AS queue_ready FROM information_schema.TABLES '
+            "AS queue_ready, (SELECT COUNT(*) FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='data_candidate' AND IS_NULLABLE='YES' "
+            "AND COLUMN_NAME IN ('expected_bytes','domain','type','primary_language','rights_url')) "
+            "AS nullable_fields FROM information_schema.TABLES "
             'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (' + ','.join(['%s'] * len(names)) + ')',
             names)
         tables = set()
@@ -123,6 +128,8 @@ class Store:
             if name == 'data_candidate' and row.get('queue_ready') == 0:
                 raise ValueError('Existing data_candidate lacks next_run_at. Initialize a fresh database. '
                                  'Existing data has not been modified.')
+            if name == 'data_candidate' and row.get('nullable_fields', 5) != 5:
+                raise ValueError('Candidate table requires nullable source and label fields')
             tables.add(name)
         return tables
 
@@ -153,6 +160,12 @@ class Store:
                 raise ValueError('Unknown metadata object')
             if self.query('SELECT item_id FROM output_delivery_sample WHERE item_id=%s', (item_id,)):
                 raise ValueError('Assigned object metadata cannot be changed; correction required')
+            current = rows[0]
+            if current['kind'] in ('repo', 'pr'):
+                if ((public_date is not None and public_date != str(current['public_date']))
+                        or (author is not None and author != current['author'])):
+                    raise ValueError('Source author and date must match the assembled record')
+                public_date, author = current['public_date'], current['author']
             # Validate optional values and their privacy without requiring a processed body.
             from . import text as text_rules
             for value in (author,):
@@ -170,59 +183,57 @@ class Store:
         return self.register_group([row])[0]
 
     def register_group(self, rows):
-        """Publish the members of a pinned archive together, before collectors see any new row."""
+        """Publish one discovery page atomically."""
         self.conn.begin()
         try:
-            ids = [self._register(row) for row in rows]
+            sources = {}
+            ids = [self._register(row, sources) for row in rows]
             self.conn.commit()
             return ids
         except BaseException:
             self.conn.rollback()
             raise
 
-    def _register(self, row):
-        # Binary business keys preserve case and the entire supported native path.
+    def _register(self, row, sources):
+        if not (self.simulation and row.get('channel') == 'Test'):
+            row = normalize(row)
         channel, project, kind, native = (row[k].encode('utf-8') for k in
                                           ('channel', 'project', 'kind', 'native_key'))
         for value, limit in zip((channel, project, kind, native), (64, 512, 64, 2048)):
             if not value or len(value) > limit:
                 raise ValueError('Empty or too-long business key; never truncate native paths')
         digest = sha256(native).digest()
-        self.execute('INSERT INTO data_source_registry(channel,project) VALUES(%s,%s) '
-                     'ON DUPLICATE KEY UPDATE source_id=LAST_INSERT_ID(source_id)', (channel, project))
-        source_id = self.query('SELECT source_id FROM data_source_registry WHERE channel=%s AND project=%s',
-                               (channel, project))[0]['source_id']
+        if (channel, project) not in sources:
+            sources[channel, project] = self.execute(
+                'INSERT INTO data_source_registry(channel,project) VALUES(%s,%s) '
+                'ON DUPLICATE KEY UPDATE source_id=LAST_INSERT_ID(source_id)', (channel, project))
+        source_id = sources[channel, project]
         fields = ('url', 'rights_url', 'domain', 'primary_language', 'type', 'expected_bytes')
-        existing = self.query('SELECT * FROM data_candidate WHERE source_id=%s AND kind=%s AND native_key_sha256=%s FOR UPDATE',
+        existing = self.query('SELECT item_id,native_key FROM data_candidate WHERE source_id=%s AND kind=%s AND native_key_sha256=%s FOR UPDATE',
                               (source_id, kind, digest))
-        values = [row[k] for k in fields]
-        values[-1] = int(values[-1])
+        values = [row.get(k) for k in fields]
         if existing:
             old = existing[0]
-            if (old['url'] != row['url'] and old['native_key'] == row['native_key']
-                    and all(old[k] == v for k, v in zip(fields[2:], values[2:]))):
-                # A registration replay after a crash must not undo a documented fallback.
-                change = self.query("SELECT reason FROM data_review WHERE item_id=%s AND "
-                                    "check_name='origin_transport' AND result='queued' ORDER BY review_id DESC LIMIT 1",
-                                    (old['item_id'],))
-                if change:
-                    proof = json.loads(change[0]['reason'])
-                    if all(proof.get('previous_' + k) == row[k] and proof.get(k) == old[k]
-                           for k in ('url', 'rights_url')):
-                        return old['item_id']
-            if any(old[k] != v for k, v in zip(fields, values)) or old['native_key'] != row['native_key']:
-                raise ValueError(f'Existing object {old["item_id"]} has different registration; review explicitly')
-            item_id = old['item_id']
-        else:
-            item_id = self.execute(
-                'INSERT INTO data_candidate(source_id,kind,native_key,url,rights_url,domain,primary_language,type,'
-                'expected_bytes,native_key_sha256) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
-                (source_id, kind, native, *values, digest))
-            if row.get('_api_archive'):
-                self.event(item_id, 'origin_plan', 'api_archive', row['url'])
-        return item_id
+            # First registration pins the repo revision. Replays never replace its
+            # URL, inferred labels, evidence, lease or previous delivery.
+            if old['native_key'] != row['native_key']:
+                raise ValueError('Source digest conflicts with original key')
+            return old['item_id']
+        return self.execute(
+            'INSERT INTO data_candidate(source_id,kind,native_key,url,rights_url,domain,primary_language,type,'
+            'expected_bytes,native_key_sha256) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+            (source_id, kind, native, *values, digest))
+
+    def repo_label(self, source_id):
+        # Exact native_object lookup. Do not scan the PR inventory of large repositories.
+        rows = self.query('SELECT item_id,domain FROM data_candidate '
+                          'WHERE source_id=%s AND kind=%s AND native_key_sha256=%s AND native_key=%s',
+                          (source_id, b'repo', sha256(b'repo').digest(), b'repo'))
+        return rows[0] if rows else None
 
     def lookup(self, row):
+        if not (self.simulation and row.get('channel') == 'Test'):
+            row = normalize(row)
         keys = ('channel', 'project', 'kind', 'native_key')
         result = self.query('SELECT item_id,native_key FROM data_candidate JOIN data_source_registry USING (source_id) '
                             'WHERE channel=%s AND project=%s AND kind=%s AND native_key_sha256=%s',
@@ -293,19 +304,6 @@ class Store:
                         rotate = False
                         continue
                     return []
-                first = rows[0]
-                if bundle and first['url'].startswith('https://codeload.github.com/'):
-                    # Re-lock the entire fixed archive in item order, so competing
-                    # workers cannot split it by skipping one another's locked rows.
-                    self.conn.rollback()
-                    self.conn.begin()
-                    rows = self.query('SELECT item_id,status FROM data_candidate WHERE ' + ready + ' AND ' + scope +
-                                      " AND source_id=%s AND BINARY SUBSTRING_INDEX(url,'#',1)=%s ORDER BY item_id FOR UPDATE",
-                                      (*ids, first['source_id'], first['url'].split('#')[0]))
-                    if not rows:
-                        # Another worker claimed this archive between rollback and re-lock; try the next ready object.
-                        self.conn.commit()
-                        continue
                 attempts = {}
                 for entry in rows:
                     item = entry['item_id']
@@ -373,7 +371,9 @@ class Store:
         return text_id
 
     def finish(self, row, status, reason, *, plan=None, **fields):
-        if fields.keys() - {'raw_location', 'rights_location', 'boundary_note', 'processing_note'}:
+        if fields.keys() - {'raw_location', 'rights_location', 'boundary_note', 'processing_note',
+                           'expected_bytes', 'rights_url', 'domain', 'primary_language', 'type',
+                           'public_date', 'author'}:
             raise ValueError('Unknown item fields')
         self.conn.begin()
         try:
@@ -406,37 +406,8 @@ class Store:
                             ") GROUP BY item_id", ids)
         return {r['item_id']: r['failures'] for r in counts}
 
-    def _fallback_to_raw(self, row, reason):
-        """Only a failed automatic Git-tree export may return to the measured blob."""
-        if (reason not in (
-                'ValueError: Compressed archive exceeds the transport bound',
-                'ValueError: Expanded tar exceeds the transport bound',
-                'ValueError: Archive root does not match the pinned repository',
-                'ValueError: Missing, repeated or wrong-sized archive member',
-                'ValueError: Invalid archive rights witness')
-                or row.get('raw_location') or row.get('rights_location') or row.get('_retained')
-                or not row['url'].startswith('https://codeload.github.com/')):
-            return False
-        original = self.query("SELECT reason FROM data_review WHERE item_id=%s AND "
-                              "check_name='origin_plan' AND result='api_archive' LIMIT 1", (row['item_id'],))
-        if not original or original[0]['reason'] != row['url']:
-            return False
-        base, key, witness = archive_source(row)
-        commit = base.rsplit('/', 1)[1]
-        project = row['project']
-        proof = dict(project=project, native_key=key, expected_bytes=row['expected_bytes'],
-                     witness=witness, commit=commit, tree_source='api',
-                     attempt_id=row['attempt_id'], failure=reason,
-                     previous_url=row['url'], previous_rights_url=row['rights_url'],
-                     url=f'https://raw.githubusercontent.com/{project}/{commit}/{quote(key)}',
-                     rights_url=f'https://github.com/{project}/blob/{commit}/{quote(witness)}')
-        self.execute('UPDATE data_candidate SET url=%s,rights_url=%s WHERE item_id=%s',
-                     (proof['url'], proof['rights_url'], row['item_id']))
-        self.event(row['item_id'], 'origin_transport', 'queued', json.dumps(proof, ensure_ascii=False))
-        return True
-
     def fail_downloads(self, rows, reason, delays, *, deferred=False):
-        """Close failed attempts together. One database deadline keeps an archive intact."""
+        """Preserve failure evidence when scheduling another attempt."""
         stale = set()
         outcome = 'deferred' if deferred else 'failed'
         self.conn.begin()
@@ -450,8 +421,7 @@ class Store:
                 except TaskOwnershipError:
                     stale.add(item)
                     continue
-                switched = not deferred and self._fallback_to_raw(row, reason)
-                status = 'queued' if switched or delays[item] is not None else 'failed'
+                status = 'queued' if delays[item] is not None else 'failed'
                 self.execute("UPDATE data_candidate SET status=%s,reason=%s,lease_until=NULL,worker=NULL,"
                              "next_run_at=%s WHERE item_id=%s", (status, reason, due, item))
                 self.execute("UPDATE data_collection_attempt SET outcome=%s,reason=%s,ended_at=NOW(6) "

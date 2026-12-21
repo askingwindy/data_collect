@@ -18,7 +18,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--tokenizer', default=str(WORK / 'models/qwen2.5.json'))
     parser.add_argument('--history-root', action='append', type=Path, default=[],
-                        help='Fixed read-only prior object directory, including text/ and signatures/base/')
+                        help='Optional small read-only two-line batch directory containing part-*.jsonl')
     parser.add_argument('--apply', action='store_true', help='Record machine-only decisions and select eligible texts')
     parser.add_argument('--limit', type=int, default=100)
     parser.add_argument('--interval', type=float, default=30)

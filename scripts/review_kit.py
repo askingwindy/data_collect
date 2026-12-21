@@ -1,7 +1,6 @@
-"""Generate local dev human review materials without changing any business state."""
+"""Read dev files or prod OSS objects and generate local human review materials without changing any business state."""
 import argparse
 import json
-import os
 from pathlib import Path
 import sys
 
@@ -20,8 +19,6 @@ def main():
     parser.add_argument('--link-root', type=Path, help='Stable original object root for local links')
     parser.add_argument('--quality-evidence', type=Path, help='Historical quality JSON keyed by text_id; source binding checked')
     args = parser.parse_args()
-    if os.getenv('DATACOLLECT_MODE', 'dev') != 'dev':
-        parser.error('Only local dev mode is supported')
     if args.ids_file is None and not args.pair_task_id:
         parser.error('Provide --ids-file and/or explicit --pair-task-id')
     scope = json.loads(args.ids_file.read_text(encoding='utf-8')) if args.ids_file else {}

@@ -11,7 +11,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-DIRECTORY = ROOT / 'work/dev/continuous'
+DIRECTORY = ROOT / 'work/dev/native/continuous'
 GITHUB_TOKEN = 'DATACOLLECT_GITHUB_TOKEN'
 ORDER = ('feeder', 'collect', 'merge', 'cpu', 'low', 'quality', 'metrics')
 PARALLEL = {'collect': ['-m', 'datacollect', 'run'], 'cpu': ['scripts/verify_pairs.py']}
@@ -30,8 +30,19 @@ def command(name, directory=DIRECTORY):
     kind = role(name)
     if kind in PARALLEL:
         return [*PARALLEL[kind], '--continuous', '--worker', 'dev-' + name]
-    # Feeder manifests, historical references and the local minutes report are run-specific.
-    return json.loads((directory / 'commands.json').read_text())[kind]
+    path = directory / 'commands.json'
+    commands = json.loads(path.read_text()) if path.exists() else {}
+    if kind == 'feeder':
+        argv = commands.get(kind, ['scripts/discover_github.py', '--projects-file', 'examples/priority_projects.csv',
+                                   '--register', '--state', str(directory / 'inventory.json')])
+        if argv[0] != 'scripts/discover_github.py' or '--register' not in argv:
+            raise ValueError('feeder requires scripts/discover_github.py --register')
+        return argv
+    if kind == 'merge':
+        return commands.get(kind, ['scripts/merge_signatures.py', '--interval', '30'])
+    if kind not in commands:
+        raise ValueError(f'Configure {kind} in {path}')
+    return commands[kind]
 
 
 def members(directory=DIRECTORY):
@@ -63,8 +74,8 @@ def active(name, directory=DIRECTORY):
 
 
 def configure_github_token(name):
-    """Load one literal assignment for the feeder only, without sourcing a shell file."""
-    if name != 'feeder':
+    """Load one literal assignment for GitHub roles only, without sourcing a shell file."""
+    if role(name) not in ('feeder', 'collect'):
         os.environ.pop(GITHUB_TOKEN, None)
         return
     if os.environ.get(GITHUB_TOKEN, '').strip():

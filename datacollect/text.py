@@ -21,8 +21,6 @@ class CounterTokens:
 def length_status(count):
     if count < 32000:
         return 'rejected'
-    if count < 32768:
-        return 'boundary'
     return 'pending_review'
 
 
@@ -272,10 +270,16 @@ def clean(raw, language=None):
         raise ValueError('Empty, binary or replacement-character text')
     if text.lstrip().lower().startswith(('<!doctype html', '<html', 'version https://git-lfs.github.com/spec/')):
         raise ValueError('HTML or Git LFS pointer, not the native raw file')
-    replacements, events = {}, []
-    counts = Counter()
+    return anonymize(text, language)
+
+
+def anonymize(text, language=None, *, aliases=None, plain_prose=False):
+    """Mask already-normalized text. A caller may share the alias map across one sample."""
+    replacements = {} if aliases is None else aliases
+    events = []
+    counts = Counter(category for category, _ in replacements)
     matches = _pii_spans(text)
-    masked, regions, error = context_scan(text, language) if matches else ('', [], None)
+    masked, regions, error = context_scan(text, language) if matches and not plain_prose else ('', [], None)
     starts = offsets(text)
     supported = language in {'Python', 'C', 'C++', 'Java', 'JavaScript', 'TypeScript', 'Go', 'Rust', 'Scala', 'C#'}
     pieces, previous, semantic = [], 0, False
@@ -288,9 +292,16 @@ def clean(raw, language=None):
     for a, b, category, identity, encoded in sorted(matches):
         key = (category, identity)
         context = next((r['kind'] for r in regions if r['start_offset'] <= a and r['end_offset'] >= b), 'code')
-        if error or not supported or (context == 'comment' and re.search(r'https?:$', text[max(0, a - 500):a].split('\n')[-1].split('//')[0])):
+        if plain_prose:
+            context = 'prose'
+        elif error or not supported or (context == 'comment' and re.search(r'https?:$', text[max(0, a - 500):a].split('\n')[-1].split('//')[0])):
             context = 'uncertain'
-        semantic = semantic or context != 'comment'
+        # Attribution is not interchangeable with a conversational contact.
+        end = text.find('\n', b)
+        line = text[text.rfind('\n', 0, a) + 1:end if end >= 0 else len(text)]
+        if re.search(r'(?i)\bcopyright\b|SPDX-FileCopyrightText', line):
+            context = 'uncertain'
+        semantic = semantic or context not in ('comment', 'prose')
         events.append(dict(line=line_at(starts, a), end_line=line_at(starts, b - 1), category=category,
                            context=context, percent_encoded=encoded))
         pieces.extend((text[previous:a], replacements[key]))

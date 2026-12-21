@@ -6,17 +6,16 @@ import re
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import unquote, urlsplit
 
-from .discovery import HINTS
+from .generated import HINTS
 from .license_evidence import RIGHTS_NAME, member_scope
 from .objects import checked, text_key
 from .screening import Candidate, inspect_quality, physical_lines
-from .selection import blocking_review
+from .selection import blocking_review, checked_boundary, rebuild
 from .pair_review import evidence as pair_evidence
 from .pair_triage import valid_snippets
 from .review_decisions import PAIR_FIELDS
-from .text import clean, find_pii_candidates
+from .text import find_pii_candidates
 
 DECISION_FIELDS = ('stage,item_id,text_id,source_id,raw_location,text_location,text_sha256,'
                    'rights_location,rights_url,rights_sha256,task_id,related_text_id,'
@@ -62,19 +61,12 @@ def license_hits(text):
             for label, pattern in patterns.items() for m in re.finditer(pattern, line, re.I)]
 
 
-def rights_native_path(row):
-    """Recover the full repository path from archive/raw/blob evidence URLs."""
-    url = urlsplit(row['rights_url'])
-    if url.fragment:
-        return unquote(url.fragment)
-    parts = unquote(url.path).strip('/').split('/')
-    project = row.get('project', '').split('/')
-    if parts[:2] == project:
-        if url.hostname == 'github.com' and len(parts) >= 5 and parts[2] == 'blob':
-            return '/'.join(parts[4:])
-        if url.hostname == 'raw.githubusercontent.com' and len(parts) >= 4:
-            return '/'.join(parts[3:])
-    return unquote(url.path.rsplit('/', 1)[-1])
+def _license_scope(paths, declaration):
+    if not RIGHTS_NAME.fullmatch(Path(declaration).name):
+        return None
+    if '/' not in declaration:
+        return 'root'
+    return next((scope for path in paths if (scope := member_scope(path, declaration))), None)
 
 
 def inspect_header(text):
@@ -99,14 +91,17 @@ def _material(output, item_id, label, text):
     return relative
 
 
-def _local_read(store, key):
-    # Never call an OSS-backed read, even when invoked through the Python API.
+def _read(store, key):
     checked(key)
+    if store.mode == 'prod':
+        return store.objects.read(key)
     return (Path(store.objects.root) / key).read_bytes()
 
 
 def _source_link(store, key, link_root):
     checked(key)
+    if store.mode == 'prod' and not link_root:
+        return None
     return ((Path(link_root) if link_root else Path(store.objects.root)) / key).resolve().as_uri()
 
 
@@ -119,7 +114,7 @@ def _license_record(output, item_id, index, path, text, scope, source_link):
 def pair_materials(store, task_ids, output, link_root=None):
     """Export only current undecided tasks with snippets verified against both full bodies."""
     documents, forms = [], []
-    local = SimpleNamespace(objects=SimpleNamespace(read=lambda key: _local_read(store, key)))
+    reader = SimpleNamespace(objects=SimpleNamespace(read=lambda key: _read(store, key)))
     for number in task_ids:
         doc = dict(task_id=number, missing=[], sides={}, csv_row_exported=False)
         documents.append(doc)
@@ -131,7 +126,7 @@ def pair_materials(store, task_ids, output, link_root=None):
             doc['task'] = jsonable(task)
             if task['status'] != 'queued' or task.get('result_review_id') is not None:
                 raise ValueError('配对任务已结案或不再是queued未决状态')
-            record = pair_evidence(local, task, require_snippets=True)
+            record = pair_evidence(reader, task, require_snippets=True)
             doc['evidence'] = record
             candidates = []
             for side, letter in [('left', 'a'), ('right', 'b')]:
@@ -144,7 +139,7 @@ def pair_materials(store, task_ids, output, link_root=None):
                 row = originals[0]
                 if row['text_sha256'] != digest or row['text_location'] != text_key(digest):
                     raise ValueError(f'{side} 当前正文绑定与配对任务不匹配')
-                raw = _local_read(store, row['text_location'])
+                raw = _read(store, row['text_location'])
                 if sha256(raw).digest() != digest:
                     raise ValueError(f'{side} 当前正文实际字节与配对摘要不匹配')
                 text = raw.decode('utf-8')
@@ -176,13 +171,14 @@ def pair_materials(store, task_ids, output, link_root=None):
 
 def build_review_kit(store, item_ids, output, *, conditional_ids=(), blocking_tasks=None,
                      license_materials=None, link_root=None, quality_evidence=None, pair_task_ids=()):
-    """Read selected MySQL rows/local bytes and write review files only under output.
+    """Read selected MySQL rows and retained objects and write review files only under output.
 
     license_materials maps item IDs to {path,local_path,bytes?} references retained
     from the same pinned source. Caller is responsible for acquisition provenance.
     """
-    if getattr(store, 'mode', 'dev') != 'dev' or getattr(store.objects, 'bucket', None) is not None:
-        raise ValueError('Review kit currently requires local dev objects')
+    remote = getattr(store.objects, 'bucket', None) is not None
+    if store.mode != ('prod' if remote else 'dev'):
+        raise ValueError('Source object store does not match the review environment')
     ids = list(dict.fromkeys(item_ids))
     tasks = list(dict.fromkeys(pair_task_ids))
     if (not ids and not tasks) or any(type(i) is not int or i < 1 for i in [*ids, *tasks]):
@@ -209,7 +205,9 @@ def build_review_kit(store, item_ids, output, *, conditional_ids=(), blocking_ta
             doc['missing'].append('MySQL 中未找到来源记录')
             continue
         doc['source'] = jsonable(row)
-        doc['path_hints'] = [name for name, pattern in HINTS.items() if pattern.search(row['native_key'].lower())]
+        if row.get('channel') != 'GitHub' or row.get('kind') not in ('repo', 'pr'):
+            doc['missing'].append('不是整仓或 PR 来源，未生成审核表单')
+            continue
         doc['reviews'] = jsonable(store.query('SELECT * FROM data_review WHERE item_id=%s OR '
                              '(item_id IS NULL AND (text_id=%s OR related_text_id=%s)) ORDER BY review_id',
                              (number, row.get('text_id'), row.get('text_id'))))
@@ -223,13 +221,16 @@ def build_review_kit(store, item_ids, output, *, conditional_ids=(), blocking_ta
                 key = row.get(field)
                 if not key:
                     raise ValueError('未记录对象路径')
-                data = _local_read(store, key)
+                data = _read(store, key)
                 text = data.decode('utf-8-sig')
                 if not text.strip():
                     raise ValueError('空材料')
                 bodies[label] = (data, text)
                 doc[label + '_source_link'] = _source_link(store, key, link_root)
-                doc[label + '_fulltext'] = _material(output, number, label, text)
+                displayed = text
+                if label == 'raw':
+                    displayed = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+                doc[label + '_fulltext'] = _material(output, number, label, displayed)
             except (ValueError, OSError, UnicodeError) as error:
                 doc['missing'].append(f'{field}: {type(error).__name__}: {error}')
         doc['token_provenance'] = 'data_text.token_count，当前材料不重新分词'
@@ -257,30 +258,42 @@ def build_review_kit(store, item_ids, output, *, conditional_ids=(), blocking_ta
             for start in sorted(positions):
                 doc['snippets'].append(dict(start=start, end=min(len(lines), start+7),
                     text='\n'.join(lines[start-1:start+7])))
-        if 'raw' in bodies:
+        paths, witnesses = [], []
+        if 'raw' in bodies and 'clean' in bodies:
             try:
-                cleaned, note = clean(bodies['raw'][0], language=row.get('primary_language'))
+                _, note = rebuild(store, row, body=bodies['raw'][0], text=bodies['clean'][1])
                 doc['cleaning'] = note
-                if 'clean' in bodies and cleaned != bodies['clean'][1]:
-                    doc['missing'].append('从原始全文重洗所得正文与当前清洗正文不同')
-                if len(bodies['raw'][0]) != row.get('expected_bytes'):
-                    doc['missing'].append('原始全文字节数与来源 expected_bytes 不一致')
+                material = json.loads(bodies['raw'][0])
+                paths = [file['path'] for file in material['files']]
+                witnesses = material.get('licenses', [])
+                doc['path_hints'] = [name for name, pattern in HINTS.items()
+                                     if any(pattern.search(p.lower()) for p in paths)]
             except ValueError as error:
-                doc['missing'].append(f'原件重洗: {error}')
+                doc['missing'].append(f'原件重建: {error}')
         license_bytes = {}
         if 'rights' in bodies:
-            rights_path = rights_native_path(row)
             try:
-                scope = member_scope(row['native_key'], rights_path)
-            except ValueError:
-                scope = None
-            doc['licenses'].append(_license_record(output, number, 0, rights_path, bodies['rights'][1],
-                scope or '未证明祖先关系，需核来源绑定', doc['rights_source_link']))
-            license_bytes[rights_path] = bodies['rights'][0]
+                proof = checked_boundary(row, bodies['rights'][0])
+                rights_path = proof['license_path']
+                license_bytes[rights_path] = bodies['rights'][0]
+                doc['licenses'].append(_license_record(output, number, 0, rights_path, bodies['rights'][1],
+                    'root', doc['rights_source_link']))
+                for witness in witnesses:
+                    path, content = witness['path'], witness.get('text')
+                    if path == rights_path:
+                        continue
+                    if not content:
+                        doc['missing'].append(f'缺少许可正文 {path}')
+                        continue
+                    license_bytes[path] = content.encode()
+                    doc['licenses'].append(_license_record(output, number, len(doc['licenses']), path, content,
+                        _license_scope(paths, path) or '待确认适用范围', doc['raw_source_link']))
+            except (ValueError, KeyError) as error:
+                doc['missing'].append(f'许可材料与原件记录不符 {error}')
         for ref in (license_materials or {}).get(str(number), (license_materials or {}).get(number, [])):
             try:
-                scope = member_scope(row['native_key'], ref['path'])
-                if scope is None or not RIGHTS_NAME.fullmatch(Path(ref['path']).name):
+                scope = _license_scope(paths, ref['path'])
+                if scope is None:
                     raise ValueError('不是该原生路径的祖先许可/NOTICE')
                 file = Path(ref['local_path']).resolve()
                 data = file.read_bytes()
@@ -310,7 +323,8 @@ def build_review_kit(store, item_ids, output, *, conditional_ids=(), blocking_ta
         writer.writerows(decisions)
     result = dict(scope='local_read_only_review_materials_not_acceptance', requested=len(ids),
                   found=len(selected), conditional=len(conditional), missing_items=sum(bool(d['missing']) for d in documents),
-                  decisions=0, database_writes=0, network_requests=0, items=documents,
+                  decisions=0, database_writes=0, network_requests=None if remote else 0,
+                  source_storage='OSS' if remote else 'local', items=documents,
                   pair_requested=len(tasks),pair_exported=sum(d['csv_row_exported'] for d in pair_documents),pairs=pair_documents)
     (output / 'materials.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     (output / 'index.html').write_text(render(result), encoding='utf-8')
@@ -334,10 +348,11 @@ def render(result):
             if pair['missing']:
                 out.append('<pre class="warning">'+escaped('\n'.join(pair['missing']))+'</pre>')
             for side, original in pair['sides'].items():
-                out.append(f'<p>{side} 正文 {original["text_id"]} · <a href="{escaped(original["fulltext"])}">全文（物理行号）</a> · <a href="{escaped(original["source_link"])}">正文原文件</a></p><pre>{escaped(json.dumps(original["sources"],ensure_ascii=False,indent=2))}</pre>')
+                link = f' · <a href="{escaped(original["source_link"])}">正文原文件</a>' if original['source_link'] else ''
+                out.append(f'<p>{side} 正文 {original["text_id"]} · <a href="{escaped(original["fulltext"])}">全文（物理行号）</a>{link}</p><pre>{escaped(json.dumps(original["sources"],ensure_ascii=False,indent=2))}</pre>')
                 for source in original['sources']:
                     if source.get('raw_link'):
-                        out.append(f'<p>{escaped(source.get("project"))} / {escaped(source.get("native_key"))} · <a href="{escaped(source["raw_link"])}">原始全文文件</a></p>')
+                        out.append(f'<p>{escaped(source.get("project"))} / {escaped(source.get("native_key"))} · <a href="{escaped(source["raw_link"])}">原件清单</a></p>')
             for snippet in pair.get('evidence', {}).get('differences', {}).get('snippets', []):
                 out.append(f'<h3>{escaped(snippet.get("kind"))}</h3>')
                 for side in ('left', 'right'):
@@ -359,9 +374,11 @@ def render(result):
         out.append(f'<article id="item-{doc["item_id"]}" data-conditional="{int(doc["conditional"])}" data-project="{escaped(row.get("project", ""))}"><h2>{escaped(title)}</h2>')
         out.append(f'<p>正文 ID {row.get("text_id")} · 来源 ID {row.get("source_id")} · Token {row.get("token_count")} · 状态 {escaped(row.get("status"))} / {escaped(row.get("content_status"))}</p>')
         out.append(f'<p class="warning">{"条件释放，仍需人工解除配对阻塞" if doc["conditional"] else "待逐来源人工质审及许可决定"}；配对任务 {escaped(doc["blocking_tasks"])}；当前未结配对 {escaped([t["task_id"] for t in doc.get("pairs",[])])}</p>')
-        for label, name in [('raw','原始全文'),('clean','清洗全文'),('rights','保留许可全文')]:
+        for label, name in [('raw','原件清单（JSON）'),('clean','清洗全文'),('rights','保留许可全文')]:
             if doc.get(label + '_fulltext'):
-                out.append(f'<a href="{escaped(doc[label+"_fulltext"])}">{name}（行号）</a> · <a href="{escaped(doc[label+"_source_link"])}">原文件</a>　')
+                out.append(f'<a href="{escaped(doc[label+"_fulltext"])}">{name}（行号）</a>　')
+                if doc[label + '_source_link']:
+                    out.append(f'<a href="{escaped(doc[label+"_source_link"])}">原文件</a>　')
         for field in ('url','rights_url','raw_location','text_location','rights_location','boundary_note'):
             out.append(f'<p><b>{field}</b> {escaped(row.get(field))}</p>')
         out.append(f'<p>路径提示：{escaped(doc.get("path_hints",[]))}；原生边界、逻辑连续、完整性、工业深度与禁收内容请查全文人工确认。</p>')

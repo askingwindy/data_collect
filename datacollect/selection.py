@@ -1,10 +1,13 @@
 """Independent quality decisions and qualified full-text representative selection."""
 import json
 from dataclasses import dataclass
+from datetime import date
 from hashlib import sha256
 
+from .assembly import build
+from .github_native import license_url
 from .pair_review import open_pair
-from .text import clean
+from .sample import decode, sample, validate_sample
 from .text_review import text_issues
 
 
@@ -94,7 +97,7 @@ def record_semantic_review(store, item_id, reviewer, basis):
     if not rows:
         raise ValueError('Unknown object')
     row = rows[0]
-    _, note = clean(store.objects.read(row['raw_location']), language=row.get('primary_language'))
+    _, note = rebuild(store, row)
     if not note.get('semantic_change_review_required'):
         raise ValueError('Current original has no cleaning semantic risk')
     # Reuse an existing observation of the same current risk; retain every old record.
@@ -121,10 +124,33 @@ def latest_quality(store, item_id):
 @dataclass(frozen=True)
 class EligibilityReplay:
     raw: bytes
-    language: str | None
+    binding: tuple
     text: str
     note: dict
     rights_sha256: str
+
+
+def binding(row):
+    return tuple(row.get(k) for k in (
+        'channel', 'project', 'kind', 'native_key', 'url', 'raw_location', 'expected_bytes',
+        'rights_location', 'rights_url', 'boundary_note', 'processing_note', 'primary_language',
+        'domain', 'type', 'public_date', 'author', 'vuln_related', 'metadata_note',
+        'text_id', 'text_sha256', 'text_bytes', 'line_breaks', 'text_location', 'token_count'))
+
+
+def checked_boundary(row, rights):
+    boundary = decode(row['boundary_note'] or '{}')
+    digest = sha256(rights).hexdigest()
+    if (not isinstance(boundary, dict) or not rights.strip() or len(rights) != boundary.get('rights_bytes')
+            or boundary.get('rights_location') != row['rights_location']
+            or boundary.get('rights_sha256') != digest or boundary.get('rights_url') != row['rights_url']
+            or row['channel'] != 'GitHub' or row['kind'] not in ('repo', 'pr')
+            or boundary.get('kind') != row['kind'] or boundary.get('project') != row['project']
+            or not isinstance(boundary.get('license_path'), str) or not boundary['license_path']
+            or not isinstance(boundary.get('sha'), str)
+            or row['rights_url'] != license_url(row['project'], boundary['sha'], boundary['license_path'])):
+        raise QualityHoldError('Missing or changed source rights')
+    return boundary
 
 
 def checked_rights(store, row, decision=None):
@@ -132,46 +158,95 @@ def checked_rights(store, row, decision=None):
     if not row['rights_location']:
         raise FileNotFoundError('Missing source rights')
     rights = store.objects.read(row['rights_location'])
-    boundary = json.loads(row['boundary_note'] or '{}')
-    if (not isinstance(boundary, dict) or not rights.strip() or len(rights) != boundary.get('rights_bytes')
-            or boundary.get('rights_location') != row['rights_location']
-            or boundary.get('rights_url', row['rights_url']) != row['rights_url']):
-        raise QualityHoldError('Missing or changed source rights')
-    digest = sha256(rights).hexdigest()
+    boundary = checked_boundary(row, rights)
+    digest = boundary['rights_sha256']
     if decision:
         proof = json.loads(decision['reason'])
         if not isinstance(proof, dict) or not proof.get('rights_sha256') or not proof.get('rights_url'):
             raise QualityHoldError('Independent review lacks licence evidence')
-        if proof['rights_sha256'] != digest or proof['rights_url'] != row['rights_url']:
+        if (proof['rights_sha256'] != digest or proof['rights_url'] != row['rights_url']
+                or proof.get('raw_sha256') != boundary.get('raw_sha256')):
             raise QualityHoldError('Source rights changed after independent quality review')
     return digest
 
 
+def rebuild(store, row, *, body=None, text=None):
+    """Recreate the text and all emitted facts using only retained inputs."""
+    if row['channel'] != 'GitHub' or row['kind'] not in ('repo', 'pr'):
+        raise ValueError('Only GitHub repository and merged PR records can be released')
+    if body is None:
+        body = store.objects.read(row['raw_location'])
+    if text is None:
+        text = store.objects.read(row['text_location']).decode('utf-8')
+    boundary = decode(row['boundary_note'] or '{}')
+    saved = decode(row['processing_note'] or '{}')
+    if (not isinstance(boundary, dict) or not isinstance(saved, dict)
+            or len(body) != row['expected_bytes'] or boundary.get('received_bytes') != len(body)
+            or sha256(body).hexdigest() != boundary.get('raw_sha256')):
+        raise ValueError('Retained material differs from the recorded original')
+    try:
+        raw = decode(body.decode('utf-8'))
+        if not isinstance(raw, dict) or raw.get('sha') != boundary.get('sha'):
+            raise ValueError('Source commit disagrees with retained material')
+        for field in ('native_key', 'url', 'expected_bytes'):
+            if boundary.get(field) != row[field]:
+                raise ValueError('Source identity differs from the retained boundary')
+        for field in ('merged_at', 'created_at', 'merge_sha', 'closed_at'):
+            if field in boundary and boundary[field] != raw.get(field):
+                raise ValueError('Pull request facts differ from the retained boundary')
+        if 'licenses' in raw or 'license_paths' in boundary:
+            witnesses = raw['licenses']
+            if (not witnesses or [w['path'] for w in witnesses] != boundary.get('license_paths')
+                    or witnesses[0]['path'] != boundary['license_path']
+                    or sha256(witnesses[0]['text'].encode()).hexdigest() != boundary['rights_sha256']):
+                raise QualityHoldError('Retained license inventory disagrees with root license')
+        del raw
+        rebuilt, note = build(row, body)
+    except (KeyError, TypeError, AttributeError, IndexError) as exc:
+        raise ValueError('Invalid retained material') from exc
+    if rebuilt != text:
+        raise ValueError('Final body differs from the cleaned original')
+    for name in ('domain', 'primary_language', 'type', 'url', 'author', 'public_date'):
+        value = row[name]
+        if isinstance(value, date):
+            value = value.isoformat()
+        if value != note[name]:
+            raise ValueError('Source metadata differs from assembled material: ' + name)
+    # MySQL may reorder JSON objects. Arrays and JSON scalar types still matter.
+    if any(k not in saved or json.dumps(v, sort_keys=True) != json.dumps(saved[k], sort_keys=True)
+           for k, v in note.items()):
+        raise ValueError('Processing evidence differs from reconstructed material')
+    return rebuilt, note
+
+
 def check_eligibility(store, row, require_fresh_quality=True, *, replay=None):
-    """Reuse only the cleanup computation for the same bytes and language."""
+    """Reuse assembly only for identical bytes with the same source and review evidence."""
     if row['channel'] == 'Test' and not store.simulation:
         raise ValueError('Synthetic tests cannot enter real selection')
     if row['status'] not in ('pending_review', 'duplicate', 'selected', 'quality_rejected'):
         raise ValueError('Only processed length-qualified objects can pass quality review')
     if (not row['raw_location'] or not row['text_location'] or row['token_count'] is None
-            or row['token_count'] < 32768):
-        raise ValueError('Missing complete original, final body or conservative token threshold')
+            or row['token_count'] < 32000):
+        raise ValueError('Missing complete original, final body or required token threshold')
     if row['dedup_state'] != 'checked' or row['content_status'] not in ('pending_review','eligible','selected'):
         raise QualityHoldError('Pending deduplication or unresolved text status')
     if open_pair(store, row['text_id']):
         raise QualityHoldError('Unresolved direct pair')
     body = store.objects.read(row['raw_location'])
-    language = row.get('primary_language')
-    if len(body) != row['expected_bytes']:
-        raise ValueError('Original not saved completely')
-    text, note = clean(body, language=language) if replay is None else (replay.text, replay.note)
+    data = store.objects.read(row['text_location'])
+    if replay is None:
+        text, note = rebuild(store, row, body=body, text=data.decode('utf-8'))
+        validate_sample(sample(row, text))
+    elif body != replay.raw or binding(row) != replay.binding:
+        raise ValueError('Original or source binding changed during reservation')
+    else:
+        text, note = replay.text, replay.note
     decision = require_resolved(store, row, note, require_fresh_quality)
     rights_sha256 = checked_rights(store, row, decision)
     if replay is None:
-        replay = EligibilityReplay(body, language, text, note, rights_sha256)
-    elif body != replay.raw or language != replay.language or replay.rights_sha256 != rights_sha256:
-        raise ValueError('Original or cleaning language changed during reservation; recheck this object')
-    data = store.objects.read(row['text_location'])
+        replay = EligibilityReplay(body, binding(row), text, note, rights_sha256)
+    elif replay.rights_sha256 != rights_sha256:
+        raise ValueError('Licence changed during reservation')
     if (sha256(data).digest() != row['text_sha256'] or data != replay.text.encode('utf-8') or len(data) != row['text_bytes']
             or replay.text.count('\n') != row['line_breaks']):
         raise ValueError('Final body differs from the cleaned original; reprocess before selection or delivery')
@@ -211,6 +286,7 @@ def record_quality(store, item_id, decision, reviewer, basis, counter, *, review
         check = 'machine_quality'
     reason = json.dumps(dict(reviewer=reviewer, basis=basis, scope=store.mode,
                              **({'machine_checks': machine_evidence} if machine_evidence is not None else {}),
+                             raw_sha256=sha256(replay.raw).hexdigest() if replay else None,
                              rights_sha256=replay.rights_sha256 if replay else None, rights_url=row['rights_url'],
                              covers='rights, privacy, prohibited content, completeness, depth, near duplicates'),
                         ensure_ascii=False)
@@ -261,8 +337,7 @@ def record_quality(store, item_id, decision, reviewer, basis, counter, *, review
                 if key in valid and q['result'] == 'passed':
                     try:
                         previous = row if key == item_id else sources[key]
-                        if any(previous[k] != current[k] for k in
-                               ('raw_location', 'rights_location', 'rights_url', 'primary_language', 'text_sha256')):
+                        if binding(previous) != binding(current):
                             raise QualityHoldError('Source changed during quality review')
                         require_resolved(store, current, valid[key].note, True)
                         if (current['dedup_state'] != 'checked' or open_pair(store, text_id)

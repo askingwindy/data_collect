@@ -10,6 +10,8 @@ from unittest.mock import patch
 from datacollect.objects import text_key
 from datacollect.store import TABLES
 from scripts import check_prod
+from tests.assembly_fixtures import material, row_for
+from datacollect.assembly import build
 
 
 class ProdProbeTests(unittest.TestCase):
@@ -28,16 +30,26 @@ class ProdProbeTests(unittest.TestCase):
         self.store.objects.prefix = 'corpus/'
         self.store.named_tables.return_value = TABLES
         self.store.query.side_effect = self.query
-        raw, clean, rights = b'x = 1\r\n', b'x = 1\n', b'ABCD'
+        data = material()
+        source = row_for(data)
+        raw, rights = json.dumps(data).encode(), b'ABCD'
+        clean_text, note = build(source, raw)
+        clean = clean_text.encode()
+        url = f"https://github.com/{data['project']}/blob/{data['sha']}/LICENSE"
+        proof = dict(rights_location='rights/17/9.txt', rights_bytes=len(rights), rights_url=url,
+                     rights_sha256=sha256(rights).hexdigest(), raw_sha256=sha256(raw).hexdigest(),
+                     received_bytes=len(raw), sha=data['sha'], license_path='LICENSE',
+                     kind='repo', project=data['project'], native_key=source['native_key'],
+                     url=source['url'], expected_bytes=len(raw))
         digest = sha256(clean).digest()
         self.files = {'raw/17/9.bin': raw, 'rights/17/9.txt': rights, text_key(digest): clean}
         self.store.objects.read.side_effect = self.files.__getitem__
-        self.row = dict(item_id=17, text_id=11, url='private-url', rights_url='private-licence',
+        self.row = dict(item_id=17, text_id=11, **source, rights_url=url,
                         raw_location='raw/17/9.bin', rights_location='rights/17/9.txt',
-                        boundary_note=json.dumps(dict(rights_location='rights/17/9.txt', rights_bytes=len(rights))),
+                        boundary_note=json.dumps(proof), processing_note=json.dumps(note),
                         dedup_state='checked', text_location=text_key(digest), text_sha256=digest,
-                        text_bytes=len(clean), expected_bytes=len(raw), line_breaks=1,
-                        primary_language='Python', token_count=33000)
+                        text_bytes=len(clean), expected_bytes=len(raw), line_breaks=clean.count(b'\n'), token_count=33000,
+                        **{k: note[k] for k in ('primary_language', 'domain', 'type', 'author', 'public_date')})
         self.store.items.return_value = [self.row]
 
     def query(self, sql):
@@ -78,12 +90,12 @@ class ProdProbeTests(unittest.TestCase):
     def test_same_item_and_same_length_rights_change(self):
         first = self.run_cli('--read-only')
         self.assertEqual(first['item_id'], 17)
-        self.assertEqual(first['raw_sha256'], sha256(b'x = 1\r\n').hexdigest())
+        self.assertEqual(first['raw_sha256'], sha256(self.files['raw/17/9.bin']).hexdigest())
         args = ('--read-only', '--item', '17', '--expect', first['comparison_sha256'])
         self.assertEqual(self.run_cli(*args)['status'], 'matched')
         self.store.items.assert_called_with([17])
         self.files['rights/17/9.txt'] = b'WXYZ'
-        self.assertEqual(self.run_cli(*args, result=1)['status'], 'mismatch')
+        self.assertEqual(self.run_cli(*args, result=1)['status'], 'read_failed')
 
     def test_pending_and_changed_text(self):
         self.row['dedup_state'] = 'pending'

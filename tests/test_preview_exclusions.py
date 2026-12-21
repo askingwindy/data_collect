@@ -6,14 +6,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 from datacollect.preview import export, verify
+from tests.release_fixtures import local_row
+from tests.assembly_fixtures import material
 
 
 class Counter:
     def __init__(self): self.seen=[]
     def count(self,text):
         self.seen.append(text)
-        if text=='count failure': raise ValueError('Must never appear: private@example.org')
-        return 32769 if text=='wrong count' else 32768
+        if 'count failure' in text: raise ValueError('Must never appear: private@example.org')
+        return 32001 if 'wrong count' in text else 32000
 
 
 class Store:
@@ -29,11 +31,10 @@ class Store:
 
 class PreviewExclusionsTests(unittest.TestCase):
     def row(self,root,item,body='valid native source'):
-        path=root/f'{item}.txt'
-        path.write_bytes(body if isinstance(body,bytes) else body.encode())
-        return dict(item_id=item,text_location=str(path),status='pending_review',
-                    channel='GitHub',project=f'fixture/project{item}',domain='Test',primary_language='Python',
-                    type='code',token_count=32768,url='https://example.org/source')
+        row = local_row(root, item, material(text=body if isinstance(body, str) else 'valid'))
+        if isinstance(body, bytes) or 'phone:' in body:
+            Path(row['text_location']).write_bytes(body if isinstance(body, bytes) else body.encode())
+        return row
 
     def test_invalid_objects_are_recorded_without_plaintext_and_independent_candidate_continues(self):
         with tempfile.TemporaryDirectory() as folder,patch('datacollect.preview.WORK',Path(folder)):
@@ -64,7 +65,7 @@ class PreviewExclusionsTests(unittest.TestCase):
             stats=export(Store([first,second]),[1,2],Counter(),output)
             obj=json.loads((output/'data/part-000001.jsonl').read_text())
             self.assertEqual(stats['rows'],1)
-            self.assertEqual(obj['id'],'dc-000000000002')
+            self.assertEqual(obj['id'],second['text_sha256'].hex())
             self.assertEqual(json.loads((output/'exclusions.json').read_text())[0]['same_body_as_item_id'],2)
 
     def test_outside_scope_only_reads_bodies_and_reports_unreadable_history(self):
@@ -77,7 +78,7 @@ class PreviewExclusionsTests(unittest.TestCase):
             result=export(Store([history,missing,same,independent]),[3,4],counter,output)
             self.assertEqual(result['rows'],1)
             # Only the requested same-body candidate is counted; history itself is not.
-            self.assertEqual(counter.seen.count('history body'),1)
+            self.assertEqual(sum('history body' in text for text in counter.seen),1)
             exclusions=json.loads((output/'exclusions.json').read_text())
             self.assertEqual(exclusions,[dict(item_id=2,scope='historical',reason='final_body_missing_or_unreadable'),
                 dict(item_id=3,scope='requested',reason='known_same_final_body_not_added',same_body_as_item_id=1)])

@@ -10,6 +10,9 @@ from unittest.mock import patch
 
 from datacollect.delivery import batch_row, export_delivery, formal_sample, current_qualified, mappings, scan, verify_delivery
 from datacollect.pipeline import process, write_once
+from tests.release_fixtures import register_material
+from tests.assembly_fixtures import material
+from datacollect.github_native import candidate
 from datacollect.selection import record_quality
 from datacollect.store import Store, WORK
 from datacollect.text import CounterTokens, clean, length_status
@@ -29,33 +32,17 @@ class EngineTests(unittest.TestCase):
 
     def fixture(self, number, word='alpha', short=False, body=None, queued=False):
         raw = (body if body is not None else f'# {self.name}\n' + (word + ' ') * (10 if short else 33000)).encode()
-        item_id = self.db.register(dict(channel='Test', project=self.name, kind='code', native_key=f'{number}.py',
-                                       url=f'https://example.invalid/{self.name}/{number}', rights_url='https://example.invalid/license',
-                                       domain='Simulation', primary_language='Python', type='synthetic', expected_bytes=len(raw)))
-        path = self.folder / f'{item_id}.txt'
-        write_once(path, raw)
-        self.assertEqual(clean(raw)[0].encode(), raw)
+        project = 'fixtures/' + self.name + '-' + str(number)
         if queued:
+            data = material(project=project, text=raw.decode())
+            item_id = self.db.register(candidate(project, data['sha']))
+            write_once(self.folder / f'{item_id}.txt', json.dumps(data).encode())
             return item_id
-        row = self.db.claim([item_id], 'fixture')
-        process(self.db,row,self.counter,lambda db,r:(raw,b'Fixture licence',{}))
-        self.db.execute("UPDATE data_text JOIN data_candidate USING(text_id) SET dedup_state='checked' WHERE item_id=%s",(item_id,))
-        return item_id
+        return register_material(self.db, self.counter, project, raw.decode())
 
     def quality(self, item_id, decision='passed'):
         return record_quality(self.db, item_id, decision, 'independent-test-reviewer',
                               'Synthetic decision exercising flow; no real quality acceptance', self.counter)
-
-    def test_rejected_representative_reselects_qualified_source(self):
-        first, second = self.fixture(1), self.fixture(2)
-        self.quality(first)
-        self.quality(second)
-        self.assertEqual(self.db.items([second])[0]['status'], 'duplicate')
-        self.quality(first, 'rejected')
-        self.assertEqual(self.db.items([second])[0]['status'], 'selected')
-        self.assertEqual(self.db.items([first])[0]['status'], 'quality_rejected')
-        self.assertEqual(self.db.query("SELECT COUNT(*) AS n FROM data_review WHERE item_id=%s AND check_name='independent_quality'", (first,))[0]['n'], 2)
-        self.assertEqual(self.db.query("SELECT COUNT(*) AS n FROM data_selection WHERE item_id IN (%s,%s)", (first, second))[0]['n'], 1)
 
     def test_short_and_unreviewed_never_selected(self):
         short, undecided = self.fixture(1, short=True), self.fixture(2)
@@ -65,24 +52,16 @@ class EngineTests(unittest.TestCase):
             export_delivery(self.db, self.name, [short, undecided], self.db.work / 'delivery' / self.name, 1, self.counter)
         self.assertFalse(self.db.query('SELECT * FROM output_delivery_sample WHERE item_id IN (%s,%s)', (short, undecided)))
 
-    def test_synthetic_boundary_and_failed_cannot_pass_real_selection(self):
-        item_id = self.fixture(1)
-        before = self.db.query('SELECT COUNT(*) AS n FROM data_review WHERE item_id=%s', (item_id,))[0]['n']
-        self.db.simulation = False
-        with self.assertRaisesRegex(ValueError, 'Synthetic'):
-            self.quality(item_id)
-        self.db.simulation = True
-        self.assertEqual(self.db.query('SELECT COUNT(*) AS n FROM data_review WHERE item_id=%s', (item_id,))[0]['n'], before)
+    def test_threshold_and_failed_record(self):
         boundary = self.fixture(2, body='alpha ' * 32000)
-        self.assertEqual(self.db.items([boundary])[0]['status'], 'boundary')
-        with self.assertRaises(ValueError):
-            self.quality(boundary)
+        self.assertEqual(self.db.items([boundary])[0]['status'], 'pending_review')
+        self.quality(boundary)
         failed = self.fixture(3, 'delta')
         self.db.execute("UPDATE data_candidate SET status='failed',reason='Synthetic failure gate' WHERE item_id=%s", (failed,))
         with self.assertRaises(ValueError):
             self.quality(failed)
 
-    def test_same_group_tokenization_runs_outside_mutual_exclusion(self):
+    def test_parallel_tokenization_runs_outside_mutual_exclusion(self):
         ids = [self.fixture(n, queued=True) for n in (1, 2)]
         claimed = [self.db.claim([item_id], f'parallel-count-{item_id}') for item_id in ids]
         barrier = threading.Barrier(2)
@@ -96,7 +75,7 @@ class EngineTests(unittest.TestCase):
 
         def fetch(store, row):
             path = self.folder / f'{row["item_id"]}.txt'
-            return path.read_bytes(), b'Licence', {'simulation': True}
+            return path.read_bytes(), b'Licence', dict(sha='a'*40, license_path='LICENSE')
 
         def work(row):
             db = Store()
@@ -110,7 +89,7 @@ class EngineTests(unittest.TestCase):
                 list(pool.map(work, claimed))
         rows = self.db.items(ids)
         self.assertEqual(sorted(r['status'] for r in rows), ['pending_review'] * 2)
-        self.assertEqual(rows[0]['text_id'], rows[1]['text_id'])
+        self.assertNotEqual(rows[0]['text_id'], rows[1]['text_id'])
         self.assertEqual(len(self.db.query('SELECT sig_blob FROM data_text_signature WHERE text_id=%s', (rows[0]['text_id'],))), 1)
 
     def test_bad_scope_and_occupied_directory_leave_no_assignment(self):
@@ -140,7 +119,7 @@ class EngineTests(unittest.TestCase):
             export_delivery(self.db, self.name, [item_id], folder, 1, self.counter)
         self.assertEqual(path.read_bytes(), original)
 
-    def test_concurrent_same_and_same_length_different_bodies(self):
+    def test_concurrent_different_repos_with_same_file_content(self):
         ids = [self.fixture(n, 'alpha' if n < 3 else 'bravo') for n in range(1, 5)]
 
         def review(item_id):
@@ -151,7 +130,7 @@ class EngineTests(unittest.TestCase):
                 db.close()
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(review, ids))
-        self.assertEqual(sum(r['status'] == 'selected' for r in self.db.items(ids)), 2)
+        self.assertEqual(sum(r['status'] == 'selected' for r in self.db.items(ids)), 4)
         self.assertEqual(len({r['text_bytes'] for r in self.db.items(ids)}), 1)
 
     def test_streaming_resume_repeat_and_cross_batch_assignments(self):
@@ -218,32 +197,12 @@ class EngineTests(unittest.TestCase):
         path = self.db.work / 'delivery' / self.name / 'part-000001.jsonl'
         original = path.read_bytes()
         try:
-            path.write_bytes(original.replace(b'alpha ', b'bravo '))
+            path.write_bytes((self.db.work / 'delivery' / other / 'part-000001.jsonl').read_bytes())
             with self.assertRaisesRegex(ValueError, 'Same full body repeated'):
                 verify_delivery(self.db, other, self.counter)
         finally:
             path.write_bytes(original)
         self.assertEqual(verify_delivery(self.db, other, self.counter)['rows'], 1)
-
-    def test_schema_and_reservation_prevent_cross_part_and_cross_batch_same_body(self):
-        for split_batches in (False, True):
-            body = f'# {self.name}: split {split_batches}\n' + 'alpha ' * 33000
-            ids = [self.fixture(n + (10 if split_batches else 20), body=body) for n in (1, 2)]
-            self.quality(ids[0])
-            self.quality(ids[1])
-            name = self.name + ('-cross' if split_batches else '-parts')
-            stats = export_delivery(self.db, name, ids, None, 1, self.counter)
-            self.assertEqual(stats['rows'], 1)
-            if split_batches:
-                with self.assertRaisesRegex(ValueError, 'No qualified'):
-                    export_delivery(self.db, name+'-other', ids, None, 1, self.counter)
-            # Schema refuses even a forged second representative for the same body.
-            import pymysql
-            with self.assertRaises(pymysql.IntegrityError):
-                self.db.execute('INSERT INTO data_selection(text_id,item_id,review_id) '
-                                'SELECT text_id,%s,review_id FROM data_selection WHERE item_id=%s', (ids[1],ids[0]))
-            self.assertEqual(verify_delivery(self.db,name,self.counter)['rows'],1)
-
 
 if __name__ == '__main__':
     unittest.main()

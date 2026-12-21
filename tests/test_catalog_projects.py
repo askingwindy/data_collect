@@ -9,7 +9,6 @@ import unittest
 from unittest.mock import patch
 
 from scripts import catalog_projects as catalogs
-from scripts.supply_feeder import Catalogs
 
 
 class CatalogProjects(unittest.TestCase):
@@ -87,20 +86,6 @@ class CatalogProjects(unittest.TestCase):
         rows, errors = catalogs.load_catalogs([*bad, self.debian])
         self.assertEqual([r['project'] for r in rows], ['Org/Engine'])
         self.assertEqual([r['source'] for r in errors], list(map(str, bad)))
-
-    def test_running_feeder_picks_up_replaced_files_and_recovers_independently(self):
-        indexes = Catalogs([self.debian, self.formula])
-        self.assertEqual([r['project'] for r in indexes.read()], ['Org/Engine'])
-        self.assertEqual(len(indexes.errors), 1)
-        self.formula.write_text('[{"homepage":"https://github.com/Org/Other"}]')
-        self.assertEqual([r['project'] for r in indexes.read()], ['Org/Engine', 'Org/Other'])
-        self.assertEqual(indexes.errors, [])
-        with patch('scripts.supply_feeder.load_catalogs', side_effect=AssertionError('unneeded reread')):
-            self.assertEqual(len(indexes.read()), 2)
-        replacement = self.root / 'replacement.json'
-        replacement.write_text('[{"homepage":"https://github.com/Org/Fresh"}]')
-        replacement.replace(self.formula)
-        self.assertEqual([r['project'] for r in indexes.read()], ['Org/Engine', 'Org/Fresh'])
 
     def test_cli_keeps_seed_csv_columns_and_filters_already_scanned(self):
         seeds = self.root / 'seeds.csv'

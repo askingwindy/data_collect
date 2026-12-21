@@ -4,6 +4,7 @@ Run only with DATACOLLECT_MYSQL_TESTS=1 and
 DATACOLLECT_DB_NAME=datacollect_engine_test. Every test retains its own directory
 under work/engine-test; no real collection, network access or ledger cleanup.
 """
+import csv
 import os
 import json
 from contextlib import contextmanager
@@ -13,10 +14,11 @@ import unittest
 from unittest.mock import patch
 
 from datacollect.delivery import export_delivery, verify_delivery
-from datacollect.pipeline import process, write_once
 from datacollect.selection import record_quality
-from datacollect.store import Store, WORK
-from datacollect.text import clean
+from datacollect.store import Store
+from datacollect.sampling import FIELDS
+from datacollect.assembly import build
+from tests.release_fixtures import register_material
 
 
 class FixtureCounter:
@@ -37,8 +39,9 @@ class DeliveryReviewTests(unittest.TestCase):
         # database must skip before Store can establish any connection.
         self.assertEqual(os.environ.get('DATACOLLECT_DB_NAME'), 'datacollect_engine_test')
         self.directory = Path(os.environ['DATACOLLECT_WORK_ROOT'])
+        self.directory.mkdir(parents=True, exist_ok=True)
         self.tag = Path(tempfile.mkdtemp(prefix='delivery-review-', dir=self.directory)).name
-        no_network = patch('datacollect.pipeline.build_opener',
+        no_network = patch('datacollect.pipeline.fetch',
                            side_effect=AssertionError('Regression fixtures cannot fetch from network'))
         no_network.start()
         self.addCleanup(no_network.stop)
@@ -53,24 +56,11 @@ class DeliveryReviewTests(unittest.TestCase):
     def fixture(self, native_key='body.py', passed=True, body=None):
         raw = body or (f'# Synthetic fixture {self.project}/{native_key}\n'
                'value = "alpha"\n').encode('utf-8')
-        item_id = self.store.register({
-            'channel': 'GitHub', 'project': self.project, 'kind': 'code',
-            'native_key': native_key,
-            'url': f'https://raw.githubusercontent.com/{self.project}/main/{native_key}',
-            'rights_url': f'https://github.com/{self.project}/blob/main/LICENSE',
-            'domain': 'Test', 'primary_language': 'Python', 'type': 'fixture',
-            'expected_bytes': len(raw),
-        })
-        raw_path = self.directory / 'raw' / f'{item_id}.txt'
-        write_once(raw_path, raw)
-        row = self.store.claim([item_id], 'delivery-regression-fixture')
-        self.assertIsNotNone(row)
-        process(self.store, row, self.counter, lambda db,r:(raw,b'Fixture licence',{}))
-        self.store.execute("UPDATE data_text JOIN data_candidate USING(text_id) SET dedup_state='checked' WHERE item_id=%s",(item_id,))
+        item_id = register_material(self.store, self.counter, self.project + '-' + native_key, raw.decode())
         current = self.store.items([item_id])[0]
         self.assertEqual(self.store.mode, 'dev')
         self.assertIn(current['status'], ('pending_review', 'duplicate'))
-        self.assertEqual((self.directory/current['text_location']).read_text(), clean(raw)[0])
+        self.assertEqual((self.directory/current['text_location']).read_text(), build(current, self.store.objects.read(current['raw_location']))[0])
         requests = self.store.query('SELECT requests FROM data_collection_attempt WHERE item_id=%s', (item_id,))
         self.assertEqual([r['requests'] for r in requests], [0])
         if passed:
@@ -181,16 +171,16 @@ class DeliveryReviewTests(unittest.TestCase):
 
     def test_optional_verified_metadata_and_assignment_immutability(self):
         item_id = self.fixture()
-        self.store.set_metadata(item_id, public_date='2024-05-01', author='Example Organization',
+        self.store.set_metadata(item_id,
                                 vuln_related=False, reviewer='fixture', basis='Synthetic verified facts')
         self.store.init()
         self.store.init()
         self.export(item_id)
         path = self.directory/'delivery'/self.batch_name('delivery')/'part-000001.jsonl'
         meta = json.loads(path.read_text())['meta']
-        self.assertEqual(meta['public_date'], '2024-05-01')
+        self.assertIsNone(meta['public_date'])
         self.assertIs(meta['vuln_related'], False)
-        self.assertEqual(meta['author'], 'Example Organization')
+        self.assertEqual(meta['author'], 'fixtures Contributors')
         with self.assertRaises(ValueError):
             self.store.set_metadata(item_id, author='Changed', reviewer='fixture', basis='Changed')
         self.assertEqual(verify_delivery(self.store, self.batch_name('delivery'), self.counter)['rows'], 1)
@@ -215,20 +205,138 @@ class DeliveryReviewTests(unittest.TestCase):
         self.assertEqual(self.assignments(held), [])
         self.assertEqual(len(self.assignments(good)), 1)
 
-    def test_sources_of_same_text_share_one_selection(self):
-        body = f'# {self.project}\nx = 123\n'.encode()
-        first, second = self.fixture('one.py',body=body), self.fixture('two.py',body=body)
-        self.assertEqual(self.store.items([first])[0]['text_id'], self.store.items([second])[0]['text_id'])
-        self.assertEqual(self.export(first,ids=[first,second])['rows'],1)
+    def test_same_source_can_only_be_assigned_once_and_two_pr_numbers_remain_distinct(self):
+        ids = [register_material(self.store, self.counter, self.project, 'value = "alpha"\n',
+                                 kind=kind, number=number) for kind, number in [('repo', 0), ('pr', 1), ('pr', 2)]]
+        for item in ids:
+            self.quality(item, 'passed')
+        self.assertEqual(self.export(ids[0], ids=ids + ids)['rows'], 3)
+        directory = self.directory / 'delivery' / self.batch_name('delivery')
+        self.assertEqual({f.name for f in directory.iterdir()}, {'metadata.csv', '质检抽检报告.md', 'README.md',
+                         'part-000001.jsonl', 'part-000002.jsonl', 'part-000003.jsonl'})
+        self.assertEqual(verify_delivery(self.store, self.batch_name('delivery'), self.counter)['rows'], 3)
+        with self.assertRaises(ValueError):
+            self.export(ids[0], ids=ids, suffix='again')
+        self.assertTrue(all(len(self.assignments(item)) == 1 for item in ids))
 
-    def test_global_text_unique_even_if_selection_is_changed_after_assignment(self):
-        body = f'# {self.project}\nx = 123\n'.encode()
-        first, second = self.fixture('one.py',body=body), self.fixture('two.py',body=body)
+    def test_two_lines_reach_machine_selection_and_delivery_without_fabricating_human_review(self):
+        from datacollect.machine_review import History, review_one
+        from tests.test_machine_checks import CODE, MIT
+        ids = [register_material(self.store, self.counter, self.project, CODE, rights=MIT, kind=kind)
+               for kind in ('repo', 'pr')]
+        for item in ids:
+            result = review_one(self.store, item, History([]), self.counter, apply=True)
+            self.assertEqual(result['status'], 'selected', result)
+        result = self.export(ids[0], ids=ids)
+        self.assertEqual(result['sampling']['random']['rows'], 0)
+        report = (self.directory / 'delivery' / self.batch_name('delivery') / '质检抽检报告.md').read_text()
+        self.assertIn('机器质审 2 条和独立质审 0 条', report)
+
+    def test_history_exempts_sibling_pr_and_flags_same_identity(self):
+        from datacollect.machine_review import History
+        first, second = [register_material(self.store, self.counter, self.project, 'print(1)\n',
+                                         kind='pr', number=i) for i in (1, 2)]
+        self.quality(first, 'passed')
         self.export(first)
-        self.quality(first,'rejected')
-        self.assertEqual(self.quality(second,'passed')['selected_item_id'],None)
-        with self.assertRaises(ValueError):self.export(second,suffix='again')
-        self.assertEqual(self.assignments(second),[])
+        history = History([self.directory / 'delivery' / self.batch_name('delivery')])
+        row, sibling = self.store.items([first, second])
+        self.assertEqual(history.matches(row, ''), ['exact'])
+        self.assertEqual(history.matches(dict(row, text_sha256=b''), ''), ['native_identity'])
+        text = self.store.objects.read(sibling['text_location']).decode()
+        self.assertEqual(history.matches(sibling, text), [])
+        self.assertEqual(history.matches(dict(sibling, project='other/repo'), text), [row['text_sha256'].hex()])
+
+    def test_line_limits_apply_per_object_at_selection_assignment_and_readback(self):
+        repo = self.fixture(passed=False)
+        pr = register_material(self.store, self.counter, self.project, 'print(1)\n', kind='pr')
+        with patch.dict(os.environ, DATACOLLECT_REPO_MAX_TOKENS='32767'):
+            with self.assertRaises(ValueError):
+                self.quality(repo, 'passed')
+            self.quality(pr, 'passed')
+        self.quality(repo, 'passed')
+        with patch.dict(os.environ, DATACOLLECT_REPO_MAX_BYTES='1'):
+            self.assertEqual(self.export(pr, ids=[repo, pr])['rows'], 1)
+            self.assertFalse(self.assignments(repo))
+        name = self.batch_name('delivery')
+        with patch.dict(os.environ, DATACOLLECT_PR_MAX_TOKENS='32767'):
+            with self.assertRaises(ValueError):
+                verify_delivery(self.store, name, self.counter)
+        with patch.dict(os.environ, DATACOLLECT_PR_MAX_TOKENS='32768'):
+            self.assertEqual(verify_delivery(self.store, name, self.counter)['rows'], 1)
+
+    def test_token_mismatch_skips_only_unassigned_source(self):
+        bad, good = self.fixture('bad.py'), self.fixture('good.py')
+        self.store.execute("UPDATE data_text JOIN data_candidate USING(text_id) SET token_count=32000 WHERE item_id=%s",
+                           (bad,))
+        self.assertEqual(self.export(good, ids=[bad, good])['rows'], 1)
+        self.assertEqual(self.assignments(bad), [])
+
+    def test_sampling_is_bound_to_actual_hash_batch_and_characters_and_kept_private(self):
+        items = [self.fixture(), register_material(self.store, self.counter, self.project, 'print(1)\n', kind='pr')]
+        self.quality(items[1], 'passed')
+        repo, pr = self.store.items(items)
+        name = self.batch_name('sampling')
+        path = self.directory / (name + '.csv')
+        record = dict(batch=name, id=repo['text_sha256'].hex(), method='random', reviewer='private-reviewer',
+                      basis='fixture', generated_chars=20, news_log_chars=8, prompt_chars=0, prompt_license='',
+                      result='issue', remediation='checked', recheck='pending')
+        targeted = dict(record, id=pr['text_sha256'].hex(), method='targeted', generated_chars=0,
+                        news_log_chars=0, prompt_chars=5, prompt_license='fixture', result='pass',
+                        remediation='', recheck='')
+        with path.open('w', newline='') as output:
+            writer = csv.DictWriter(output, fieldnames=FIELDS)
+            writer.writeheader()
+            writer.writerows([dict(record, batch='elsewhere'), dict(record, id='0'*64),
+                              dict(record, id=pr['text_sha256'].hex(), generated_chars=99999),
+                              record, record, targeted])
+        stats = export_delivery(self.store, name, items, None, 1, self.counter, sampling_records=path)
+        self.assertEqual(set(stats['sampling_errors'].values()), {'invalid_batch_or_hash', 'not_in_batch',
+                                                                  'count_exceeds_body', 'duplicate_sample'})
+        length = len(self.store.objects.read(repo['text_location']).decode())
+        group = stats['sampling']['random']
+        self.assertEqual((group['rows'], group['characters'], group['pending']), (1, length, 1))
+        self.assertEqual(stats['sampling']['targeted']['prompt_chars'], 5)
+        report = (self.directory / 'delivery' / name / '质检抽检报告.md').read_text()
+        self.assertIn(f'20/{length} 字符', report)
+        self.assertIn('超过 2%', report)
+        self.assertNotIn('private-reviewer', report)
+        result = verify_delivery(self.store, name, self.counter, sampling_records=path)
+        self.assertEqual(result['sampling'], result['supplemental_sampling'])
+        self.assertEqual(result['sampling'], stats['sampling'])
+        self.assertEqual(len(self.store.query("SELECT review_id FROM data_review WHERE item_id IN %s "
+                         "AND check_name='delivery_sampling'", (items,))), 2)
+        path.unlink()
+        self.assertEqual(verify_delivery(self.store, name, self.counter)['sampling'], stats['sampling'])
+
+    def test_wrong_metadata_order_nested_count_or_material_fails_independent_readback(self):
+        item = register_material(self.store, self.counter, self.project, 'print(1)\n', kind='pr')
+        self.quality(item, 'passed')
+        self.export(item)
+        path = self.directory / 'delivery' / self.batch_name('delivery') / 'part-000001.jsonl'
+        row, = self.store.items([item])
+        original = path.read_bytes()
+        for change in ('order', 'count', 'commit', 'description'):
+            obj = json.loads(original)
+            a = obj['meta']['assembly']
+            if change == 'order':
+                obj['meta']['source'] = obj['meta'].pop('source')
+            elif change == 'count':
+                a['parts'][2]['n'] = True
+            elif change == 'commit':
+                a['parts'][1]['path'] = 'b' * 40
+            else:
+                a['description'] = 'incorrect'
+            path.write_text(json.dumps(obj) + '\n')
+            with self.assertRaises(ValueError):
+                verify_delivery(self.store, self.batch_name('delivery'), self.counter)
+        path.write_bytes(original)
+        for key in ('raw_location', 'rights_location'):
+            retained = self.directory / row[key]
+            data = retained.read_bytes()
+            retained.write_bytes(b'X' + data[1:])
+            with self.assertRaises(ValueError):
+                verify_delivery(self.store, self.batch_name('delivery'), self.counter)
+            retained.write_bytes(data)
 
     def test_personal_information_url_blocked_before_part_publication(self):
         item_id = self.fixture()
@@ -268,7 +376,7 @@ class DeliveryReviewTests(unittest.TestCase):
                     self.assertNotIn(row['raw_location'],reasons[-1]['reason'])
                     with self.assertRaisesRegex(ValueError,'No qualified'):
                         self.export(bad,suffix=damage+'-only-bad')
-                self.assertEqual(text_path.read_bytes(),clean(raw_path.read_bytes())[0].encode())
+                self.assertEqual(text_path.read_bytes(),build(row, raw_path.read_bytes())[0].encode())
 
     def test_new_hold_before_locked_validation_skips_only_that_object(self):
         held=self.fixture('late-held.py')
@@ -291,7 +399,7 @@ class DeliveryReviewTests(unittest.TestCase):
     def test_quality_replays_unchanged_original_once_and_rejects_mid_review_change(self):
         from datacollect import selection
         one = self.fixture('quality-one.py', passed=False)
-        with patch.object(selection, 'clean', wraps=selection.clean) as clean_call:
+        with patch.object(selection, 'build', wraps=selection.build) as clean_call:
             self.assertEqual(self.quality(one, 'passed')['selected_item_id'], one)
             self.assertEqual(clean_call.call_count, 1)
         two = self.fixture('quality-two.py', passed=False)
@@ -305,7 +413,7 @@ class DeliveryReviewTests(unittest.TestCase):
                 yield lock
 
         with patch.object(self.store, 'group_lock', side_effect=change_before_lock):
-            with self.assertRaisesRegex(ValueError, 'Original or cleaning language changed'):
+            with self.assertRaisesRegex(ValueError, 'Original or source binding changed'):
                 self.quality(two, 'passed')
         self.assertIsNone(selection.latest_quality(self.store, two))
         self.assertEqual(self.assignments(two), [])
@@ -328,7 +436,7 @@ class DeliveryReviewTests(unittest.TestCase):
     def test_reserve_reuses_clean_only_and_independent_readback_recleans(self):
         from datacollect import selection
         item = self.fixture()
-        with patch.object(selection, 'clean', wraps=selection.clean) as clean_call:
+        with patch.object(selection, 'build', wraps=selection.build) as clean_call:
             self.assertEqual(self.export(item)['rows'], 1)
             self.assertEqual(clean_call.call_count, 3)
             verify_delivery(self.store, self.batch_name('delivery'), self.counter)
@@ -357,7 +465,7 @@ class DeliveryReviewTests(unittest.TestCase):
                 def change_only_in_lock(path):
                     data = read(path)
                     if path == target and locked:
-                        return data.replace(b'"alpha"', b'"bravo"')
+                        return data.replace(b'alpha', b'bravo')
                     return data
 
                 with patch.object(self.store, 'group_lock', side_effect=locked_group):

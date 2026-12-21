@@ -1,51 +1,42 @@
 """Read-only, per-source quality evidence for native code. No release or customer sign-off."""
 from hashlib import sha256
+import json
 from pathlib import PurePosixPath
 import re
-from urllib.parse import unquote, urlsplit
 
-from .discovery import HINTS, LANGUAGES, LICENSE
-from .generated import generated_header
-from .license_evidence import member_scope
-from .origins import archive_source, reused_boundary
-from .pair_triage import source_context
-from .pipeline import screen, validate_origin
+from .selection import checked_boundary
+from .source_filter import DOCUMENTS, language_for, path_reason
+from .pipeline import screen
 from .screening import Candidate, inspect_quality
 from .text import context_scan, find_pii_candidates, length_status
 
 
-def _scope(row, rights):
-    """Bind the saved witness to this file and commit, including both effective URLs."""
-    origin = validate_origin(row)
-    proof = reused_boundary(row, origin)
+def _scope(row, rights, data, paths):
+    proof = checked_boundary(row, rights)
+    witness = proof['license_path']
     if (row['expected_bytes'] <= 0 or proof.get('received_bytes') != row['expected_bytes']
-            or proof.get('rights_url') != row['rights_url'] or proof.get('rights_bytes') != len(rights)
-            or not row['rights_location'] or proof.get('rights_location') != row['rights_location']):
+            or not re.fullmatch(r'(?:licen[cs]es?|copying)(?:[._-][^/]*)?', witness, re.I)
+            or not re.fullmatch('[0-9a-f]{40}', proof['sha'])):
         return None
-    if origin == 'archive':
-        url, key, witness = archive_source(row)
-        if proof.get('final_url') != url or proof.get('rights_member') != witness:
-            return None
-    elif origin == 'github_raw':
-        key = row['native_key']
-        base = '/' + row['project'] + '/'
-        path = unquote(urlsplit(row['url']).path)
-        commit = path[len(base):].partition('/')[0]
-        source = urlsplit(row['rights_url'])
-        prefix = base + 'blob/' + commit + '/'
-        material = unquote(source.path)
-        if (not re.fullmatch('[0-9a-f]{40}', commit) or path != base + commit + '/' + key
-                or not material.startswith(prefix) or source.query or source.fragment
-                or proof.get('final_url') != row['url'] or proof.get('rights_reference_url') != row['rights_url']
-                or proof.get('rights_final_url') != row['rights_url'].replace(
-                    'https://github.com/', 'https://raw.githubusercontent.com/', 1).replace('/blob/', '/', 1)):
-            return None
-        witness = material[len(prefix):]
-    else:
-        return None
-    if key == witness or not LICENSE.fullmatch(PurePosixPath(witness).name):
-        return None
-    return member_scope(key, witness)
+    notices = {f['path']: f.get('text') for f in data.get('licenses', [])}
+    for path in proof.get('license_paths', [witness]):
+        if path == witness:
+            continue
+        folder = str(PurePosixPath(path).parent)
+        if folder != '.' and not any(p.startswith(folder + '/') for p in paths):
+            # Without an inventory binding we cannot verify even an apparent scope mismatch.
+            if path not in notices:
+                return 'multiple'
+            continue
+        body = notices.get(path)
+        if body and body.strip() == rights.decode('utf-8-sig').strip():
+            continue
+        if (body and re.match(r'(?i)^notice(?:[-._]|$)', PurePosixPath(path).name)
+                and not _conflicting_terms(body, _family(rights), prose=True)
+                and not _RESTRICTION.search(body)):
+            continue
+        return 'multiple'
+    return 'root'
 
 
 # Complete, whitespace-folded, lower-case grant texts. The MIT/BSD attribution preamble
@@ -85,27 +76,36 @@ def _family(rights):
     return _TERMS.get(sha256(normalized.encode()).hexdigest())
 
 
-def _conflicting_terms(text, family):
+def _conflicting_terms(text, family, *, prose=False):
     # Include embedded notices beyond the file header, e.g. a second component's grant.
-    if re.search(r'(?i)\b(?:[al]?gpl(?:v?\d(?:\.\d)?)?|gnu (?:lesser |affero )?general public license|'
-                 r'mozilla public license|permission to use, copy|permission is hereby granted|'
-                 r'redistribution and use in source|(?<!/)licen[cs]es?/[\w-]+-licen[cs]e|'
-                 r'keep this notice in all copies|licen[cs]e issues)\b', text):
-        return True
+    lines = [line.strip().lstrip('#/*- ').rstrip(' */') for line in text.splitlines()]
+    for line in lines:
+        declaration = re.match(r'(?i)^(?:released|distributed|licensed) under\s+(?:the\s+)?(.*)', line)
+        if declaration:
+            allowed = {'MIT': r'MIT(?: licen[cs]e)?', 'BSD-3-Clause': r'BSD[- ]3-clause(?: licen[cs]e)?',
+                       'Apache-2.0': r'Apache(?:[- ]2\.0| licen[cs]e,? version 2\.0)'}
+            if not family or not re.fullmatch(allowed[family], declaration[1].rstrip('.'), re.I):
+                return True
+        if re.match(r'(?i)^(?:permission to use, copy|permission is hereby granted|'
+                    r'redistribution and use in source|keep this notice in all copies|'
+                    r'see licen[cs]es?/[^\s]+|gnu (?:lesser |affero )?general public license|'
+                    r'mozilla public license)\b', line):
+            return True
+        if not prose and re.fullmatch(r'(?i)[al]?gpl(?:v?\d(?:\.\d)?)?', line):
+            return True
     for expression in re.findall(r'(?im)SPDX-License-Identifier:[ \t]*([^\n]*)', text):
         if expression.rstrip(' \t*/').lower() != family.lower():
             return True
-    patterns = {'MIT': r'\bmit licen[cs]e\b', 'BSD-3-Clause': r'\bbsd[- ](?:3-clause|style|licen[cs]e)\b',
-                'Apache-2.0': r'\bapache(?: license|[- ]2\.0)\b'}
-    return any(name != family and re.search(pattern, text, re.I) for name, pattern in patterns.items())
+    patterns = {'MIT': r'mit licen[cs]e', 'BSD-3-Clause': r'bsd[- ](?:3-clause|style|licen[cs]e)',
+                'Apache-2.0': r'apache(?: license|[- ]2\.0)(?:,? version 2\.0)?'}
+    return any(name != family and any(re.fullmatch(pattern, line, re.I) for line in lines)
+               for name, pattern in patterns.items())
+
 
 
 _GENERATED = re.compile(
     r'(?im)^[\s/*#!-]*(?:@generated\b|(?:auto[- ]?)?generated (?:by|from|file)\b|do not edit\b|'
     r'a bison parser\b)|\b(?:webpackBootstrap|webpackUniversalModuleDefinition)\b')
-_EXTRA_TEST = re.compile(r'(^|/)(?:autotests?|unittests?|testserverclient|examples?|notebooks?)/')
-_TEST_CODE = re.compile(r'(?m)^\s*(?:#\[(?:(?:\w+::)?test|cfg\(test\))\]|@Test\b|\[(?:Fact|Theory)\]|'
-                        r'(?:async )?def test_\w+\s*\(|func Test[A-Z]\w*\s*\(|TEST(?:_F|_P)?\s*\()')
 _BUNDLED = re.compile(r'(^|/)(?:pcre2lib|3rdparty|third_party|speedscope-[^/]+|'
                       r'(?:lib|libs|libraries)/[\w.-]+-(?:\d+(?:\.\d+)+|[0-9a-f]{7,}))(/|$)')
 _PROHIBITED = re.compile(
@@ -131,56 +131,98 @@ def _depth(masked):
     return dict(flow_by_third=flow, call_names=len(calls), code_lines=len(lines), distinct_lines=len(set(lines)))
 
 
-def assess(row, text, rights, note):
+def assess(row, text, rights, note, raw):
     """Assess one cleaned original. The caller verifies body identity and global duplication."""
     reasons = []
+    data = json.loads(raw)
+    included = {part['path'] for part in note['assembly']['parts'] if part['role'] in ('file', 'post-file')}
+    files = [f for f in data['files'] if f['path'] in included]
+    patch_rounds = {part['path'] for part in note['assembly']['parts'] if part['role'] == 'patch'}
+    omitted = {(part.get('role'), part.get('path')) for part in note['assembly'].get('omitted_parts', [])
+               if isinstance(part, dict)}
+    deletes = {f['path'] for f in data['files'] if f.get('status') == 'removed'}
+    patches = [(p['path'], '\n'.join(line[1:] for line in p['diff'].splitlines()
+                if line.startswith(('-', '+')) and not line.startswith(('--- ', '+++ '))))
+               for c in data.get('commits', []) if c['sha'] in patch_rounds
+               for p in c['patches'] if p['path'] in included | deletes and p.get('diff')
+               and ('patch', p['path']) not in omitted]
+    paths = included | {path for path, _ in patches}
     try:
-        scope = _scope(row, rights)
+        scope = _scope(row, rights, data, paths)
     except (TypeError, ValueError, KeyError, AttributeError):
         scope = None
     if not scope:
         reasons.append('source_or_license_boundary')
+    if scope == 'multiple':
+        reasons.append('additional_license_review')
     family = _family(rights)
+    payloads = [(f['path'], f['text']) for f in files] + patches
     if not family:
         reasons.append('license_unconfirmed')
-    elif _conflicting_terms(text, family):
+    elif any(_conflicting_terms(body, family, prose=language_for(path) in DOCUMENTS)
+             for path, body in payloads if body.strip() != rights.decode('utf-8-sig').strip()):
         reasons.append('license_conflict')
-    elif family == 'Apache-2.0' and not re.search(r'(?i)\bcopyright\b.+\w', text[:4096]):
-        reasons.append('attribution_missing')
-    if (_RESTRICTION.search(text[:4096]) or _PROHIBITED.search(text)
+    elif family == 'Apache-2.0':
+        notices = [f['text'] for f in data.get('licenses', []) if f.get('text')
+                   and re.match(r'(?i)^notice(?:[-._]|$)', PurePosixPath(f['path']).name)
+                   and (str(PurePosixPath(f['path']).parent) == '.' or any(
+                       path.startswith(str(PurePosixPath(f['path']).parent) + '/') for path in paths))]
+        attribution = (r'(?im)^[ \t]*(?:[#/*-][ \t]*)*copyright[ \t]+'
+                       r'(?![^\n]*\[(?:yyyy|name of copyright owner)\])[^\n]*\w')
+        root_grant = rights.decode('utf-8-sig').strip()
+        if not any(body.strip() != root_grant and re.search(attribution, body)
+                   for body in notices + [body for _, body in payloads]):
+            reasons.append('attribution_missing')
+    if (_RESTRICTION.search(text) or _PROHIBITED.search(text)
             or screen(row, text, rights, check_generated=False)):
         reasons.append('restricted_or_prohibited')
     if (note.get('semantic_change_review_required') is not False
-            or any(e['line'] <= 30 or e['context'] != 'comment' for e in note['anonymization_events'])):
+            or any(e.get('context') not in {'comment', 'prose'} for e in note['anonymization_events'])):
         reasons.append('anonymization_review')
     fields = ('project', 'channel', 'native_key', 'url', 'domain', 'type', 'primary_language', 'author')
-    language = row['primary_language']
-    masked, regions, error = context_scan(text, language)
-    if (find_pii_candidates(text) or _CONTACT.search(text)
-            or any(_HANDLE.search(text, r['start_offset'], r['end_offset'])
-                   for r in regions if r['kind'] == 'comment')
-            or any(find_pii_candidates(row.get(k)) or _CONTACT.search(row.get(k) or '') for k in fields)
-            or (row.get('author') or '').startswith('@')):
+    privacy = (find_pii_candidates(text) or _CONTACT.search(text)
+               or any(find_pii_candidates(row.get(k)) or _CONTACT.search(row.get(k) or '') for k in fields)
+               or (row.get('author') or '').startswith('@'))
+    # Run lexical checks only on retained source files, never on Markdown wrappers or patch syntax.
+    code = []
+    for file in files:
+        path, content = file['path'], file['text']
+        language = language_for(path)
+        if _BUNDLED.search(path.lower()) or path_reason(path) == 'dependency':
+            reasons.append('unconfirmed_origin_or_third_party')
+        if path_reason(path) or _GENERATED.search(content[:8192]):
+            reasons.append('generated_or_bundled')
+        if not language or language in DOCUMENTS:
+            continue
+        masked, regions, error = context_scan(content, language)
+        if any(_HANDLE.search(content, r['start_offset'], r['end_offset'])
+               for r in regions if r['kind'] == 'comment'):
+            privacy = True
+        if error or any(masked.count(a) != masked.count(b) for a, b in ('()', '[]', '{}')):
+            reasons.append('uncertain_code_structure')
+        code.append(masked)
+    if privacy:
         reasons.append('privacy_signal')
-    path = row['native_key'].lower()
-    if not source_context([row])['trusted'] or _BUNDLED.search(path):
-        reasons.append('unconfirmed_origin_or_third_party')
-    if (HINTS['generated'].search(path) or HINTS['static_asset'].search(path)
-            or _GENERATED.search(text[:8192]) or generated_header(path, text)):
-        reasons.append('generated_or_bundled')
-    if LANGUAGES.get(PurePosixPath(row['native_key']).suffix) != language or HINTS['header'].search(path):
-        reasons.append('language_or_header_review')
     if length_status(row['token_count'] or 0) != 'pending_review':
         reasons.append('below_token_floor')
     quality = inspect_quality(Candidate(str(row['item_id']), text))
     reasons.extend(finding['rule'] for finding in quality['findings'])
-    if error or any(masked.count(a) != masked.count(b) for a, b in ('()', '[]', '{}')):
-        reasons.append('uncertain_code_structure')
-    if (HINTS['test'].search(path) or _EXTRA_TEST.search(path) or re.search(r'Tests?/', row['native_key'])
-            or _TEST_CODE.search(masked)):
-        reasons.append('test_or_example')
-    metrics = _depth(masked)
-    if (not min(metrics['flow_by_third']) or metrics['call_names'] < 4 or metrics['distinct_lines'] < 20
-            or metrics['distinct_lines'] * 10 < metrics['code_lines']):
+    metrics = _depth('\n'.join(code))
+    metrics['retained_files'] = len(files)
+    metrics['code_files'] = len(code)
+    if code:
+        enough = (min(metrics['flow_by_third']) and metrics['call_names'] >= 4 and metrics['distinct_lines'] >= 20
+                  and metrics['distinct_lines'] * 10 >= metrics['code_lines'])
+    else:
+        # Document-only records and deleted files carry prose/change evidence, not runnable post-file code.
+        evidence = [body for path, body in payloads if language_for(path) in DOCUMENTS or path in deletes]
+        units = [' '.join(u.split()) for body in evidence
+                 for u in re.split(r'\n|(?<=[。！？.!?])\s+', body)
+                 if len(re.findall(r'[^\W\d_]', u)) >= 8]
+        metrics['evidence_units'] = len(units)
+        metrics['distinct_evidence_units'] = len(set(units))
+        enough = len(set(units)) >= 3 and 10 * len(set(units)) >= len(units)
+    if not enough:
         reasons.append('insufficient_logic_or_repetition')
-    return dict(passed=not reasons, reasons=reasons, license_family=family, license_scope=scope, metrics=metrics)
+    return dict(passed=not reasons, reasons=list(dict.fromkeys(reasons)), license_family=family,
+                license_scope=scope, metrics=metrics)

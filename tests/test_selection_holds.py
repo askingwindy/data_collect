@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from datacollect import __main__ as cli
-from datacollect.pipeline import process, write_once
+from tests.release_fixtures import register_material
 from datacollect.selection import (QualityHoldError, eligible, record_quality, record_semantic_review,
                                    resolve_hold, review_state)
 from datacollect.store import Store, WORK
@@ -29,20 +29,13 @@ class SelectionHoldTests(unittest.TestCase):
         env = patch.dict(os.environ, {'DATACOLLECT_WORK_ROOT': str(self.folder)})
         env.start(); self.addCleanup(env.stop)
         self.store = Store(); self.store.init(); self.addCleanup(self.store.close)
-        network = patch('datacollect.pipeline.build_opener', side_effect=AssertionError('No network'))
+        network = patch('datacollect.pipeline.fetch', side_effect=AssertionError('No network'))
         network.start(); self.addCleanup(network.stop)
         self.counter = ConstantCounter()
 
     def fixture(self, key='body.py', raw=b'def function(x):\n    return x + 1\n'):
         raw = f'# Synthetic {self.folder.name}\n'.encode() + raw
-        item = self.store.register(dict(channel='GitHub', project=f'fixtures/{self.folder.name}', kind='code',
-            native_key=key, url=f'https://raw.githubusercontent.com/fixtures/{self.folder.name}/main/{key}',
-            rights_url=f'https://github.com/fixtures/{self.folder.name}/blob/main/LICENSE', domain='Test', primary_language='Python',
-            type='fixture', expected_bytes=len(raw)))
-        process(self.store, self.store.claim([item], 'hold-regression'), self.counter,
-                lambda db,row: (raw,b'Fixture licence',{}))
-        self.store.execute("UPDATE data_text JOIN data_candidate USING(text_id) SET dedup_state='checked' WHERE item_id=%s",(item,))
-        return item
+        return register_material(self.store, self.counter, f'fixtures/{self.folder.name}-{key}', raw.decode())
 
     def quality(self, item, decision='passed'):
         return record_quality(self.store, item, decision, 'synthetic-reviewer', 'Independent fixture basis', self.counter)
@@ -77,9 +70,11 @@ class SelectionHoldTests(unittest.TestCase):
         first, second = self.fixture(), self.fixture('same.py')
         self.quality(first); self.quality(second)
         self.hold(second, 'technical_exclusion_suggested', 'net_technical_rights')
+        with self.assertRaises(QualityHoldError):
+            eligible(self.store, self.store.items([second])[0])
         self.quality(first, 'rejected')
         selected = self.store.query("SELECT item_id FROM data_selection WHERE item_id IN (%s,%s)", (first,second))
-        self.assertEqual(selected, [])
+        self.assertEqual(selected, [dict(item_id=second)])
         self.quality(second, 'rejected')
         self.assertEqual(self.store.items([second])[0]['status'], 'quality_rejected')
 
@@ -102,7 +97,7 @@ class SelectionHoldTests(unittest.TestCase):
         with self.assertRaises(QualityHoldError): self.quality(item)
 
     def test_large_semantic_hold_preserves_every_anonymization_event(self):
-        item = self.fixture(raw=b'email = "person@example.org"\n' * 1300)
+        item = self.fixture(raw=''.join(f'email_{i} = "person@example.org"\n' for i in range(1300)).encode())
         _, blocks, _ = review_state(self.store, item)
         semantic, = [r for r in blocks if r['check_name'] == 'semantic_change']
         self.assertGreater(len(semantic['reason'].encode('utf-8')), 65535)
@@ -116,20 +111,13 @@ class SelectionHoldTests(unittest.TestCase):
         self.quality(item)
         eligible(self.store, self.store.items([item])[0])
 
-    def test_historical_semantic_risk_has_an_operable_evidence_resolution_path(self):
-        item = self.fixture()
-        # Simulate a legacy observation without a hold while keeping original/final consistent.
-        real_clean = __import__('datacollect.text', fromlist=['clean']).clean
-        def legacy(raw, language=None):
-            body, note = real_clean(raw, language=language)
-            note.update(semantic_change_review_required=True, anonymization_events=[{'line': 2, 'context': 'string'}])
-            return body, note
-        with patch('datacollect.selection.clean', legacy):
-            with self.assertRaises(QualityHoldError): self.quality(item)
-            observation = record_semantic_review(self.store, item, 'reviewer', 'Historical semantic evidence')
-            resolve_hold(self.store, item, observation['review_id'], 'reviewer', 'Meaning checked')
-            self.quality(item)
-            eligible(self.store, self.store.items([item])[0])
+    def test_semantic_risk_has_an_operable_evidence_resolution_path(self):
+        item = self.fixture(raw=b'email = "person@example.org"\n')
+        observation = record_semantic_review(self.store, item, 'reviewer', 'Semantic evidence')
+        self.assertEqual(record_semantic_review(self.store, item, 'reviewer', 'See same evidence'), observation)
+        resolve_hold(self.store, item, observation['review_id'], 'reviewer', 'Meaning checked')
+        self.quality(item)
+        eligible(self.store, self.store.items([item])[0])
 
     def test_cli_resolves_exact_hold_without_changing_source_record(self):
         item = self.fixture(); hold = self.hold(item)

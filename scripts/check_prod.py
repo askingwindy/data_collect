@@ -1,4 +1,4 @@
-"""Check prod settings offline. With --read-only, compare a merged sample across ECS nodes."""
+"""Check prod settings offline. With --read-only, compare a merged sample across production nodes."""
 import argparse
 from contextlib import closing
 from hashlib import sha256
@@ -12,9 +12,8 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from datacollect.objects import text_key
-from datacollect.selection import checked_rights
+from datacollect.selection import checked_rights, rebuild
 from datacollect.store import Store, TABLES
-from datacollect.text import clean
 
 
 def configuration_issues():
@@ -65,9 +64,9 @@ def read_sample(store, item=None):
     body = store.objects.read(row['text_location'])
     digest = sha256(body).digest()
     if (digest != row['text_sha256'] or row['text_location'] != text_key(digest)
-            or len(body) != row['text_bytes'] or body.count(b'\n') != row['line_breaks']
-            or clean(raw, row['primary_language'])[0].encode() != body):
+            or len(body) != row['text_bytes'] or body.count(b'\n') != row['line_breaks']):
         return dict(status='body_mismatch', item_id=item)
+    rebuild(store, row, body=raw, text=body.decode('utf-8'))
     report = dict(item_id=item, text_id=row['text_id'], token_count=row['token_count'],
                   raw_sha256=sha256(raw).hexdigest(), rights_sha256=rights, text_sha256=digest.hex())
     # Bind the comparison to the same database and object namespace without exposing settings.
@@ -80,7 +79,7 @@ def read_sample(store, item=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('--read-only', action='store_true', help='Connect to existing RDS and read existing OSS objects')
+    parser.add_argument('--read-only', action='store_true', help='Connect to shared MySQL and read existing OSS objects')
     parser.add_argument('--item', type=int, help='Merged item ID from the first node')
     parser.add_argument('--expect', help='First node comparison_sha256, for the same --item')
     args = parser.parse_args(argv)

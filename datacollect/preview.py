@@ -3,90 +3,21 @@ import csv
 import io
 import json
 from collections import Counter, defaultdict
-from datetime import date
 from pathlib import Path
 
 from .pipeline import write_once
 from .store import WORK
-from . import text as text_rules
 from .text import same_text
-
-META_FIELDS = {'source', 'domain', 'primary_language', 'token_count', 'type', 'public_date',
-               'url', 'author', 'vuln_related', 'is_truncated', 'cleaning_status'}
-
-
-def optional_metadata(row):
-    note = row.get('metadata_note')
-    if isinstance(note, str):
-        note = json.loads(note)
-    if not isinstance(note, dict) or not note.get('reviewer') or not note.get('basis'):
-        return dict(public_date=None, author=None, vuln_related=None)
-    published = row.get('public_date')
-    if isinstance(published, date):
-        published = published.isoformat()
-    vulnerability = row.get('vuln_related')
-    if vulnerability in (0, 1) and type(vulnerability) is int:
-        vulnerability = bool(vulnerability)
-    return dict(public_date=published, author=row.get('author'), vuln_related=vulnerability)
-
-
-def validate_sample(obj, formal=False, *, check_privacy=True):
-    if (not isinstance(obj, dict) or set(obj) != {'id', 'text', 'meta'}
-            or not isinstance(obj['id'], str) or not obj['id'].strip()
-            or not isinstance(obj['text'], str) or not obj['text'].strip()):
-        raise ValueError('Bad top-level fields or text')
-    meta = obj['meta']
-    if not isinstance(meta, dict) or set(meta) != META_FIELDS:
-        raise ValueError('Bad metadata fields')
-    for field in ('source', 'domain', 'primary_language', 'type', 'url'):
-        if not isinstance(meta[field], str) or not meta[field].strip():
-            raise ValueError('Missing or invalid metadata string: ' + field)
-    if type(meta['token_count']) is not int or meta['token_count'] < 32768:
-        raise ValueError('Below conservative length or invalid token count')
-    status = meta['cleaning_status']
-    expected = dict(deduplicated=formal, denoised=formal, format_normalized=True)
-    if (meta['is_truncated'] is not False or not isinstance(status, dict)
-            or set(status) != set(expected) or any(type(v) is not bool for v in status.values())
-            or status != expected):
-        raise ValueError('Incorrect processing check claims')
-    if meta['public_date'] is not None:
-        value = meta['public_date']
-        if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
-            raise ValueError('Invalid public date')
-    if meta['author'] is not None and (not isinstance(meta['author'], str) or not meta['author'].strip()):
-        raise ValueError('Invalid author')
-    if meta['vuln_related'] is not None and type(meta['vuln_related']) is not bool:
-        raise ValueError('Invalid vulnerability boolean')
-    def check(value):
-        if isinstance(value, str):
-            categories = text_rules.find_pii_candidates(value)
-            if categories:
-                raise ValueError('Residual email/personal information categories: ' + ','.join(sorted(categories)))
-        elif isinstance(value, dict):
-            for child in value.values():
-                check(child)
-    if check_privacy:
-        check(obj)
-    return obj
-
-
-def sample(row, text):
-    optional = optional_metadata(row)
-    return {'id': f'dc-{row["item_id"]:012d}', 'text': text, 'meta': {
-        'source': f'{row["channel"]} / {row["project"]}', 'domain': row['domain'],
-        'primary_language': row['primary_language'], 'token_count': row['token_count'],
-        'type': row['type'], 'public_date': optional['public_date'], 'url': row['url'],
-        'author': optional['author'], 'vuln_related': optional['vuln_related'],
-        'is_truncated': False,
-        'cleaning_status': {'deduplicated': False, 'denoised': False, 'format_normalized': True}}}
+from .sample import META_FIELDS, decode, sample, validate_sample
+from .selection import checked_rights, rebuild
 
 
 def readback(path, counter, expected=None):
     bodies, ids, rows = defaultdict(list), set(), []
     with Path(path).open(encoding='utf-8', newline='') as stream:
         for line_no, line in enumerate(stream, 1):
-            obj = json.loads(line)
             try:
+                obj = decode(line)
                 validate_sample(obj)
             except (ValueError, TypeError) as exc:
                 raise ValueError(f'{exc} at line {line_no}') from exc
@@ -125,8 +56,9 @@ def metadata(rows, stats):
     dimensions = {
         'language': [r['meta']['primary_language'] for r in rows],
         'domain': [r['meta']['domain'] for r in rows],
-        'source': [r['meta']['source'].partition(' / ')[0] for r in rows],
-        'project': [r['meta']['source'] for r in rows],
+        'source': ['GitHub' for r in rows],
+        'project': [r['meta']['url'].split('/')[3] + '/' + r['meta']['url'].split('/')[4] for r in rows],
+        'line': [r['meta']['assembly']['method'] for r in rows],
     }
     for dimension, values in dimensions.items():
         for category, count in sorted(Counter(values).items()):
@@ -192,9 +124,11 @@ def export(store, ids, counter, directory):
             group.append((row['item_id'], text, True))
             continue
         try:
+            rebuild(store, row, text=text)
+            checked_rights(store, row)
             obj = sample(row, text)
             validate_sample(obj)
-        except (ValueError, TypeError, KeyError, OverflowError):
+        except (ValueError, TypeError, KeyError, OverflowError, OSError):
             exclude(row, 'decoded_sample_invalid_or_residual_privacy')
             group.append((row['item_id'], text, False))
             continue
@@ -237,7 +171,7 @@ def export(store, ids, counter, directory):
 登记及各环节状态：{json.dumps(stage_counts, ensure_ascii=False, sort_keys=True)}。
 JSONL 实读：{stats['rows']} 条，{stats['total_tokens']} Token，最小 {stats['min_tokens']} Token。
 分片字节：{stats['file_bytes']}；完全相同的多余正文：0（只覆盖本预览实读正文）。
-已做：原件 HTTP/来源字节数核对、UTF-8/换行规范化、初步邮箱及带标签标识脱敏、全文相等核对、最终文本精确计数、JSONL 解码与选定对象对账。
+已做：保留原件字节数、摘要、来源清单和重建正文核对、UTF-8/换行规范化、初步邮箱及带标签标识脱敏、全文相等核对、最终文本精确计数、JSONL 解码与选定对象对账。
 未完成：许可条款与署名义务判断、个人账号/未标注数字隐私复核、脱敏语义、禁收内容审核、调用链与关键上下文、近重复、随机人工抽检、采购验收。
 cleaning_status.deduplicated 和 denoised 保持 false；不是全局去重或质量验收通过。
 人工抽检总体为本预览 {stats['rows']} 条，实际抽检 0 条；无缺陷率估计。
@@ -257,7 +191,7 @@ cleaning_status.deduplicated 和 denoised 保持 false；不是全局去重或�
         write_once(directory / 'exclusions.json', (json.dumps(exclusions, ensure_ascii=False, indent=2)+'\n').encode('utf-8'))
     write_once(directory / '质检抽检报告.md', report.encode('utf-8'))
     languages = '、'.join(sorted({r['meta']['primary_language'] for r in rows}))
-    projects = len({r['meta']['source'] for r in rows})
+    projects = len({tuple(r['meta']['url'].split('/')[3:5]) for r in rows})
     readme = f'''# 未审核内部预览
 
 仅用于验证本地小样流程，禁止对外发布，所有记录均待复核，已验收量为 0。
@@ -265,11 +199,11 @@ cleaning_status.deduplicated 和 denoised 保持 false；不是全局去重或�
 只做抽取、换行规范化、初步匿名化和标注，没有生成新增正文。
 来源在 meta.source / meta.url，许可依据保留于内部 MySQL item.rights_url，尚未人工确认。
 计数用本地 Qwen2.5 tokenizer.json，全文编码，不加特殊符号、不截断、不填充。
-长度 <32000 剔除，32000–32767 单列，>=32768 仅通过长度检查。
+达长下限为 32,000 Token。
 正文去重直接比较最终 UTF-8 全文，字节数及 LF 数只找候选。近重复尚未核准。
 邮箱及有明确标签的标识按同条一致代称处理。隐私、署名与代码语义未全部复核。
-顶层 id 为数据库顺序号 dc- 加十二位十进制，text 为完整最终正文，meta 为来源、领域、语言、计数、类型与状态。未知可选项为 null。
-清洗状态 deduplicated/denoised 为 false，format_normalized 为 true。is_truncated=false 只表示已完整取回原生文件，不证明语义上下文充分。
+顶层 id 为最终正文 UTF-8 字节的 SHA-256，text 为完整最终正文，meta 的 12 项含来源与组装清单。未知可选项为 null。
+清洗状态 deduplicated/denoised 为 false，format_normalized 为 true。is_truncated 表示是否有省略项，含被过滤素材。
 本包包含 data/part-000001.jsonl、metadata.csv、质检抽检报告.md、readback.json。
 metadata.csv 的 file_bytes 是 JSONL 数据字节，不含配套文件。其余数字从回读正文重算。
 使用 Python 逐行 json.loads(line) 读取，每行一个对象。

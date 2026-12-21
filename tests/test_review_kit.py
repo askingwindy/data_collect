@@ -9,8 +9,9 @@ import unittest
 from unittest.mock import patch
 
 from datacollect.objects import Objects, text_key, pair_key
-from datacollect.review_kit import build_review_kit, body_page, rights_native_path, inspect_header
-from datacollect.text import clean
+from datacollect.review_kit import build_review_kit, body_page, inspect_header
+from tests.release_fixtures import local_row
+from tests.assembly_fixtures import material
 
 
 class ReadOnlyStore:
@@ -19,19 +20,17 @@ class ReadOnlyStore:
     def __init__(self, root):
         self.objects = Objects(root)
         raw = b'# contact: jane@example.org\r\ndef run():\r\n    return "<script>not executable</script>"\r\n'
-        text, _ = clean(raw, 'Python')
         rights = b'Permission is hereby granted, free of charge\n'
-        self.row = dict(item_id=7, text_id=31, source_id=4, project='org/repo', native_key='src/main.py',
-                        channel='GitHub', primary_language='Python', status='pending_model', content_status='pending_model',
-                        token_count=40000, expected_bytes=len(raw), text_sha256=sha256(text.encode()).digest(),
-                        raw_location='raw/7/1.bin', text_location='text/a.txt', rights_location='rights/7/1.txt',
-                        url='https://example.org/tar#src/main.py', rights_url='https://example.org/tar#LICENSE',
-                        boundary_note=json.dumps({'native_key': 'src/main.py'}))
-        for key, data in [(self.row['raw_location'], raw), (self.row['text_location'], text.encode()),
-                          (self.row['rights_location'], rights)]:
-            path = Path(root) / key
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+        Path(root).mkdir(parents=True, exist_ok=True)
+        data = material(project='org/repo', text=raw.decode())
+        data['files'][0]['path'] = 'src/main.py'
+        self.row = local_row(root, 7, data, rights, 40000)
+        self.row.update(text_id=31, source_id=4, content_status='pending_model')
+        for field in ('raw_location','text_location','rights_location'):
+            self.row[field] = Path(self.row[field]).name
+        proof = json.loads(self.row['boundary_note'])
+        proof['rights_location'] = self.row['rights_location']
+        self.row['boundary_note'] = json.dumps(proof)
         self.queries = []
 
     def items(self, ids):
@@ -62,7 +61,7 @@ class PairStore(ReadOnlyStore):
             target.write_bytes(data)
         self.tasks={}
         for task_id in (12,13,14,15,16):
-            snippets=[dict(kind='difference',left=dict(start=2,end=2,text='def run():'),
+            snippets=[dict(kind='difference',left=dict(start=1,end=1,text='# 仓库: org/repo'),
                                               right=dict(start=1,end=1,text='def other():'))]
             if task_id==14:
                 snippets=[]
@@ -120,7 +119,7 @@ class ReviewKitTests(unittest.TestCase):
             self.assertFalse(doc['missing'])
             self.assertEqual(doc['licenses'][0]['scope'], 'root')
             self.assertEqual(doc['licenses'][0]['hits'][0]['group'], 'MIT wording')
-            self.assertIn('/stable/raw/7/1.bin', doc['raw_source_link'])
+            self.assertIn('/stable/7.raw', doc['raw_source_link'])
             clean_html = (out / doc['clean_fulltext']).read_text()
             self.assertIn('&lt;script&gt;', clean_html)
             self.assertNotIn('<script>not executable', clean_html)
@@ -145,7 +144,7 @@ class ReviewKitTests(unittest.TestCase):
             missing = '\n'.join(result['items'][0]['missing'])
             self.assertIn('rights_location', missing)
             self.assertIn('摘要不一致', missing)
-            self.assertIn('重洗', missing)
+            self.assertIn('重建', missing)
             self.assertIn('未找到', result['items'][1]['missing'][0])
             forms = list(csv.DictReader(io.StringIO((root / 'kit/decisions.csv').read_text(encoding='utf-8-sig'))))
             self.assertTrue(all(not r['decision'] for r in forms))
@@ -158,7 +157,7 @@ class ReviewKitTests(unittest.TestCase):
             extra = root / 'NOTICE'
             extra.write_text('Apache License, Version 2.0\n')
             evidence = {'7': {'source': {'project':'wrong','path':'wrong'}},
-                        '31': {'source': {'project':'org/repo','path':'src/main.py'}, 'token_count':40000}}
+                        '31': {'source': {'project':'org/repo','path':'repo'}, 'token_count':40000}}
             result = build_review_kit(store, [7], root / 'kit', quality_evidence=evidence,
                      license_materials={'7':[dict(path='LICENSE',local_path=str(store.objects.root/store.row['rights_location'])),
                                              dict(path='src/NOTICE',local_path=str(extra)),
@@ -193,11 +192,11 @@ class ReviewKitTests(unittest.TestCase):
             self.assertTrue(all(form[k]=='' for k in ('decision','reviewer','basis','elapsed_seconds','rejected_text_id')))
             pair=result['pairs'][0]
             self.assertFalse(pair['missing'])
-            self.assertEqual(pair['evidence']['differences']['snippets'][0]['left']['start'],2)
+            self.assertEqual(pair['evidence']['differences']['snippets'][0]['left']['start'],1)
             self.assertTrue((root/'kit'/pair['sides']['left']['fulltext']).exists())
             page=(root/'kit/index.html').read_text()
             self.assertIn('id="pair-12"',page)
-            self.assertIn('pair-12-left.html#L2',page)
+            self.assertIn('pair-12-left.html#L1',page)
 
     def test_bad_or_completed_pairs_keep_per_task_reason_and_do_not_export_binding(self):
         with TemporaryDirectory() as folder:
@@ -218,7 +217,27 @@ class ReviewKitTests(unittest.TestCase):
             self.assertEqual(len(forms),1)
             self.assertEqual(forms[0]['task_id'],'12')
 
-    def test_dev_only_and_invalid_scope(self):
+    def test_prod_reads_only_bound_oss_objects_and_keeps_forms_local(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = PairStore(root / 'objects')
+            class Bucket:
+                def get_object(self, key):
+                    return io.BytesIO((root/'objects'/key).read_bytes())
+            store.mode = 'prod'
+            store.objects = Objects(root/'empty-local', Bucket())
+            result = build_review_kit(store, [7], root/'kit', pair_task_ids=[12])
+            self.assertEqual(result['source_storage'], 'OSS')
+            self.assertEqual(result['database_writes'], 0)
+            self.assertIsNone(result['network_requests'])
+            self.assertEqual(result['missing_items'], 0)
+            self.assertEqual(result['pair_exported'], 1)
+            page = (root/'kit/index.html').read_text()
+            self.assertNotIn('href="None"', page)
+            self.assertNotIn('empty-local', page)
+            self.assertTrue((root/'kit/decisions.csv').exists())
+
+    def test_store_mismatch_and_invalid_scope(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             store = ReadOnlyStore(root / 'objects')
@@ -229,11 +248,15 @@ class ReviewKitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_review_kit(store, [7], root / 'kit')
 
-    def test_nested_witness_path_kept_for_all_github_transports(self):
-        for url in ('https://github.com/org/repo/blob/abc/src/COPYING',
-                    'https://raw.githubusercontent.com/org/repo/abc/src/COPYING',
-                    'https://codeload.github.com/org/repo/tar.gz/abc#src/COPYING'):
-            self.assertEqual(rights_native_path(dict(project='org/repo', rights_url=url)), 'src/COPYING')
+    def test_invalid_single_file_is_not_offered_for_source_decisions(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = ReadOnlyStore(root / 'objects')
+            store.row['kind'] = 'code'
+            result = build_review_kit(store, [7], root / 'kit')
+            self.assertEqual(result['missing_items'], 1)
+            with (root/'kit/decisions.csv').open(encoding='utf-8-sig') as stream:
+                self.assertFalse(list(csv.DictReader(stream)))
 
     def test_generation_and_bundle_headers_are_manual_hints_only(self):
         examples = [('// This file is @generated by prost-build.', 'generation_header', 1),

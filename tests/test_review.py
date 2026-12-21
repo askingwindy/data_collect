@@ -7,7 +7,9 @@ import time
 import unittest
 from unittest.mock import Mock
 
-from datacollect.preview import export, readback, sample, verify
+from datacollect.preview import export, readback, verify
+from tests.release_fixtures import local_row
+from tests.assembly_fixtures import material
 from datacollect.store import Store, WORK, runtime_work
 from datacollect.text import clean, has_email
 
@@ -23,17 +25,6 @@ class ReviewTests(unittest.TestCase):
         code = 'if (item@sub dot expr.value + another) return address;'
         self.assertFalse(has_email(code))
         self.assertEqual(clean(code.encode())[0], code)
-
-    def test_audit_distinguishes_clean_failure_from_partial_transport(self):
-        from scripts.audit_survey import prior_clean_failures
-        boundary = {'retrieval': 'reuse saved full original; no network request'}
-        failed = dict(attempt_id=9, outcome='failed', clean_failed_after_fetch=True)
-        done = dict(attempt_id=10, requests=0, bytes_in=0)
-        self.assertEqual(prior_clean_failures(boundary, [failed], [done]), [9])
-        self.assertEqual(prior_clean_failures(boundary, [dict(failed, clean_failed_after_fetch=False)], [done]), [])
-        self.assertEqual(prior_clean_failures({}, [failed], [done]), [])
-        for bad in (dict(done, attempt_id=8), dict(done, requests=1), dict(done, bytes_in=8)):
-            self.assertEqual(prior_clean_failures(boundary, [failed], [bad]), [])
 
     def test_spaced_contact_in_attribution(self):
         raw = (b'/* Copyright (C) Example <writer at sub dot example dot org> */\n'
@@ -103,23 +94,6 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(note['anonymized_unique_values'], {'email': 1})
         self.assertIn('look_at_this_dot_product = point_at_x', body)
 
-    def test_readback_checks_decoded_text_and_meta(self):
-        row = dict(item_id=131, channel='GitHub', project='org/repo', domain='Test',
-                   primary_language='Python', type='code', token_count=32768, url='https://example.org')
-        obj = sample(row, 'import dataclasses\n@dataclasses.dataclass\nclass Row: pass\n')
-        counter = Mock()
-        counter.count.return_value = 32768
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'test.jsonl'
-            path.write_text(json.dumps(obj) + '\n')
-            self.assertEqual(readback(path, counter)[1]['rows'], 1)
-            for bad in (dict(obj, text='# (help_AT_example_DOT_org)'),
-                        dict(obj, text='help@example.org'),
-                        dict(obj, meta=dict(obj['meta'], url='mailto:help@example.org'))):
-                path.write_text(json.dumps(bad) + '\n')
-                with self.assertRaisesRegex(ValueError, 'email'):
-                    readback(path, counter)
-
     def test_preserve_code_expressions(self):
         code = ('phone = contact.number\nmobile = settings.mobile or False\n'
                 'social_account = profile.name\nphone = 123456 - 123456\n')
@@ -139,7 +113,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(body.count('ANON_EMAIL_1'), 2)
 
     def test_empty_preview_is_not_verified(self):
-        with tempfile.TemporaryDirectory(dir=runtime_work()) as directory:
+        with tempfile.TemporaryDirectory(dir=WORK) as directory:
             path = Path(directory) / 'empty.jsonl'
             path.touch()
             with self.assertRaises(ValueError):
@@ -151,16 +125,10 @@ class ReviewTests(unittest.TestCase):
         db.objects.read.side_effect = lambda key: Path(key).read_bytes()
         db.query.return_value = [{'acquired': 1}]
         counter.count.return_value = 32768
-        with tempfile.TemporaryDirectory(dir=runtime_work()) as folder:
+        with tempfile.TemporaryDirectory(dir=WORK) as folder:
             base = Path(folder)
-            candidates = []
-            for i in (1, 2):
-                path = base / f'body{i}'
-                path.write_text(f'body {i}', encoding='utf-8')
-                candidates.append(dict(item_id=i, text_location=str(path),
-                                       status='pending_review', channel='GitHub', project=f'org/project{i}',
-                                       domain='Test', primary_language='Python', type='code', token_count=32768,
-                                       url='https://example.invalid/file'))
+            candidates = [local_row(base, i, material(kind), tokens=32768)
+                          for i, kind in enumerate(('repo', 'pr'), 1)]
             db.items.return_value = candidates
             export(db, [1, 2], counter, base)
             self.assertEqual(verify(base, counter)['rows'], 2)

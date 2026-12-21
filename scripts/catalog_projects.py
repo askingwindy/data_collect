@@ -10,7 +10,7 @@ import sys
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from datacollect.supply_feeder import NON_ENGINEERING, PROHIBITED, identity
+from datacollect.search_plan import NON_ENGINEERING, PROHIBITED
 
 
 # Use the binary package sections, as the source section is often just "misc".
@@ -35,7 +35,8 @@ EXCLUDED_FORMULA = re.compile(
 
 
 def project_key(project):
-    return identity(dict(project=project, channel='GitHub', native_key=''))[1]
+    name = project.casefold().removesuffix('.git')
+    return 'react/react' if name == 'facebook/react' else name
 
 
 def excluded_project(key):

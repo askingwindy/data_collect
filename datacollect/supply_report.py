@@ -1,19 +1,17 @@
 """Read-only reconciliation of a discovery directory against one MySQL environment."""
 from collections import Counter, defaultdict
-from contextlib import nullcontext
-import csv
 import json
 from pathlib import Path
 
-from .discovery import transport_change
-from .pipeline import FIELDS
+from .pipeline import manifest
+from .sample import FILE_CATEGORIES, file_counts
 from .selection import checked_rights, latest_quality, review_state
 from .text_review import text_issues
 
 METRICS = """
 discovered target registered attempted attempts deferred_attempts retries failed_attempts requests bytes_in
 rights_requests rights_bytes_in rights_cache_hits network_requests network_bytes retry_requests retry_bytes
-complete complete_bytes counted below_32000 boundary qualified no_count failed_no_count
+complete complete_bytes counted below_32000 over_limit qualified no_count failed_no_count
 screen_passed exact_excess unique_texts pending_merge checked pending_human pending_model
 pending_quality pending_rights source_holds quality_passed quality_rejected selected
 assigned internal_verified correction_required ready_for_quality machine_selected independent_selected machine_deferred
@@ -22,6 +20,10 @@ assigned internal_verified correction_required ready_for_quality machine_selecte
 
 def _stats():
     return dict.fromkeys(METRICS, 0) | {
+        'files_internal_verified': Counter(dict.fromkeys(FILE_CATEGORIES, 0)),
+        'files_below_32000': Counter(dict.fromkeys(FILE_CATEGORIES, 0)),
+        'file_stats_missing': Counter(),
+    } | {
         k: Counter() for k in ('outcomes', 'hints', 'statuses', 'text_states', 'pair_states',
                                'pair_results', 'text_holds', 'external_states', 'stage_seconds', 'rights_issues')
     }
@@ -52,7 +54,7 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
     status, count = row['status'], row['token_count']
     stats['statuses'][status] += 1
     _attempts(stats, attempts)
-    note = json.loads(row['processing_note'] or '{}')
+    note = row['_note']
     for name, seconds in note.get('stage_metrics', {}).items():
         if name.endswith('_s'):
             stats['stage_seconds'][name] += seconds
@@ -61,6 +63,10 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
     if row['raw_location'] and row['rights_location']:
         stats['complete'] += 1
         stats['complete_bytes'] += row['expected_bytes']
+    if note.get('over_limit') is True:
+        stats['over_limit'] += 1
+        stats['counted' if count is not None else 'no_count'] += 1
+        return 'over_limit'
     if count is None:
         stats['no_count'] += 1
         stats['failed_no_count'] += status == 'failed'
@@ -69,9 +75,6 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
     if count < 32000:
         stats['below_32000'] += 1
         return 'below_32000'
-    if count < 32768:
-        stats['boundary'] += 1
-        return 'boundary'
     stats['qualified'] += 1
     if not row['text_id']:
         return 'screen:' + (row['reason'] or status)
@@ -115,46 +118,29 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
     return 'unique_text'
 
 
-def _load_rows(store, directory, discovery):
-    """Use original keys and all registration fields. Never match a conflicting old row."""
-    with (directory / 'manifest.csv').open(encoding='utf-8', newline='') as stream:
-        reader = csv.DictReader(stream)
-        if reader.fieldnames != FIELDS:
-            raise ValueError('Unexpected manifest columns')
-        manifest = list(reader)
-    failed = {(r['project'], r['native_key']): r['stage'] for r in discovery.get('register_errors', [])}
-    registered = set(discovery['ids']) if discovery.get('registered') else None
-    selected, ids = {}, {}
-    for obj in manifest:
-        key = obj['project'], obj['native_key']
-        if key in selected:
+def _load_rows(store, directory):
+    """Match native identity and pinned URL, allowing deferred size and labels."""
+    if directory is None:
+        rows = {r['item_id']: r for r in store.items()
+                if r['channel'] == 'GitHub' and r['kind'] in ('repo', 'pr')}
+        return rows, rows, {}
+    targets, rows, failed, ids = {}, {}, {}, {}
+    for obj in manifest(Path(directory) / 'manifest.csv'):
+        key = (obj['project'], obj['kind'], obj['native_key'])
+        if key in targets:
             raise ValueError('Repeated discovery target')
-        selected[key] = obj
-        if key not in failed:
-            try:
-                item = store.lookup(obj)
-                if registered is None or item in registered:
-                    ids[item] = key
-                else:
-                    failed[key] = 'registration_id_mismatch'
-            except ValueError:
-                failed[key] = 'not_registered'
-                continue
-    rows = {}
+        targets[key] = obj
+        try:
+            ids[store.lookup(obj)] = key
+        except ValueError:
+            failed[key] = 'not_registered'
     for row in store.items(ids):
         key = ids[row['item_id']]
-        same = all(str(row[k]) == selected[key][k] for k in FIELDS)
-        if not same and selected[key]['url'] != row['url']:
-            events = store.query("SELECT reason FROM data_review WHERE item_id=%s AND "
-                                 "check_name='origin_transport' AND result='queued' ORDER BY review_id DESC LIMIT 1",
-                                 (row['item_id'],))
-            if events:
-                same = transport_change(selected[key], row, json.loads(events[0]['reason']))
-        if same:
+        if row['url'] == targets[key]['url']:
             rows[key] = row
         else:
             failed[key] = 'registration_conflict'
-    return selected, rows, failed
+    return targets, rows, failed
 
 
 def _read_ledger(store, rows):
@@ -194,7 +180,7 @@ def _review_routes(store, pairs):
     left_ids = sorted({p['text_id_a'] for p in tasks.values()})
     if left_ids:
         for row in store.query("SELECT text_id,related_text_id,reason FROM data_review "
-                               "WHERE text_id IN %s AND check_name='pair_triage' ORDER BY review_id", (left_ids,)):
+                               "WHERE text_id IN %s AND check_name IN ('pair_triage','pair_overlap') ORDER BY review_id", (left_ids,)):
             try:
                 proof = json.loads(row['reason'])
             except (ValueError, TypeError):
@@ -212,6 +198,9 @@ def _review_routes(store, pairs):
         route = proof.get('review_route')
         if task['status'] in ('queued_cpu', 'running_cpu'):
             route = 'awaiting_cpu'
+        elif 'whole_text' in proof:
+            complete += 1
+            route = {'done': 'cpu_closed', 'verified': 'awaiting_component'}.get(task['status'], 'human_overlap')
         elif task['check_name'] == 'pair_alignment':
             route = 'human_alignment'
         elif route not in ('cpu_closed', 'human_incomplete', 'human_source', 'human_audit',
@@ -230,133 +219,106 @@ def _review_routes(store, pairs):
                 recommended_fraction=recommended / complete if complete else None)
 
 
-def _ledger_inventory(store):
-    """Use item IDs across all registrations. Never add overlapping manifest totals."""
-    rows = {row['item_id']: row for row in store.items()}
-    counts = Counter(r['project'] for r in rows.values())
-    projects = [dict(project=p, blobs=n, selected=n, status='registered') for p, n in counts.items()]
-    def objects():
-        for item, row in rows.items():
-            size = row['expected_bytes']
-            band = ('rfc' if row['channel'] == 'RFC Editor' else 'below' if size < 64000 else
-                    'small' if size < 128000 else 'main' if size < 512000 else 'large')
-            yield dict(item_id=item, project=row['project'], native_key=row['native_key'],
-                       primary_language=row['primary_language'], expected_bytes=size,
-                       reason='selected', band=band, channel=row['channel'])
-    return dict(projects=projects), rows, objects()
-
-
-def _reconcile(store, directory=None, discovery=None):
-    if directory is None:
-        discovery, rows, objects = _ledger_inventory(store)
-        selected, failed = rows.copy(), {}
-        source = nullcontext(objects)
-    else:
-        selected, rows, failed = _load_rows(store, directory, discovery)
-        source = (directory / 'objects.jsonl').open(encoding='utf-8')
+def _reconcile(store, directory=None):
+    targets, rows, failed = _load_rows(store, directory)
     attempts, pairs, owners, assignments, blocked = _read_ledger(store, rows)
-    projects, channels, languages, bands = (defaultdict(_stats) for _ in range(4))
-    total, details, project_rows = _stats(), [], []
+    projects, channels, languages, lines = (defaultdict(_stats) for _ in range(4))
+    total, details, short_document_repos = _stats(), [], []
     total['llm_recommendation'] = _review_routes(store, pairs)
-    for p in discovery['projects']:
-        project = p['project']
-        project_rows.append({**p, 'stats': projects[project] if p['blobs'] else _stats()})
-        channels[p.get('channel', 'GitHub')]
     issues = {n: text_issues(store, n) for n in owners}
-    with source as stream:
-        for line in stream:
-            obj = line if directory is None else json.loads(line)
-            project = obj['project']
-            if project not in projects:
-                raise ValueError('Object outside discovery project list')
-            language = obj.get('primary_language') or 'unknown'
-            key = obj['item_id'] if directory is None else (project, obj['native_key'])
-            target = obj['reason'] == 'selected'
-            spec = selected.pop(key, None) if target else None
-            if target and (not spec or int(spec['expected_bytes']) != obj['expected_bytes']
-                           or spec['primary_language'] != language):
-                raise ValueError('Target differs from discovery manifest')
-            channel = spec['channel'] if spec else obj.get('channel', 'GitHub')
-            row = rows.get(key) if target else None
-            outcome = failed.get(key, 'not_registered') if target else 'discovery:' + obj['reason']
-            if row:
-                item, number = row['item_id'], row['text_id']
-                holds, quality, quality_method = [], None, None
-                if number:
-                    reviews, holds, cutoff = review_state(store, item)
-                    unresolved, text_cutoff = issues[number]
-                    row['_issues'] = [r['check_name'] for r in unresolved]
-                    row['_blocked'] = bool(unresolved or holds or number in blocked or row['dedup_state'] != 'checked')
-                    q = latest_quality(store, item)
-                    if q and (q['result'] == 'rejected' or (not holds and q['review_id'] > max(cutoff, text_cutoff))):
-                        quality = q['result']
-                        quality_method = q['check_name']
-                    if quality == 'passed':
-                        try:
-                            checked_rights(store, row, q)
-                        except FileNotFoundError:
-                            row['_rights_issue'] = 'missing'
-                        except OSError:
-                            row['_rights_issue'] = 'unreadable'
-                        except ValueError:
-                            row['_rights_issue'] = 'missing_or_changed_binding'
-                        if row.get('_rights_issue'):
-                            quality = None
-                            row['_blocked'] = True
-                    row['_quality_method'] = quality_method
-                    row['_machine_deferred'] = quality is None and any(
-                        h['check_name'] == 'machine_screen' and h['result'] == 'needs_review'
-                        and h['text_id'] == number for h in reviews)
-                    if assignments[item]['selected'] and (not q or assignments[item]['selected'] != q['review_id']):
+    for key, spec in targets.items():
+        project, channel, kind = spec['project'], spec['channel'], spec['kind']
+        row = rows.get(key)
+        language = (row or spec).get('primary_language') or 'unknown'
+        outcome = failed.get(key, 'not_registered')
+        file_scope, counts = None, None
+        if row:
+            item, number = row['item_id'], row['text_id']
+            row['_note'] = json.loads(row['processing_note'] or '{}')
+            if assignments[item]['status'] == 'internal_verified':
+                file_scope = 'internal_verified'
+            elif (row['raw_location'] and row['token_count'] is not None and row['token_count'] < 32000
+                  and not row['_note'].get('over_limit')):
+                file_scope = 'below_32000'
+            if file_scope:
+                try:
+                    counts = file_counts(row['_note'])
+                except ValueError:
+                    pass  # Missing evidence is counted separately from a verified zero.
+                if file_scope == 'below_32000' and kind == 'repo' and counts and counts['documents']:
+                    short_document_repos.append(dict(item_id=item, project=project, url=row['url'],
+                                                      token_count=row['token_count'], documents=counts['documents']))
+            holds, quality, quality_method = [], None, None
+            if number:
+                reviews, holds, cutoff = review_state(store, item)
+                unresolved, text_cutoff = issues[number]
+                row['_issues'] = [r['check_name'] for r in unresolved]
+                row['_blocked'] = bool(unresolved or holds or number in blocked or row['dedup_state'] != 'checked')
+                q = latest_quality(store, item)
+                if q and (q['result'] == 'rejected' or (not holds and q['review_id'] > max(cutoff, text_cutoff))):
+                    quality = q['result']
+                    quality_method = q['check_name']
+                if quality == 'passed':
+                    try:
+                        checked_rights(store, row, q)
+                    except FileNotFoundError:
+                        row['_rights_issue'] = 'missing'
+                    except OSError:
+                        row['_rights_issue'] = 'unreadable'
+                    except ValueError:
+                        row['_rights_issue'] = 'missing_or_changed_binding'
+                    if row.get('_rights_issue'):
+                        quality = None
                         row['_blocked'] = True
-            for stats in (total, projects[project], channels[channel], languages[language], bands[obj['band']]):
-                stats['discovered'] += 1
-                stats['target'] += target
-                stats['hints'].update(obj.get('flags', []))
-                if row:
-                    outcome = _candidate(stats, row, attempts[item], owners.get(number) == item,
-                                         pairs[number], holds, quality, assignments[item])
-                stats['outcomes'][outcome] += 1
-            if target:
-                detail = dict(project=project, native_key=obj['native_key'], outcome=outcome, channel=channel,
-                              primary_language=language, band=obj['band'], expected_bytes=obj['expected_bytes'])
-                if row:
-                    detail.update({k: row[k] for k in ('item_id', 'text_id', 'status', 'reason', 'token_count',
-                                                       'content_status', 'dedup_state')})
-                    detail.update(attempts=[{k: a[k] for k in ('attempt_id', 'outcome', 'reason', 'requests',
-                                  'bytes_in', 'rights_requests', 'rights_bytes_in', 'rights_cache_hit')} for a in attempts[item]],
-                                  source_holds=[h['review_id'] for h in holds], quality=quality, quality_method=quality_method,
-                                  machine_deferred=row.get('_machine_deferred', False),
-                                  rights_issue=row.get('_rights_issue'),
-                                  text_holds=[h['review_id'] for h in issues[number][0]] if number else [],
-                                  open_pair=number in blocked,
-                                  next_run_at=str(row['next_run_at']) if row['status'] == 'queued' else None)
-                details.append(detail)
-    if selected or any(p['blobs'] != p['stats']['discovered'] or p['selected'] != p['stats']['target']
-                       for p in project_rows):
-        raise ValueError('Unreconciled discovery object or project totals')
+                row['_quality_method'] = quality_method
+                row['_machine_deferred'] = quality is None and any(
+                    h['check_name'] == 'machine_screen' and h['result'] == 'needs_review'
+                    and h['text_id'] == number for h in reviews)
+                if assignments[item]['selected'] and (not q or assignments[item]['selected'] != q['review_id']):
+                    row['_blocked'] = True
+        for stats in (total, projects[project], channels[channel], languages[language], lines[kind]):
+            stats['discovered'] += 1
+            stats['target'] += 1
+            if row:
+                if file_scope:
+                    if counts is None:
+                        stats['file_stats_missing'][file_scope] += 1
+                    else:
+                        stats['files_' + file_scope].update(counts)
+                outcome = _candidate(stats, row, attempts[item], owners.get(number) == item,
+                                     pairs[number], holds, quality, assignments[item])
+            stats['outcomes'][outcome] += 1
+        detail = dict(project=project, kind=kind, native_key=spec['native_key'], outcome=outcome, channel=channel,
+                      primary_language=language, expected_bytes=(row or spec)['expected_bytes'])
+        if row:
+            detail.update({k: row[k] for k in ('item_id', 'text_id', 'status', 'reason', 'token_count',
+                                               'content_status', 'dedup_state')})
+            detail.update(attempts=[{k: a[k] for k in ('attempt_id', 'outcome', 'reason', 'requests',
+                          'bytes_in', 'rights_requests', 'rights_bytes_in', 'rights_cache_hit')} for a in attempts[item]],
+                          source_holds=[h['review_id'] for h in holds], quality=quality, quality_method=quality_method,
+                          machine_deferred=row.get('_machine_deferred', False),
+                          rights_issue=row.get('_rights_issue'),
+                          text_holds=[h['review_id'] for h in issues[number][0]] if number else [],
+                          open_pair=number in blocked,
+                          next_run_at=str(row['next_run_at']) if row['status'] == 'queued' else None)
+        details.append(detail)
     return dict(environment=store.mode, simulation=store.simulation, database=store.database,
-                project_count=len(project_rows), limits=discovery.get('limits'),
-                discovery_statuses=Counter(p['status'] for p in project_rows),
-                discovery_network={field: sum(p.get(field, 0) for p in project_rows)
-                                   for field in ('requests', 'bytes_in', 'git_lookups')},
-                zero_target_projects=[p['project'] for p in project_rows if not p['selected'] and p['status'] == 'complete'],
-                register_errors=discovery.get('register_errors', []), total=total, projects=project_rows,
-                channels=channels, languages=languages, bands=bands, targets=details,
-                scope=('All registered MySQL items, including earlier batches. No unregistered discovery totals. '
-                       'Local dev selections are internal only.' if directory is None else 'Discovered blobs and exact manifest registrations. Unique texts assigned to lowest in-scope '
-                      'item ID, pairs to first in-scope side, text holds counted per affected body. Shared traffic '
-                      'charged to recorded attempt. Internal ledger only. Dev selections and packages are simulations.'))
+                project_count=len(projects), projects=[dict(project=k, stats=v) for k, v in projects.items()],
+                total=total, channels=channels, languages=languages, lines=lines, targets=details,
+                short_document_repos=short_document_repos,
+                file_scope='Ledger counts of retained Repo file and PR post-file occurrences. '
+                           'Internally verified batches and retained samples below 32000 tokens are separate. '
+                           'Documents are format-based candidates, not verified official documentation. '
+                           'Patches, omissions and missing category evidence are excluded.',
+                scope=('Registered GitHub repository and PR records across batches' if directory is None
+                       else 'Distinct GitHub repository and PR targets in manifest.csv') +
+                      '. One count per registered identity. Internal ledger only. No customer acceptance implied.')
 
 
 def supply_report(store, directory=None):
-    discovery = None
-    if directory is not None:
-        directory = Path(directory)
-        discovery = json.loads((directory / 'discovery.json').read_text(encoding='utf-8'))
     store.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
     store.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
     try:
-        return _reconcile(store, directory, discovery)
+        return _reconcile(store, directory)
     finally:
         store.conn.rollback()

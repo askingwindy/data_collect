@@ -108,6 +108,10 @@ class PriorityTests(unittest.TestCase):
             quality['text_id'] = 999
             self.assertEqual(self.rank(tasks, reviews=[quality])[0]['release_text_ids'], [1, 2])
 
+    def test_floor_is_inclusive_in_priority_estimates(self):
+        ranked = self.rank([task(1,1,2)], texts=[dict(text(1),token_count=31999), dict(text(2),token_count=32000)])
+        self.assertEqual(ranked[0]['release_text_ids'], [2])
+
     def test_stale_quality_pass_after_resolution_requires_new_review(self):
         tasks = [task(1, 1, 2)]
         quality = review(1, 'independent_quality', 'passed', {}, item=1, a=1)

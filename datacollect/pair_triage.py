@@ -2,35 +2,27 @@
 from hashlib import sha256
 import json
 import math
-import re
 
 from .screening import physical_lines
 
 
 def source_context(rows):
     # Validate every alias; selecting only the first source can hide same-upstream reuse.
-    from .pipeline import validate_origin
-    from .discovery import HINTS
+    from .github_native import normalize
     origins, languages = set(), set()
     primary = None
-    aliases_valid = True
+    aliases_valid = bool(rows)
     trusted = bool(rows)
     for index, row in enumerate(rows):
         languages.add(row.get('primary_language') or 'unknown')
         try:
-            validate_origin(row)
+            normalize(row)
             project = row['project'].lower().removesuffix('.git')
             if row['channel'] != 'GitHub' or len(project.split('/')) != 2:
                 trusted = False
             origins.add('github/' + project)
             if index == 0 and row['channel'] == 'GitHub':
                 primary = 'github/' + project
-            path = row['native_key'].lower()
-            if (HINTS['vendor'].search(path)
-                    or re.search(r'(^|/)(vendors|contrib|bundled)(/|$)', path)
-                    or re.search(r'(^|/)(lib|libs|libraries)/(librdkafka|zstd)([-/]|$)', path)
-                    or re.search(r'(^|/)(cmake/)?utilities/cm[^/]+(/|$)', path)):
-                trusted = False
         except (ValueError, KeyError, TypeError, AttributeError):
             trusted = False
             aliases_valid = False

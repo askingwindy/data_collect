@@ -11,7 +11,7 @@ from hashlib import sha256
 from pymysql import MySQLError
 
 from . import selection
-from .pair_review import check_hashes, evidence, transaction
+from .pair_review import check_hashes, check_rejection_scope, evidence, transaction
 from .text_review import resolve_text
 
 
@@ -213,6 +213,8 @@ def pair_decision(store, decision, apply):
                 and proof.get('elapsed_seconds') == decision.get('elapsed_seconds')
                 and proof.get('rejected_text_id') == decision.get('rejected_text_id')):
             return dict(status='unchanged', review_id=event['review_id'])
+    if decision['decision'] == 'reject':
+        check_rejection_scope(store, task)
     if task['status'] != 'queued' or task['result_review_id'] is not None:
         raise ValueError('Pair is no longer an undecided queued task')
     if not apply:

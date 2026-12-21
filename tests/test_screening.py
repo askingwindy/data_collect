@@ -223,7 +223,7 @@ class ScreeningTests(unittest.TestCase):
         fake.query.assert_not_called()
         fake.close.assert_called_once()
 
-    def test_readonly_transaction_and_initial_control_are_separate(self):
+    def test_readonly_transaction_and_separate_repo_pr_cohorts(self):
         fake = Mock(simulation=False)
         fake.query.side_effect = [[], [], []]
         with patch('scripts.screen_candidates.Store', return_value=fake):
@@ -233,9 +233,29 @@ class ScreeningTests(unittest.TestCase):
         self.assertIn('READ ONLY', statements[1])
         self.assertTrue(statements[2].startswith('SELECT '))
         fake.conn.rollback.assert_called_once()
-        cohorts = cohort_statistics([{'ref': ref, 'findings': []} for ref in ['item:1', 'item:233', 'item:302', 'document:1:1']])
-        self.assertEqual(cohorts['initial_33_development']['objects'], 2)
-        self.assertEqual(cohorts['new_code_after_301_unlabelled']['objects'], 1)
+        self.assertIn('token_count>=32000', statements[2])
+        self.assertEqual(fake.query.call_args.args[1], (b'GitHub', b'repo', b'pr', 0))
+        cohorts = cohort_statistics([dict(ref=ref, source=dict(kind=kind), findings=[])
+                                      for ref, kind in [('item:1', 'repo'), ('item:233', 'pr'),
+                                                        ('item:302', 'pr'), ('document:1:1', 'local_document')]])
+        self.assertEqual(cohorts['repo']['objects'], 1)
+        self.assertEqual(cohorts['pr']['objects'], 2)
+
+    def test_missing_and_changed_objects_leave_other_rows_readable(self):
+        from hashlib import sha256
+        fake = Mock()
+        body = b'example\n'
+        record = dict(channel='GitHub', source_id=5, primary_language='Python', token_count=32000,
+                      status='pending_review', text_bytes=len(body), line_breaks=1, text_sha256=sha256(body).digest())
+        fake.query.side_effect = [[], [], [dict(record, item_id=i, kind='repo' if i == 1 else 'pr',
+                                                 text_location=f'text/{i}') for i in (1, 2, 3)]]
+        fake.objects.read.side_effect = [FileNotFoundError(), b'damaged\n', body]
+        with patch('scripts.screen_candidates.Store', return_value=fake):
+            rows, errors, count = mysql_candidates()
+        self.assertEqual(count, 3)
+        self.assertEqual([r.ref for r in rows], ['item:3'])
+        self.assertEqual([e['reason'] for e in errors], ['final_body_read_failed', 'stored_body_integrity_mismatch'])
+        fake.execute.assert_not_called()
 
 
 if __name__ == '__main__':

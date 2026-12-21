@@ -11,10 +11,9 @@ from datacollect.pair_triage import source_context, context_snippets, valid_snip
 from datacollect.screening import Candidate
 
 
-def origin(project, path='src/main.c'):
-    return dict(channel='GitHub', project=project, kind='code', native_key=path,
-                url=f'https://raw.githubusercontent.com/{project}/abcdef/{path}',
-                rights_url=f'https://github.com/{project}/blob/abcdef/LICENSE', primary_language='C')
+def origin(project, path='repo'):
+    from datacollect.github_native import candidate
+    return dict(candidate(project, 'a'*40), primary_language='C', native_key=path)
 
 
 def candidate(project, text='int answer = 123;\n'):
@@ -76,21 +75,17 @@ class TriageTests(unittest.TestCase):
         observed = self.observe()
         self.assertTrue(observed['eligible'])  # frozen first-source observation
         self.assertFalse(observed['auto_source_eligible'])
-        self.right.source['pair_source'] = source_context([origin('beta/b', 'vendor/src/lib.c')])
-        self.assertTrue(self.observe()['eligible'])
-        self.assertFalse(self.observe()['auto_source_eligible'])
 
-    def test_pinned_archive_provenance_and_mixed_transport_alias(self):
+    def test_pinned_repo_and_pull_provenance(self):
+        from datacollect.github_native import candidate
         row = origin('alpha/a')
-        base = 'https://codeload.github.com/alpha/a/tar.gz/' + 'a'*40
-        row.update(url=base+'#src/main.c', rights_url=base+'#LICENSE', expected_bytes=1024)
         context = source_context([row])
         self.assertTrue(context['trusted'])
         self.assertEqual(context['primary'],'github/alpha/a')
-        self.assertTrue(source_context([row,origin('alpha/a')])['trusted'])
-        bad = dict(row)
-        del bad['expected_bytes']
-        self.assertFalse(source_context([bad])['trusted'])
+        pr = dict(candidate('alpha/a', number=1), primary_language='C')
+        self.assertTrue(source_context([pr])['trusted'])
+        self.assertFalse(source_context([dict(pr, native_key='pull/2')])['trusted'])
+        self.assertFalse(source_context([dict(row, url=pr['url'])])['trusted'])
 
     def test_incomplete_metrics_keep_positive_strong_risk(self):
         incomplete = dict(metric(), complete=False, rename_longest=2580)
@@ -100,16 +95,6 @@ class TriageTests(unittest.TestCase):
         small = self.observe(dict(metric(),literal20=1))
         self.assertFalse(small['strong_risk'])
         self.assertTrue(small['general_risk'])
-
-    def test_bundled_component_paths_only_tighten_automatic_gate(self):
-        for path in ('lib/librdkafka-2.15.0/src/rdkafka.c','lib/zstd-1.5.7/lib/compress.c',
-                     'CMake/Utilities/cmzlib/deflate.c','Utilities/cmlibarchive/archive.c',
-                     'node_modules/component/implementation.js'):
-            with self.subTest(path=path):
-                self.right.source['pair_source'] = source_context([origin('beta/b',path)])
-                result = self.observe()
-                self.assertTrue(result['eligible'])
-                self.assertFalse(result['auto_source_eligible'])
 
     def test_audit_reproducible_proportional_with_recorded_stratum(self):
         self.assertEqual(self.observe(audit_rate=.5), self.observe(audit_rate=.5))

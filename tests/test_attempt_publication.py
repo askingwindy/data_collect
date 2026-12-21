@@ -1,173 +1,168 @@
-"""Late attempts cannot claim shared files; synthetic isolated DB and HTTP fixtures only."""
-import csv
-import io
+"""Per-attempt source publication, recovery and exact retained material checks."""
 import json
 import os
-import tempfile
+import time
 import unittest
-from contextlib import redirect_stdout
-from email.message import Message
-from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from datacollect.__main__ import main
-from datacollect.pipeline import FIELDS, fetch, process, run, write_once
-from datacollect.store import Store, TaskOwnershipError, WORK
-
-
-class Counter:
-    def count(self, text): return 32768
+from tests.assembly_fixtures import material
+from datacollect.github_native import candidate
+from datacollect.pipeline import run, fetch, prepare, limit_reason
+from datacollect.selection import rebuild
+from datacollect.store import Store
 
 
-@unittest.skipUnless(os.environ.get('DATACOLLECT_MYSQL_TESTS')=='1'
-                     and os.environ.get('DATACOLLECT_DB_NAME')=='datacollect_engine_test',
-                     'Requires explicit synthetic MySQL database')
+class WholeSampleLimits(unittest.TestCase):
+    def test_exact_ceiling_and_distinct_line_rules(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(limit_reason('repo', 10**12, 10**11))
+            for kind in ('repo', 'pr'):
+                prefix = f'DATACOLLECT_{kind.upper()}_MAX_'
+                with patch.dict(os.environ, {prefix + 'BYTES': '6', prefix + 'TOKENS': '32000'}):
+                    self.assertIsNone(limit_reason(kind, 6, 32000))
+                    self.assertIn(prefix + 'BYTES', limit_reason(kind, 7, 32000))
+                    self.assertIn(prefix + 'TOKENS', limit_reason(kind, 6, 32001))
+                    self.assertIsNone(limit_reason('pr' if kind == 'repo' else 'repo', 7, 32001))
+                    os.environ[prefix + 'TOKENS'] = '0'
+                    with self.assertRaisesRegex(ValueError, prefix + 'TOKENS'):
+                        limit_reason(kind, 6, 32000)
+
+    def test_exact_digest_hit_rechecks_identities_and_current_token_ceiling(self):
+        store, counter = Mock(), Mock()
+        store.find_text.return_value = dict(token_count=32001)
+        with patch.dict(os.environ, {'DATACOLLECT_PR_MAX_TOKENS': '32000'}, clear=True):
+            status, reason, plan, note = prepare(store, dict(kind='pr'), '相同', b'license', counter)
+        self.assertEqual((status, plan), ('rejected', None))
+        self.assertIn('DATACOLLECT_PR_MAX_TOKENS', reason)
+        self.assertTrue(note['stage_metrics']['same_body_count_reused'])
+        self.assertEqual(note['screened_out']['text_bytes'], 6)
+        counter.count.assert_not_called()
+
+
+@unittest.skipUnless(os.getenv('DATACOLLECT_MYSQL_TESTS') == '1' and
+                     os.getenv('DATACOLLECT_DB_NAME') == 'datacollect_engine_test', 'Isolated MySQL only')
 class AttemptPublicationTests(unittest.TestCase):
     def setUp(self):
-        self.root=Path(tempfile.mkdtemp(prefix='attempt-publication-',dir=WORK/'engine-test'))
-        env=patch.dict(os.environ,{'DATACOLLECT_WORK_ROOT':str(self.root)})
-        env.start();self.addCleanup(env.stop)
-        self.db=Store();self.db.init();self.addCleanup(self.db.close)
-        self.project=f'fixture/{self.root.name}'
-        self.raw=f'# Synthetic {self.root.name}\nx = 1\n'.encode()
+        self.db = Store()
+        self.db.init()
+        self.addCleanup(self.db.close)
+        self.project = f'fixture/source-{time.time_ns()}'
+        self.item = self.db.register(candidate(self.project, 'a' * 40))
+        self.counter = Mock()
+        self.counter.count.return_value = 32000
+        self.enterContext(patch('builtins.print'))
 
-    def manifest_row(self, key):
-        return dict(channel='GitHub',project=self.project,kind='code',native_key=key,
-            url=f'https://raw.githubusercontent.com/{self.project}/main/{key}',
-            rights_url=f'https://github.com/{self.project}/blob/main/LICENSE',domain='Test',
-            primary_language='Python',type='fixture',expected_bytes=len(self.raw))
+    def download(self, db, row):
+        data = material(project=row['project'])
+        return json.dumps(data).encode(), b'Fixture permission', dict(sha=data['sha'], license_path='LICENSE')
 
-    def register(self,key='body.py'):
-        return self.db.register(self.manifest_row(key))
+    def test_retained_original_retried_without_network_and_verified_by_digest(self):
+        self.counter.count.side_effect = ValueError('Tokenizer unavailable')
+        run(self.db, [self.item], 'first', self.counter, self.download)
+        first, = self.db.items([self.item])
+        self.assertEqual(first['status'], 'failed')
+        raw = self.db.objects.read(first['raw_location'])
+        self.assertEqual(len(raw), first['expected_bytes'])
+        self.db.retry(self.item, 'Tokenizer ready')
+        self.counter.count.side_effect = None
+        with patch('datacollect.pipeline.collect', side_effect=AssertionError('No network')):
+            run(self.db, [self.item], 'next', self.counter)
+        row, = self.db.items([self.item])
+        self.assertEqual((row['status'], row['token_count']), ('pending_review', 32000))
+        self.assertNotEqual(row['raw_location'], first['raw_location'])
+        self.assertEqual(rebuild(self.db, row)[1]['assembly']['method'], 'repo-level')
+        self.db.set_metadata(self.item, vuln_related=False, reviewer='fixture', basis='fixture')
+        self.assertEqual(self.db.items([self.item])[0]['author'], row['author'])
+        with self.assertRaises(ValueError):
+            self.db.set_metadata(self.item, author='other', reviewer='fixture', basis='fixture')
+        with patch.object(self.db.objects, 'read', side_effect=[b'x' * len(raw), b'Fixture permission']):
+            with self.assertRaisesRegex(ValueError, 'evidence changed'):
+                fetch(self.db, row)
 
-    def test_run_preserves_conflict_and_continues_other_rows_across_restart(self):
-        class FixtureStore(Store):
-            def register(self, row):
-                return super().register(row)
+    def test_registration_replays_cannot_replace_witness_or_spawn_revisions(self):
+        ids = self.db.register_group([candidate(self.project.upper(), 'b' * 40),
+                                      candidate(self.project, number=1), candidate(self.project, number=2)])
+        self.assertEqual(ids[0], self.item)
+        self.assertEqual(len(set(ids)), 3)
+        row, = self.db.items([self.item])
+        self.assertTrue(row['url'].endswith('a' * 40))
+        for key in ('expected_bytes', 'rights_url', 'primary_language', 'domain', 'type'):
+            self.assertIsNone(row[key])
+        run(self.db, [self.item], 'first', self.counter, self.download)
+        saved, = self.db.items([self.item])
+        self.assertEqual(self.db.register(candidate(self.project, 'c' * 40)), self.item)
+        self.assertEqual(self.db.items([self.item]), [saved])
+        for item in ids[1:]:
+            self.db.finish(self.db.claim([item], 'fixture'), 'rejected', 'fixture only')
 
-        item = self.register('owner.py')
-        worker = Store()
-        try:
-            stale = worker.claim([item], 'stopped')
-        finally:
-            worker.close()
-        # A committed claim survives disconnect. The same key with conflicting
-        # metadata must not mutate it or stop the other rows from being collected.
-        path = self.root / 'manifest.csv'
-        entries = [self.manifest_row(k) for k in ('first.py', 'owner.py', 'last.py')]
-        entries[1]['expected_bytes'] += 1
+    def test_whole_body_limit_retains_original_and_avoids_tokenizing_byte_overflow(self):
+        pr = self.db.register(candidate(self.project, number=42))
 
-        def open_fixture(url, redirect):
-            return self.response({'url': url}, self.raw)
+        def download(db, row):
+            data = material(row['kind'], project=row['project'])
+            return json.dumps(data).encode(), b'Fixture license', dict(sha=data['sha'], license_path='LICENSE')
 
-        def invoke():
-            with path.open('w', encoding='utf-8', newline='') as stream:
-                writer = csv.DictWriter(stream, FIELDS)
-                writer.writeheader()
-                writer.writerows(entries)
-            out = io.StringIO()
-            with (patch('sys.argv', ['datacollect', 'run', '--manifest', str(path)]),
-                  patch('datacollect.__main__.Store', FixtureStore),
-                  patch('datacollect.__main__.CounterTokens', return_value=Counter()),
-                  patch('datacollect.pipeline.open_native', side_effect=open_fixture), redirect_stdout(out)):
-                main()
-            return json.loads(out.getvalue().splitlines()[-1])
+        self.counter.count.return_value = 32001
+        with patch.dict(os.environ, DATACOLLECT_REPO_MAX_BYTES='1', DATACOLLECT_PR_MAX_TOKENS='32000'):
+            run(self.db, [self.item, pr], 'ceiling', self.counter, download)
+        repo, pull = self.db.items([self.item, pr])
+        self.counter.count.assert_called_once()
+        self.assertIsNone(repo['token_count'])
+        self.assertEqual(pull['token_count'], 32001)
+        for row, field in ((repo, 'REPO_MAX_BYTES'), (pull, 'PR_MAX_TOKENS')):
+            self.assertEqual((row['status'], row['text_id']), ('rejected', None))
+            self.assertIn(field, row['reason'])
+            self.assertIs(json.loads(row['processing_note'])['over_limit'], True)
+            self.assertEqual(self.db.objects.read(row['rights_location']), b'Fixture license')
+            self.assertEqual(len(self.db.objects.read(row['raw_location'])), row['expected_bytes'])
 
-        first = invoke()
-        self.assertEqual(first['processed_this_run'], 2)
-        self.assertEqual(first['registered_unique'], 2)
-        error, = first['manifest_errors']
-        self.assertEqual((error['line'], error['native_key'], error['stage']), (3, 'owner.py', 'register'))
-        good = self.db.items([self.db.lookup(entries[i]) for i in (0, 2)])
-        self.assertEqual([r['status'] for r in good], ['pending_review', 'pending_review'])
-        self.assertEqual(good[1]['text_id'], good[0]['text_id'])
-        row = self.db.items([item])[0]
-        self.assertEqual((row['status'], row['worker'], row['attempts'], row['expected_bytes']),
-                         ('working', 'stopped', 1, len(self.raw)))
-        entries[1] = self.manifest_row('owner.py')
-        self.assertEqual(invoke()['processed_this_run'], 0)
-        self.db.retry(item, 'Fixture connection closed', 'stopped')
-        self.assertEqual(invoke()['processed_this_run'], 1)
-        with self.assertRaises(TaskOwnershipError):
-            self.db.finish(stale, 'failed', 'Old attempt')
-        attempts = self.db.query('SELECT outcome FROM data_collection_attempt WHERE item_id=%s ORDER BY attempt_id', (item,))
-        self.assertEqual([r['outcome'] for r in attempts], ['interrupted', 'pending_review'])
+    def test_filtered_repository_is_rejected_and_retains_both_inputs(self):
+        def filtered(db, row):
+            data = material(project=row['project'])
+            data['files'][0]['path'] = 'generated.min.js'
+            return json.dumps(data).encode(), b'Fixture license', dict(sha=data['sha'], license_path='LICENSE')
 
-    def response(self,row,body,callback=None):
-        class Response:
-            status=200
-            url=row['url']
-            headers=Message()
-            headers['Content-Type']='text/plain'
-            headers['Content-Length']=str(len(body))
-            def __enter__(self):return self
-            def __exit__(self,*args):pass
-            def read(self,size):
-                if callback and not getattr(self,'called',False):
-                    self.called=True;callback()
-                if getattr(self,'done',False):return b''
-                self.done=True;return body
-        return Response()
+        run(self.db, [self.item], 'filtered', self.counter, filtered)
+        saved, = self.db.items([self.item])
+        self.assertEqual(saved['status'], 'rejected')
+        self.assertIsNone(saved['text_id'])
+        self.assertEqual(self.db.objects.read(saved['rights_location']), b'Fixture license')
+        self.assertIn(b'generated.min.js', self.db.objects.read(saved['raw_location']))
+        self.counter.count.assert_not_called()
 
-    def test_late_download_same_worker_keeps_partial_and_new_attempt_can_publish(self):
-        item=self.register();old=self.db.claim([item],'same-worker');current=[]
-        def recover():
-            self.db.retry(item,'Confirmed synthetic recovery','same-worker')
-            current.append(self.db.claim([item],'same-worker'))
-        response=self.response(old,self.raw,callback=recover)
-        with patch('datacollect.pipeline.build_opener') as opener:
-            opener.return_value.open.side_effect=[response,self.response({'url': old['rights_url'].replace('github.com','raw.githubusercontent.com').replace('/blob/','/')}, b'Licence')]
-            with self.assertRaises(TaskOwnershipError):process(self.db,old,Counter())
-        target=self.root/'raw'/f'{item}.txt'
-        self.assertFalse(target.exists())
-        partial=target.with_suffix(f'.{old["attempt_id"]}.partial')
-        self.assertEqual(partial.read_bytes(),self.raw)
-        newbody=self.raw.replace(b'x = 1',b'x = 2')
-        with patch('datacollect.pipeline.build_opener') as opener:
-            opener.return_value.open.side_effect=[self.response(current[0],newbody),self.response(
-                {'url': old['rights_url'].replace('github.com','raw.githubusercontent.com').replace('/blob/','/')}, b'Licence')]
-            process(self.db,current[0],Counter())
-        current_item=self.db.items([item])[0]
-        target=self.root/current_item['raw_location']
-        self.assertEqual(target.read_bytes(),newbody)
-        final=self.root/current_item['text_location']
-        self.assertEqual(final.read_bytes(),newbody)
-        with self.assertRaises(TaskOwnershipError):
-            process(self.db,old,Counter(),fetcher=lambda db,row:(self.raw,b'Licence',{}))
-        self.assertEqual(final.read_bytes(),newbody)
-        self.assertEqual(partial.read_bytes(),self.raw)
+    def test_pr_inherits_repo_domain_without_using_changed_readme_or_live_replay_lookup(self):
+        self.db.execute('UPDATE data_candidate SET domain=%s WHERE item_id=%s', ('Database', self.item))
+        pr = self.db.register(candidate(self.project, number=42))
+        explicit = self.db.register(dict(candidate(self.project, number=43), domain='OS Kernel'))
+        other = self.db.register(candidate(self.project + '-unrelated', number=42))
 
-    def test_registered_original_location_reused_and_stale_text_cannot_preempt(self):
-        item=self.register();old=self.db.claim([item],'worker')
-        from datacollect.pipeline import retain
-        note = dict(origin='github_raw',native_key=old['native_key'],url=old['url'],
-                    expected_bytes=len(self.raw), rights_url=old['rights_url'])
-        retain(self.db,old,self.raw,b'Licence',note)
-        self.db.finish(old,'failed','Post-fetch failure',**old['_retained'])
-        self.db.retry(item,'Recovery retains full original')
-        new=self.db.claim([item],'worker')
-        with self.assertRaises(TaskOwnershipError):self.db.finish(old,'failed','Late failure')
-        with patch('datacollect.pipeline.build_opener',side_effect=AssertionError('Must reuse saved original')):
-            process(self.db,new,Counter())
-        current=self.db.items([item])[0]
-        self.assertNotEqual(current['raw_location'],old['_retained']['raw_location'])
-        for key in (current['text_location'], current['raw_location'], old['_retained']['raw_location']):
-            self.assertEqual(self.db.objects.read(key),self.raw)
+        def download(db, row):
+            data = material('pr', project=row['project'], number=int(row['native_key'].split('/')[1]),
+                            text='New compiler documentation')
+            data.pop('domain')
+            data['files'][0]['path'] = 'subdir/README.md'
+            data['commits'][0]['patches'][0]['path'] = 'subdir/README.md'
+            return json.dumps(data).encode(), b'Fixture license', dict(sha=data['sha'], license_path='LICENSE')
 
-    def test_finish_losing_ownership_after_error_does_not_stop_independent_objects(self):
-        one,two=self.register(),self.register('other.py')
-        saved=self.root/'saved.txt';write_once(saved,self.raw)
-        def fetching(db,row):
-            if row['item_id']==one:
-                db.retry(one,'Synthetic recovery while old fetch fails',row['worker'])
-                db.claim([one],row['worker'])
-                raise ValueError('Synthetic transport failure after recovery')
-            return self.raw,b'Licence',{}
-        with patch('builtins.print'):
-            results=run(self.db,[one,two],'same-worker',Counter(),fetcher=fetching)
-        self.assertEqual([r['status'] for r in results],['superseded','pending_review'])
-        attempts=self.db.query('SELECT outcome FROM data_collection_attempt WHERE item_id=%s ORDER BY attempt_id',(one,))
-        self.assertEqual([r['outcome'] for r in attempts],['interrupted','working'])
+        run(self.db, [pr, explicit, other], 'inherit', self.counter, download)
+        inherited, requested, unrelated = self.db.items([pr, explicit, other])
+        self.assertEqual([r['domain'] for r in (inherited, requested, unrelated)],
+                         ['Database', 'OS Kernel', 'General Library'])
+        self.assertEqual(json.loads(inherited['boundary_note'])['repo_label']['item_id'], self.item)
+        self.db.execute('UPDATE data_candidate SET domain=NULL WHERE item_id=%s', (self.item,))
+        self.assertEqual(rebuild(self.db, inherited)[1]['domain'], 'Database')
+        self.db.finish(self.db.claim([self.item], 'fixture'), 'rejected', 'fixture only')
 
+    def test_losing_ownership_does_not_stop_independent_objects(self):
+        other = self.db.register(candidate(self.project + '-other', 'a' * 40))
 
-if __name__=='__main__':unittest.main()
+        def supersede(db, row):
+            if row['item_id'] == self.item:
+                db.retry(self.item, 'Worker gone', worker='initial')
+                current = db.claim([self.item], 'initial')
+                db.finish(current, 'failed', 'new owner')
+                raise ValueError('late worker')
+            return self.download(db, row)
+
+        results = run(self.db, [self.item, other], 'initial', self.counter, supersede)
+        self.assertEqual([r['status'] for r in results], ['superseded', 'pending_review'])

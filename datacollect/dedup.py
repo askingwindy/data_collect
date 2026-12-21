@@ -9,6 +9,7 @@ import shutil
 from .pair_review import transaction
 from .signature_index import BASE, BUCKETS, finish_renames, stage, publish, sync_dir, valid_blob
 from .text_review import parse_text_issues
+from .signatures import exempt_group
 
 ACTIVE = ('pending_review', 'pending_dedup', 'pending_model', 'pending_human', 'eligible', 'selected')
 
@@ -89,10 +90,24 @@ def hold(store, a, b, check, reason):
                           "VALUES(%s,%s,%s,'hold',%s)", (a, b, check, reason))
 
 
+def _sources(store, numbers):
+    by_text = defaultdict(list)
+    numbers = sorted(numbers)
+    for i in range(0, len(numbers), 1000):
+        for row in store.query("SELECT c.text_id,c.kind,c.native_key,s.project FROM data_candidate c "
+                               "JOIN data_source_registry s USING(source_id) WHERE c.text_id IN %s",
+                               (numbers[i:i+1000],)):
+            by_text[row['text_id']].append(row)
+    return by_text
+
+
 def hold_hot_buckets(store, hot):
     """Keep one finding per text and bucket key. The first active count is evidence only."""
     by_text = defaultdict(dict)
+    sources = _sources(store, {n for _, _, members in hot for n in members})
     for name, key, members in hot:
+        if exempt_group(sources[n] for n in members):
+            continue
         reason = json.dumps(dict(bucket=name, hash_u64=key, active=len(members)))
         for number in members:
             by_text[number][name, key] = reason
@@ -146,9 +161,14 @@ def dispatch(store, pairs):
         batch = ordered[i:i+500]
         ids = sorted({n for pair in batch for n in pair})
         with transaction(store):
-            rows = store.query("SELECT text_id,text_sha256 FROM data_text WHERE text_id IN %s "
+            rows = store.query("SELECT text_id,text_sha256,dedup_state FROM data_text WHERE text_id IN %s "
                                "ORDER BY text_id FOR UPDATE", (ids,))
             hashes = {r['text_id']: r['text_sha256'] for r in rows}
+            history = {r['text_id'] for r in rows if r['dedup_state'] == 'checked'}
+            sources = _sources(store, ids)
+            batch = [(a, b) for a, b in batch if not exempt_group((sources[a], sources[b]))]
+            if not batch:
+                continue
             existing = store.query(
                 "SELECT text_id_a,text_id_b FROM data_pair_review_task WHERE (text_id_a,text_id_b) IN %s "
                 "UNION ALL SELECT text_id,related_text_id FROM data_review WHERE (text_id,related_text_id) IN %s "
@@ -157,7 +177,12 @@ def dispatch(store, pairs):
             fresh = [pair for pair in batch if pair not in seen]
             if not fresh:
                 continue
-            values = [(a, b, hashes[a], hashes[b], json.dumps(pairs[a, b]), 'queued_cpu') for a, b in fresh]
+            values = []
+            for a, b in fresh:
+                hits = dict(pairs[a, b])
+                if sources[a] and sources[b]:
+                    hits['history'] = sorted(history.intersection((a, b)))
+                values.append((a, b, hashes[a], hashes[b], json.dumps(hits), 'queued_cpu'))
             store.execute("INSERT INTO data_pair_review_task(text_id_a,text_id_b,sha_a,sha_b,hit_summary,status) "
                           "VALUES " + ','.join(['(%s,%s,%s,%s,%s,%s)'] * len(values)),
                           [v for row in values for v in row])

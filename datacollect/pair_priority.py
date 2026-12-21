@@ -3,6 +3,13 @@ from collections import Counter, defaultdict
 import json
 
 
+# Wait for every nomination in a merge to be dispatched before resolving its
+# connected edges. A partially published index can then be replayed safely.
+CPU_READY = (" AND (JSON_EXTRACT(hit_summary,'$.history') IS NULL OR "
+             "NOT EXISTS (SELECT 1 FROM data_text t WHERE t.text_id IN (text_id_a,text_id_b) "
+             "AND t.dedup_state='pending'))")
+
+
 def _json(value):
     try:
         result = json.loads(value or '{}') if isinstance(value, (str, bytes)) else value
@@ -45,7 +52,7 @@ def rank_tasks(tasks, texts, candidates, reviews, open_pairs):
     bodies = {}
     for number, text in by_text.items():
         reasons, sources = [], []
-        if text['token_count'] < 32768:
+        if text['token_count'] < 32000:
             reasons.append('below_length')
         if text['dedup_state'] != 'checked':
             reasons.append('pending_merge')
@@ -131,7 +138,7 @@ def priority_tasks(store, *, cpu=False, text_id=None, limit=None, candidate_limi
             break
         tasks.extend(store.query(f'SELECT {fields},{due} AS due_at FROM data_pair_review_task '
                                  f'WHERE status=%s AND {due}<=NOW(6)' +
-                                 ('' if cpu else ' AND evidence_key IS NOT NULL') + extra +
+                                 (CPU_READY if cpu else ' AND evidence_key IS NOT NULL') + extra +
                                  f' ORDER BY {due},task_id' + ('' if remaining is None else ' LIMIT %s'),
                                  (status, *args) if remaining is None else (status, *args, remaining)))
     if not tasks:

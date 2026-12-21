@@ -9,14 +9,14 @@ from scripts import dev_workers as workers
 
 
 class DevWorkers(unittest.TestCase):
-    def test_only_feeder_loads_local_credential_and_keeps_it_out_of_commands(self):
+    def test_only_github_roles_load_local_credential_and_keeps_it_out_of_commands(self):
         key = workers.GITHUB_TOKEN
         with (TemporaryDirectory() as temp, patch.dict(workers.os.environ, {}, clear=True),
               patch.object(workers, 'ROOT', Path(temp)), patch.object(workers, 'active', return_value=None),
               patch.object(workers.os, 'chdir'),
               patch.object(workers.os, 'dup2'), patch.object(workers.os, 'execv') as launch):
             root = Path(temp)
-            (root/'commands.json').write_text('{"feeder": ["scripts/supply_feeder.py", "--continuous"]}')
+            (root/'commands.json').write_text('{"feeder": ["scripts/discover_github.py", "--register"]}')
             for quote in ('', '"', "'"):
                 workers.os.environ.pop(key, None)
                 (root/'.env.txt').write_bytes(
@@ -26,7 +26,10 @@ class DevWorkers(unittest.TestCase):
                 self.assertNotIn('OTHER', workers.os.environ)
                 self.assertNotIn('fixture_only', ' '.join(launch.call_args.args[1]))
                 self.assertNotIn('fixture_only', (root/'feeder.log').read_text())
-            for name in ('collect', 'collect-2', 'merge', 'metrics', 'low', 'cpu', 'quality'):
+            for name in ('collect', 'collect-2'):
+                workers.configure_github_token(name)
+                self.assertEqual(workers.os.environ[key], 'fixture_only')
+            for name in ('merge', 'metrics', 'low', 'cpu', 'quality'):
                 workers.os.environ[key] = 'inherited'
                 workers.configure_github_token(name)
                 self.assertNotIn(key, workers.os.environ)

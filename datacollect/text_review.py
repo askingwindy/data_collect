@@ -3,7 +3,7 @@ from hashlib import sha256
 import json
 
 from .objects import text_key
-from .pair_review import evidence, open_pair, transaction
+from .pair_review import check_rejection_scope, evidence, open_pair, transaction
 
 
 def text_issues(store, number):
@@ -123,6 +123,8 @@ def resolve_text(store, text_id, decision, reviewer, basis, *, review_id=None, t
         if task and store.query('SELECT * FROM data_pair_review_task WHERE task_id=%s FOR UPDATE',
                                 (task['task_id'],)) != [task]:
             raise ValueError('Task changed during review')
+        if task and decision == 'reject':
+            check_rejection_scope(store, task)
         if finding and finding not in text_issues(store, text_id)[0]:
             raise ValueError('Review changed or already resolved')
         review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "

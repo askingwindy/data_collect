@@ -15,9 +15,9 @@ from datacollect.pipeline import FIELDS, manifest
 
 
 def native(key, size='12'):
-    return ['GitHub', 'example/demo', 'code', key,
-            'https://raw.githubusercontent.com/example/demo/main/' + key,
-            'https://github.com/example/demo/blob/main/LICENSE', 'Test', 'Python', 'fixture', size]
+    return ['GitHub', 'example/' + key, 'repo', 'repo',
+            'https://github.com/example/' + key + '/tree/' + 'a'*40,
+            '', 'Test', 'Python', 'fixture', size]
 
 
 class ManifestIsolationTests(unittest.TestCase):
@@ -26,7 +26,7 @@ class ManifestIsolationTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / 'input.csv'
         self.store = Mock()
-        self.store.register.side_effect = lambda row: {'a.py': 11, 'c.py': 33}[row['native_key']]
+        self.store.register.side_effect = lambda row: {'a.py': 11, 'c.py': 33}[row['project'].split('/')[1]]
         self.run_worker = Mock(return_value=[])
 
     def write(self, *rows):
@@ -56,7 +56,7 @@ class ManifestIsolationTests(unittest.TestCase):
         errors = report['manifest_errors']
         self.assertEqual([e['line'] for e in errors], [3, 4, 5, 6, 7])
         self.assertTrue(all(e['stage'] == 'validate' and e['reason'] for e in errors))
-        self.assertEqual(errors[2]['native_key'], 'foreign.py')
+        self.assertEqual(errors[2]['project'], 'example/foreign.py')
         self.assertNotIn('private-source', str(errors))
 
     def test_register_conflict_and_mysql_row_errors_exclude_only_failed_ids(self):

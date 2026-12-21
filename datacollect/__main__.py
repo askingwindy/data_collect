@@ -6,7 +6,7 @@ import socket
 
 from .pipeline import manifest, register_manifest, run
 from .preview import export, verify
-from .store import ROOT, WORK, Store
+from .store import WORK, Store
 from .text import CounterTokens
 from .worker import stop_on_signal
 
@@ -28,14 +28,19 @@ def main():
     parser.add_argument('--reviewer')
     parser.add_argument('--review-id', type=int, help='Exact blocking review ID to resolve for --item')
     parser.add_argument('--batch')
+    parser.add_argument('--sampling-records', help='Human sampling CSV. delivery-verify computes a read-only supplement')
     parser.add_argument('--rows-per-part', type=int, default=1000)
     parser.add_argument('--ids-file', help='JSON array of already registered item IDs; limits delivery scope')
     args = parser.parse_args()
+    if args.sampling_records and args.command not in ('delivery', 'delivery-verify'):
+        parser.error('--sampling-records requires delivery or delivery-verify')
     if args.continuous and (args.command != 'run' or args.manifest):
         parser.error('--continuous consumes the registered queue only. Register a manifest separately')
     if args.max_batches is not None and (args.command != 'run' or args.manifest or args.continuous or args.max_batches < 1):
         parser.error('run --max-batches requires a positive limit and a previously registered queue, without --manifest or --continuous')
-    args.manifest = args.manifest or str(ROOT / 'examples/pilot.csv')
+    if not args.manifest and (args.command in ('register', 'export') or
+                              (args.command == 'delivery' and not args.ids_file)):
+        parser.error('Provide --manifest with registered GitHub repositories or pull requests')
     if args.command in ('export', 'verify') and not args.directory:
         args.directory = str(WORK / 'preview')
     if args.command == 'verify':
@@ -82,7 +87,7 @@ def main():
                 parser.error('delivery/delivery-verify requires --batch')
             counter = CounterTokens(args.tokenizer)
             if args.command == 'delivery-verify':
-                result = verify_delivery(store, args.batch, counter)
+                result = verify_delivery(store, args.batch, counter, sampling_records=args.sampling_records)
             else:
                 if args.ids_file:
                     ids = json.loads(Path(args.ids_file).read_text(encoding='utf-8'))
@@ -90,7 +95,8 @@ def main():
                         parser.error('--ids-file must contain a JSON array of positive integer IDs')
                 else:
                     ids = [store.lookup(row) for row in manifest(args.manifest)]
-                result = export_delivery(store, args.batch, ids, args.directory, args.rows_per_part, counter)
+                result = export_delivery(store, args.batch, ids, args.directory, args.rows_per_part, counter,
+                                         sampling_records=args.sampling_records)
             print(json.dumps(result, ensure_ascii=False))
             return
         if args.command in ('retry', 'recover'):
@@ -99,12 +105,12 @@ def main():
             store.retry(args.item, args.reason, args.worker if args.command == 'recover' else None)
             print(json.dumps({'item_id': args.item, 'status': 'queued'}))
             return
-        if args.continuous or args.max_batches is not None:
+        if args.command == 'run' and not args.manifest:
             worker = args.worker or f'{socket.gethostname()}:{os.getpid()}'
             counter = CounterTokens(args.tokenizer)
             batches = 0
             try:
-                while not stop.is_set() and (args.continuous or batches < args.max_batches):
+                while not stop.is_set() and (args.max_batches is None or batches < args.max_batches):
                     if run(store, None, worker, counter, once=True, stop=stop):
                         batches += 1
                     elif args.continuous:
@@ -127,6 +133,10 @@ def main():
                 results = run(store, ids, worker, counter, stop=stop) if ids else []
                 summary['processed_this_run'] = len({r['item_id'] for r in results})
             print(json.dumps(summary, ensure_ascii=False))
+            return
+        if args.command == 'status' and not args.manifest:
+            print(json.dumps(store.query("SELECT kind,status,COUNT(*) AS items FROM data_candidate "
+                                         "GROUP BY kind,status ORDER BY kind,status")))
             return
         ids = [store.lookup(row) for row in manifest(args.manifest)]
         if args.command == 'status':

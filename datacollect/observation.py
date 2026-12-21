@@ -34,7 +34,7 @@ def supply_metrics(report):
     reviewed = {r['text_id'] for r in targets if r.get('text_id') and r.get('quality') is not None}
     selected = {r['text_id'] for r in targets if r.get('text_id') and
                 (r.get('status') == 'selected' or r.get('content_status') == 'selected')}
-    clear = [r for r in targets if r.get('text_id') and r.get('token_count', 0) >= 32768
+    clear = [r for r in targets if r.get('text_id') and (r.get('token_count') or 0) >= 32000
              and r.get('dedup_state') == 'checked' and not r.get('open_pair')
              and not r.get('text_holds') and not r.get('source_holds') and not r.get('rights_issue')
              and r.get('content_status') == 'pending_review' and r.get('status') == 'pending_review'
@@ -73,7 +73,7 @@ def supply_metrics(report):
                 unique_bodies=total.get('unique_texts'),pair_states=states,**pair_counts,
                 llm_recommendation=total.get('llm_recommendation'),
                 target=total.get('target'),registered=total.get('registered'),counted=total.get('counted'),
-                qualified=total.get('qualified'),failed=total.get('statuses',{}).get('failed',0),
+                qualified=total.get('qualified'),over_limit=total.get('over_limit', 0),failed=total.get('statuses',{}).get('failed',0),
                 failed_attempts=total.get('failed_attempts'),statuses=total.get('statuses'),
                 pairs_per_thousand_unique_bodies=pair_count/total['unique_texts']*1000
                     if pair_count is not None and total.get('unique_texts',0)>0 else None,

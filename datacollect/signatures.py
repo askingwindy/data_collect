@@ -59,5 +59,79 @@ def signature(text, language):
     skeleton = ['ID' if t.isidentifier() and t not in RESERVED else t for t in shape]
     fragments, counts = np.unique(_grams(tokens, 20), return_counts=True)
     rare = fragments[counts == 1][:32]
-    return (_bands(np.unique(_grams(tokens, 5)), 14) + _bands(np.unique(_grams(skeleton, 5)), 16)
+    return (_bands(np.unique(_grams(words(text) or [text], 5)), 14) + _bands(np.unique(_grams(skeleton, 5)), 16)
             + rare.astype('>u8').tobytes())
+
+
+def words(text):
+    """Case-sensitive Unicode words, across the entire rendered sample including comments."""
+    return re.findall(r'\w+', text)
+
+
+def overlap(left_text, right_text):
+    """Verify sets of actual five-word tuples. Fingerprints nominate but do not decide."""
+    def windows(text):
+        tokens = words(text)
+        return {tuple(tokens[i:i+5]) for i in range(len(tokens)-4)}
+    a, b = windows(left_text), windows(right_text)
+    common = len(a & b)
+    shorter = min(len(a), len(b))
+    union = len(a) + len(b) - common
+    return dict(left=len(a), right=len(b), shared=common, jaccard=common / union if union else 0,
+                containment=common / shorter if shorter else 0,
+                duplicate=bool(shorter and (common * 100 >= 88 * union or common * 10 >= 7 * shorter)))
+
+
+def same_project_pr(a, b):
+    return bool(a.get('kind') == b.get('kind') == 'pr' and a.get('project')
+                and a['project'].lower() == (b.get('project') or '').lower()
+                and all(re.fullmatch(r'pull/[1-9][0-9]*', r.get('native_key') or '') for r in (a, b))
+                and a['native_key'] != b['native_key'])
+
+
+def exempt_group(groups):
+    """Each body must have only PR aliases, with disjoint numbers in a single repository."""
+    seen, project = set(), None
+    for aliases in groups:
+        if not aliases:
+            return False
+        for row in aliases:
+            key = row.get('native_key') or ''
+            owner = (row.get('project') or '').lower()
+            if (not owner or (project and project != owner) or row.get('kind') != 'pr'
+                    or key in seen or not re.fullmatch(r'pull/[1-9][0-9]*', key)):
+                return False
+            project = owner
+            seen.add(key)
+    return len(seen) > 1
+
+
+def direct_decisions(edges, digests, history=(), protected=(), sources=None):
+    """Keep by priority. Only an already kept direct neighbour may eliminate a sample."""
+    history, protected = set(history), set(protected)
+    neighbours = {key: set() for key in digests}
+    for a, b in edges:
+        neighbours[a].add(b)
+        neighbours[b].add(a)
+    siblings = set()
+    # If two new, independently eligible PRs both hit an external sample, keep the
+    # PRs ahead of the common neighbour. Historical and selected texts still win.
+    for group in neighbours.values():
+        by_repo = {}
+        for n in group:
+            aliases = (sources or {}).get(n, [])
+            if len(aliases) == 1 and aliases[0].get('kind') == 'pr':
+                by_repo.setdefault(aliases[0]['project'].lower(), []).append(n)
+        for ids in by_repo.values():
+            if len(ids) > 1 and exempt_group(sources[n] for n in ids):
+                siblings.update(ids)
+    order = sorted(digests, key=lambda n: (n not in protected, n not in history, n not in siblings,
+                                           digests[n][:8], digests[n]))
+    kept, rejected = {}, {}
+    for n in order:
+        conflicts = neighbours[n].intersection(kept)
+        if conflicts and n not in protected:
+            rejected[n] = min(conflicts, key=kept.get)
+        else:
+            kept[n] = len(kept)
+    return rejected

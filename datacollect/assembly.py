@@ -1,0 +1,485 @@
+"""Rebuild one GitHub repository or merged pull request from its retained material."""
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+from pathlib import PurePosixPath
+import re
+from urllib.parse import quote
+
+from .source_filter import (DOCUMENTS, LANGUAGES, PR_FILE_LIMIT, clean_prose, content_reason,
+                            language_for, normalize, path_reason, translation)
+from .text import anonymize, find_pii_candidates, unexplained_replacement
+
+
+_DOMAIN_RULES = {
+    'Developer Tooling': r'coding assistant|code assistant|coding agent|copilot|developer tool|code editor|linter|debugger',
+    'OS Kernel': r'linux kernel|operating system kernel|torvalds/linux|freebsd',
+    'Embedded / Firmware': r'embedded|firmware|microcontroller|rtos|arduino',
+    'AI Framework': r'agent framework|agent runtime|machine learning|deep learning|pytorch|tensorflow|llm|neural network',
+    'Database': r'database|storage engine|key.value store|sqlite|mysql|postgres|redis|rocksdb',
+    'Network Protocol': r'network protocol|http[23]?|tcp|quic|grpc|dns|websocket',
+    'Distributed System': r'distributed|kubernetes|message queue|kafka|cluster scheduling',
+    'Data Serialization': r'seriali[sz]ation|protobuf|json parser|yaml parser',
+    'Programming Language Design': r'language (?:design|specification|semantics)',
+    'Compiler / Language Toolchain': r'compiler|transpiler|toolchain|llvm|gcc',
+    'Cryptography / Security': r'security|cryptograph\w*|encryption|authentication|openssl',
+    'Web Framework': r'web framework|frontend framework|react|angular|vue|django|flask',
+    'Compression / Codec': r'compress\w*|codec|zlib|zstd',
+    'Graphics / Multimedia': r'graphics|rendering|multimedia|audio|video|ffmpeg|opengl',
+    'Build & DevOps': r'build system|devops|deployment|ci/cd|cmake|docker|terraform',
+    'Scientific Computing': r'scientific computing|numerical|numpy|scipy|linear algebra',
+}
+DOMAINS = set(_DOMAIN_RULES) | {'General Library', 'Other'}
+TYPES = {'软件工程全生命周期长文档', '底层系统分析文本', '大型框架完整源码长文件', '开源项目源码长文件', '开源项目完整迭代记录'}
+_MAJOR = {'torvalds/linux', 'kubernetes/kubernetes', 'pytorch/pytorch', 'tensorflow/tensorflow',
+          'facebook/react', 'vuejs/core', 'angular/angular', 'postgres/postgres', 'redis/redis',
+          'rust-lang/rust', 'golang/go', 'python/cpython', 'llvm/llvm-project', 'apache/kafka'}
+_PROJECT = re.compile(r'[a-zA-Z0-9-]+/[a-zA-Z0-9._-]+')
+_OID = re.compile(r'[a-f0-9]{40}')
+_MENTION = re.compile(r'(?<![\w@/])@([a-zA-Z0-9][a-zA-Z0-9-]{0,38})(?![\w/-])')
+
+
+class AssemblyRejected(ValueError):
+    """Complete materials are ineligible under the content and filtering rules."""
+
+
+def _domain(data, row):
+    for value in (row.get('domain'), data.get('domain')):
+        if value in DOMAINS:
+            return value
+    if data['kind'] == 'pr':
+        # An individual PR can change any README, including the project README.
+        # Only use repository evidence frozen at collection, never the changed files.
+        proof = row.get('boundary_note') or {}
+        if isinstance(proof, str):
+            proof = json.loads(proof)
+        inherited = proof.get('repo_label', {}).get('domain')
+        if inherited in DOMAINS:
+            return inherited
+        readme = (data.get('repository_readme') or {}).get('excerpt', '')
+    else:
+        readme = next((f['text'][:4096] for f in data['files'] if f.get('text')
+                       and '/' not in f['path'] and PurePosixPath(f['path']).stem.lower() == 'readme'), '')
+    for hints in (data['project'], (data.get('description') or '') + ' ' + ' '.join(data.get('topics') or []), readme):
+        for name, pattern in _DOMAIN_RULES.items():
+            if re.search(r'\b(?:' + pattern + r')\b', hints.lower().replace('-', ' ').replace('_', ' ')):
+                return name
+    return 'General Library'
+
+
+def _type(data, domain, language):
+    if data['kind'] == 'pr':
+        return '开源项目完整迭代记录'
+    if language in DOCUMENTS:
+        return '软件工程全生命周期长文档'
+    if domain in {'OS Kernel', 'Embedded / Firmware'}:
+        return '底层系统分析文本'
+    if data.get('major') is True or (data.get('major') is None and data['project'].lower() in _MAJOR):
+        return '大型框架完整源码长文件'
+    return '开源项目源码长文件'
+
+
+def _time(value):
+    parsed = datetime.fromisoformat(value)
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _day(value):
+    return _time(value).date().isoformat() if value else None
+
+
+def _path(path):
+    if not path or any(p in ('', '.', '..') for p in path.split('/')) or re.search(r'[\x00-\x1f]', path):
+        raise ValueError('Missing or invalid relative file path')
+    if find_pii_candidates(path):
+        raise ValueError('Private file path cannot be represented by a public source URL')
+    return path
+
+
+def _fence(value, ext=''):
+    ticks = '`' * (1 + max((len(s) for s in re.findall(r'`{3,}', value)), default=2))
+    return ticks + ext + '\n' + value + ('' if value.endswith('\n') else '\n') + ticks
+
+
+@dataclass(frozen=True)
+class _AnonymizationPart:
+    text: str
+    language: str | None = None
+    fence: str | None = None
+    prose: bool = False
+
+
+def _prose_part(text, original=None):
+    # HTML or Markdown code may lose its delimiters during prose cleanup.
+    plain = not re.search(r"`|~~~|[<>]|::|(?m:^[ \t]*\||^(?: {4}|\t))",
+                          text if original is None else original)
+    return _AnonymizationPart(text, prose=plain)
+
+
+def _anonymize_parts(lines, aliases):
+    chunks, events = [], []
+    offset, note = 0, None
+    for line in lines:
+        part = line if isinstance(line, _AnonymizationPart) else _AnonymizationPart(line)
+        if not part.text:
+            continue
+        value, note = anonymize(part.text, part.language, aliases=aliases, plain_prose=part.prose)
+        start = offset + (part.fence is not None)
+        for event in note['anonymization_events']:
+            events.append(dict(event, line=event['line'] + start, end_line=event['end_line'] + start))
+        rendered = value if part.fence is None else _fence(value, part.fence)
+        chunks.append(rendered)
+        offset += rendered.count('\n') + 2
+    rendered = '\n\n'.join(chunks) + '\n'
+    if '\x00' in rendered:
+        raise ValueError('Invalid character in prose')
+    note.update(anonymization_events=events, semantic_change_review_required=any(
+        event['context'] not in ('comment', 'prose') for event in events))
+    return rendered, note
+
+
+def _source(data, row):
+    kind, project, sha = data['kind'], data['project'], data['sha']
+    if (kind not in ('repo', 'pr') or row['channel'] != 'GitHub' or kind != row['kind']
+            or project.lower() != row['project'].lower() or not _PROJECT.fullmatch(project)
+            or not _OID.fullmatch(sha)):
+        raise ValueError('Material differs from registered source')
+    base = 'https://github.com/' + project
+    if kind == 'repo':
+        key, url = 'repo', f'{base}/tree/{sha}'
+    else:
+        if type(data['number']) is not int or data['number'] <= 0:
+            raise ValueError('Invalid PR number')
+        key = f"pull/{data['number']}"
+        url = f'{base}/{key}'
+    proof = row.get('boundary_note') or {}
+    if isinstance(proof, str):
+        proof = json.loads(proof)
+    if (row['native_key'] != key or (row.get('url') and row['url'].lower() != url.lower())
+            or proof.get('file_count', len(data['files'])) != len(data['files'])
+            or proof.get('commit_count', len(data.get('commits', []))) != len(data.get('commits', []))
+            or proof.get('sha', sha) != sha or data.get('complete') is False):
+        raise ValueError('Material does not match registered native key or fixed commit')
+    return url
+
+
+def _files(data):
+    """Filter before rendering, keeping the source byte denominator independent of cleanup."""
+    pr = data['kind'] == 'pr'
+    included, skipped, sizes, languages, stats, digests = {}, {}, {}, Counter(), Counter(), set()
+    for f in sorted(data['files'], key=lambda item: item['path'].encode()):
+        path = _path(f['path'])
+        if path in sizes or f.get('sha', data['sha']) != data['sha']:
+            raise ValueError('Duplicate path or different source commit')
+        if pr and f.get('status') == 'removed':
+            sizes[path] = 0
+            continue
+        raw = f.get('text')
+        n = len(raw.encode()) if raw is not None else None
+        size = sizes[path] = f.get('size', n)
+        if (type(size) is not int or size < 0 or (n is not None and size != n)
+                or (n is None and not f.get('why'))):
+            raise ValueError('Missing file or inconsistent original length')
+        language = language_for(path)
+        reason = path_reason(path) or f.get('why')
+        if pr and size > PR_FILE_LIMIT:
+            reason = 'oversize'
+        if not reason:
+            body = normalize(raw)
+            reason = content_reason(path, body)
+            if language in DOCUMENTS - {'HTML', 'IPYNB'}:
+                body = clean_prose(body)
+            if not body.strip():
+                reason = 'empty'
+            if size > 8192:
+                digest = sha256(body.encode()).digest()
+                if not reason and digest in digests:
+                    reason = 'duplicate'
+                if not reason:
+                    digests.add(digest)
+        if reason:
+            if f.get('required') or reason in {'missing', 'incomplete', 'truncated', 'fetch_failed'}:
+                raise ValueError('Missing key file context')
+            skipped[path] = reason
+            continue
+        if pr and not _OID.fullmatch(f['blob']):
+            raise ValueError('Missing post-file blob')
+        included[path] = (body, f)
+        if language:
+            languages[language] += size
+        if language == 'SQL' and re.search(r'(?im)^\s*(?:create|alter|drop)\s+(?:table|schema|view|index)\b', body):
+            stats['ddl'] += 1
+        elif language in DOCUMENTS:
+            stats['documents'] += 1
+        elif re.search(r'(?:^|[/_.-])(?:tests?|specs?|testing)(?:[/_.-]|$)', path.lower()):
+            stats['tests'] += 1
+        else:
+            stats['other'] += 1
+    language = max(languages, key=lambda name: (languages[name], name), default='Text')
+    return included, skipped, sizes, language, dict(stats)
+
+
+def _write_files(lines, files, parts, *, base=None):
+    for path, (body, f) in files.items():
+        if base:
+            parts.append(dict(role='file', path=path, url=base + quote(path)))
+            lines.append('## 文件: ' + path)
+        else:
+            parts.append(dict(role='post-file', path=path, blob=f['blob']))
+            lines.append('### ' + path)
+        ext = PurePosixPath(path).suffix[1:]
+        language = language_for(path)
+        plain = language in {'Markdown', 'Text'} and _prose_part(body, f['text']).prose
+        lines.append(_AnonymizationPart(body, language, ext if re.fullmatch(r'[\w+-]+', ext) else '', plain))
+
+
+def _repo(data, url, files, skipped, sizes):
+    if not files:
+        raise AssemblyRejected('No eligible repository files')
+    project, sha = data['project'], data['sha']
+    owner, repo = project.split('/')
+    parts, total = [], sum(sizes.values())
+    kept = sum(sizes[p] for p in files)
+    assets = sum(sizes[p] for p, why in skipped.items() if why == 'asset')
+    directory = repo + '/\n' + '\n'.join('    ' + p for p in files)
+    lines = ['# 仓库: ' + project, '## 目录结构（深度优先遍历顺序，即下文各文件的顺序）', _fence(directory)]
+    _write_files(lines, files, parts, base=f'https://github.com/{project}/blob/{sha}/')
+    assembly = dict(method='repo-level', description='按完整相对路径的 UTF-8 字节升序列出目录和文件全文。',
+                    order='depth-first', files_included=len(parts), parts=parts,
+                    coverage=kept/total, coverage_text=kept/(total-assets), asset_bytes=assets,
+                    omitted_total=len(skipped), omitted_counts=dict(Counter(skipped.values())))
+    if skipped:
+        assembly.update(omitted_parts=list(skipped)[:2000])
+        assembly['description'] += f'按文件筛选规则省略 {len(skipped)} 项。'
+        if len(skipped) > 2000:
+            assembly['omitted_listed'] = 2000
+    dates = [_day(f.get('first_date')) for _, f in files.values()]
+    return lines, dict(source=f'GitHub: {project} ({sha[:12]}) 仓库级序列', url=url, assembly=assembly,
+                       public_date=min(dates) if all(dates) else None, author=owner + ' Contributors')
+
+
+def change_kind(status, diff):
+    if status in {'added', 'removed', 'deleted'} or '\n--- /dev/null' in diff or '\n+++ /dev/null' in diff:
+        return 'one_sided'
+    plus, minus, hunk = [], [], False
+    for line in diff.split('\n'):
+        if line.startswith('@@'):
+            hunk = True
+        elif hunk and line.startswith('+'):
+            plus.append(line[1:])
+        elif hunk and line.startswith('-'):
+            minus.append(line[1:])
+    count = max(len(plus), len(minus))
+    if not count:
+        return 'no_diff'
+    if ''.join(''.join(plus).split()) == ''.join(''.join(minus).split()):
+        return 'whitespace'
+    return 'tiny' if count <= 2 else 'substantive'
+
+
+def _rounds(data, files, skipped, omissions):
+    rounds, changes, paths, filtered = {}, Counter(), set(), set()
+    if not data['commits'] or data['commits'][-1]['sha'] != data['sha']:
+        raise ValueError('Missing PR head commit')
+    final = {f['path']: f for f in data['files']}
+    for commit in data['commits']:
+        sha = commit['sha']
+        if not _OID.fullmatch(sha) or sha in rounds:
+            raise ValueError('Duplicate or invalid commit')
+        patches = rounds[sha] = {}
+        seen = set()
+        for patch in commit['patches']:
+            path = _path(patch['path'])
+            if path in seen:
+                raise ValueError('Duplicate file patch within a commit')
+            seen.add(path)
+            if patch.get('merge_parent_sync'):
+                if path in final or not _OID.fullmatch(patch['merge_parent_sync']) or patch.get('diff'):
+                    raise ValueError('Invalid imported merge path evidence')
+                filtered.add((sha, path))
+                continue
+            paths.add(path)
+            diff = normalize(patch.get('diff') or '')
+            why = skipped.get(path) or path_reason(path) or patch.get('why')
+            if (patch.get('size') or 0) > PR_FILE_LIMIT:
+                why = 'oversize'
+            if not why:
+                payload = '\n'.join(line[1:] for line in diff.split('\n')
+                                    if line.startswith(('+', '-', ' ')) and not line.startswith(('+++ ', '--- ')))
+                why = content_reason(path, payload, patch=True)
+            if why:
+                omissions.append(dict(role='patch', path=path, why=why))
+                filtered.add((sha, path))
+                continue
+            if not diff.strip() or '\ndiff --git ' in diff:
+                raise ValueError('Missing or combined file diff')
+            patches[path] = diff
+            changes[change_kind(patch.get('status'), diff)] += 1
+    # A file added then removed, or a reverted change, need not appear in PR.files.
+    latest, initial = {}, {}
+    for commit in data['commits']:
+        for patch in commit['patches']:
+            initial.setdefault(patch['path'], patch.get('before'))
+            latest[patch['path']] = patch
+    for path, patch in latest.items():
+        removed = patch.get('status') in ('removed', 'deleted')
+        item = final.get(path)
+        if not item:
+            if not removed and not patch.get('merge_parent_sync') and not (
+                    initial[path] and initial[path] == patch.get('after')):
+                raise ValueError('Missing PR file at HEAD')
+        elif removed != (item.get('status') == 'removed') or (
+                not removed and patch.get('after') and patch['after'] != item.get('blob')):
+            raise ValueError('Patch and HEAD inventory disagree')
+    if paths and not any(rounds.values()):
+        raise AssemblyRejected('No eligible PR file diffs')
+    if not any(rounds.values()) or not set(final).issubset(paths):
+        raise ValueError('Missing key PR change context')
+    if all(translation(p) for p in paths):
+        raise AssemblyRejected('Translation-only PR')
+    return rounds, dict(changes), filtered
+
+
+def _pr(data, url, files, skipped, users):
+    number, project = data['number'], data['project']
+    key = f'pull/{number}'
+    if (not data.get('merged_at') or data.get('merged') is False
+            or (data.get('created_at') and _time(data['created_at']) > _time(data['merged_at']))):
+        raise ValueError('Expected merged PR with verified dates')
+    omitted = list(data.get('omitted_parts') or [])
+    if any(o.get('critical') or o['role'] in ('commits', 'files') for o in omitted):
+        raise ValueError('Missing critical PR context')
+    omitted.extend(dict(role='post-file', path=p, why=why) for p, why in skipped.items())
+    rounds, changes, filtered = _rounds(data, files, skipped, omitted)
+
+    def author(login):
+        if not login:
+            return None
+        return users.setdefault(login.lower(), f'ANON_USER_{len(users)+1}')
+
+    def prose(body):
+        result = clean_prose(body, discussion=True,
+                             mention=lambda line: _MENTION.sub(lambda m: '@' + author(m[1]), line))
+        if unexplained_replacement(result):
+            raise ValueError('Invalid encoding in PR text')
+        return result
+
+    def comments(entries):
+        for c in sorted(entries, key=lambda item: _time(item['created_at'])):
+            body = prose(c['body'])
+            if not body.strip():
+                continue
+            by = author(c.get('author'))
+            lines.append('---\n' + (f'**{by}** ' if by else '') + f"({_day(c['created_at'])}):")
+            if 'path' in c:
+                path = _path(c['path'])
+                lines.append(f'（针对 {path}）')
+                if c.get('diff_hunk') and path not in skipped and not path_reason(path) and (
+                        (c['oid'], path) not in filtered):
+                    lines.append(_AnonymizationPart(normalize(c['diff_hunk']), fence='diff'))
+            lines.append(_prose_part(body, c['body']))
+
+    pr_author = author(data.get('author'))
+    title = prose(data['title']).strip()
+    if not title or '\n' in title:
+        raise ValueError('Missing PR title')
+    lines = [_prose_part(f'# PR: {project}#{number} — {title}', data['title'])]
+    parts, seen_issues = [], set()
+    reviews = [c.get('id') for field in ('comments','reviews','review_comments') for c in data[field] if c.get('id')]
+    if len(reviews) != len(set(reviews)):
+        raise ValueError('Duplicate PR comment or review')
+    if data['issues']:
+        lines.append('## 关联 Issue')
+    for issue in data['issues']:
+        repo, n = issue.get('project', project), issue['number']
+        if (not _PROJECT.fullmatch(repo) or type(n) is not int or n < 1 or (repo, n) in seen_issues
+                or not issue['title'].strip() or not any(
+                    (data.get('pr_id') and (event.get('closer') or {}).get('id') == data['pr_id']) or
+                    (data.get('merge_sha') and (event.get('closer') or {}).get('oid') == data['merge_sha'])
+                    for event in issue.get('closure', []))):
+            raise ValueError('Invalid or duplicate linked issue')
+        seen_issues.add((repo, n))
+        target = f'https://github.com/{repo}/issues/{n}'
+        part = dict(role='linked-issue', path=f'issue/{n}', url=target)
+        if issue['comments']:
+            part['n'] = len(issue['comments'])
+        parts.append(part)
+        lines.extend([_prose_part(f"### Issue #{n} — {prose(issue['title'])}", issue['title']), _prose_part(prose(issue['body']), issue['body'])])
+        comments(issue['comments'])
+    lines.extend(['## 变更说明', _prose_part(prose(data['body']), data['body'])])
+    parts.append(dict(role='pr-body', path=key, url=url))
+    grouped = defaultdict(list)
+    grouped[None].extend(data['comments'])
+    for field, role, suffix, ref in (('comments', 'discussion', 'comments', None),
+                                     ('reviews', 'review', 'reviews', 'commit'),
+                                     ('review_comments', 'review-comment', 'review-comments', 'originalCommit')):
+        if data[field]:
+            parts.append(dict(role=role, path=f'{key}/{suffix}', n=len(data[field])))
+        if not ref:
+            continue
+        for review in data[field]:
+            oid = (review.get(ref) or {}).get('oid')
+            retained = rounds.get(oid)
+            if field == 'review_comments' and review['path'] not in (retained or {}):
+                retained = False
+            grouped[oid if retained else None].append(dict(review, oid=oid))
+    if any(prose(c['body']).strip() for c in grouped[None]):
+        lines.append('## 评审讨论')
+        comments(grouped[None])
+    lines.append('## 变更轮次')
+    for i, c in enumerate(data['commits'], 1):
+        oid = c['sha']
+        message = prose(c['message'])
+        subject, _, rest = message.partition('\n')
+        lines.extend([_prose_part(f'### 第 {i} 轮' + (' — ' + subject if subject else ''), c['message']), _prose_part(rest, c['message'])])
+        parts.append(dict(role='commit', path=oid, desc=subject or None))
+        if rounds[oid]:
+            patches = list(rounds[oid].values())
+            parts.append(dict(role='patch', path=oid, n=len(patches)))
+            lines.append(_AnonymizationPart('\n'.join(diff.rstrip('\n') for diff in patches), fence='diff'))
+        if any(prose(entry['body']).strip() for entry in grouped[oid]):
+            lines.append('#### 本轮评审')
+            comments(grouped[oid])
+    if files:
+        lines.append('## 变更后的文件')
+        _write_files(lines, files, parts)
+    assembly = dict(method='pull-request', description='按问题、说明、讨论、提交及对应评审、末次变更文件组织。',
+                    merged_date=_day(data['merged_at']), parts=parts, change_kinds=changes)
+    if omitted:
+        assembly.update(omitted_parts=omitted)
+        assembly['description'] += f'省略 {len(omitted)} 项，原因逐项列于 omitted_parts。'
+    return lines, dict(source=f'GitHub PR: {project}#{number}', url=url, author=pr_author, assembly=assembly,
+                       public_date=_day(data.get('created_at')))
+
+
+def _build(row, data):
+    url = _source(data, row)
+    files, skipped, sizes, language, stats = _files(data)
+    users, aliases = {}, {}
+    if data['kind'] == 'repo':
+        lines, fields = _repo(data, url, files, skipped, sizes)
+    else:
+        lines, fields = _pr(data, url, files, skipped, users)
+    domain = _domain(data, row)
+    fields.update(domain=domain, type=_type(data, domain, language), primary_language=language,
+                  is_truncated=bool(fields['assembly'].get('omitted_parts')), file_stats=stats)
+
+    text, note = _anonymize_parts(lines, aliases)
+    for part in fields['assembly']['parts']:
+        if part.get('desc'):
+            part['desc'] = anonymize(part['desc'], aliases=aliases)[0]
+    if find_pii_candidates(text) or find_pii_candidates(json.dumps(fields, ensure_ascii=False)):
+        raise ValueError('Residual personal information in text or metadata')
+    note.update(fields, denoising='Per-file filtering and mail/web cleanup outside source blocks',
+                anonymized_users=len(users))
+    return text, note
+
+
+def build(row, raw: bytes):
+    """Return final text and reproducible processing evidence. Count tokens on this text only."""
+    try:
+        return _build(row, json.loads(raw.decode('utf-8')))
+    except (KeyError, TypeError, AttributeError, IndexError) as exc:
+        raise ValueError(f'Incomplete or malformed GitHub material ({type(exc).__name__})') from exc

@@ -19,7 +19,7 @@ if not __package__:
 
 from datacollect.screening import PAIR_TOKEN, RESERVED, physical_lines
 from datacollect.signature_index import HOT_LIMIT
-from datacollect.signatures import IMPORT, _band_params, _bands, _grams
+from datacollect.signatures import IMPORT, _band_params, _bands, _grams, words
 from datacollect.text import context_scan
 
 CONFIGS = {
@@ -78,7 +78,7 @@ def streams(text, language, width=WINDOW, cap=32):
     t1 = process_time()
     tokens, skeleton = tokenize_pair(text, masked, regions)
     t2 = process_time()
-    logic = np.unique(_grams(tokens, 5))
+    logic = np.unique(_grams(words(text) or [text], 5))
     shape = np.unique(_grams(skeleton, 5))
     t3 = process_time()
     out = dict(logic4=_bands(logic, 14), skel4=_bands(shape, 16))

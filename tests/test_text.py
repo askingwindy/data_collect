@@ -12,7 +12,7 @@ from datacollect.text import CounterTokens, clean, length_status, same_text
 class TextTests(unittest.TestCase):
     def test_length_boundaries(self):
         self.assertEqual([length_status(n) for n in (31999, 32000, 32767, 32768)],
-                         ['rejected', 'boundary', 'boundary', 'pending_review'])
+                         ['rejected', 'pending_review', 'pending_review', 'pending_review'])
 
     def test_post_anonymization_body_is_counted(self):
         text, note = clean(b'# alice@example.org\r\n# alice@example.org\r\nvalue = 12345678901\r\n')
@@ -76,13 +76,11 @@ async fn decode_non_utf8() {
             clean(sample.encode(), 'Rust')
 
     def test_origin_is_original_path(self):
-        row = {'channel': 'GitHub', 'kind': 'code', 'project': 'numpy/numpy', 'native_key': 'a.py',
-               'url': 'https://raw.githubusercontent.com/numpy/numpy/main/a.py',
-               'rights_url': 'https://github.com/numpy/numpy/blob/main/LICENSE.txt'}
+        from tests.assembly_fixtures import material, row_for
+        row = row_for(material())
         validate_origin(row)
-        for url in ('https://example.com/a.py',
-                    'https://raw.githubusercontent.com/other/project/main/a.py',
-                    'https://raw.githubusercontent.com/numpy/numpy/main/A.py'):
+        for url in ('https://example.com/a.py', 'https://github.com/other/project/tree/'+'a'*40,
+                    'https://github.com/demo/cache/tree/main'):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 validate_origin(dict(row, url=url))
 
@@ -109,9 +107,11 @@ async fn decode_non_utf8() {
         class FixedCounter:
             def count(self, text):
                 return 32768
-        row = dict(item_id=1, channel='GitHub', project='example/project', domain='Testing',
-                   primary_language='Python', token_count=32768, type='code', url='https://github.com/example/project')
-        obj = sample(row, 'a\n"b"\\')
+        from datacollect.assembly import build
+        from tests.assembly_fixtures import material, row_for
+        data = material()
+        text, note = build(row_for(data), json.dumps(data).encode())
+        obj = sample(dict(token_count=32768, processing_note=json.dumps(note)), text)
         with tempfile.TemporaryDirectory(dir=runtime_work()) as directory:
             path = Path(directory) / 'data.jsonl'
             path.write_text(json.dumps(obj) + '\n', encoding='utf-8')

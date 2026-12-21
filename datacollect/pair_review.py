@@ -9,6 +9,7 @@ from .screening import Candidate, compare_candidate_pair, compare_candidates, ph
 from .pair_metrics import measure_pair
 from .pair_triage import source_context, context_snippets, valid_snippets, observe, review_route
 from .store import TaskOwnershipError
+from .signatures import direct_decisions, exempt_group, overlap
 
 
 class InvalidBody(ValueError):
@@ -37,7 +38,8 @@ def claim(store, worker, lease_seconds=600, *, cpu=False, priority='fifo', prior
         from .pair_priority import priority_tasks
         ranked = priority_tasks(store, cpu=cpu, candidate_limit=priority_window)
     queued, running = ('queued_cpu', 'running_cpu') if cpu else ('queued', 'running')
-    evidence_filter = '' if cpu else ' AND evidence_key IS NOT NULL'
+    from .pair_priority import CPU_READY
+    evidence_filter = CPU_READY if cpu else ' AND evidence_key IS NOT NULL'
     with transaction(store):
         # Separate indexed reads avoid a filesort locking the entire ready queue.
         rows = []
@@ -95,12 +97,25 @@ def check_hashes(store, task, *, lock=False):
         raise InvalidBody('Current text differs from pair task')
 
 
+def check_rejection_scope(store, task):
+    from .dedup import _sources
+    ids = (task['text_id_a'], task['text_id_b'])
+    sources = _sources(store, ids)
+    if exempt_group(sources[n] for n in ids):
+        raise ValueError('Different numbered PRs in one repository are not duplicates')
+
+
 def complete(store, task, answer, *, human_only=False):
     decision = answer['decision']
     reason = answer['reason']
     if decision not in ('duplicate', 'independent', 'insufficient') or not isinstance(reason, str) or not reason.strip():
         raise ValueError('Missing decision or review basis')
     a, b = task['text_id_a'], task['text_id_b']
+    hits = task.get('hit_summary') or {}
+    if isinstance(hits, str):
+        hits = json.loads(hits)
+    if 'history' in hits:
+        human_only = True
     with transaction(store):
         check_hashes(store, task, lock=True)
         require_current(store, task)
@@ -219,7 +234,7 @@ def original(store, task, side, read):
         raise InvalidBody(f'Missing or inconsistent original {number}')
     row = rows[0]
     source = dict(primary_language=row['primary_language'],
-                  kind='mysql_rfc' if row['kind'] == 'standard' else 'mysql_code', pair_source=source_context(rows))
+                  kind=row['kind'], pair_source=source_context(rows))
     return Candidate(str(number), read(row['text_location'], digest), source)
 
 
@@ -242,7 +257,8 @@ def anchor_difference(left, right):
 def _aliases(store, task, *, lock=False):
     return store.query(
         "SELECT c.item_id,c.text_id,c.primary_language,c.kind,c.native_key,c.url,c.rights_url,c.expected_bytes,"
-        "c.raw_location,c.rights_location,c.boundary_note,s.channel,s.project,t.text_location "
+        "c.raw_location,c.rights_location,c.boundary_note,c.processing_note,c.domain,c.type,c.author,c.public_date,"
+        "s.channel,s.project,t.text_location "
         "FROM data_candidate c JOIN data_text t USING(text_id) LEFT JOIN data_source_registry s USING(source_id) "
         "WHERE c.text_id IN (%s,%s) ORDER BY c.text_id,c.item_id" + (" FOR SHARE" if lock else ""),
         (task['text_id_a'],task['text_id_b']))
@@ -250,9 +266,7 @@ def _aliases(store, task, *, lock=False):
 
 def _verified_aliases(store, task, left, right):
     """Check all source bindings outside the write transaction, without re-fetching."""
-    from .origins import reused_boundary
-    from .pipeline import validate_origin
-    from .selection import checked_rights
+    from .selection import rebuild, checked_rights
     rows = _aliases(store, task)
     for side, body in zip('ab', (left, right)):
         aliases = [r for r in rows if r['text_id'] == task['text_id_' + side]]
@@ -261,10 +275,7 @@ def _verified_aliases(store, task, left, right):
                 or aliases[0]['text_location'] != text_key(task['sha_' + side])):
             raise ValueError('Missing, changed or untrusted aliases')
         for row in aliases:
-            note = reused_boundary(row, validate_origin(row))
-            if (not row['raw_location'] or note.get('rights_url') != row['rights_url']
-                    or len(store.objects.read(row['raw_location'])) != row['expected_bytes']):
-                raise ValueError('Incomplete retained source')
+            rebuild(store, row, text=body.text)
             checked_rights(store, row)
     return rows
 
@@ -283,6 +294,109 @@ def _finish_low_overlap(store, task, aliases, triage, key, triage_id, worker):
     return dict(status='done', decision='low_overlap', review_id=review, triage=reason)
 
 
+def _settle(store, seeds):
+    """Resolve direct verified edges only when all neighbouring CPU work is known.
+
+    A path through another repository never constitutes a rejection. New neighbours
+    added after the locks are released compare against the already checked history.
+    """
+    if store.query("SELECT task_id FROM data_pair_review_task WHERE (text_id_a IN %s OR text_id_b IN %s) "
+                   "AND status IN ('queued_cpu','running_cpu') LIMIT 1 FOR UPDATE", (seeds, seeds)):
+        return {}
+    frontier = set(seeds)
+    visited, edges, history = set(), {}, set()
+    while frontier:
+        batch = sorted(frontier)
+        visited.update(batch)
+        frontier.clear()
+        tasks = store.query(
+            "SELECT * FROM data_pair_review_task WHERE (text_id_a IN %s OR text_id_b IN %s) "
+            "AND status IN ('verified','queued_cpu','running_cpu') ORDER BY task_id FOR UPDATE", (batch, batch))
+        for task in tasks:
+            if task['status'] != 'verified':
+                return {}
+            pair = task['text_id_a'], task['text_id_b']
+            edges[pair] = task
+            frontier.update(set(pair) - visited)
+            history.update(json.loads(task['hit_summary'])['history'])
+    if not edges:
+        return {}
+    numbers = sorted({n for pair in edges for n in pair})
+    rows = store.query('SELECT text_id,text_sha256,content_status FROM data_text WHERE text_id IN %s '
+                       'ORDER BY text_id FOR UPDATE', (numbers,))
+    digests = {r['text_id']: r['text_sha256'] for r in rows}
+    protected = {r['text_id'] for r in rows if r['content_status'] == 'selected'}
+    protected.update(r['text_id'] for r in store.query(
+        'SELECT text_id FROM data_selection WHERE text_id IN %s UNION SELECT text_id FROM output_delivery_sample '
+        'WHERE text_id IN %s', (numbers, numbers)))
+    inactive = {r['text_id'] for r in rows if r['content_status'] == 'rejected'}
+    for (a, b), task in list(edges.items()):
+        digest = task.get('evidence_sha256')
+        if (digests[a] != task['sha_a'] or digests[b] != task['sha_b'] or not digest
+                or task.get('evidence_key') != pair_key(a, b, digest)):
+            review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
+                                   "VALUES(%s,%s,'pair_alignment','hold',%s)",
+                                   (a, b, 'Whole text evidence or body binding changed'))
+            finish(store, task, review, hold=True)
+            edges.pop((a, b))
+    usable = {p for p in edges if inactive.isdisjoint(p)}
+    from .dedup import _sources
+    sources = _sources(store, numbers)
+    rejected = direct_decisions(usable, digests, history, protected, sources)
+    for (a, b), task in edges.items():
+        if a in protected and b in protected:
+            # Neither an earlier selection nor an assigned delivery may be overwritten.
+            store.execute("UPDATE data_pair_review_task SET status='queued',attempt_no=0,worker=NULL "
+                          "WHERE task_id=%s", (task['task_id'],))
+            continue
+        loser = a if rejected.get(a) == b else b if rejected.get(b) == a else None
+        proof = dict(task_id=task['task_id'], evidence_key=task['evidence_key'],
+                     rejected_text_id=loser, kept_text_id=rejected.get(loser),
+                     priority='selected, history, distinct same-repo PRs with a common neighbour, first 16 hexadecimal SHA-256 digits',
+                     history=sorted(history.intersection((a,b))))
+        result = 'duplicate' if loser else 'superseded'
+        review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
+                               "VALUES(%s,%s,'pair_cpu',%s,%s)", (a, b, result, json.dumps(proof)))
+        finish(store, task, review, hold=False)
+    if rejected:
+        store.execute("UPDATE data_text SET content_status='rejected' WHERE text_id IN %s", (sorted(rejected),))
+    return rejected
+
+
+def _whole_pair(store, task, left, right):
+    """Apply the two-line rule to material-bound pairs and retain replayable evidence."""
+    a, b = task['text_id_a'], task['text_id_b']
+    metrics = overlap(left.text, right.text)
+    proof = dict(mode='whole_text', full_metrics=metrics, snippets=context_snippets(left, right))
+    record = dict(ids=[a, b], sha256=[task['sha_a'].hex(), task['sha_b'].hex()], differences=proof)
+    raw = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+    digest = sha256(raw).digest()
+    require_current(store, task, lock=False)
+    key = store.objects.put(pair_key(a, b, digest), raw)
+    with transaction(store):
+        check_hashes(store, task, lock=True)
+        require_current(store, task)
+        from .dedup import _sources
+        aliases = _sources(store, (a, b))
+        exempt = exempt_group((aliases[a], aliases[b]))
+        status = 'verified' if metrics['duplicate'] and not exempt else 'done'
+        store.execute('UPDATE data_pair_review_task SET evidence_key=%s,evidence_sha256=%s,status=%s,'
+                      'lease_until=NULL WHERE task_id=%s', (key, digest, status, task['task_id']))
+        decision = 'same_project_pr' if exempt else 'duplicate' if metrics['duplicate'] else 'independent'
+        reason = dict(task_id=task['task_id'], evidence_key=key, whole_text=metrics)
+        review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
+                               "VALUES(%s,%s,'pair_overlap',%s,%s)", (a, b, decision, json.dumps(reason)))
+        if status == 'done':
+            finish(store, task, review, hold=False)
+            # Independent edges do not connect two sets of duplicate decisions.
+            rejected = _settle(store, [a]) | _settle(store, [b])
+        else:
+            rejected = _settle(store, [a, b])
+            status = store.query('SELECT status FROM data_pair_review_task WHERE task_id=%s',
+                                 (task['task_id'],))[0]['status']
+    return dict(status=status, decision=decision, whole_text=metrics, rejected=rejected)
+
+
 def verify_cpu(store, task, cache_size, *, metric_cache_bytes=134217728, audit_rate=.1,
                audit_seed='pair-audit', allow_low_overlap=False, refresh=False):
     a, b = task['text_id_a'], task['text_id_b']
@@ -295,8 +409,13 @@ def verify_cpu(store, task, cache_size, *, metric_cache_bytes=134217728, audit_r
             raise TaskOwnershipError('Queued pair changed during evidence refresh')
     # An automatic decision needs the current files, even if an earlier pair
     # using one of these bodies is still resident in this worker's LRU.
-    read = reader(store.objects, 0 if allow_low_overlap and not refresh else cache_size)
+    hits = task.get('hit_summary') or {}
+    if isinstance(hits, str):
+        hits = json.loads(hits)
+    read = reader(store.objects, 0 if ('history' in hits or allow_low_overlap) and not refresh else cache_size)
     left, right = (original(store, task, side, read) for side in 'ab')
+    if 'history' in hits and not refresh:
+        return _whole_pair(store, task, left, right)
     metrics = dict(measure_pair(left, right, cache_bytes=metric_cache_bytes))
     snippets = metrics.pop('snippets', [])
     if (not valid_snippets(snippets, left, right)
@@ -466,6 +585,9 @@ def verify_one(store, worker, lease_seconds=600, cache_size=32, **options):
                 review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
                                        "VALUES(%s,%s,'pair_alignment','hold',%s)", (*ids, str(exc)))
                 finish(store, task, review, hold=True)
+                # This can be the last outstanding comparison on either side.
+                for number in ids:
+                    _settle(store, [number])
             return dict(result, status='done', decision='hold', review_id=review)
         except Exception as exc:
             retry(store, task, exc)

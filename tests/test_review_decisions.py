@@ -118,14 +118,9 @@ class DecisionImportMySQLTests(unittest.TestCase):
         env.start(); self.addCleanup(env.stop)
         self.store = Store(); self.store.init(); self.addCleanup(self.store.close)
         self.counter = Counter()
-        raw = f'# Fixture {self.folder.name}\ndef complex_pipeline(x):\n    return x + 1\n'.encode()
-        item = self.store.register(dict(channel='GitHub', project=f'fixtures/{self.folder.name}', kind='code',
-            native_key='source.py', url=f'https://example.org/{self.folder.name}/source.py',
-            rights_url='https://example.org/LICENSE', domain='Test', primary_language='Python',
-            type='fixture', expected_bytes=len(raw)))
-        process(self.store, self.store.claim([item], 'fixture'), self.counter,
-                lambda db,row: (raw,b'Fixture licence',{}))
-        self.store.execute("UPDATE data_text JOIN data_candidate USING(text_id) SET dedup_state='checked' WHERE item_id=%s", (item,))
+        from tests.release_fixtures import register_material
+        self.source = ''.join(f'result_{i} = call_{i}(id_{i})\n' for i in range(125))
+        item = register_material(self.store, self.counter, 'fixtures/'+self.folder.name, self.source)
         self.row = self.store.items([item])[0]
         self.binding = {key: str(self.row[key]) for key in decisions.SOURCE_FIELDS if key not in ('text_sha256','rights_sha256')}
         self.binding.update(text_sha256=self.row['text_sha256'].hex(),
@@ -206,12 +201,11 @@ class DecisionImportMySQLTests(unittest.TestCase):
 
     def test_pair_defer_then_reject_retains_task_binding_duration_and_side(self):
         from datacollect import dedup, pair_review
-        raw = f'# Peer {self.folder.name}\nclass Worker:\n    def run(self):\n        return 42\n'.encode()
-        item = self.store.register(dict(channel='GitHub',project=f'fixtures/{self.folder.name}',kind='code',
-            native_key='peer.py',url='https://example.org/peer.py',rights_url='https://example.org/LICENSE',
-            domain='Test',primary_language='Python',type='fixture',expected_bytes=len(raw)))
-        process(self.store,self.store.claim([item],'fixture'),self.counter,lambda db,row:(raw,b'Fixture licence',{}))
+        from tests.release_fixtures import register_material
+        item = register_material(self.store, self.counter, 'peer/'+self.folder.name, self.source)
         a,b = self.row['text_id'],self.store.items([item])[0]['text_id']
+        # Two previously protected texts require explicit human review.
+        self.store.execute("UPDATE data_text SET content_status='selected' WHERE text_id IN (%s,%s)", (a,b))
         dedup.dispatch(self.store,{(a,b):dict(logic=5)})
         verified = pair_review.verify_one(self.store,'fixture-cpu')
         self.assertEqual(verified['status'],'queued')

@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 
 from .pair_triage import valid_snippets
+from .signatures import exempt_group
 from .signature_index import BUCKETS, HOT_LIMIT, stage, valid_blob
 
 
@@ -150,6 +151,13 @@ def replay_signatures(records, inputs, *, known_positive=(), workers=1):
         bits[number >> 3] |= 1 << (number & 7)
     with tempfile.TemporaryDirectory(prefix='component-review-') as folder:
         state, pairs, hot = stage(Path(folder), rows, bytes(bits), workers)
+    original_count = len(pairs)
+    aliases = defaultdict(list)
+    for i, number in canonical.items():
+        aliases[number].append(inputs[i])
+    pairs = {(a, b): h for (a, b), h in pairs.items() if not exempt_group((aliases[a], aliases[b]))}
+    hot = [(bucket, key, members) for bucket, key, members in hot
+           if not exempt_group(aliases[n] for n in members)]
     pending_ids = {number for _, _, members in hot for number in members}
     hot_records = []
     for bucket, key, members in hot:
@@ -172,7 +180,8 @@ def replay_signatures(records, inputs, *, known_positive=(), workers=1):
             outcome = 'not_replayed'
         else:
             a, b = sorted((canonical[left], canonical[right]))
-            outcome = ('exact_body_reuse' if a == b else 'nominated' if (a, b) in pairs
+            outcome = ('exact_body_reuse' if a == b else 'same_project_pr' if exempt_group((aliases[a], aliases[b]))
+                       else 'nominated' if (a, b) in pairs
                        else 'hot_member_unresolved' if a in pending_ids or b in pending_ids else 'missed')
         positives.append(dict(left=left, right=right, baseline=outcome, governed=outcome,
                               positive_retained=outcome in ('exact_body_reuse', 'nominated'),
@@ -182,7 +191,7 @@ def replay_signatures(records, inputs, *, known_positive=(), workers=1):
     return dict(mode='offline_advice_only', buckets=len(BUCKETS), hot_limit=HOT_LIMIT,
          source_inputs=len(inputs), replayed=len(seen), complete_input_coverage=len(seen)==len(inputs),
          exact_body_reuses=len(seen)-len(rows), unique_bodies=len(rows), baseline=state,
-         baseline_generated_pairs=len(pairs), governed_generated_pairs=len(pairs),
+         baseline_generated_pairs=original_count, governed_generated_pairs=len(pairs),
          individual_pair_reviews_required=len(pairs), hot_bucket_count=len(hot),
          hot_member_holds=len(pending_ids), hot_member_hold_occurrences=sum(len(m) for _, _, m in hot),
          hot_unexpanded_pair_occurrences=sum(len(m)*(len(m)-1)//2 for _, _, m in hot),

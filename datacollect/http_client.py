@@ -1,4 +1,4 @@
-"""GET-only transport. The queue, not the connection pool, owns source retries."""
+"""Read-only GitHub transport. The queue, not the connection pool, owns source retries."""
 import math
 import os
 import threading
@@ -133,9 +133,11 @@ def _host_delay(host, interval=None, *, cooldown=False):
 
 
 def _resource(url):
-    """Only the two REST resources used by the source feeder have distinct primary quotas."""
+    """Separate GitHub primary quotas; secondary limits still cool down the host."""
     target = urlsplit(url)
     if target.hostname == 'api.github.com':
+        if target.path == '/graphql':
+            return 'graphql'
         if target.path == '/search/repositories':
             return 'search'
         if target.path.startswith('/repos/') and '/git/trees/' in target.path:
@@ -159,6 +161,18 @@ def _remember_limit(url, response):
         # Unknown limits and explicit Retry-After apply to the whole host.
         _host_delay(urlsplit(url).hostname, delay, cooldown=True)
     return delay
+
+
+def graphql_throttled(url, headers):
+    """GitHub can report throttling in a successful HTTP response."""
+    delay = server_delay(headers)
+    if delay is None:
+        delay = MAX_WAIT
+        _host_delay(urlsplit(url).hostname, delay, cooldown=True)
+    error = HTTPError(url, 429, 'GitHub GraphQL rate limited', headers, None)
+    error.close()
+    error.retry_after = delay
+    return error
 
 
 def github_wait(resource):
@@ -229,11 +243,16 @@ class Opener:
                 if not token.isascii() or not token.isprintable():
                     raise ValueError('Invalid DATACOLLECT_GITHUB_TOKEN')
                 headers['Authorization'] = 'Bearer ' + token
+            if request.data is not None:
+                if url != 'https://api.github.com/graphql':
+                    raise ValueError('Unexpected GraphQL endpoint')
+                headers['Content-Type'] = 'application/json'
             proxy = None if proxy_bypass(target.hostname) else getproxies().get('https')
             pool = _pool(proxy)
             _pace(url)
             _count('requests', 1)
-            raw = pool.request('GET', url, headers=headers, timeout=timeout, retries=False,
+            raw = pool.request(request.get_method(), url, headers=headers, timeout=timeout, retries=False,
+                               **({'body': request.data} if request.data is not None else {}),
                                redirect=False, preload_content=False, decode_content=False)
             response = Response(raw, url)
             if raw.status == 200:

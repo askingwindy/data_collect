@@ -1,61 +1,84 @@
 """Independent rule-based screening and internal selection. No model or human attestation."""
-from collections import Counter
+from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
 
 from . import selection
-from .objects import text_key
 from .pair_review import open_pair, transaction
 from .text_review import text_issues
-from .preview import sample, validate_sample
-from .signature_index import BASE, BUCKETS, POSTING, old_postings, split
-from .signatures import signature
+from .signature_index import BUCKETS, POSTING, split
+from .sample import decode, validate_sample
+from .signatures import overlap, same_project_pr, signature
 
 
 class History:
-    """Small, fixed, read-only reference collections outside this MySQL environment."""
+    """Optional small, read-only two-line reference sets. The live ledger handles production history."""
 
     def __init__(self, roots):
         self.exact = set()
-        self.by_bucket = [set() for _ in BUCKETS]
+        self.identities = set()
+        self.by_bucket = [defaultdict(list) for _ in BUCKETS]
         self.counts = []
-        for path in roots:
-            root = Path(path)
-            folder = root / BASE
-            checks = json.loads((folder / 'state.json').read_text())['checksums']
-            if set(checks) != set(BUCKETS):
-                raise ValueError('Incomplete historical signature index')
-            seen = set()
-            for bucket, name in zip(self.by_bucket, BUCKETS):
-                for value, number in old_postings(folder / name, checks[name]):
-                    seen.add(number)
-                    bucket.add(value)
-            bodies = list((root / 'text').glob('*/*.txt'))
-            if not bodies or len(seen) != len(bodies):
-                raise ValueError('Historical texts and signatures differ in count')
-            for body in bodies:
-                digest = sha256(body.read_bytes()).digest()
-                if body != root / text_key(digest):
-                    raise ValueError('Invalid historical text')
-                self.exact.add(digest)
-            self.counts.append(len(bodies))
+        for root in roots:
+            count = 0
+            for path in sorted(Path(root).glob('part-*.jsonl')):
+                with path.open('rb') as stream:
+                    while True:
+                        offset = stream.tell()
+                        line = stream.readline()
+                        if not line:
+                            break
+                        obj = validate_sample(decode(line.decode('utf-8')), formal=True, check_limits=False)
+                        meta = obj['meta']
+                        project = '/'.join(meta['url'].split('/')[3:5]).lower()
+                        pr = meta['assembly']['method'] == 'pull-request'
+                        key = 'pull/' + meta['url'].rsplit('/', 1)[-1] if pr else 'repo'
+                        self.exact.add(bytes.fromhex(obj['id']))
+                        self.identities.add((project, key))
+                        source = dict(project=project, kind='pr' if pr else 'repo', native_key=key)
+                        record = (path, offset, obj['id'], source)
+                        for bucket, value in self.keys(obj['text'], meta['primary_language']):
+                            bucket[value].append(record)
+                        count += 1
+            if not count:
+                raise ValueError('No two-line delivery parts in the reference directory')
+            self.counts.append(count)
+
+    def keys(self, text, language):
+        packed = signature(text, language)
+        for bucket, entries in zip(self.by_bucket, split([(1, packed)]), strict=True):
+            for value, _ in POSTING.iter_unpack(entries):
+                yield bucket, value
 
     def matches(self, row, text):
         if row['text_sha256'] in self.exact:
             return ['exact']
+        if (row['project'].lower(), row['native_key']) in self.identities:
+            return ['native_identity']
         if not self.counts:
             return []
-        packed = signature(text, row['primary_language'])
-        return [name for name, keys, entries in zip(BUCKETS, self.by_bucket, split([(1, packed)]), strict=True)
-                if any(value in keys for value, _ in POSTING.iter_unpack(entries))]
+        seen = set()
+        for bucket, value in self.keys(text, row['primary_language']):
+            for path, offset, digest, source in bucket.get(value, ()):
+                if digest in seen or same_project_pr(row, source):
+                    continue
+                seen.add(digest)
+                with path.open('rb') as stream:
+                    stream.seek(offset)
+                    other = decode(stream.readline().decode('utf-8'))
+                if sha256(other['text'].encode()).hexdigest() != digest:
+                    raise ValueError('Historical comparison source has changed')
+                if overlap(text, other['text'])['duplicate']:
+                    return [digest]
+        return []
 
 
 def candidates(store, limit):
     """Skip open relations and processed rows before reading any large object."""
     return [r['item_id'] for r in store.query(
         "SELECT c.item_id FROM data_candidate c JOIN data_text t USING(text_id) "
-        "WHERE c.status='pending_review' AND t.content_status='pending_review' AND t.dedup_state='checked' "
+        "WHERE c.kind IN ('repo','pr') AND c.status='pending_review' AND t.content_status='pending_review' AND t.dedup_state='checked' "
         "AND NOT EXISTS (SELECT 1 FROM data_selection s WHERE s.text_id=t.text_id) "
         "AND NOT EXISTS (SELECT 1 FROM data_pair_review_task p WHERE p.text_id_a=t.text_id AND p.status<>'done') "
         "AND NOT EXISTS (SELECT 1 FROM data_pair_review_task p WHERE p.text_id_b=t.text_id AND p.status<>'done') "
@@ -103,11 +126,7 @@ def suspend_blocked(store):
 
 def _source_unchanged(store, source, recheck):
     row = store.items([source['item_id']])[0]
-    keys = ('text_id','text_sha256','status','channel','project','primary_language','native_key','url',
-            'raw_location','rights_location','rights_url','boundary_note','metadata_note','domain','type',
-            'author','public_date','vuln_related','token_count','expected_bytes','text_location','text_bytes',
-            'line_breaks','processing_note')
-    if (any(row[k] != source[k] for k in keys) or row['status'] != 'pending_review'
+    if (selection.binding(row) != selection.binding(source) or row['status'] != 'pending_review'
             or store.query('SELECT item_id FROM data_selection WHERE text_id=%s', (row['text_id'],))):
         raise selection.QualityHoldError('Source no longer awaiting machine review')
     decisions = store.query("SELECT check_name FROM data_review WHERE item_id=%s AND text_id=%s "
@@ -131,14 +150,10 @@ def review_one(store, item, history, counter, *, apply=False, recheck=False):
     rights = store.objects.read(source['rights_location'])
     if sha256(rights).hexdigest() != replay.rights_sha256:
         raise selection.QualityHoldError('License material changed')
-    proof = assess(source, replay.text, rights, replay.note)
+    proof = assess(source, replay.text, rights, replay.note, replay.raw)
     hits = history.matches(source, replay.text)
     if hits:
         proof['reasons'].append('historical_exact' if hits == ['exact'] else 'historical_pair')
-    try:
-        validate_sample(sample(source, replay.text))
-    except ValueError:
-        proof['reasons'].append('metadata_or_privacy')
     if counter.count(replay.text) != source['token_count']:
         proof['reasons'].append('token_count_changed')
     proof.update(item_id=item, text_id=source['text_id'], rights_sha256=replay.rights_sha256,

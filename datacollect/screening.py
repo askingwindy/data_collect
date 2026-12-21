@@ -422,8 +422,8 @@ def known_case_validation():
 
 
 def _candidate_roles(candidate):
-    # RFC prose such as "from ..." must not be discounted as code imports.
-    if candidate.source.get('kind') == 'mysql_rfc':
+    # Document prose such as "from ..." must not be discounted as code imports.
+    if candidate.source.get('kind') == 'local_document':
         return ['logic_or_unclassified' if line.strip() else 'blank' for line in physical_lines(candidate.text)]
     return line_roles(candidate.text, candidate.source.get('primary_language'))
 
@@ -568,7 +568,7 @@ def compare_candidate_pair(left, right, candidate_basis='explicit_original_pair'
         return _bounded_pair(left, right, candidate_basis, left_lines, right_lines)
     report = compare_candidates([left, right])
     left_roles, right_roles = _candidate_roles(left), _candidate_roles(right)
-    literal_only = any(c.source.get('kind') == 'mysql_rfc' for c in (left, right))
+    literal_only = any(c.source.get('kind') == 'local_document' for c in (left, right))
     python_pair = not literal_only and left.source.get('primary_language') == right.source.get('primary_language') == 'Python'
     lp, rp = (_python_atoms(left.text), _python_atoms(right.text)) if python_pair else (None, None)
     if lp is None or rp is None:

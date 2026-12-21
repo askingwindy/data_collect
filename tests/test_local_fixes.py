@@ -17,7 +17,7 @@ from datacollect.pipeline import _process, fetch
 from datacollect.github_native import candidate
 from datacollect.resources import ResourceLimitError
 from datacollect.signature_index import stage
-from datacollect.signatures import overlap, words
+from datacollect.signatures import overlap, words, SIGNATURE_TAG
 from datacollect.text import find_pii_candidates
 from tests.assembly_fixtures import material, row_for
 from tests.test_machine_checks import MIT, CODE, evaluate
@@ -109,11 +109,11 @@ class LocalFixes(unittest.TestCase):
         self.assertFalse(hot)
         self.assertEqual(set(pairs), {(n, 202) for n in range(1, 202)})
         with tempfile.TemporaryDirectory() as tmp, patch.object(dedup, '_sources', return_value=sources):
-            state, pairs, hot = stage(Path(tmp), [(n, bytes(240)) for n in sources], bytes([255])*26, 1,
+            state, pairs, hot = stage(Path(tmp), [(n, (SIGNATURE_TAG + bytes(112))) for n in sources], bytes([255])*26, 1,
                                      resolve_groups=lambda g, f: dedup.source_groups(Mock(), g, f))
         self.assertEqual(len(pairs), 201)
         self.assertFalse(hot)
-        self.assertEqual(pairs[1,202], dict(logic=14, skel=16, frag=0))
+        self.assertEqual(pairs[1,202], dict(logic=14, skel=0, frag=0))
 
     def test_multipart_checks_each_part_and_aborts_failed_upload(self):
         with tempfile.TemporaryDirectory() as tmp, patch('datacollect.objects.MULTIPART_BYTES', 4):

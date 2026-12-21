@@ -358,20 +358,22 @@ class GitObjects:
 
     def read(self, source, commits, changed):
         head = source['sha']
-        first = [c['parents']['nodes'][0]['oid'] if c['parents']['nodes'] else None for c in commits]
-        self.ensure([head] + [c['oid'] for c in commits] + [p for p in first if p])
+        self.ensure([head] + [c['oid'] for c in commits])
         if changed is not None:
             targets = {f['path']: f['changeType'].lower() for f in changed}
             # Read the underlying commit headers: shallow revision walks hide parents.
             parents = []
             contents = self._contents([c['oid'] for c in commits], 'commit')
-            for raw, expected in zip(contents, first, strict=True):
+            for raw, commit in zip(contents, commits, strict=True):
                 header = raw.split(b'\n\n', 1)[0]
                 ids = [line[7:].decode() for line in header.splitlines() if line.startswith(b'parent ')]
-                if (ids[0] if ids else None) != expected:
+                supplied = commit.get('parents')
+                if supplied is not None and (ids[0] if ids else None) != (
+                        supplied['nodes'][0]['oid'] if supplied['nodes'] else None):
                     raise ValueError('PR commit parent evidence disagrees with Git')
                 parents.append(ids)
-            extra = [oid for ids in parents for oid in ids[1:]]
+            first = [ids[0] if ids else None for ids in parents]
+            extra = [oid for ids in parents for oid in ids]
             if extra:
                 self.ensure(extra)
             if not source.get('domain') and first and first[0]:

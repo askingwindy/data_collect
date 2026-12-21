@@ -16,8 +16,8 @@ from unittest.mock import Mock, patch
 
 from datacollect import dedup, pair_review
 from datacollect.objects import Objects, text_key
-from datacollect.signature_index import BASE, BUCKETS, POSTING, stage, publish
-from datacollect.signatures import signature, overlap
+from datacollect.signature_index import BASE, BUCKETS, POSTING, stage, publish, valid_blob
+from datacollect.signatures import signature, overlap, SIGNATURE_TAG
 from datacollect.store import Store
 
 
@@ -30,29 +30,34 @@ def verify_worker(n):
 
 
 class IndexTests(unittest.TestCase):
+    def test_layout_rejects_untagged_data_even_when_lengths_overlap(self):
+        for size in (112, 240, 368, 496):
+            self.assertFalse(valid_blob(bytes(size)))
+        self.assertTrue(valid_blob(SIGNATURE_TAG + bytes(112)))
+        self.assertTrue(valid_blob(SIGNATURE_TAG + bytes(368)))
+
     def test_whole_text_includes_comments_and_imports(self):
         source = 'value = query("SELECT * FROM customers")\n'
         left = signature('# Copyright A\nimport abc\n'+source, 'Python')
         right = signature('# Other comment\nimport xyz\n'+source, 'Python')
         changed = signature(source.replace('customers', 'orders'), 'Python')
-        self.assertNotEqual(left[:112], right[:112])
-        self.assertEqual(left[112:], right[112:])
-        self.assertNotEqual(left[:112], changed[:112])
-        self.assertEqual(left[112:240], changed[112:240])
+        self.assertNotEqual(left[8:120], right[8:120])
+        self.assertEqual(left[120:], right[120:])
+        self.assertNotEqual(left[8:120], changed[8:120])
 
     def test_fragment_partition_order_and_zero_hash(self):
         with TemporaryDirectory() as tmp:
-            data = [0] * 30 + [0, 31, 15, 31, 2**64 - 1]
-            blob = b''.join(v.to_bytes(8, 'big') for v in data)
+            data = [0] * 14 + [0, 31, 15, 31, 2**64 - 1]
+            blob = SIGNATURE_TAG + b''.join(v.to_bytes(8, 'big') for v in data)
             root = Path(tmp)
             state, pairs, hot = stage(root, [(8, blob), (1, blob)], b'\x02\x01', 1)
             publish(root, state)
-            self.assertEqual(pairs, {(1, 8): dict(logic=14, skel=16, frag=4)})
+            self.assertEqual(pairs, {(1, 8): dict(logic=14, skel=0, frag=4)})
             self.assertFalse(hot)
-            self.assertEqual(len(list(root.glob('*.bin'))), 46)
+            self.assertEqual(len(list(root.glob('*.bin'))), 30)
             self.assertEqual(list(POSTING.iter_unpack((root / 'frag_shard_15.bin').read_bytes())),
                              [(h, n) for h in [15, 31, 2**64-1] for n in (1, 8)])
-            self.assertEqual(state['postings'], 68)
+            self.assertEqual(state['postings'], 36)
             (root / BUCKETS[0]).write_bytes(bytes(3))
             with self.assertRaisesRegex(ValueError, 'Truncated'):
                 stage(root, [(1, blob)], b'\x02', 1)
@@ -60,7 +65,7 @@ class IndexTests(unittest.TestCase):
     def test_exactly_200_active_then_201_hot(self):
         with TemporaryDirectory() as tmp:
             rng = random.Random(73)
-            rows = [(n, bytes(8) + rng.randbytes(232)) for n in range(1, 202)]
+            rows = [(n, SIGNATURE_TAG + bytes(8) + rng.randbytes(104)) for n in range(1, 202)]
             bits = bytes([255]) * 25 + bytes([1])
             _, pairs, hot = stage(Path(tmp), rows, bits, 1)
             self.assertEqual((len(pairs), len(hot)), (19900, 0))
@@ -82,7 +87,7 @@ class IndexTests(unittest.TestCase):
             bucket.head_object.side_effect = lambda key: Mock(headers=metadata[key])
             bucket.get_object_to_file.side_effect = lambda key, path: Path(path).write_bytes(saved[key])
             bucket.get_object.side_effect = lambda key: io.BytesIO(saved[key])
-            state, _, _ = stage(root, [(1, bytes(240))], b'\x02', 1)
+            state, _, _ = stage(root, [(1, (SIGNATURE_TAG + bytes(112)))], b'\x02', 1)
             publish(root, state)
             objects.backup_index(root, state['checksums'])
             self.assertEqual(list(saved)[-1], f'corpus/{BASE}/state.json')
@@ -103,6 +108,43 @@ class IndexTests(unittest.TestCase):
 @unittest.skipUnless(os.getenv('DATACOLLECT_MYSQL_TESTS') == '1' and
                      os.getenv('DATACOLLECT_DB_NAME') == 'datacollect_engine_test', 'Isolated MySQL only')
 class MergeTests(unittest.TestCase):
+    def test_pending_only_rebuild_leaves_index_empty_and_buffer_unacknowledged(self):
+        pending = self.native('fixture/pending', 1)
+        self.db.execute('UPDATE data_text_signature SET sig_blob=%s WHERE text_id=%s', (bytes(496), pending))
+        report = dedup.rebuild_index(self.db, workers=1)
+        self.assertEqual((report['rebuilt'], report['refreshed_pending'], report['postings']), (0, 1, 0))
+        self.assertEqual(self.db.query('SELECT dedup_state FROM data_text WHERE text_id=%s', (pending,)),
+                         [dict(dedup_state='pending')])
+        self.assertEqual(self.merge()['batch'], 1)
+
+    def test_explicit_rebuild_refreshes_pending_layout_without_acknowledging_or_releasing_holds(self):
+        checked = self.native('fixture/checked', 1)
+        self.merge()
+        pending = self.native('fixture/pending', 2)
+        self.db.execute('UPDATE data_text_signature SET sig_blob=%s,created_at=NOW(6)-INTERVAL 1 HOUR '
+                        'WHERE text_id=%s', (bytes(496), pending))
+        before = self.db.query('SELECT * FROM data_text_signature WHERE text_id=%s', (pending,))[0]
+        self.db.execute("UPDATE data_text SET content_status='pending_human' WHERE text_id=%s", (pending,))
+        report = dedup.rebuild_index(self.db, workers=1)
+        after = self.db.query('SELECT * FROM data_text_signature WHERE text_id=%s', (pending,))[0]
+        self.assertEqual((report['rebuilt'], report['refreshed_pending']), (1, 1))
+        self.assertEqual(after['created_at'], before['created_at'])
+        self.assertTrue(after['sig_blob'].startswith(SIGNATURE_TAG))
+        self.assertEqual(self.db.query('SELECT content_status,dedup_state FROM data_text WHERE text_id=%s',
+                                      (pending,))[0], dict(content_status='pending_human', dedup_state='pending'))
+        self.assertEqual({n for _, n in POSTING.iter_unpack((self.folder/BUCKETS[0]).read_bytes())}, {checked})
+        self.assertEqual(len(list(self.folder.glob('*.bin'))), 30)
+
+    def test_different_index_layout_refuses_merge_before_changing_pending_evidence(self):
+        self.native('fixture/pending', 1)
+        self.folder.mkdir(parents=True)
+        (self.folder/'state.json').write_text(json.dumps(dict(checksums={'skel_band_00.bin': 'different'})))
+        before = self.db.query('SELECT * FROM data_text_signature')
+        with self.assertRaisesRegex(ValueError, 'rebuild'):
+            self.merge()
+        self.assertEqual(self.db.query('SELECT * FROM data_text_signature'), before)
+        self.assertEqual(self.db.query('SELECT * FROM data_review WHERE check_name=%s', ('invalid_signature',)), [])
+
     def setUp(self):
         admin = Store()
         self.addCleanup(admin.close)
@@ -165,7 +207,7 @@ class MergeTests(unittest.TestCase):
     def test_hot_project_of_201_prs_does_not_hold_or_hide_unrelated_work(self):
         from datacollect.github_native import candidate
         ids = self.db.register_group([candidate('org/hot', number=n) for n in range(1,202)])
-        numbers = [self.add(str(n), blob=bytes(240)) for n in ids]
+        numbers = [self.add(str(n), blob=(SIGNATURE_TAG + bytes(112))) for n in ids]
         self.db.executemany('UPDATE data_candidate SET text_id=%s WHERE item_id=%s', list(zip(numbers,ids)))
         self.native('unrelated/work', 12)
         state = self.merge()
@@ -292,7 +334,7 @@ class MergeTests(unittest.TestCase):
 from datacollect.dedup import merge_pending
 from datacollect.store import Store
 def kill(name):
-    if name == 'skel_band_03.bin':
+    if name == 'logic_band_03.bin':
         os.kill(os.getpid(), signal.SIGKILL)
 merge_pending(Store(), workers=1, after_rename=kill)
 """
@@ -403,8 +445,8 @@ merge_pending(Store(), workers=1, after_rename=kill)
         rng = random.Random(9)
         self.add('broken', b'x')
         for i in range(201):
-            self.add(str(i), bytes(8) + rng.randbytes(232))
-        self.add('safe', rng.randbytes(240))
+            self.add(str(i), SIGNATURE_TAG + bytes(8) + rng.randbytes(104))
+        self.add('safe', SIGNATURE_TAG + rng.randbytes(112))
         # Stop after one committed chunk. Retrying should only write the missing tail.
         first = self.db.executemany
         def interrupted(sql, values):
@@ -429,7 +471,7 @@ merge_pending(Store(), workers=1, after_rename=kill)
         from datacollect.text_review import resolve_text, text_issues
         rng = random.Random(15)
         def add_member(n):
-            return self.add(str(n), b'\xff' * 8 + rng.randbytes(232))
+            return self.add(str(n), SIGNATURE_TAG + b'\xff' * 8 + rng.randbytes(104))
         a, b, c = map(add_member, range(3))
         self.assertEqual(self.merge()['new_hot_holds'], 3)
         old = text_issues(self.db, a)[0][0]
@@ -479,7 +521,7 @@ merge_pending(Store(), workers=1, after_rename=kill)
     def test_missing_body_is_unresolved(self):
         self.add('a')
         self.add('b')
-        self.add('unrelated', bytes(240))
+        self.add('unrelated', (SIGNATURE_TAG + bytes(112)))
         row = self.db.query('SELECT text_location FROM data_text WHERE text_id=1')[0]
         (self.db.work / row['text_location']).unlink()
         self.assertEqual(self.merge()['queued_cpu'], 1)

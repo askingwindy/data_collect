@@ -11,9 +11,10 @@ import signal
 from struct import Struct
 
 import numpy as np
+from .signatures import SIGNATURE_TAG
 
 BUCKETS = tuple(f'{kind}_{i:02}.bin' for kind, n in
-                [('logic_band', 14), ('skel_band', 16), ('frag_shard', 16)] for i in range(n))
+                [('logic_band', 14), ('frag_shard', 16)] for i in range(n))
 POSTING = Struct('>QQ')
 HOT_LIMIT = 200
 BASE = 'signatures/base'
@@ -26,18 +27,18 @@ def active(bitmap, number):
 def split(rows):
     """Expand only the current batch. Zero is a valid hash, never a padding sentinel."""
     ids = np.fromiter((r[0] for r in rows), dtype='>u8', count=len(rows))
-    hashes = np.empty((len(rows), 62), dtype='>u8')
+    hashes = np.empty((len(rows), 46), dtype='>u8')
     lengths = np.empty(len(rows), dtype=np.uint8)
     for i, (_, blob) in enumerate(rows):
         if not valid_blob(blob):
             raise ValueError('Invalid compact signature length')
-        n = len(blob) // 8
-        hashes[i, :n] = np.frombuffer(blob, dtype='>u8')
-        lengths[i] = n - 30
-    for i in range(30):
+        n = (len(blob) - len(SIGNATURE_TAG)) // 8
+        hashes[i, :n] = np.frombuffer(blob[len(SIGNATURE_TAG):], dtype='>u8')
+        lengths[i] = n - 14
+    for i in range(14):
         yield np.column_stack((hashes[:, i], ids)).astype('>u8').tobytes()
     r, c = np.nonzero(np.arange(32) < lengths[:, None])
-    values = hashes[r, c + 30]
+    values = hashes[r, c + 14]
     del hashes, c
     for i in range(16):
         mask = (values & 15) == i
@@ -45,7 +46,8 @@ def split(rows):
 
 
 def valid_blob(blob):
-    return 240 <= len(blob) <= 496 and not len(blob) % 8
+    return (blob.startswith(SIGNATURE_TAG) and len(SIGNATURE_TAG) + 112 <= len(blob) <= len(SIGNATURE_TAG) + 368
+            and not (len(blob) - len(SIGNATURE_TAG)) % 8)
 
 
 def old_postings(path, expected):

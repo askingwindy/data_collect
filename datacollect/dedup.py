@@ -270,11 +270,11 @@ def restore(store, folder):
     sync_dir(folder)
 
 
-def _checked_signatures(store):
+def _checked_signatures(store, state='checked'):
     last = 0
     while True:
         texts = store.query("SELECT text_id,text_sha256,text_location,text_bytes,line_breaks FROM data_text "
-                            "WHERE text_id>%s AND dedup_state='checked' ORDER BY text_id LIMIT 1000", (last,))
+                            "WHERE text_id>%s AND dedup_state=%s ORDER BY text_id LIMIT 1000", (last, state))
         if not texts:
             return
         ids = [text['text_id'] for text in texts]
@@ -305,7 +305,7 @@ def _checked_signatures(store):
 
 
 def rebuild_index(store, *, limit=100000, workers=2):
-    """Reconstruct only acknowledged postings. Never dispatch pairs or drain the pending buffer."""
+    """Reconstruct acknowledged postings and refresh derived pending signatures, preserving age and state."""
     if min(limit, workers) < 1:
         raise ValueError('Invalid rebuild limits')
     folder = store.work / BASE
@@ -322,14 +322,22 @@ def rebuild_index(store, *, limit=100000, workers=2):
                 total += len(batch)
                 state['rebuilt'] = total
                 publish(scratch, state)
+            refreshed = 0
+            for number, blob in _checked_signatures(store, 'pending'):
+                with transaction(store):
+                    store.execute('UPDATE data_text_signature SET sig_blob=%s WHERE text_id=%s', (blob, number))
+                refreshed += 1
             if not total:
-                raise ValueError('No checked texts to rebuild')
+                if not refreshed:
+                    raise ValueError('No checked or pending texts to rebuild')
+                state, _, _ = stage(scratch, [], b'', workers)
+                publish(scratch, state)
             store.objects.backup_index(scratch, state['checksums'])
             for name in BUCKETS:
                 os.replace(scratch / name, (folder / name).with_suffix('.tmp'))
             publish(folder, state)
             return dict(rebuilt=total, postings=state['postings'], disk_bytes=state['disk_bytes'],
-                        oss_backup=store.objects.bucket is not None)
+                        refreshed_pending=refreshed, oss_backup=store.objects.bucket is not None)
 
 
 def merge_pending(store, *, limit=100000, workers=2, after_rename=None, min_pending=1, max_wait=0):
@@ -339,6 +347,9 @@ def merge_pending(store, *, limit=100000, workers=2, after_rename=None, min_pend
         folder = store.work / BASE
         if (folder / 'state.tmp').exists():
             finish_renames(folder)
+        manifest = folder / 'state.json'
+        if manifest.exists() and set(json.loads(manifest.read_bytes())['checksums']) != set(BUCKETS):
+            raise ValueError('Signature index layout differs; rebuild from final bodies before merging')
         if not (folder / 'state.json').exists() and not (folder / 'state.tmp').exists():
             if store.query("SELECT text_id FROM data_text WHERE dedup_state='checked' LIMIT 1"):
                 if store.mode != 'prod':

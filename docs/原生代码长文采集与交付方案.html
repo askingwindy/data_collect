@@ -223,11 +223,11 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
     <ol>
       <li>发现与补队<small>GH Archive 或原站盘点，按仓与 PR 批量登记</small></li>
       <li>采集与初筛<small>留存材料与许可，组装正文和来源清单</small></li>
-      <li>46 桶拉链归并<small>SSD 有序索引与批量派单</small></li>
+      <li>30 桶拉链归并<small>SSD 有序索引与批量派单</small></li>
       <li>全文核对<small>同仓异号分开，跨仓跨线查重</small></li>
       <li>入选与出包<small>核对证据、分片和随附统计</small></li>
     </ol>
-    <div id="cluster-sequence"><b>为什么保留签名？</b>　46 桶只找出疑似重合的两份正文。公用许可声明也可能命中。须按仓库身份与正文核对，不能用命中数代替重复率。</div>
+    <div id="cluster-sequence"><b>为什么保留签名？</b>　30 桶只找出疑似重合的两份正文。公用许可声明也可能命中。须按仓库身份与正文核对，不能用命中数代替重复率。</div>
   </div>
   <div id="execution-modes" class="modes">
     <p><b>本机验证</b> <code>dev</code><br>本机 MySQL 存业务记录，文件存于工作目录。Git 对象和原件在 T7，复验前先检查挂载。<a href="运行手册.md">本机准备与复验 ↗</a></p>
@@ -242,7 +242,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
     <article class="tech-card"><h3><b>T2</b>PR 如何取全</h3><p>以仓库全名和编号唯一定位。依次保留标题、已关闭的关联 Issue 与评论、变更说明、讨论、逐轮提交与补丁、评审和最终变更文件。无法定位的评审只进讨论一次。删除文件只保留补丁。</p></article>
     <article class="tech-card"><h3><b>T3</b>哪些小改动值得继续取件</h3><p>先查变更行数、文件、提交、讨论及关联 Issue，再按固定提交批查文件大小。改动少也可能引用很长的文件。证据不全或仅删除时保留详情取件，对预判短件按 1% 概率稳定抽审。</p></article>
     <article class="tech-card"><h3><b>T4</b>怎样核查许可与隐私</h3><p>按仓库、路径和实际 Git 对象复用根许可及适用的随附条款。许可改删、未知条款、来源冲突或专有 SDK 转复核。整条统一匿名代称，复查联系人、链接及嵌套元数据。字符串替换保留抽检线索。</p></article>
-    <article class="tech-card"><h3><b>T5</b>全等与近重如何区分</h3><p>最终正文按 SHA-256 查全等。46 桶只用于提名，逐对比较整条连续 5 词片段集合。当前采用 Jaccard ≥ 88% 或包含率 ≥ 70%。同仓异号 PR 免相似比较，不能经共同邻居间接合并。</p></article>
+    <article class="tech-card"><h3><b>T5</b>全等与近重如何区分</h3><p>最终正文按 SHA-256 查全等。30 桶只用于提名，逐对比较整条连续 5 词片段集合。当前采用 Jaccard ≥ 88% 或包含率 ≥ 70%。同仓异号 PR 免相似比较，不能经共同邻居间接合并。</p></article>
     <article class="tech-card"><h3><b>T6</b>最终检查哪些文件</h3><p>UTF-8 JSONL 每行仅含 id、text、meta。逐行复算正文摘要和 Qwen2.5 Token，核对 12 个有序元数据键、来源清单与批次统计。另核 metadata.csv、质检抽检报告和数据集 README。</p></article>
   </div>
   <p class="note">按脱敏后整条正文计数。剔除禁收内容、乱码、明显生成物、依赖副本、纯翻译 PR 和重复填充。原生连续性、工程深度及授权范围还需独立抽检。</p>
@@ -265,7 +265,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
           ├── 0..* data_review (item_id)   ───┤  来源级处理、脱敏记录、机器或独立质审与入选
           │                                   ▼ (多来源共享唯一正文 text_id)
           │                              data_text (text_id, UK text_sha256)
-          │                                   ├── 0..1 data_text_signature        待归并 240–496B 签名缓冲（归并后 DELETE）
+          │                                   ├── 0..1 data_text_signature        待归并 120–376B 签名缓冲（归并后 DELETE）
           │                                   ├── 0..* data_pair_review_task      按 (text_id_a &lt; text_id_b) 唯一配对任务
           │                                   ├── 0..* data_review (text_id)      热桶、直接配对与人工裁定
           │                                   ├── 0..1 data_selection             当前正式入选代表 PK(text_id) + UK(item_id)
@@ -354,7 +354,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
     <details class="entity" id="db-data_text" data-table="data_text">
       <summary><span class="identity"><strong>唯一正文</strong><code>data_text</code><small>一份唯一达长正文 · 8 字段</small></span>
       <span class="keys"><span><b>PK</b> <code>(text_id)</code></span><span class="uk"><b>UK</b> <code>(text_sha256)</code></span><span><b>IDX</b> <code>pending(dedup_state, text_id)</code></span><span><b>IDX</b> <code>by_length(text_bytes, line_breaks)</code></span></span>
-      <span class="rule">正文实体主表。<code>text_id</code> 即 46 桶二进制索引与有效位图键。<code>UNIQUE(text_sha256)</code> 裁决全等并发。</span></summary>
+      <span class="rule">正文实体主表。<code>text_id</code> 即 30 桶二进制索引与有效位图键。<code>UNIQUE(text_sha256)</code> 裁决全等并发。</span></summary>
       <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
         <div class="col-row"><code>text_id</code><span><code>BIGINT UNSIGNED</code><small>PK · 自增</small></span><span>唯一正文编号，直接写入 <code>signatures/base/*.bin</code> 的 8 字节 ID 槽位。</span></div>
         <div class="col-row"><code>text_sha256</code><span><code>BINARY(32)</code><small>NOT NULL · UK</small></span><span>清洗规范化后最终 UTF-8 正文的 SHA-256 摘要，采集后 0.1–0.2 ms 点查复用。</span></div>
@@ -363,17 +363,17 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
         <div class="col-row"><code>token_count</code><span><code>BIGINT UNSIGNED</code><small>NOT NULL</small></span><span>Qwen2.5 分词器对最终正文全文编码实测 Token 数（≥32,000）。</span></div>
         <div class="col-row"><code>text_location</code><span><code>VARCHAR(128)</code><small>NOT NULL</small></span><span>内容寻址相对键 <code>text/&lt;2hex&gt;/&lt;sha256&gt;.txt</code>。</span></div>
         <div class="col-row"><code>content_status</code><span><code>VARCHAR(32)</code><small>默认 'pending_review'</small></span><span>正文级状态：<code>pending_review / pending_dedup / pending_human / eligible / selected / rejected</code>。</span></div>
-        <div class="col-row"><code>dedup_state</code><span><code>ENUM('pending','checked')</code><small>默认 'pending'</small></span><span><code>pending</code> 待 46 桶归并。归并及必要 OSS 备份完成后标 <code>checked</code>。</span></div>
+        <div class="col-row"><code>dedup_state</code><span><code>ENUM('pending','checked')</code><small>默认 'pending'</small></span><span><code>pending</code> 待 30 桶归并。归并及必要 OSS 备份完成后标 <code>checked</code>。</span></div>
       </div>
     </details>
 
     <details class="entity" id="db-data_text_signature" data-table="data_text_signature">
       <summary><span class="identity"><strong>待归并签名缓冲</strong><code>data_text_signature</code><small>轻量待查重队列 · 3 字段</small></span>
       <span class="keys"><span><b>PK</b> <code>(text_id)</code></span></span>
-      <span class="rule">与 <code>data_text</code> 在同一短事务写入，46 桶归并并备份 OSS 后分 500 条 <code>DELETE</code>，表常驻体积极小。</span></summary>
+      <span class="rule">与 <code>data_text</code> 在同一短事务写入，30 桶归并并备份 OSS 后分 500 条 <code>DELETE</code>，表常驻体积极小。</span></summary>
       <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
         <div class="col-row"><code>text_id</code><span><code>BIGINT UNSIGNED</code><small>PK</small></span><span>对应待归并的 <code>data_text.text_id</code>。</span></div>
-        <div class="col-row"><code>sig_blob</code><span><code>VARBINARY(4096)</code><small>NOT NULL</small></span><span>240–496 字节大端紧凑载荷：14 组逻辑 + 16 组骨架 + 至多 32 个稀有片段（每项 8 字节）。</span></div>
+        <div class="col-row"><code>sig_blob</code><span><code>VARBINARY(4096)</code><small>NOT NULL</small></span><span>120–376 字节大端紧凑载荷：8 字节固定算法标记 + 14 组逻辑 + 至多 32 个稀有片段（每项 8 字节）。</span></div>
         <div class="col-row"><code>created_at</code><span><code>DATETIME(6)</code><small>默认当前时间</small></span><span>写入缓冲时间，用于观测积压年龄。</span></div>
       </div>
     </details>
@@ -562,11 +562,11 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
         <text x="109" y="233" class="nt">dedup: pending</text><text x="109" y="249" class="ns">已同事务写签名缓冲</text>
 
         <rect x="248" y="214" width="166" height="46" rx="6" class="node-ok"/>
-        <text x="331" y="233" class="nt">dedup: checked</text><text x="331" y="249" class="ns">已并入 46 桶且删缓冲</text>
+        <text x="331" y="233" class="nt">dedup: checked</text><text x="331" y="249" class="ns">已并入 30 桶且删缓冲</text>
 
         <rect x="26" y="274" width="388" height="40" rx="6" class="node"/>
-        <text x="220" y="291" class="nt">data_text_signature (PK text_id, 240–496B sig_blob)</text>
-        <text x="220" y="306" class="ns">新正文初筛通过 INSERT → 46 桶拉链归并 + OSS 备份 → 分 500 条 DELETE</text>
+        <text x="220" y="291" class="nt">data_text_signature (PK text_id, 120–376B sig_blob)</text>
+        <text x="220" y="306" class="ns">新正文初筛通过 INSERT → 30 桶拉链归并 + OSS 备份 → 分 500 条 DELETE</text>
 
         <rect x="466" y="212" width="144" height="46" rx="6" class="node"/>
         <text x="538" y="231" class="nt">pending_review</text><text x="538" y="247" class="ns">无未决配对 · 可质审</text>
@@ -654,7 +654,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
       <tr><th>原件与许可</th><td><code>raw/&lt;item_id&gt;/&lt;attempt_id&gt;.bin</code><br><code>rights/&lt;item_id&gt;/&lt;attempt_id&gt;.txt</code></td><td>按尝试号隔离，<code>x-oss-forbid-overwrite: true</code>（本地 <code>os.link</code>），重试不覆盖历史尝试。</td></tr>
       <tr><th>唯一达长正文</th><td><code>text/&lt;sha256前2位&gt;/&lt;text_sha256&gt;.txt</code></td><td>内容寻址，256 分目录防单目录过深。同文并发写 409 后强制回读逐字节核对。</td></tr>
       <tr><th>配对差异证据</th><td><code>pairs/&lt;text_id_a&gt;-&lt;text_id_b&gt;/&lt;evidence_sha256&gt;.json</code></td><td><code>a &lt; b</code>，仅存有界行区间、重合指标与核验依据，不含整篇正文。</td></tr>
-      <tr><th>46 桶主签名库</th><td><code>signatures/base/logic_band_00..13.bin</code><br><code>signatures/base/skel_band_00..15.bin</code><br><code>signatures/base/frag_shard_00..15.bin</code><br><code>signatures/base/state.json</code></td><td>本地 NVMe 热读写，<code>prod</code> 归并后逐桶覆盖备份 OSS 并回读核验 SHA-256，最后上传 <code>state.json</code>。</td></tr>
+      <tr><th>30 桶主签名库</th><td><code>signatures/base/logic_band_00..13.bin</code><br><code>signatures/base/frag_shard_00..15.bin</code><br><code>signatures/base/state.json</code></td><td>本地 NVMe 热读写，<code>prod</code> 归并后按当前清单与对象元数据跳过未变桶，变化桶用传输校验上传，最后上传 <code>state.json</code>。</td></tr>
       <tr><th>正式交付批次</th><td><code>delivery/&lt;batch_name&gt;/part-000001.jsonl</code><br><code>metadata.csv</code> / <code>质检抽检报告.md</code> / <code>README.md</code></td><td>完成后禁止覆写。第五层独立回读直接消费实际 JSONL，不用 <code>text/</code> 顶替。</td></tr>
     </tbody>
   </table>
@@ -671,7 +671,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
   <p id="implementation">采集、归并、全文核对、质审和出包通过 MySQL 与对象存储交接。以下时序标出每次写入、复核及中断恢复的位置。</p>
 
   <figure class="diagram-card" id="core-sequence-diagram">
-    <figcaption id="multi-sequence">核心时序图（采集入库 · 46 桶拉链归并 · 异步复核 · 入选出包） <small id="claim-sequence">dev 本地目录与 prod 自建 MySQL 和 OSS 共用同一套协议</small></figcaption>
+    <figcaption id="multi-sequence">核心时序图（采集入库 · 30 桶拉链归并 · 异步复核 · 入选出包） <small id="claim-sequence">dev 本地目录与 prod 自建 MySQL 和 OSS 共用同一套协议</small></figcaption>
     <div class="diagram-scroll">
       <svg viewBox="0 0 1040 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="DataCollect 端到端核心时序图">
         <defs>
@@ -717,7 +717,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
         <text x="510" y="34" class="at">对象存储 Objects</text><text x="510" y="51" class="as">本地工作根 / OSS</text>
 
         <rect x="635" y="14" width="168" height="48" rx="7" class="actor"/>
-        <text x="719" y="34" class="at">46 桶归并 Dedup</text><text x="719" y="51" class="as">单写入者 · 本地 SSD</text>
+        <text x="719" y="34" class="at">30 桶归并 Dedup</text><text x="719" y="51" class="as">单写入者 · 本地 SSD</text>
 
         <rect x="848" y="14" width="172" height="48" rx="7" class="actor-b"/>
         <text x="934" y="34" class="at">复核 / 选样 / 出包</text><text x="934" y="51" class="as">Review · Quality · Export</text>
@@ -740,7 +740,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
         <text x="112" y="140" class="mt">2. 固定 Git 提交，取全并组装脱敏 → SHA-256 点查 data_text</text>
 
         <line x1="305" y1="168" x2="102" y2="168" class="msg-ret"/>
-        <text x="112" y="162" class="mc">命中复用 text_id/token_count。未命中分词(≥32000)+低成本初筛+算 240–496B sig_blob</text>
+        <text x="112" y="162" class="mc">命中复用 text_id/token_count。未命中分词(≥32000)+低成本初筛+算 120–376B sig_blob</text>
 
         <line x1="100" y1="202" x2="508" y2="202" class="msg-s"/>
         <text x="112" y="196" class="mt">3. 先上传 raw/、rights/ 及新正文 text/&lt;2hex&gt;/&lt;sha256&gt;.txt 并回读校验</text>
@@ -750,20 +750,20 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
         <!-- Phase 2: 46-Bucket Zipper Merge -->
         <rect x="14" y="264" width="1012" height="170" rx="6" class="band-b"/>
-        <text x="24" y="283" class="btag-b">阶段二 · 46 桶 SSD 极速归并（单写入者 · 零 OSS 正文读盘 · 不阻塞采集）</text>
+        <text x="24" y="283" class="btag-b">阶段二 · 30 桶 SSD 极速归并（单写入者 · 零 OSS 正文读盘 · 不阻塞采集）</text>
 
         <line x1="719" y1="304" x2="307" y2="304" class="msg-b"/>
         <text x="322" y="298" class="mt">5. GET_LOCK('dc:merge:*') → 分页拉取待合签名缓冲 + 一致性快照建有效 text_id 位图</text>
 
         <path d="M719,324 L768,324 L768,348 L721,348" class="msg"/>
-        <text x="774" y="340" class="mt">6. 多进程 46 桶排序归并至 .tmp</text>
+        <text x="774" y="340" class="mt">6. 多进程 30 桶排序归并至 .tmp</text>
         <text x="774" y="355" class="mc">过滤废弃 ID · 混合热桶转复核</text>
 
         <line x1="719" y1="378" x2="307" y2="378" class="msg-b"/>
         <text x="322" y="372" class="mt">7. 跨桶去重产出候选对 (text_id_a, text_id_b) 与命中通道统计 → 批量入异步核对队列</text>
 
         <line x1="719" y1="414" x2="512" y2="414" class="msg-s"/>
-        <text x="524" y="408" class="mt">8. 46 桶原子 replace + 备份 OSS base/ 与 state.json → MySQL 分批标 checked 并删缓冲</text>
+        <text x="524" y="408" class="mt">8. 30 桶原子 replace + 备份 OSS base/ 与 state.json → MySQL 分批标 checked 并删缓冲</text>
 
         <rect x="14" y="446" width="1012" height="142" rx="6" class="band-s"/>
         <text x="24" y="465" class="btag-s">阶段三 · 异步配对复核（读取双方全文 → CPU 核对 → 标记复核去向）</text>
@@ -812,7 +812,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
   <details id="sha256">
     <summary id="dedup">五层去重与全等判重的四种情景</summary>
     <div id="eqdemo-root">
-      <p class="small">依次核实 1 来源身份（<code>native_key_sha256</code>）→ 2 正文全等（<code>data_text.text_sha256</code>）→ 3 同源线索 → 4 近重复（46 桶拉链归并 + 直接核对全文）→ 5 交付分片独立全量复验。</p>
+      <p class="small">依次核实 1 来源身份（<code>native_key_sha256</code>）→ 2 正文全等（<code>data_text.text_sha256</code>）→ 3 同源线索 → 4 近重复（30 桶拉链归并 + 直接核对全文）→ 5 交付分片独立全量复验。</p>
       <div class="eqdemo-controls" aria-label="选择全等判重情景">
         <button type="button" id="eqdemo-tab-hit" aria-controls="eqdemo-panel-hit" data-eqdemo-target="hit">命中已有正文</button>
         <button type="button" id="eqdemo-tab-clear" aria-controls="eqdemo-panel-clear" data-eqdemo-target="clear">未命中 · 新正文</button>
@@ -831,15 +831,15 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
         <p class="eqdemo-foot">若先入选代表后续失格，可从同 <code>text_id</code> 的其他合格来源改选，无需重新分词或重建近重复签名。</p>
       </div>
       <div class="eqdemo-panel" id="eqdemo-panel-clear" aria-labelledby="eqdemo-tab-clear">
-        <p class="eqdemo-case">02 <strong>摘要未命中，进入分词、初筛与 46 桶归并</strong></p>
+        <p class="eqdemo-case">02 <strong>摘要未命中，进入分词、初筛与 30 桶归并</strong></p>
         <div class="eqdemo-flow">
           <div class="eqdemo-node"><span>分词达长</span><strong>Qwen2.5 全文计数</strong><p>&lt;32,000 标 <code>rejected</code>，达到 32,000 后进入初筛。</p></div>
           <div class="eqdemo-arrow" aria-hidden="true">→</div>
-          <div class="eqdemo-node"><span>低成本初筛</span><strong>过滤明显不合格</strong><p>通过后本地生成 240–496B <code>sig_blob</code>，先上传 <code>text/</code> 并回读校验。</p></div>
+          <div class="eqdemo-node"><span>低成本初筛</span><strong>过滤明显不合格</strong><p>通过后本地生成 120–376B <code>sig_blob</code>，先上传 <code>text/</code> 并回读校验。</p></div>
           <div class="eqdemo-arrow" aria-hidden="true">→</div>
           <div class="eqdemo-node"><span>原子入库</span><strong>同事务写正文与签名</strong><p>同一短事务写入 <code>data_text</code>（<code>pending</code>）与 <code>data_text_signature</code>，交归并进程查近重复。</p></div>
         </div>
-        <p class="eqdemo-foot">摘要未命中仅排除完全重复，必须完成 46 桶近重复归并、质审与交付回读后才计入有效供给。</p>
+        <p class="eqdemo-foot">摘要未命中仅排除完全重复，必须完成 30 桶近重复归并、质审与交付回读后才计入有效供给。</p>
       </div>
       <div class="eqdemo-panel" id="eqdemo-panel-gap" aria-labelledby="eqdemo-tab-gap">
         <p class="eqdemo-case">03 <strong>命中已有正文，但当前来源许可/初筛拒收</strong></p>
@@ -869,6 +869,10 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
 <section id="issues">
   <h2><span>05</span>当前进度与实测验证</h2>
+  <h3 id="quota-signatures">额度与签名离线改造 <em>2026-12-21 · 421 项隔离回归通过</em></h3>
+  <p>提交父项改从固定 Git 对象读取，提交首屏最多 100 项。163 个既有 PR、8 仓、每批 10 条的预演，嵌套展开 827→318；首轮仍为 19 次，未发送请求或测实际扣点。8 个既有 PR 的完整材料与原件一致。平台提交成员、文件清单、合并事实与讨论分页保留，Wails 文件续页成本尚未消除。</p>
+  <p>代码移除骨架 16 桶，保留 14 逻辑桶与 16 片段分片，使用上文的 30 桶布局；原 dev 仍为旧 46 桶。454 个历史正文提名 861 对，其中 113 对仅由骨架提名，逐对复核均未达阈；该组索引可少 25.8% 字节，提名可少 13.1%，不是 70%。15 份真实正文的保留载荷逐字节一致，18 对受控达阈样例全部提名。单次签名耗时合计 1.209→0.828 秒；不代表独立召回或量产能力。</p>
+  <p>10,000 份模拟签名归并和重放一致。已有环境切换须显式重建最终正文的索引与待归并签名，保留待归并年龄、状态和历史暂缓。原库、原件与七批包未改，采集未恢复。真实扣点、生产多机与 OSS、人工审核及采购确认仍未完成。<a href="项目进度.md#额度与签名离线改造">本机结果与证据 ↗</a>　<a href="运行手册.md#签名布局切换">后续切换说明 ↗</a></p>
   <h3 id="local-fixes">十五项问题停采修复 <em>2026-12-21 · 417 项隔离回归通过</em></h3>
   <p>已修正缩放图标路径误判、逐条退避，补充审核查询联合索引。默认 64 MiB 本机处理预算在 Git 输出、累计补丁与待读文件、留存原件读取及组装前检查；超出仅本条失败，保留同号重试依据，不作为采购质量判退。现有 dev 未执行 DDL，采集没有恢复。</p>
   <p>归并先将同仓异号 PR 分组，再提名跨组关系和判断热桶；201 个同仓 PR 加 1 个外仓只提名 201 对。保留 46 桶及原判退门槛。精确五词集合改用共享词 ID，两份真实正文的比较结果与旧实现一致，单次峰值 RSS 48.7→41.8 MB，耗时 0.036→0.058 秒；内存有下降，不声称 CPU 提速。</p>

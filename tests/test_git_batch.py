@@ -66,6 +66,10 @@ class GitBatchTests(unittest.TestCase):
             self.assertEqual({f['path'] for f in source['licenses']},
                              {'LICENSE', 'gone/COPYING', 'src/LICENSE', 'src/a [b]/NOTICE',
                               'tmp/LICENSE', 'review/NOTICE'})
+            local_parents = [{k: v for k, v in c.items() if k != 'parents'} for c in commits]
+            derived = dict(source)
+            cache.read(derived, local_parents, changed)
+            self.assertEqual(derived, source)
             # A long path list can split a directory from its ancestors.
             dirs = {'.', 'src', 'src/a [b]'}
             entries = list(cache.tree_entries(head, dirs))

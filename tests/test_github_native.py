@@ -80,7 +80,9 @@ class GitHubTests(unittest.TestCase):
             queries = [json.loads(c.kwargs['body'])['query'] for c in pool.return_value.request.call_args_list]
         self.assertEqual([q.count('pullRequest(number:') for q in queries], [3, 1])
         self.assertIn('pullRequest(number:4)', queries[1])
-        self.assertIn('commits(first:12)', queries[0])
+        self.assertIn('commits(first:100)', queries[0])
+        self.assertNotIn('parents(', queries[0])
+        self.assertIn('files(first:100)', queries[0])
         self.assertIn('reviewThreads(first:8)', queries[0])
         self.assertEqual([json.loads(raw)['pr_id'] for raw, _, _ in results], ['target', 'fixed', 'last'])
         self.assertEqual([proof['graphql_cost'] for _, _, proof in results], [2, 1, 0])
@@ -100,12 +102,12 @@ class GitHubTests(unittest.TestCase):
         missing = row(3, commits=None, reviewThreads=False, closingIssuesReferences=-1)
         self.assertEqual(gh.first_pages([large, missing, {}]), [gh.FIRST] * 3)
         sizes = gh.first_pages([large, small])
-        self.assertEqual(sizes[0], dict(commits=18, reviewThreads=12, closingIssuesReferences=2))
+        self.assertEqual(sizes[0], dict(commits=100, reviewThreads=12, closingIssuesReferences=2))
         self.assertLessEqual(sum(map(gh.nested_connections, sizes)), 2 * gh.nested_connections(gh.FIRST))
-        # With only two spare child connections, a second issue fits but not
-        # another four threads or six commits. No partial expansion saves a page.
+        # Smaller commit counts release no child connections. With no spare
+        # thread/issue budget, retain their initial sizes.
         tight = row(2, commits=10)
-        self.assertEqual(gh.first_pages([large, tight])[0], dict(gh.FIRST, closingIssuesReferences=2))
+        self.assertEqual(gh.first_pages([large, tight])[0], dict(gh.FIRST))
         with patch.object(gh, 'graphql', return_value=dict(repository=repo())) as api:
             gh._repository('org/fixture', [1, 2], [large, small])
         first, second = api.call_args.args[0].split('p2:pullRequest')

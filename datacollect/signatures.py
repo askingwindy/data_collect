@@ -1,6 +1,5 @@
-"""Compact logic, renamed skeleton and locally rare contiguous fingerprints."""
+"""Whole-text logic and locally rare contiguous fingerprints."""
 from hashlib import blake2b
-import keyword
 import re
 
 import numpy as np
@@ -9,7 +8,8 @@ from .text import context_scan
 
 
 PAIR_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_$][\w$]*|(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)|==|!=|<=|>=|->|::|[^\s]')
-RESERVED = set(keyword.kwlist) | set('public private protected static final class interface struct const void int long double float boolean return if else while for switch case null true false new try catch throw throws package import using include'.split())
+# Fixed layout: whole-word logic bands followed by lexical fragments.
+SIGNATURE_TAG = b'word5-lf'
 
 
 def _grams(tokens, width):
@@ -48,9 +48,8 @@ IMPORT = re.compile(r'(?m)^[ \t]*(?:(?:import|from|using|package)\b|#\s*include\
 
 
 def signature(text, language):
-    # The lexical skeleton ignores literals, while logic and contiguous excerpts
-    # retain e.g. SQL statements embedded in source strings.
-    masked, regions, _ = context_scan(text, language)
+    # Preserve the established logic and fragment keys, including SQL in strings.
+    _, regions, _ = context_scan(text, language)
     pieces, start = [], 0
     for region in regions:
         if region['kind'] == 'comment':
@@ -59,11 +58,9 @@ def signature(text, language):
             start = b
     pieces.append(text[start:])
     tokens = PAIR_TOKEN.findall(IMPORT.sub('', ''.join(pieces))) or [text]
-    shape = PAIR_TOKEN.findall(IMPORT.sub('', masked)) or [text]
-    skeleton = ['ID' if t.isidentifier() and t not in RESERVED else t for t in shape]
     fragments, counts = np.unique(_grams(tokens, 20), return_counts=True)
     rare = fragments[counts == 1][:32]
-    return (_bands(np.unique(_grams(words(text) or [text], 5)), 14) + _bands(np.unique(_grams(skeleton, 5)), 16)
+    return (SIGNATURE_TAG + _bands(np.unique(_grams(words(text) or [text], 5)), 14)
             + rare.astype('>u8').tobytes())
 
 

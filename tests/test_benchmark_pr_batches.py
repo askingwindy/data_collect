@@ -46,7 +46,7 @@ class PrBenchmarkTests(unittest.TestCase):
         reports = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual(len({r['cohort_digest'] for r in reports}), 1)
         self.assertEqual([r['first_requests_planned'] for r in reports], [4, 4, 3, 2, 2])
-        self.assertEqual([r['first_nested_connections'] for r in reports], [264, 33, 33, 33, 33])
+        self.assertEqual([r['first_nested_connections'] for r in reports], [120, 10, 10, 10, 10])
         self.assertTrue(all(r['extra_top_level_pages_estimate'] == 2 and 'graphql_cost' not in r for r in reports))
 
     def test_choices_share_only_within_a_batch_and_report_missing_measurements(self):
@@ -62,11 +62,11 @@ class PrBenchmarkTests(unittest.TestCase):
         self.assertEqual(single['cohort_digest'], paired['cohort_digest'])
         self.assertEqual(paired['pinned_heads'], 0)
         self.assertEqual(paired['known_counts_by_field'], dict.fromkeys(gh.FIRST, 2))
-        self.assertEqual(single['extra_top_level_pages_estimate'], 3)
-        # The cheaper issue and thread expansions fit, but not 21 more parents.
+        self.assertEqual(single['extra_top_level_pages_estimate'], 2)
+        # Commit members fit in the first page; only threads/issues spend child budget.
         self.assertEqual(paired['avoided_top_level_pages_estimate'], 2)
-        self.assertEqual(paired['extra_pages_by_field_estimate'], {'commits': 1})
-        self.assertEqual(paired['first_nested_connections'], 26)
+        self.assertEqual(paired['extra_pages_by_field_estimate'], {})
+        self.assertEqual(paired['first_nested_connections'], 13)
 
     def test_follow_ups_and_one_missing_alias_get_same_material_and_actual_metering(self):
         repo = dict(id='R', nameWithOwner='Org/Sample', isPrivate=False, isFork=False, isMirror=False,
@@ -93,7 +93,7 @@ class PrBenchmarkTests(unittest.TestCase):
             actual = bench.measure(self.cohort, 5, False, dynamic)
         self.assertEqual(actual, expected)
         self.assertEqual(len(actual), 2)
-        self.assertIn('commits(first:12)', queries[0])
+        self.assertIn('commits(first:100)', queries[0])
         self.assertIn('commits(first:1)', queries[2])
         self.assertEqual((dynamic['fallbacks'], dynamic['page_requests'], dynamic['paged_pr']), (1, 1, 1))
         self.assertEqual((dynamic['graphql_requests'], dynamic['graphql_cost'], dynamic['graphql_unknown']), (3, 9, 0))

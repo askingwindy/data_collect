@@ -12,6 +12,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from datacollect.signature_index import stage, publish, BUCKETS
+from datacollect.signatures import SIGNATURE_TAG
 
 
 def benchmark(count, workers, root):
@@ -38,15 +39,15 @@ def benchmark(count, workers, root):
         rng = random.Random(20261219)
         rows = []
         for n in range(count):
-            blob = rng.randbytes(496)
+            blob = SIGNATURE_TAG + rng.randbytes(368)
             if n < 201:
-                blob = bytes(8) + blob[8:]
+                blob = SIGNATURE_TAG + bytes(8) + blob[16:]
             if 201 <= n < 401 and n % 2 == 0:
-                blob = rows[-1][1][:16] + blob[16:]
+                blob = rows[-1][1][:24] + blob[24:]
             rows.append((n + 1, blob))
         bitmap = bytes([255]) * (count // 8 + 1)
         report = dict(scope='synthetic signatures only, no SQL, alignment, model or OSS',
-                      workers=workers, signatures=count, input_bytes=count * 496, runs=[])
+                      workers=workers, signatures=count, input_bytes=count * 376, runs=[])
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             folder = Path(tmp)
             for operation in ('initial', 'replay'):
@@ -56,7 +57,7 @@ def benchmark(count, workers, root):
                 publish(folder, state)
                 end = time.perf_counter()
                 disk = sum((folder / name).stat().st_size for name in BUCKETS)
-                assert disk == state['disk_bytes'] == 16 * 62 * count
+                assert disk == state['disk_bytes'] == 16 * 46 * count
                 assert set(pairs) == {(n, n+1) for n in range(202, min(count, 401), 2)}
                 assert all(h == dict(logic=2, skel=0, frag=0) for h in pairs.values())
                 if count >= 201:

@@ -455,7 +455,7 @@ COMMENT = 'id author{login} createdAt body url'
 CONNECTIONS = {
     'comments': COMMENT,
     'reviews': COMMENT + ' commit{oid} state submittedAt',
-    'commits': 'commit{oid message parents(first:1){nodes{oid}}}',
+    'commits': 'commit{oid message}',
     'files': 'path changeType',
     'closingIssuesReferences': 'id number title body author{login} url repository{nameWithOwner isPrivate}',
     'reviewThreads': 'id comments(first:10){' + PAGE + ' nodes{' + COMMENT + ' path originalCommit{oid} diffHunk}}',
@@ -481,10 +481,10 @@ def pr_batch_size():
     return int(value)
 
 
-# No inventory hint: size the first page conservatively. Each commit or thread
-# has one child connection, and an issue has both closure events and comments.
-FIRST = {'commits': 12, 'reviewThreads': 8, 'closingIssuesReferences': 1}
-CHILDREN = {'commits': 1, 'reviewThreads': 1, 'closingIssuesReferences': 2}
+# Commit parents come from verified Git objects. Commit nodes have no child
+# connection; fill a page without spending nested connection budget.
+FIRST = {'commits': 100, 'reviewThreads': 8, 'closingIssuesReferences': 1}
+CHILDREN = {'commits': 0, 'reviewThreads': 1, 'closingIssuesReferences': 2}
 ISSUE_DISCUSSION = ' ' + connection('timelineItems', CLOSE, first=4) + ' ' + connection('comments', COMMENT, first=32)
 PULL_HEADER = '''{ id number title body author{login} createdAt closedAt
     state merged mergedAt mergeCommit{oid} headRefOid changedFiles '''

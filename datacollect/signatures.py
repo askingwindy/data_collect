@@ -73,12 +73,29 @@ def words(text):
 
 
 def overlap(left_text, right_text):
-    """Verify sets of actual five-word tuples. Fingerprints nominate but do not decide."""
+    """Exact five-word sets using shared integer IDs, with no fingerprint collisions."""
+    vocabulary = {}
+
+    def token_ids(text):
+        for match in re.finditer(r'\w+', text):
+            token = match[0]
+            number = vocabulary.get(token)
+            if number is None:
+                number = len(vocabulary) + 1
+                if number > np.iinfo(np.uint32).max:
+                    raise ValueError('Too many distinct words in a comparison')
+                vocabulary[token] = number
+            yield number
+
     def windows(text):
-        tokens = words(text)
-        return {tuple(tokens[i:i+5]) for i in range(len(tokens)-4)}
+        tokens = np.fromiter(token_ids(text), dtype=np.uint32)
+        if len(tokens) < 5:
+            return np.empty(0, dtype='V20')
+        # Opaque records compare all five IDs exactly. Their byte sort order is immaterial.
+        grams = np.lib.stride_tricks.sliding_window_view(tokens, 5)
+        return np.unique(np.ascontiguousarray(grams).view('V20').ravel())
     a, b = windows(left_text), windows(right_text)
-    common = len(a & b)
+    common = len(np.intersect1d(a, b, assume_unique=True))
     shorter = min(len(a), len(b))
     union = len(a) + len(b) - common
     return dict(left=len(a), right=len(b), shared=common, jaccard=common / union if union else 0,

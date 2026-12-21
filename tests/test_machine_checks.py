@@ -71,11 +71,12 @@ DOC = ("The scheduler assigns each request to a worker.\n"
 
 def evaluate(text=CODE, rights=MIT, key='src/model.py', witness='LICENSE', kind='repo',
              rights_pin=PIN, proof_updates=None, extra_licenses=(), delete_only=False,
-             commits=None, review_comments=(), mutate=None, **updates):
+             commits=None, review_comments=(), mutate=None, extra_files=(), **updates):
     data = material(kind, text=text)
     data['licenses'] = [dict(path=witness, text=rights.decode(errors='replace')), *extra_licenses]
     if kind == 'repo':
         data['files'][0]['path'] = key
+        data['files'].extend(extra_files)
     if commits:
         data['commits'] = commits
     if review_comments:

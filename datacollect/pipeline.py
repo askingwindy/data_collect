@@ -16,6 +16,7 @@ from .github_native import FIELDS, PullLimit, collect, normalize, license_url, p
 from .generated import generated_header
 from .http_client import MAX_WAIT, HostDeferred, github_wait, retry_delay
 from .objects import text_key
+from .resources import check_bytes
 from .signatures import signature
 from .store import Store, TaskOwnershipError
 from .text import length_status, same_text
@@ -164,6 +165,7 @@ def fetch(store, row):
     if not row.get('raw_location') and not row.get('rights_location'):
         return collect(store, row)
     note = json.loads(row['boundary_note'])
+    check_bytes(row['expected_bytes'])
     raw = store.objects.read(row['raw_location'])
     rights = store.objects.read(row['rights_location'])
     if (note['rights_url'] != row['rights_url'] or note['rights_location'] != row['rights_location']
@@ -300,6 +302,7 @@ def _process(store, row, counter, fetcher, batch_tail):
         raise ValueError('Retained original differs from registered length')
     retain(store, row, raw, rights, boundary)
     row.update(row['_retained'])
+    check_bytes(len(raw))
     try:
         try:
             text, note = build(row, raw)

@@ -213,7 +213,7 @@ def _artifact_path(value, match):
         return False
     name = match[0]
     if name.endswith('.png'):
-        return value.endswith('.appiconset/', 0, start) and _ICON_SCALE.fullmatch(name) is not None
+        return (start == 0 or value[start - 1] == '/') and _ICON_SCALE.fullmatch(name) is not None
     for directory, pattern in (('snapshots/', _SNAPSHOT_ID), ('patches/', _PACKAGE_PATCH)):
         if value.endswith(directory, 0, start):
             pos = start - len(directory)

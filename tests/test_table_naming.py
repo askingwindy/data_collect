@@ -17,6 +17,8 @@ class SchemaStore(Store):
         if sql.startswith('SELECT COLUMN_NAME FROM information_schema.COLUMNS'):
             return [dict(COLUMN_NAME=column) for column in ('owner_node', 'owner_until')]
         if 'information_schema.STATISTICS' in sql:
+            if 'SELECT COLUMN_NAME' in sql:
+                return [dict(COLUMN_NAME=c) for c in ('item_id', 'text_id', 'check_name')]
             return [{'1': 1}]
         if 'information_schema.TABLES' not in sql:
             raise AssertionError(sql)

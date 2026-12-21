@@ -1,8 +1,17 @@
 """Relative object keys shared by dev files and the configured OSS prefix."""
 from contextlib import contextmanager
+from base64 import b64encode
+from hashlib import md5, file_digest
+import json
 from pathlib import Path
 import os
 import tempfile
+
+MULTIPART_BYTES = 64 * 1024 * 1024
+
+
+def content_md5(data):
+    return b64encode(md5(data, usedforsecurity=False).digest()).decode('ascii')
 
 
 def text_key(digest):
@@ -67,14 +76,19 @@ class Objects:
             raise OSError(f'OSS read failed for {key}') from exc
 
     def put(self, key, data):
-        """Publish once, including the concurrent equal-content case. Check actual bytes."""
+        """Check transport on upload; compare existing bytes only after a name conflict."""
         checked(key)
         if self.bucket is None:
             from .pipeline import write_once
             write_once(self.root / key, data)
+            if self.read(key) != data:
+                raise ValueError(f'Object readback differs: {key}')
+            return key
         else:
             try:
-                self.bucket.put_object(self.prefix + key, data, headers={'x-oss-forbid-overwrite': 'true'})
+                self.bucket.put_object(self.prefix + key, data,
+                                       headers={'x-oss-forbid-overwrite': 'true', 'Content-MD5': content_md5(data)})
+                return key
             except Exception as exc:
                 if getattr(exc, 'status', None) != 409:
                     raise OSError(f'OSS write failed for {key}') from exc
@@ -102,23 +116,54 @@ class Objects:
             target.parent.mkdir(parents=True, exist_ok=True)
             os.link(source, target)
         else:
-            self.bucket.put_object_from_file(self.prefix + key, str(source),
-                                             headers={'x-oss-forbid-overwrite': 'true'})
+            self._upload_file(key, Path(source), {'x-oss-forbid-overwrite': 'true'})
+
+    def _upload_file(self, key, path, headers):
+        """Use bounded parts, each checked by OSS; keep the SDK's CRC checks enabled."""
+        size = path.stat().st_size
+        full_key = self.prefix + checked(key)
+        with path.open('rb') as stream:
+            if size <= MULTIPART_BYTES:
+                digest = b64encode(file_digest(stream, lambda: md5(usedforsecurity=False)).digest()).decode('ascii')
+                stream.seek(0)
+                return self.bucket.put_object(full_key, stream, headers=dict(headers, **{'Content-MD5': digest}))
+            import oss2
+            upload_id = self.bucket.init_multipart_upload(full_key, headers=headers).upload_id
+            try:
+                parts = []
+                # Stay under OSS's 10,000-part limit for very large indexes.
+                part_size = max(MULTIPART_BYTES, (size + 9999) // 10000)
+                while data := stream.read(part_size):
+                    number = len(parts) + 1
+                    result = self.bucket.upload_part(full_key, upload_id, number, data,
+                                                     headers={'Content-MD5': content_md5(data)})
+                    parts.append(oss2.models.PartInfo(number, result.etag))
+                return self.bucket.complete_multipart_upload(full_key, upload_id, parts, headers=headers)
+            except BaseException:
+                try:
+                    self.bucket.abort_multipart_upload(full_key, upload_id)
+                except Exception:
+                    pass
+                raise
 
     def backup_index(self, folder, checksums):
         """Only the replaceable signature index may overwrite OSS keys. Publish the manifest last."""
         if self.bucket is None:
             return
-        from hashlib import file_digest
         from .signature_index import BASE
+        prior = {}
+        if self.exists(BASE + '/state.json'):
+            prior = json.loads(self.read(BASE + '/state.json'))['checksums']
         for name in [*checksums, 'state.json']:
             path = folder / name
             key = BASE + '/' + checked(name)
-            self.bucket.put_object_from_file(self.prefix + key, str(path))
-            with self.local(key) as copy, copy.open('rb') as stream:
-                expected = checksums.get(name)
-                if expected is None:
-                    if stream.read() != path.read_bytes():
-                        raise ValueError('Index backup manifest differs')
-                elif file_digest(stream, 'sha256').hexdigest() != expected:
-                    raise ValueError(f'Index backup differs: {name}')
+            with path.open('rb') as stream:
+                digest = file_digest(stream, 'sha256').hexdigest()
+            if name in checksums and digest != checksums[name]:
+                raise ValueError(f'Local index differs: {name}')
+            if name in checksums and prior.get(name) == digest and self.exists(key):
+                head = self.bucket.head_object(self.prefix + key)
+                if (head.headers.get('x-oss-meta-sha256') == digest
+                        and int(head.headers.get('Content-Length', '-1')) == path.stat().st_size):
+                    continue
+            self._upload_file(key, path, {'x-oss-meta-sha256': digest})

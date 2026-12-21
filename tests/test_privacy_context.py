@@ -10,11 +10,11 @@ class PrivacyContextTests(unittest.TestCase):
         from datacollect.source_filter import content_reason
         for path in ['patches/my-lib@3.2.1.patch', 'src/snapshots/db__run@check_3.yaml.snap',
                      'backlog/tasks/id-42 - Replace-@org-foo-bar-with-other-tool.md',
-                     'asset/AppIcon.appiconset/icon-60@2x.png']:
+                     'asset/AppIcon.appiconset/icon-60@2x.png', 'images/icon-20@2x.png', 'notes/a@2x.png']:
             self.assertFalse(find_pii_candidates(path), path)
             self.assertFalse(find_pii_candidates('https://host/a/' + quote(path)), path)
             self.assertEqual(find_pii_candidates(path + ' user@example.org'), {'email'})
-        for path in ['notes/a@2x.png', 'src/snapshots/name@user.snap',
+        for path in ['notes/author@private.png', 'src/snapshots/name@user.snap',
                      'tasks/id-2 - author@example.md', 'patches/name@private.patch',
                      'icons.appiconset/icon@2x.png.org', 'xpatches/name@2.0.1.patch']:
             self.assertIn('email', find_pii_candidates(path), path)

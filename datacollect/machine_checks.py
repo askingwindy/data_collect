@@ -4,6 +4,7 @@ from hashlib import sha1, sha256
 import json
 from pathlib import PurePosixPath
 import re
+import tomllib
 
 from .git_material import LICENSE
 from .repository_licenses import GRANTS
@@ -49,6 +50,9 @@ def _scope(row, rights, data, paths, proof, grant, approved):
                     return 'multiple'
                 approved[path] = body
     root = rights.decode('utf-8-sig').strip()
+    dual = (not grant and witness in ('LICENSE-MIT', 'LICENSE-APACHE') and _dual_license(data, inventory))
+    if dual:
+        approved.update({p: body for p, body in inventory.items() if p in ('LICENSE-MIT', 'LICENSE-APACHE')})
     for path, body in inventory.items():
         if path in approved or path == witness or str(PurePosixPath(path).parent) not in folders:
             continue
@@ -67,6 +71,9 @@ def _scope(row, rights, data, paths, proof, grant, approved):
 # The MIT/BSD attribution preamble is checked separately. Unknown edits stay pending.
 # MIT (standard / webpack punctuation), BSD-3 (SciPy / PHP), Apache (JAX / TiDB appendix).
 _TERMS = {
+    # SPDX complete grant texts: https://spdx.org/licenses/BSD-2-Clause and /ISC
+    'a63ef1112ebbd402f4b08567180951af8e947e407c24ee835882c6ffa65195d0': 'BSD-2-Clause',
+    'a2a686418bbdbf37f28aaf01ff3aef45cfe077a641470465923c8c23fcbe08f9': 'ISC',
     '56959050891f7b737ac4e803051170c7197f02df73d80bd9a78d968e305bf558': 'MIT',
     '5dea8f4a0be8c5c7e0394ee2e39f37bea931431924ee635bb50411c59045223c': 'MIT',
     '44aca940e68f81e4afc7821c4d6e720a3b81db685e24d72c63dbe2c78aafe2e3': 'BSD-3-Clause',
@@ -89,7 +96,7 @@ def _apache_template(body):
 
 def _copyright(line):
     # Do not discard a free-form sentence as part of the holder's name.
-    line = re.sub(r' \(https?://[\w.-]+/[\w./-]+\)', '', line)
+    line = re.sub(r' \(https?://[\w.-]+/[\w./-]+\)', '', line).rstrip('.')
     if re.search(r'\.\s|\b(?:except|unless|only|under|for|licen[cs]\w*|terms?|conditions?|must|shall|'
                  r'may|not|no|use[sd]?|restrict\w*|grant\w*|permission\w*|(?:re)?distribut\w*|commercial|'
                  r'sale|prohibit\w*|forbid\w*|requir\w*|fees?|payments?|[al]?gpl\w*|bsd|apache|mit)\b', line):
@@ -99,21 +106,22 @@ def _copyright(line):
 
 
 def _family(rights):
+    declared = None
     try:
         original = rights.decode('utf-8-sig').strip()
     except UnicodeDecodeError:
         return None
     declaration = original.lower()
-    start = re.search(r'(?m)^[ \t]*(?:permission is hereby granted|redistribution and use in source)', declaration)
+    start = re.search(r'(?m)^[ \t]*(?:permission is hereby granted|permission to use, copy|redistribution and use in source)', declaration)
     if start:
         prefix = declaration[:start.start()].strip()
         lines = [line.strip() for line in prefix.splitlines() if line.strip()]
-        expected = 'MIT' if start[0].strip().startswith('permission') else 'BSD-3-Clause'
-        title = r'(?:the )?mit license(?: \(mit\))?' if expected == 'MIT' else r'(?:the )?bsd 3-clause license'
+        title = (r'(?:the )?mit license(?: \(mit\))?|isc license|'
+                 r'(?:the )?bsd [23]-clause (?:"simplified" |"new" or "revised" )?license')
         if lines and re.fullmatch(title, lines[0]):
-            lines.pop(0)
+            declared = lines.pop(0)
         elif lines and re.fullmatch(title, lines[-1]):
-            lines.pop()
+            declared = lines.pop()
         if lines and re.fullmatch(r'all rights reserved\.?', lines[-1]):
             lines.pop()
         # A corporate attribution can use "YEAR to present" and end in
@@ -145,26 +153,46 @@ def _family(rights):
         standard = standard.replace('the above copyright notice, this list of conditions, and the following disclaimer',
                                     'the above copyright notice, this list of conditions and the following disclaimer')
         family = _TERMS.get(sha256(standard.encode()).hexdigest())
+    if family and declared:
+        named = ('MIT' if 'mit' in declared else 'ISC' if 'isc' in declared else
+                 'BSD-2-Clause' if '2-clause' in declared else 'BSD-3-Clause')
+        if named != family:
+            return None
     return family
 
 
+def _dual_license(data, inventory):
+    """Two complete grants plus an explicit root package OR declaration."""
+    if (_family((inventory.get('LICENSE-MIT') or '').encode()) != 'MIT'
+            or _family((inventory.get('LICENSE-APACHE') or '').encode()) != 'Apache-2.0'):
+        return False
+    manifest = next((f.get('text') for f in data['files'] if f['path'] == 'Cargo.toml'), None)
+    try:
+        expression = tomllib.loads(manifest or '').get('package', {}).get('license', '')
+    except tomllib.TOMLDecodeError:
+        return False
+    return expression in ('MIT OR Apache-2.0', 'Apache-2.0 OR MIT')
+
+
 def _conflicting_terms(text, family, *, prose=False, root_license=None):
+    families = family.split(' OR ') if family else []
     # Include embedded notices beyond the file header, e.g. a second component's grant.
     lines = [line.strip().lstrip('#/*- ').rstrip(' */') for line in text.splitlines()]
     for line in lines:
-        if family == 'Apache-2.0' and line in (
+        if 'Apache-2.0' in families and line in (
                 'Licensed under the Apache License, Version 2.0 (the "License");',
                 'distributed under the License is distributed on an "AS IS" BASIS,'):
             continue
         declaration = re.match(r'(?i)^(?:released|distributed|licensed) under\s+(?:the\s+)?(.*)', line)
         if declaration:
             allowed = {'MIT': r'MIT(?: licen[cs]e)?', 'BSD-3-Clause': r'BSD[- ]3-clause(?: licen[cs]e)?',
+                       'BSD-2-Clause': r'BSD[- ]2-clause(?: licen[cs]e)?', 'ISC': r'ISC(?: licen[cs]e)?',
                        'Apache-2.0': r'Apache(?:[- ]2\.0| licen[cs]e,? version 2\.0)'}
             label = declaration[1].rstrip('.')
             link = re.fullmatch(r'\[([^\[\]]+)\]\((?:\./)?([^()/\s]+)\)', label)
             if link and link[2] == root_license:
                 label = link[1]
-            if not family or not re.fullmatch(allowed[family], label, re.I):
+            if not families or not any(re.fullmatch(allowed[f], label, re.I) for f in families):
                 return True
         if re.match(r'(?i)^(?:permission to use, copy|permission is hereby granted|'
                     r'redistribution and use in source|keep this notice in all copies|'
@@ -174,11 +202,13 @@ def _conflicting_terms(text, family, *, prose=False, root_license=None):
         if not prose and re.fullmatch(r'(?i)[al]?gpl(?:v?\d(?:\.\d)?)?', line):
             return True
     for expression in re.findall(r'(?im)SPDX-License-Identifier:[ \t]*([^\n]*)', text):
-        if expression.rstrip(' \t*/').lower() != family.lower():
+        choices = expression.rstrip(' \t*/').lower().split(' or ')
+        if not choices or any(choice not in [f.lower() for f in families] for choice in choices):
             return True
     patterns = {'MIT': r'mit licen[cs]e', 'BSD-3-Clause': r'bsd[- ](?:3-clause|style|licen[cs]e)',
+                'BSD-2-Clause': r'bsd[- ]2-clause(?: licen[cs]e)?', 'ISC': r'isc licen[cs]e',
                 'Apache-2.0': r'apache(?: license|[- ]2\.0)(?:,? version 2\.0)?'}
-    return any(name != family and any(re.fullmatch(pattern, line, re.I) for line in lines)
+    return any(name not in families and any(re.fullmatch(pattern, line, re.I) for line in lines)
                for name, pattern in patterns.items())
 
 
@@ -359,6 +389,8 @@ def assess(row, text, rights, note, raw):
         reasons.append('additional_license_review')
     witness = proof['license_path'] if scope == 'root' else None
     family = (grant.family if scope == 'root' else None) if grant else _family(rights)
+    if scope == 'root' and {'LICENSE-MIT', 'LICENSE-APACHE'} <= approved.keys():
+        family = 'Apache-2.0 OR MIT'
     payloads = [(f['path'], f['text']) for f in files if approved.get(f['path']) != f['text']]
     payloads.extend((path, _patch_body(diff, context=True)) for path, diff in patches)
     payloads.extend((path, body) for _, path, body in hunks)

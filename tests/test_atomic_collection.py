@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 import pymysql
 
-from datacollect.objects import Objects, pair_key, text_key
+from datacollect.objects import Objects, pair_key, text_key, content_md5
 from datacollect.pipeline import process, run
 from datacollect.github_native import candidate
 from datacollect.store import Store, TaskOwnershipError
@@ -28,7 +28,13 @@ class ObjectTests(unittest.TestCase):
             local.put(key, b'{}')
             client.get_object.return_value.read.return_value = b'{}'
             self.assertEqual(remote.put(key, b'{}'), key)
-            client.put_object.assert_called_once_with('corpus/'+key, b'{}', headers={'x-oss-forbid-overwrite':'true'})
+            client.put_object.assert_called_once_with('corpus/'+key, b'{}', headers={
+                'x-oss-forbid-overwrite':'true', 'Content-MD5': content_md5(b'{}')})
+            client.get_object.assert_not_called()
+            conflict = Exception('exists')
+            conflict.status = 409
+            client.put_object.side_effect = conflict
+            self.assertEqual(remote.put(key, b'{}'), key)
             client.get_object.return_value.read.return_value = b'wrong'
             with self.assertRaises(ValueError):
                 remote.put(key, b'{}')

@@ -1,8 +1,9 @@
 """Single index writer, independent of the collection queue and whole-text comparisons."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from hashlib import file_digest, sha256
 from itertools import islice
+from itertools import combinations, product
 import json
 import os
 import shutil
@@ -118,6 +119,41 @@ def hold_hot_buckets(store, hot):
         for number in members:
             by_text[number][name, key] = reason
     return _record_hot(store, by_text)
+
+
+def source_groups(store, groups, fresh):
+    """Partition PR siblings before pair expansion or the hot-bucket decision."""
+    from .signature_index import HOT_LIMIT
+    sources = _sources(store, {n for _, _, members in groups for n in members})
+    found, hot = Counter(), []
+    for name, key, members in groups:
+        partitions = defaultdict(list)
+        for n in members:
+            aliases = sources[n]
+            # Only unambiguous PR bodies can share an exempt partition.
+            if len(aliases) == 1 and aliases[0]['kind'] == 'pr':
+                group_key = aliases[0]['project'].lower()
+            else:
+                group_key = n
+            partitions[group_key].append(n)
+        blocks = []
+        for block in partitions.values():
+            if len(block) > 1 and not exempt_group(sources[n] for n in block):
+                blocks.extend([[n] for n in block])
+            else:
+                blocks.append(block)
+        old_counts = [sum(n not in fresh for n in block) for block in blocks]
+        work = 0
+        for (a, old_a), (b, old_b) in combinations(zip(blocks, old_counts), 2):
+            work += len(a) * len(b) - old_a * old_b
+            if work > HOT_LIMIT * (HOT_LIMIT - 1) // 2:
+                break
+        if work > HOT_LIMIT * (HOT_LIMIT - 1) // 2:
+            hot.append((name, key, members))
+            continue
+        for a, b in combinations(blocks, 2):
+            found.update(tuple(sorted((x, y))) for x, y in product(a, b) if x in fresh or y in fresh)
+    return found, hot
 
 
 def _record_hot(store, by_text):
@@ -314,7 +350,8 @@ def merge_pending(store, *, limit=100000, workers=2, after_rename=None, min_pend
         if len(rows) < min_pending and oldest < max_wait:
             return dict(batch=0, waiting=len(rows), oldest_seconds=oldest, malformed=malformed)
         bits = bitmap(store)
-        state, pairs, hot = stage(folder, rows, bits, workers)
+        state, pairs, hot = stage(folder, rows, bits, workers,
+                                 resolve_groups=lambda groups, fresh: source_groups(store, groups, fresh))
         state['malformed'] = malformed
         state['new_hot_holds'] = hold_hot_buckets(store, hot)
         state['queued_cpu'] = dispatch(store, pairs)

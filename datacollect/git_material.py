@@ -5,12 +5,15 @@ import fcntl
 import os
 import re
 import subprocess
+import tempfile
+import time
 from hashlib import sha1
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 
 from .github_native import SHA, project_name
 from .source_filter import PR_FILE_LIMIT, path_reason
+from .resources import check_bytes
 
 
 LICENSE = re.compile(r'(?:licen[cs]es?|copying|copyright|notice)(?:[-._].*)?$', re.I)
@@ -44,8 +47,31 @@ class GitObjects:
     def git(self, *args, data=None):
         cmd = ['git', '--literal-pathspecs', *args]
         try:
-            result = subprocess.run(cmd, cwd=self.root, input=data, capture_output=True, timeout=1800,
-                                    env=dict(os.environ, GIT_TERMINAL_PROMPT='0', LC_ALL='C'))
+            # Bound output before materializing a diff or batch of blobs in memory.
+            with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors, \
+                    tempfile.TemporaryFile() as input_file:
+                input_file.write(data or b'')
+                input_file.seek(0)
+                with subprocess.Popen(cmd, cwd=self.root, stdin=input_file, stdout=output, stderr=errors,
+                                      env=dict(os.environ, GIT_TERMINAL_PROMPT='0', LC_ALL='C')) as child:
+                    started = time.monotonic()
+                    try:
+                        while child.poll() is None:
+                            check_bytes(os.fstat(output.fileno()).st_size + os.fstat(errors.fileno()).st_size)
+                            if time.monotonic() - started > 1800:
+                                raise subprocess.TimeoutExpired(cmd, 1800)
+                            try:
+                                child.wait(timeout=0.02)
+                            except subprocess.TimeoutExpired:
+                                pass
+                        check_bytes(os.fstat(output.fileno()).st_size + os.fstat(errors.fileno()).st_size)
+                    except BaseException:
+                        child.kill()
+                        child.wait()
+                        raise
+                    output.seek(0)
+                    errors.seek(0)
+                    result = subprocess.CompletedProcess(cmd, child.returncode, output.read(), errors.read())
         except subprocess.TimeoutExpired as error:
             raise TimeoutError(f'Git {args[0]} timed out') from error
         if result.returncode:
@@ -351,10 +377,13 @@ class GitObjects:
             if not source.get('domain') and first and first[0]:
                 source['repository_readme'] = self.root_readme(first[0])
             source['commits'] = []
+            patch_bytes = 0
             for commit, ids in zip(commits, parents, strict=True):
                 sha = commit['oid']
                 parent = ids[0] if ids else None
                 patches = self.patches(sha, parent)
+                patch_bytes += sum(len(p.get('diff', '').encode()) for p in patches)
+                check_bytes(patch_bytes)
                 for other in ids[1:]:
                     # A non-net path identical to another parent (mode, blob, or
                     # absence) is a sync, not evidence of independent PR work.
@@ -374,6 +403,7 @@ class GitObjects:
             ancestors = {str(p) for path in paths for p in PurePosixPath(path).parents}
         else:
             targets = ancestors = None
+            patch_bytes = 0
 
         files, licenses, load = {}, [], []
         for entry in self.tree_entries(head, ancestors):
@@ -405,7 +435,9 @@ class GitObjects:
             entry['size'] = sizes[entry['blob']]
             if targets is not None and entry['size'] > PR_FILE_LIMIT and entry not in licenses:
                 entry['why'] = 'oversize'
-        self.blobs([e for e in load if 'why' not in e])
+        retained = [e for e in load if 'why' not in e]
+        check_bytes(patch_bytes + sum(e['size'] for e in retained))
+        self.blobs(retained)
         if targets is not None:
             for path, status in targets.items():
                 if status == 'deleted':

@@ -165,6 +165,12 @@ class Store:
         if present:
             for statement in self._queue_ddl():
                 self.execute(statement)
+            columns = self.query("SELECT COLUMN_NAME FROM information_schema.STATISTICS "
+                                 "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='data_review' "
+                                 "AND INDEX_NAME='by_item' ORDER BY SEQ_IN_INDEX")
+            if [r['COLUMN_NAME'] for r in columns] != ['item_id', 'text_id', 'check_name']:
+                drop = 'DROP INDEX by_item, ' if columns else ''
+                self.execute('ALTER TABLE data_review ' + drop + 'ADD KEY by_item (item_id,text_id,check_name)')
 
     def set_metadata(self, item_id, *, public_date=None, author=None, vuln_related=None, reviewer, basis):
         """Record explicitly verified optional facts; never change assigned metadata."""
@@ -573,8 +579,6 @@ class Store:
         outcome = 'deferred' if deferred else 'failed'
         self.conn.begin()
         try:
-            delay = max((d for d in delays.values() if d is not None), default=0)
-            due = self.query('SELECT TIMESTAMPADD(SECOND,%s,NOW(6)) AS due', (delay,))[0]['due']
             for row in rows:
                 item = row['item_id']
                 try:
@@ -584,7 +588,8 @@ class Store:
                     continue
                 status = 'queued' if delays[item] is not None else 'failed'
                 self.execute("UPDATE data_candidate SET status=%s,reason=%s,lease_until=NULL,worker=NULL,"
-                             "next_run_at=%s WHERE item_id=%s", (status, reason, due, item))
+                             "next_run_at=TIMESTAMPADD(SECOND,%s,NOW(6)) WHERE item_id=%s",
+                             (status, reason, delays[item] or 0, item))
                 self.execute("UPDATE data_collection_attempt SET outcome=%s,reason=%s,ended_at=NOW(6) "
                              "WHERE attempt_id=%s", (outcome, reason, row['attempt_id']))
                 self.event(item, 'processing', outcome, reason)

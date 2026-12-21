@@ -73,15 +73,23 @@ class IndexTests(unittest.TestCase):
             bucket = Mock()
             objects = Objects(root, bucket, 'corpus')
             saved = {}
-            def put(key, path):
-                saved[key] = Path(path).read_bytes()
-            bucket.put_object_from_file.side_effect = put
+            metadata = {}
+            def put(key, stream, headers):
+                saved[key] = stream.read()
+                metadata[key] = dict(headers, **{'Content-Length': str(len(saved[key]))})
+            bucket.put_object.side_effect = put
+            bucket.object_exists.side_effect = lambda key: key in saved
+            bucket.head_object.side_effect = lambda key: Mock(headers=metadata[key])
             bucket.get_object_to_file.side_effect = lambda key, path: Path(path).write_bytes(saved[key])
             bucket.get_object.side_effect = lambda key: io.BytesIO(saved[key])
             state, _, _ = stage(root, [(1, bytes(240))], b'\x02', 1)
             publish(root, state)
             objects.backup_index(root, state['checksums'])
             self.assertEqual(list(saved)[-1], f'corpus/{BASE}/state.json')
+            bucket.put_object.reset_mock()
+            objects.backup_index(root, state['checksums'])
+            self.assertEqual(bucket.put_object.call_count, 1)  # manifest only
+            bucket.get_object_to_file.assert_not_called()
             restored = root/'restored'
             dedup.restore(Mock(objects=objects), restored)
             for name in BUCKETS:
@@ -344,13 +352,15 @@ merge_pending(Store(), workers=1, after_rename=kill)
         root = self.db.work
         bucket = Mock()
         remote = {f'corpus/{BASE}/{name}': raw for name, raw in prior.items()}
-        def put(key, path):
-            remote[key] = Path(path).read_bytes()
-        def interrupt(key, path):
+        def put(key, stream, headers):
+            remote[key] = stream.read()
+        def interrupt(key, stream, headers):
             if key.endswith(BUCKETS[2]):
                 raise OSError('interrupted upload')
-            put(key, path)
-        bucket.put_object_from_file.side_effect = interrupt
+            put(key, stream, headers)
+        bucket.put_object.side_effect = interrupt
+        bucket.object_exists.side_effect = lambda key: key in remote
+        bucket.head_object.return_value.headers = {}
         bucket.get_object_to_file.side_effect = lambda key, path: Path(path).write_bytes(remote[key])
         bucket.get_object.side_effect = lambda key: io.BytesIO(
             remote[key] if key in remote else (root / key.removeprefix('corpus/')).read_bytes())
@@ -365,7 +375,7 @@ merge_pending(Store(), workers=1, after_rename=kill)
         with self.assertRaisesRegex(OSError, 'interrupted upload'):
             dedup.rebuild_index(self.db, workers=1, limit=1)
         self.assertFalse((self.db.work / BASE / 'state.json').exists())
-        bucket.put_object_from_file.side_effect = put
+        bucket.put_object.side_effect = put
         result = dedup.rebuild_index(self.db, workers=1, limit=1)
         self.assertEqual((result['rebuilt'], result['oss_backup']), (2, True))
         self.assertEqual(before, self.tasks())

@@ -69,7 +69,7 @@ def old_postings(path, expected):
         raise ValueError(f'Corrupted signature bucket {path.name}')
 
 
-def stage_bucket(path, expected, packed, bitmap):
+def stage_bucket(path, expected, packed, bitmap, grouped=False):
     """A worker writes only a disposable sibling. The parent alone publishes files."""
     values = np.frombuffer(packed, dtype='>u8').reshape(-1, 2)
     order = np.lexsort((values[:, 1], values[:, 0]))
@@ -82,7 +82,7 @@ def stage_bucket(path, expected, packed, bitmap):
     def emit(key):
         if fresh.isdisjoint(group):
             return
-        if len(group) > HOT_LIMIT:
+        if grouped or len(group) > HOT_LIMIT:
             hot.append((path.name, key, group.copy()))
         elif len(group) > 1:
             pairs.update((a, b) for a, b in combinations(group, 2) if a in fresh or b in fresh)
@@ -152,7 +152,7 @@ def _finish_bucket():
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 
-def stage(folder, rows, bitmap, workers):
+def stage(folder, rows, bitmap, workers, resolve_groups=None):
     """Merge one bounded batch with the entire historical index, retaining all historical IDs."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -166,6 +166,8 @@ def stage(folder, rows, bitmap, workers):
     def collect(result):
         nonlocal total
         name, checksum, count, found, unresolved = result
+        if resolve_groups is not None:
+            found, unresolved = resolve_groups(unresolved, {n for n, _ in rows})
         sums[name] = checksum
         total += count
         stream = name.split('_')[0]
@@ -175,7 +177,8 @@ def stage(folder, rows, bitmap, workers):
             pairs[pair][stream] += hits
         hot.extend(unresolved)
 
-    jobs = ((folder / name, prior.get(name), data, bitmap) for name, data in zip(BUCKETS, split(rows)))
+    jobs = ((folder / name, prior.get(name), data, bitmap, resolve_groups is not None)
+            for name, data in zip(BUCKETS, split(rows)))
     if workers == 1:
         for job in jobs:
             collect(stage_bucket(*job))

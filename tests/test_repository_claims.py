@@ -19,6 +19,22 @@ from scripts import discover_github
 @unittest.skipUnless(os.getenv('DATACOLLECT_MYSQL_TESTS') == '1' and
                      os.getenv('DATACOLLECT_DB_NAME') == 'datacollect_engine_test', 'Isolated MySQL only')
 class RepositoryClaimTests(unittest.TestCase):
+    def test_batch_failures_keep_independent_delays_and_upgrade_review_index(self):
+        ids = [self.a.register(candidate('fixture/retry', number=n)) for n in (1, 2, 3)]
+        rows = self.a.claim_batch(ids, 'fixture', pr_limit=3)
+        self.assertEqual(len(rows), 3)
+        self.a.fail_downloads(rows, 'synthetic connection failure', dict(zip(ids, (10, 60, None))))
+        delayed = self.a.query('SELECT item_id,status,TIMESTAMPDIFF(SECOND,NOW(6),next_run_at) AS delay '
+                               'FROM data_candidate WHERE item_id IN %s ORDER BY item_id', (ids,))
+        self.assertEqual([r['status'] for r in delayed], ['queued', 'queued', 'failed'])
+        self.assertTrue(8 <= delayed[0]['delay'] <= 10)
+        self.assertTrue(58 <= delayed[1]['delay'] <= 60)
+        self.a.execute('ALTER TABLE data_review DROP INDEX by_item, ADD KEY by_item (item_id)')
+        self.a.init()
+        columns = self.a.query("SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() "
+                               "AND TABLE_NAME='data_review' AND INDEX_NAME='by_item' ORDER BY SEQ_IN_INDEX")
+        self.assertEqual([r['COLUMN_NAME'] for r in columns], ['item_id', 'text_id', 'check_name'])
+
     def setUp(self):
         admin = Store()
         self.addCleanup(admin.close)

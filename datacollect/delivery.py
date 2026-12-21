@@ -62,7 +62,7 @@ def qualified_sources(store, planned):
         for mapping in window:
             item, number = mapping['item_id'], mapping['text_id']
             row, chosen = rows.get(item), selected.get(item)
-            reviews, blockers, cutoff = parse_review_state(sources[item], item)
+            reviews, blockers, cutoff = parse_review_state(sources[item], item, number)
             pending, reset = parse_text_issues(issues[number])
             decisions = [r for r in reviews if r['text_id'] == number
                          and r['check_name'] in ('independent_quality', 'machine_quality')]

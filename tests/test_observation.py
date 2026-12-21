@@ -77,10 +77,10 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(result['unscreened_ready_bodies'],1)
         self.assertEqual(result['deferred_ready_bodies'],1)
 
-    def test_auto_closure_and_continuous_disallowed_before_any_command(self):
+    def test_continuous_disallowed_before_any_command(self):
         with TemporaryDirectory() as folder:
             runner=Mock()
-            for option in ('--allow-low-overlap','--continuous','--interval','--interval=30'):
+            for option in ('--continuous','--interval','--interval=30'):
                 with self.assertRaises(ValueError):
                     run_cycle(dict(commands=[dict(name='first',argv=['x']),dict(name='cpu',argv=['x',option])]),folder,runner=runner)
             runner.assert_not_called()
@@ -184,10 +184,22 @@ class ObservationTests(unittest.TestCase):
             runner.assert_called_once()
             self.assertEqual(summarize([cycle],60)['interrupted_cycles'],1)
 
+    def test_readback_deltas_distinguish_lines_gaps_and_failures(self):
+        def event(t,pr,repo,failed):
+            summary=supply_metrics(dict(total=dict(internal_verified=pr+repo,failed_attempts=failed),
+                lines=dict(pr=dict(internal_verified=pr),repo=dict(internal_verified=repo))))
+            return dict(start=t,end=t,stages=[dict(name='poll',start=t,end=t,ok=True,supply=summary)])
+        report=summarize([event(0,1,2,1),event(3600,4,1,4)],60)
+        self.assertEqual(report['internally_verified_change'],2)
+        self.assertEqual(report['line_verified_change'],dict(pr=3,repo=-1))
+        self.assertEqual(report['failed_attempt_change'],3)
+        self.assertFalse(report['coverage_complete'])
+        self.assertGreater(report['uncovered_seconds'],0)
+
     def test_wall_clock_deadline_uses_first_successful_readback_and_actual_backlog(self):
         def event(start,end,states,ready):
             total=dict(registered=20,counted=15,qualified=11,unique_texts=10,statuses={'failed':2},
-                       pair_states=states,llm_recommendation={'count':1})
+                       pair_states=states,pair_comparisons={'count':1})
             sample=supply_metrics(dict(total=total,targets=[]))
             sample['ready_unique_bodies']=ready
             return dict(start=start,end=end,stages=[dict(name='status',start=start,end=end,ok=True,supply=sample)])
@@ -205,9 +217,25 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(result['review_backlog_change'],1)
         self.assertEqual(result['latest_supply']['review_backlog'],5)
         self.assertEqual(result['net_ready_bodies_per_hour'],-4)
-        self.assertEqual(result['latest_supply']['llm_recommendation'],{'count':1})
+        self.assertEqual(result['latest_supply']['pair_comparisons'],{'count':1})
         self.assertEqual(result['latest_supply']['failed'],2)
         self.assertIsNone(summarize([first],1800)['net_ready_bodies_per_hour'])
+
+    def test_recorded_pause_runs_no_commands_and_is_not_a_failure(self):
+        from scripts import observe_single
+        with TemporaryDirectory() as folder:
+            path=Path(folder)
+            config=path/'commands.json'
+            config.write_text(json.dumps(dict(commands=[dict(name='read',argv=['status'])])))
+            with (patch.object(observe_single,'run_cycle') as run,
+                  patch('sys.argv',['observe_single.py','--config',str(config),'--output',folder,
+                                    '--mark-pause']),patch('builtins.print')):
+                observe_single.main()
+            run.assert_not_called()
+            summary=json.loads((path/'summary.json').read_text())
+            self.assertEqual(summary['paused_cycles'],1)
+            self.assertFalse(summary['coverage_complete'])
+            self.assertEqual(summary['failed_stage_observations'],0)
 
     def test_already_complete_resume_does_not_start_new_commands(self):
         from scripts import observe_single

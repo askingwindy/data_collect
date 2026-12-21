@@ -64,6 +64,10 @@ def supply_metrics(report):
             network_retry.add(number)
             if complete:
                 network_recovered.add(number)
+    line_keys = ('registered','complete','qualified','checked','machine_selected',
+                 'independent_selected','assigned','internal_verified','failed_attempts')
+    lines = {kind: {k: values.get(k) for k in line_keys}
+             for kind,values in report.get('lines',{}).items() if kind in ('pr','repo')}
     return dict(ready_text_ids=sorted(ready), ready_unique_bodies=len(ready),
                 unscreened_ready_bodies=len(unscreened), deferred_ready_bodies=len(ready - unscreened),
                 reviewed_unique_bodies=len(reviewed),selected_unique_bodies=len(selected),
@@ -71,7 +75,8 @@ def supply_metrics(report):
                 exact_excess=total.get('exact_excess'), pending_merge=total.get('pending_merge'),
                 checked=total.get('checked'), checked_open_pair_bodies=len(checked_open),
                 unique_bodies=total.get('unique_texts'),pair_states=states,**pair_counts,
-                llm_recommendation=total.get('llm_recommendation'),
+                pair_comparisons=total.get('pair_comparisons'),
+                lines=lines,
                 target=total.get('target'),registered=total.get('registered'),counted=total.get('counted'),
                 qualified=total.get('qualified'),over_limit=total.get('over_limit', 0),failed=total.get('statuses',{}).get('failed',0),
                 failed_attempts=total.get('failed_attempts'),statuses=total.get('statuses'),
@@ -81,7 +86,7 @@ def supply_metrics(report):
                 machine_selected=total.get('machine_selected', 0),
                 independent_selected=total.get('independent_selected', 0),
                 machine_deferred=total.get('machine_deferred', 0),
-                internally_verified_sources=total.get('internal_verified', 0),
+                internally_verified_sources=total.get('internal_verified'),
                 retry_items=len(retry_items),recovered_items=len(recovered),
                 retry_recovery_rate=len(recovered)/len(retry_items) if retry_items else None,
                 network_retry_items=len(network_retry),network_recovered_items=len(network_recovered),
@@ -113,9 +118,9 @@ def run_cycle(config, output, *, runner=subprocess.run, now=time.time, stop=None
     for spec in config['commands']:
         argv=spec.get('argv')
         if (not isinstance(argv,list) or not argv or not all(isinstance(v,str) for v in argv)
-                or any(v.split('=',1)[0] in ('--allow-low-overlap','--continuous','--interval') for v in argv)
+                or any(v.split('=',1)[0] in ('--continuous','--interval') for v in argv)
                 or not re.fullmatch('[A-Za-z0-9_-]+',spec.get('name',''))):
-            raise ValueError('Use named one-pass argv commands with automatic closure disabled')
+            raise ValueError('Use named one-pass argv commands')
     output=Path(output)
     output.mkdir(parents=True,exist_ok=True)
     cycle=dict(start=now(),stages=[],interval_seconds=config.get('interval_seconds'))
@@ -203,6 +208,7 @@ def recent_throughput(samples, times, duration=900):
                 qualified=change('qualified'), exact_excess=change('exact_excess'),
                 counted_per_minute=60*counted/span if span > 0 and counted is not None else None,
                 unique_bodies=change('unique_bodies'), selected=change('selected_sources'),
+                internally_verified=change('internally_verified_sources'),
                 network_requests=change('network_requests'), source_requests=change('source_requests'),
                 rights_requests=change('rights_requests'), rights_cache_hits=change('rights_cache_hits'),
                 cpu_backlog_peak=max(cpu, default=None), cpu_change=change('cpu_backlog'),
@@ -247,6 +253,8 @@ def summarize(events, interval, duration=86400, malformed_lines=0):
     start=samples[0] if samples else {}
     latest=samples[-1] if samples else {}
     interrupted=sum(bool(e.get('interrupted')) for e in events)
+    # Absence of a readback is not proof that sampling was intentionally paused.
+    pauses = sum(event.get('paused') is True for event in events)
     span=timed_samples[-1]['end']-timed_samples[0]['end'] if samples else 0
     # A successful first readback may finish seconds after the process started.
     # If an endpoint failed, still end the run at its deadline and flag coverage.
@@ -279,16 +287,21 @@ def summarize(events, interval, duration=86400, malformed_lines=0):
         observed_seconds=max(0,elapsed-missing),uncovered_seconds=missing,gaps=gaps,malformed_lines=malformed_lines,
         readback_elapsed_seconds=span,target_seconds=duration,remaining_seconds=max(0,duration-(endpoint-baseline)),
         coverage_complete=elapsed>=duration and len(events)>1 and not gaps and not malformed_lines
-                          and not interrupted and not failed_stages and valid_endpoints and not readback_gaps,
-        interrupted_cycles=interrupted,
+                          and not interrupted and not pauses and not failed_stages and valid_endpoints and not readback_gaps,
+        interrupted_cycles=interrupted,paused_cycles=pauses,
         valid_initial_final_readbacks=valid_endpoints,readback_gaps=readback_gaps,failed_stage_observations=failed_stages,
         stable_production_claim=False,unresolved_command_failures=failed,command_recoveries=recoveries,
         latest_stages=last,latest_supply=latest,
         recent_throughput=recent_throughput(samples,[stage['end'] for stage in timed_samples]),
         net_ready_body_change=delta_ready,net_ready_bodies_per_hour=per_hour(delta_ready),
         newly_ready_text_ids=sorted(set(latest.get('ready_text_ids',[]))-set(start.get('ready_text_ids',[]))) if samples else [],
-        selected_source_change=latest.get('selected_sources',0)-start.get('selected_sources',0) if samples else None,
-        assigned_source_change=latest.get('assigned_sources',0)-start.get('assigned_sources',0) if samples else None,
+        selected_source_change=delta('selected_sources'),assigned_source_change=delta('assigned_sources'),
+        internally_verified_change=delta('internally_verified_sources'),
+        internally_verified_per_hour=per_hour(delta('internally_verified_sources')),
+        failed_attempt_change=delta('failed_attempts'),
+        line_verified_change={kind: latest['lines'][kind]['internal_verified']-start['lines'][kind]['internal_verified']
+            for kind in ('pr','repo') if all(type(sample.get('lines',{}).get(kind,{}).get('internal_verified')) is int
+                                              for sample in (start,latest))},
         new_unique_body_delta=delta_unique,new_pair_task_delta=delta_pairs,
         new_pair_tasks_per_hour=per_hour(delta_pairs),pair_backlog_change=delta_backlog,
         pair_backlog_change_per_hour=per_hour(delta_backlog),

@@ -229,7 +229,7 @@ class SupplyTests(unittest.TestCase):
         dedup.dispatch(self.db, {(a,b): dict(logic=1)})
         total = supply_report(self.db)['total']
         self.assertEqual((total['target'], total['registered'], total['unique_texts']), (3, 3, 3))
-        self.assertEqual(total['llm_recommendation']['total_pairs'], 1)
+        self.assertEqual(total['pair_comparisons']['total_pairs'], 1)
 
     def test_full_comparison_is_a_marker_without_model_dispatch(self):
         first, a = self.add('first')
@@ -240,28 +240,25 @@ class SupplyTests(unittest.TestCase):
                                   "LEFT JOIN data_review r ON r.review_id=p.result_review_id")
             return _review_routes(self.db, {a: tasks, b: tasks})
         self.assertEqual(summary()['routes'], {'awaiting_cpu': 1})
-        self.assertIsNone(summary()['recommended_fraction'])
         result = pair_review.verify_one(self.db, 'cpu')
         self.assertEqual(result['status'], 'done')
         self.assertEqual(result['decision'], 'duplicate')
         self.assertEqual(summary()['routes'], {'cpu_closed': 1})
         self.assertEqual(summary()['full_comparisons'], 1)
-        self.assertEqual(summary()['recommended'], 0)
         self.assertFalse(self.db.query("SELECT * FROM data_review WHERE check_name IN ('pair_llm_call','pair_model')"))
         self.assertEqual(sum(r['content_status'] == 'rejected' for r in self.db.items([first, second])), 1)
 
-    def test_model_and_hot_bucket_require_separate_decisions_and_new_quality_for_both_sources(self):
+    def test_pair_and_hot_bucket_require_separate_decisions_and_new_quality_for_both_sources(self):
         first, a = self.add('a')
         other, b = self.add('b', 'other')
         self.quality(first)
-        self.pair(a, b)
-        model = pair_review.consume(self.db, 'model', lambda *args, **kwargs: dict(decision='duplicate', reason='fixture'))
+        task = self.pair(a, b)
         dedup.hold(self.db, b, None, 'hot_bucket', 'fixture bucket')
         reviews = list_text_reviews(self.db, b)['reviews']
         hot = next(r['review_id'] for r in reviews if r['check_name'] == 'hot_bucket')
         with self.assertRaises(ValueError):
             resolve_text(self.db, a, 'independent', 'fixture', 'wrong text', review_id=hot)
-        result = resolve_text(self.db, b, 'independent', 'fixture', 'both distinct', review_id=model['review_id'])
+        result = resolve_text(self.db, b, 'independent', 'fixture', 'both distinct', task_id=task)
         self.assertEqual([r['content_status'] for r in result['texts']], ['pending_review', 'pending_human'])
         self.assertEqual(text_issues(self.db, b)[0][0]['review_id'], hot)
         self.assertEqual(self.db.query('SELECT * FROM data_selection'), [])
@@ -277,7 +274,7 @@ class SupplyTests(unittest.TestCase):
             self.quality(other)
         self.assertEqual(list_text_reviews(self.db), dict(reviews=[], pairs=[]))
 
-    def test_model_queue_reject_requires_intact_evidence_and_does_not_clear_other_pairs(self):
+    def test_manual_queue_reject_requires_intact_evidence_and_does_not_clear_other_pairs(self):
         _, a = self.add('a')
         _, b = self.add('b', 'b')
         _, c = self.add('c', 'c')
@@ -290,10 +287,10 @@ class SupplyTests(unittest.TestCase):
             resolve_text(self.db, a, 'reject', 'fixture', 'bad evidence', task_id=task)
         (self.folder / key).write_bytes(evidence)
         result = resolve_text(self.db, a, 'reject', 'fixture', 'confirmed duplicate', task_id=task)
-        self.assertEqual([r['content_status'] for r in result['texts']], ['rejected', 'pending_model'])
-        active = pair_review.claim(self.db, 'model')
+        self.assertEqual([r['content_status'] for r in result['texts']], ['rejected', 'pending_dedup'])
+        self.assertIsNone(pair_review.claim(self.db, 'cpu'))
         with self.assertRaises(ValueError):
-            resolve_text(self.db, b, 'independent', 'fixture', 'already claimed', task_id=active['task_id'])
+            resolve_text(self.db, b, 'independent', 'fixture', 'already resolved', task_id=task)
 
     def test_concurrent_resolution_removes_selection_and_marks_assigned_batch(self):
         item, a = self.add('a')

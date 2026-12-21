@@ -13,7 +13,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 DIRECTORY = ROOT / 'work/dev/native/continuous'
 GITHUB_TOKEN = 'DATACOLLECT_GITHUB_TOKEN'
-ORDER = ('feeder', 'collect', 'merge', 'cpu', 'low', 'quality', 'metrics')
+ORDER = ('feeder', 'collect', 'merge', 'cpu', 'quality', 'metrics')
 PARALLEL = {'collect': ['-m', 'datacollect', 'run'], 'cpu': ['scripts/verify_pairs.py']}
 
 

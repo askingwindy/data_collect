@@ -1,5 +1,5 @@
-"""Real local MySQL fixtures, disposable files and injected model/OSS adapters."""
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+"""Real local MySQL fixtures, disposable files and injected OSS adapters."""
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import io
 import json
@@ -16,20 +16,9 @@ from unittest.mock import Mock, patch
 
 from datacollect import dedup, pair_review
 from datacollect.objects import Objects, text_key
-from datacollect.screening import Candidate, compare_candidate_pair, development_pairs, evaluation_counts
 from datacollect.signature_index import BASE, BUCKETS, POSTING, stage, publish
 from datacollect.signatures import signature, overlap
-from datacollect.store import Store, TaskOwnershipError
-
-
-def controls():
-    cases = []
-    with TemporaryDirectory() as tmp:
-        for name, left, right, expected in development_pairs():
-            rows = [(i, signature('\n'.join(lines), 'Python')) for i, lines in enumerate((left, right), 1)]
-            state, pairs, hot = stage(Path(tmp), rows, b'\x06', 1)
-            cases.append(dict(case=name, detected=(1, 2) in pairs, expected=expected))
-    return evaluation_counts(cases)
+from datacollect.store import Store
 
 
 def verify_worker(n):
@@ -41,89 +30,6 @@ def verify_worker(n):
 
 
 class IndexTests(unittest.TestCase):
-    def test_large_anchor_fallback(self):
-        lines = [f'    result_{i} = operation_{i}(input_{i}, factor_{i})\n' for i in range(60000)]
-        left = Candidate('a', ''.join(lines), dict(primary_language='Python'))
-        right = Candidate('b', ''.join(lines[10000:25000]), left.source)
-        with patch('datacollect.screening.difflib.SequenceMatcher') as matcher:
-            start = time.perf_counter()
-            report = compare_candidate_pair(left, right)
-            self.assertLess(time.perf_counter() - start, .5)
-            matcher.assert_not_called()
-        self.assertEqual(report['lexical_mode'], 'bounded_anchor_fallback')
-        self.assertTrue(report['body_relationship_evidence'])
-        self.assertGreater(report['containment']['logic'], .95)
-        self.assertEqual(report['literal_evidence']['pairs'][0]['matched_right_lines'], 15000)
-
-    def test_ab_isolates_changed_streams_and_counts_only_single_skeleton(self):
-        from scripts.eval_signature_ab import encode, pairs, spill, winnow
-        import numpy as np
-        text = ''.join(f'x_{i} = call({i}, b_{i})\n' for i in range(400))
-        base = signature(text, 'Python')
-        self.assertEqual(encode(text, 'Python', 'baseline_r4'), base)
-        five = encode(text, 'Python', 'skel_r5')
-        self.assertEqual((five[:112], five[240:]), (base[:112], base[240:]))
-        self.assertNotEqual(five[112:240], base[112:240])
-        local = encode(text, 'Python', 'winnow_only_swap')
-        self.assertEqual(local[:240], five[:240])
-        self.assertNotEqual(local[240:], five[240:])
-        grams = np.array([3, 0, 1, 0, 5, 4, 3, 8, 9, 2], dtype=np.uint64)
-        for w in range(1, len(grams)+1):
-            expected = sorted(set(min(grams[i:i+w]) for i in range(len(grams)-w+1)))
-            self.assertEqual(winnow(grams, w).tolist(), expected)
-        # A hot band, three skeleton collisions, one reinforced by a fragment at a different ordinal.
-        data = np.zeros(201, dtype=[('logic4', 'u8', (1,)), ('skel4', 'u8', (1,)),
-                                   ('window', 'u8', (2,)), ('window_size', 'u1')])
-        data['skel4'][3:, 0] = np.arange(1, 199)
-        data['window_size'][:2] = [1, 2]
-        data['window'][1] = [2, 0]
-        with TemporaryDirectory() as folder:
-            names = ('logic4', 'skel4', 'window')
-            hot = [spill(data, k, Path(folder), ['Python']*201, [False]*201)[0] for k in names]
-            self.assertEqual(hot, [{(0, 0)}, set(), set()])
-            self.assertEqual(dict(pairs(Path(folder), names)), {1: False, 2: True, 203: True})
-
-    def test_ab_all_arms_and_sliding_shift(self):
-        import numpy as np
-        from scripts.eval_signature_ab import streams, winnow
-        grams = np.array([300, 12, 4, 9, 8, 3, 11, 15], dtype=np.uint64)
-        moved = np.r_[np.array([200, 300], dtype=np.uint64), grams]
-        self.assertTrue(set(winnow(grams, 3)) <= set(winnow(moved, 3)))
-        self.assertEqual(winnow(grams, 3, 1).tolist(), [3])
-        parts = streams('def f(x): return x + 1', 'Python')[0]
-        for key, blob in parts.items():
-            if key.startswith(('logic', 'skel')):
-                self.assertEqual(len(blob), 112 if key.startswith('logic') else 128)
-
-    def test_ab_streaming_matches_index_and_skips_bad_input(self):
-        from argparse import Namespace
-        from scripts.eval_signature_ab import run
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = ''.join(f'item_{i} = call({i})\n' for i in range(120))
-            bodies = [source, '# updated\n'+source, 'unrelated = something_else()\n']
-            docs = [(root / str(i), 'Python') for i in range(4)]
-            for (path, _), body in zip(docs, bodies):
-                path.write_text(body)
-            rows = [(i, signature(body, 'Python')) for i, body in enumerate(bodies, 1)]
-            _, pairs, _ = stage(root/'index', rows, b'\x0e', 1)
-            args = Namespace(seed=1, workers=2, samples=1, window=128, cap=32, guard_samples=0,
-                             verify_pairs=True)
-            report = run([docs[-1], *docs[:-1]], root, args)
-            baseline = report['configs']['baseline_r4']
-            self.assertEqual((report['documents'], report['skipped']), (3, 1))
-            self.assertEqual(baseline['nominated_pairs'], len(pairs))
-            self.assertEqual((baseline['near_pairs'], report['union_extra']), (1, 1))
-            self.assertEqual(len(baseline['controlled']), 6)
-
-    def test_fixed_development_pairs_including_full_rename(self):
-        report = controls()
-        self.assertEqual((report['true_positives'], report['true_negatives']), (5, 2), report)
-        # A common template can nominate a pair. It must not suffice to reject it.
-        for name, left, right, expected in development_pairs():
-            verified = overlap('\n'.join(left), '\n'.join(right))['duplicate']
-            self.assertEqual(verified, expected and name != 'extensive_renaming')
-
     def test_whole_text_includes_comments_and_imports(self):
         source = 'value = query("SELECT * FROM customers")\n'
         left = signature('# Copyright A\nimport abc\n'+source, 'Python')
@@ -226,12 +132,6 @@ class MergeTests(unittest.TestCase):
     def statuses(self):
         return [r['content_status'] for r in self.db.query('SELECT * FROM data_text ORDER BY text_id')]
 
-    def pair(self):
-        self.add('a')
-        self.add('b')
-        self.assertEqual(self.merge()['queued_cpu'], 1)
-        self.assertEqual(pair_review.verify_one(self.db, 'cpu')['status'], 'queued')
-
     def native(self, project, number, text=None):
         from datacollect.github_native import candidate
         from datacollect.pipeline import process
@@ -276,8 +176,11 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(self.statuses(), ['pending_review', 'pending_review', 'rejected'])
         self.assertEqual([(t['text_id_a'], t['text_id_b']) for t in self.tasks()], [(a, hub), (b, hub)])
         for task in self.tasks():
-            proof = pair_review.evidence(self.db, task, require_snippets=True)
+            proof = pair_review.evidence(self.db, task)
             self.assertTrue(proof['differences']['full_metrics']['duplicate'])
+            for snippet in proof['differences']['snippets']:
+                for side in ('left', 'right'):
+                    self.assertEqual(snippet[side]['text'].count('\n'), snippet[side]['end']-snippet[side]['start'])
         self.assertFalse(self.db.query('SELECT * FROM data_selection'))
 
     def test_new_shared_peer_lowest_hash_cannot_merge_same_repo_prs_concurrently(self):
@@ -335,40 +238,30 @@ class MergeTests(unittest.TestCase):
         a, b = self.native('example/demo', 1), self.native('elsewhere/demo', 1,
             ''.join(f'const number_{i} = {i*i};\n' for i in range(500)))
         self.assertEqual(dedup.dispatch(self.db, {(a,b):dict(skel=1)}), 1)
-        self.assertIsNone(pair_review.claim(self.db, 'cpu', cpu=True))
+        self.assertIsNone(pair_review.claim(self.db, 'cpu'))
         self.db.execute("UPDATE data_text SET dedup_state='checked'")
         result = pair_review.verify_one(self.db, 'cpu')
         self.assertEqual(result['decision'], 'independent')
         self.assertEqual(self.statuses(), ['pending_review', 'pending_review'])
         self.assertFalse(pair_review.open_pair(self.db, a))
 
-    def test_new_old_new_new_and_lru(self):
-        self.add('a')
+    def test_history_and_current_batch_close_using_fresh_originals(self):
+        a = self.add('a')
         self.merge()
         self.add('b')
         self.add('c')
-        with (patch.object(self.db.objects, 'read') as read,
-              patch.object(self.db.objects, 'put') as put,
-              patch('datacollect.pair_review.compare_candidate_pair') as align,
-              patch('datacollect.screening.compare_candidate_pair') as compare):
-            report = self.merge()
+        with patch.object(self.db.objects, 'read') as read:
+            self.assertEqual(self.merge()['queued_cpu'], 3)
             read.assert_not_called()
-            put.assert_not_called()
-            align.assert_not_called()
-            compare.assert_not_called()
-        self.assertEqual((report['pairs'], report['queued_cpu']), (3, 3))
-        for t in self.tasks():
-            self.assertEqual(json.loads(t['hit_summary']), dict(logic=14, skel=16, frag=32))
-            self.assertEqual((t['status'], t['evidence_key'], t['evidence_sha256']), ('queued_cpu', None, None))
-        self.assertIsNone(pair_review.consume(self.db, 'model', Mock()))
+        for task in self.tasks():
+            expected = [a] if task['text_id_a'] == a else []
+            self.assertEqual(json.loads(task['hit_summary'])['history'], expected)
         with patch.object(self.db.objects, 'read', wraps=self.db.objects.read) as read:
             for _ in range(3):
-                self.assertEqual(pair_review.verify_one(self.db, 'cpu')['status'], 'queued')
-        self.assertEqual(sum(c.args[0].startswith('text/') for c in read.call_args_list), 3)
-        self.assertEqual(len(self.tasks()), 3)
-        self.assertFalse(self.db.query('SELECT * FROM data_text_signature'))
-        self.assertEqual(self.merge()['batch'], 0)
-        self.assertEqual(self.statuses(), ['pending_model'] * 3)
+                pair_review.verify_one(self.db, 'cpu')
+            self.assertEqual(sum(c.args[0].startswith('text/') for c in read.call_args_list), 6)
+        self.assertTrue(all(task['status']=='done' for task in self.tasks()))
+        self.assertEqual(self.statuses(), ['pending_review', 'rejected', 'rejected'])
 
     def test_bitmap_excludes_and_recovers_without_rebuilding(self):
         a = self.add('a')
@@ -512,61 +405,6 @@ merge_pending(Store(), workers=1, after_rename=kill)
         self.assertEqual(self.tasks()[0]['status'], 'done')
         self.assertEqual(self.db.query('SELECT check_name FROM data_review')[0]['check_name'], 'pair_alignment')
 
-    def test_context_alone(self):
-        prefix = ''.join(f'// Shared comment and copyright paragraph number {i}\n' for i in range(15))
-        self.add('a', bytes(240), prefix+'return 34;\n')
-        self.add('b', bytes(240), prefix+'return 67;\n')
-        self.assertEqual(self.merge()['queued_cpu'], 1)
-        self.assertEqual(pair_review.verify_one(self.db, 'cpu')['decision'], 'shared_context')
-        self.assertEqual(self.tasks()[0]['status'], 'done')
-        self.assertIsNone(self.tasks()[0]['evidence_key'])
-        self.assertEqual(self.statuses(), ['pending_review'] * 2)
-
-    def test_no_transitive_pair_or_early_release_with_other_open_task(self):
-        rng = random.Random(777)
-        a, b, c = (rng.randbytes(240) for _ in range(3))
-        self.add('a', a)
-        self.add('b', a[:8]+b[8:])
-        self.add('c', c[:8]+b[8:16]+c[16:])
-        self.assertEqual(self.merge()['pairs'], 2)
-        self.assertEqual([(t['text_id_a'], t['text_id_b']) for t in self.tasks()], [(1, 2), (2, 3)])
-        for _ in range(2):
-            pair_review.verify_one(self.db, 'cpu')
-        model = Mock(return_value=dict(decision='independent', reason='test'))
-        pair_review.consume(self.db, 'worker', model)
-        self.assertEqual(self.statuses(), ['pending_review', 'pending_model', 'pending_model'])
-        pair_review.consume(self.db, 'worker', model)
-        self.assertEqual(self.statuses(), ['pending_review'] * 3)
-
-    def test_guard_never_clears_large_shared_header(self):
-        prefix = ''.join(f'// Shared comment and copyright paragraph number {i}\n' for i in range(4500))
-        self.add('a', bytes(240), prefix+'return 34;\n')
-        self.add('b', bytes(240), prefix+'return 67;\n')
-        self.merge()
-        result = pair_review.verify_one(self.db, 'cpu')
-        self.assertEqual((result['status'], result['mode']), ('queued', 'bounded_anchor_fallback'))
-        proof = pair_review.evidence(self.db, self.tasks()[0])['differences']
-        self.assertNotEqual(proof['shared'][0]['relation'], 'shared_context_only')
-        self.assertEqual(self.statuses(), ['pending_model'] * 2)
-
-    def test_cpu_multiprocess_to_model_and_context(self):
-        prefix = ''.join(f'// Shared comment and copyright paragraph number {i}\n' for i in range(15))
-        self.add('a', bytes(240), prefix+'return 34;\n')
-        self.add('b', bytes(240), prefix+'return 67;\n')
-        self.add('c')
-        self.add('d')
-        self.assertEqual(self.merge()['queued_cpu'], 2)
-        with ProcessPoolExecutor(3) as pool:
-            results = list(pool.map(verify_worker, range(3)))
-        self.assertCountEqual([r['status'] for r in results if r], ['done', 'queued'])
-        self.assertEqual(self.statuses(), ['pending_review'] * 2 + ['pending_model'] * 2)
-        self.assertEqual(self.tasks()[0]['attempt_no'], 1)
-        model = Mock(return_value=dict(decision='independent', reason='test'))
-        self.assertEqual(pair_review.consume(self.db, 'model', model)['status'], 'done')
-        self.assertEqual(self.statuses(), ['pending_review'] * 4)
-        self.assertEqual([r['check_name'] for r in self.db.query('SELECT * FROM data_review ORDER BY review_id')],
-                         ['pair_triage', 'pair_cpu', 'pair_triage', 'pair_model'])
-
     def test_cpu_retry_expiry_and_late_result(self):
         self.add('a')
         self.add('b')
@@ -578,20 +416,20 @@ merge_pending(Store(), workers=1, after_rename=kill)
         def expire(*args, **kwargs):
             self.db.execute("UPDATE data_pair_review_task SET lease_until=NOW(6)-INTERVAL 1 SECOND")
             self.assertTrue(pair_review.open_pair(self.db, 1))
-            return compare_candidate_pair(*args, **kwargs)
-        with patch.object(pair_review, 'compare_candidate_pair', side_effect=expire):
+            return overlap(*args, **kwargs)
+        with patch.object(pair_review, 'overlap', side_effect=expire):
             self.assertEqual(pair_review.verify_one(self.db, 'cpu')['status'], 'superseded')
         self.assertFalse((self.db.work / 'pairs').exists())
         self.assertFalse(self.db.query('SELECT * FROM data_review'))
         result = pair_review.verify_one(self.db, 'replacement')
-        self.assertEqual((result['status'], result['attempt_no']), ('queued', 3))
+        self.assertEqual((result['status'], result['attempt_no']), ('done', 3))
 
-    def test_cpu_corrupt_original_and_incomplete_model_task(self):
+    def test_cpu_corrupt_original_and_manual_queue(self):
         self.add('a')
         self.add('b')
         self.merge()
         self.db.execute("UPDATE data_pair_review_task SET status='queued'")
-        self.assertIsNone(pair_review.claim(self.db, 'model'))
+        self.assertIsNone(pair_review.claim(self.db, 'cpu'))
         self.db.execute("UPDATE data_pair_review_task SET status='queued_cpu'")
         with patch.object(self.db.objects, 'read', return_value=b'wrong'):
             self.assertEqual(pair_review.verify_one(self.db, 'cpu')['decision'], 'hold')
@@ -605,77 +443,9 @@ merge_pending(Store(), workers=1, after_rename=kill)
         self.db.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
                         "VALUES(1,2,'pair_cpu','shared_context','fixture')")
         self.assertEqual(self.merge()['existing'], 1)
-        self.assertEqual(self.statuses(), ['selected', 'pending_human', 'pending_model'])
+        self.assertEqual(self.statuses(), ['selected', 'pending_human', 'pending_dedup'])
         self.assertTrue(pair_review.open_pair(self.db, 1))
         self.assertEqual(len(self.tasks()), 2)
-
-    def test_model_rechecks_identity_before_request(self):
-        self.pair()
-        self.db.execute('UPDATE data_text SET text_sha256=%s WHERE text_id=1', (bytes(32),))
-        model = Mock()
-        self.assertEqual(pair_review.consume(self.db, 'worker', model)['status'], 'queued')
-        model.assert_not_called()
-        self.assertIn('Current text', self.tasks()[0]['last_error'])
-
-    def test_model_independent_with_retry_and_untrusted_evidence(self):
-        self.pair()
-        task = self.tasks()[0]
-        path = self.db.work / task['evidence_key']
-        raw = path.read_bytes()
-        self.assertNotIn(self.body.encode(), raw)
-        path.write_bytes(b'bad')
-        model = Mock(return_value=dict(decision='independent', reason='Synthetic explanation'))
-        self.assertEqual(pair_review.consume(self.db, 'worker', model)['status'], 'queued')
-        self.assertIn('checksum', self.tasks()[0]['last_error'])
-        self.assertIsNone(pair_review.consume(self.db, 'worker', model))
-        model.assert_not_called()
-        path.write_bytes(raw)
-        self.db.execute('UPDATE data_pair_review_task SET next_run_at=NOW(6)')
-        result = pair_review.consume(self.db, 'worker', Mock(side_effect=TimeoutError('mock timeout')))
-        self.assertEqual(result['status'], 'queued')
-        self.db.execute('UPDATE data_pair_review_task SET next_run_at=NOW(6)')
-        result = pair_review.consume(self.db, 'worker', model)
-        self.assertEqual((result['status'], result['attempt_no']), ('done', 3))
-        self.assertEqual(self.statuses(), ['pending_review'] * 2)
-        self.assertEqual(self.tasks()[0]['result_review_id'], result['review_id'])
-        self.assertFalse(self.db.query('SELECT * FROM data_selection'))
-
-    def test_model_lease_superseded_and_current_sha_checked(self):
-        self.pair()
-        observations = self.db.query('SELECT * FROM data_review ORDER BY review_id')
-        self.assertEqual([r['check_name'] for r in observations], ['pair_triage'])
-        old = pair_review.claim(self.db, 'worker')
-        self.assertIsNone(pair_review.claim(self.db, 'other'))
-        self.db.execute('UPDATE data_pair_review_task SET lease_until=NOW(6)-INTERVAL 1 SECOND')
-        new = pair_review.claim(self.db, 'worker')
-        answer = dict(decision='duplicate', reason='Synthetic test only')
-        with self.assertRaises(TaskOwnershipError):
-            pair_review.complete(self.db, old, answer)
-        self.db.execute('UPDATE data_text SET text_sha256=%s WHERE text_id=1', (bytes(32),))
-        with self.assertRaisesRegex(ValueError, 'Current text'):
-            pair_review.complete(self.db, new, answer)
-        self.assertEqual(self.db.query('SELECT * FROM data_review ORDER BY review_id'), observations)
-        self.assertIsNone(self.tasks()[0]['result_review_id'])
-        self.db.execute('UPDATE data_text SET text_sha256=%s WHERE text_id=1', (new['sha_a'],))
-        pair_review.complete(self.db, new, answer)
-        self.assertEqual(self.statuses(), ['pending_human'] * 2)
-        self.assertFalse(self.db.query('SELECT * FROM data_selection'))
-
-    def test_concurrent_claim_insufficient_done_without_selection(self):
-        self.pair()
-        def worker(n):
-            db = Store()
-            try:
-                return pair_review.consume(db, str(n), Mock(return_value=dict(decision='insufficient', reason='Unclear')))
-            finally:
-                db.close()
-        with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(worker, [1, 2]))
-        self.assertEqual(len([r for r in results if r]), 1)
-        self.assertEqual(self.tasks()[0]['status'], 'done')
-        self.assertEqual(self.statuses(), ['pending_human'] * 2)
-        self.assertEqual(len(self.db.query("SELECT * FROM data_review WHERE check_name='pair_model'")), 1)
-        self.assertFalse(self.db.query('SELECT * FROM data_selection'))
 
     def test_finish_renames_completes_even_when_buffer_empty(self):
         self.add('a')

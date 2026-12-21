@@ -1,4 +1,4 @@
-"""Single index writer, independent of the collection queue and model consumers."""
+"""Single index writer, independent of the collection queue and whole-text comparisons."""
 from collections import defaultdict
 from contextlib import contextmanager
 from hashlib import file_digest
@@ -11,7 +11,7 @@ from .signature_index import BASE, BUCKETS, finish_renames, stage, publish, sync
 from .text_review import parse_text_issues
 from .signatures import exempt_group
 
-ACTIVE = ('pending_review', 'pending_dedup', 'pending_model', 'pending_human', 'eligible', 'selected')
+ACTIVE = ('pending_review', 'pending_dedup', 'pending_human', 'eligible', 'selected')
 
 
 @contextmanager
@@ -82,7 +82,7 @@ def hold(store, a, b, check, reason):
         return
     with transaction(store):
         store.execute("UPDATE data_text SET content_status='pending_human' WHERE text_id IN (%s,%s) "
-                      "AND content_status IN ('pending_dedup','pending_review','eligible','selected','pending_model')",
+                      "AND content_status IN ('pending_dedup','pending_review','eligible','selected')",
                       (a, b))
         if not store.query('SELECT review_id FROM data_review WHERE text_id=%s AND related_text_id <=> %s '
                            'AND check_name=%s AND reason=%s LIMIT 1', (a, b, check, reason)):
@@ -180,13 +180,12 @@ def dispatch(store, pairs):
             values = []
             for a, b in fresh:
                 hits = dict(pairs[a, b])
-                if sources[a] and sources[b]:
-                    hits['history'] = sorted(history.intersection((a, b)))
+                hits['history'] = sorted(history.intersection((a, b)))
                 values.append((a, b, hashes[a], hashes[b], json.dumps(hits), 'queued_cpu'))
             store.execute("INSERT INTO data_pair_review_task(text_id_a,text_id_b,sha_a,sha_b,hit_summary,status) "
                           "VALUES " + ','.join(['(%s,%s,%s,%s,%s,%s)'] * len(values)),
                           [v for row in values for v in row])
-            store.execute("UPDATE data_text SET content_status='pending_model' WHERE text_id IN %s "
+            store.execute("UPDATE data_text SET content_status='pending_dedup' WHERE text_id IN %s "
                           "AND content_status IN ('pending_review','pending_dedup','eligible')",
                           (sorted({n for pair in fresh for n in pair}),))
             queued += len(fresh)
@@ -229,8 +228,8 @@ def restore(store, folder):
     sync_dir(folder)
 
 
-def merge_pending(store, *, limit=100000, workers=2, cache_size=16, after_rename=None):
-    if min(limit, workers) < 1 or cache_size < 0:
+def merge_pending(store, *, limit=100000, workers=2, after_rename=None):
+    if min(limit, workers) < 1:
         raise ValueError('Invalid merge limits')
     with writer(store):
         folder = store.work / BASE

@@ -12,7 +12,7 @@ METRICS = """
 discovered target registered attempted attempts deferred_attempts retries failed_attempts requests bytes_in
 rights_requests rights_bytes_in rights_cache_hits network_requests network_bytes retry_requests retry_bytes
 complete complete_bytes counted below_32000 over_limit platform_truncated qualified no_count failed_no_count
-screen_passed exact_excess unique_texts pending_merge checked pending_human pending_model
+screen_passed exact_excess unique_texts pending_merge checked pending_human pending_dedup
 pending_quality pending_rights source_holds quality_passed quality_rejected selected
 assigned internal_verified correction_required ready_for_quality machine_selected independent_selected machine_deferred
 """.split()
@@ -109,7 +109,7 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
     stats['checked' if row['dedup_state'] == 'checked' else 'pending_merge'] += 1
     state = row['content_status']
     stats['text_states'][state] += 1
-    if state in ('pending_human', 'pending_model'):
+    if state in ('pending_human', 'pending_dedup'):
         stats[state] += 1
     stats['text_holds'].update(row['_issues'])
     for pair in pairs:
@@ -181,7 +181,7 @@ def _review_routes(store, pairs):
     left_ids = sorted({p['text_id_a'] for p in tasks.values()})
     if left_ids:
         for row in store.query("SELECT text_id,related_text_id,reason FROM data_review "
-                               "WHERE text_id IN %s AND check_name IN ('pair_triage','pair_overlap') ORDER BY review_id", (left_ids,)):
+                               "WHERE text_id IN %s AND check_name='pair_overlap' ORDER BY review_id", (left_ids,)):
             try:
                 proof = json.loads(row['reason'])
             except (ValueError, TypeError):
@@ -193,10 +193,9 @@ def _review_routes(store, pairs):
                     and proof.get('evidence_key') == task['evidence_key']):
                 observed[task['task_id']] = proof
     routes = Counter()
-    complete, recommended, pending = 0, 0, 0
+    complete = 0
     for number, task in tasks.items():
         proof = observed.get(number, {})
-        route = proof.get('review_route')
         if task['status'] in ('queued_cpu', 'running_cpu'):
             route = 'awaiting_cpu'
         elif 'whole_text' in proof:
@@ -204,20 +203,10 @@ def _review_routes(store, pairs):
             route = {'done': 'cpu_closed', 'verified': 'awaiting_component'}.get(task['status'], 'human_overlap')
         elif task['check_name'] == 'pair_alignment':
             route = 'human_alignment'
-        elif route not in ('cpu_closed', 'human_incomplete', 'human_source', 'human_audit',
-                           'low_overlap', 'llm_candidate'):
+        else:
             route = 'unmarked'
-        elif proof.get('metrics_complete') is True:
-            complete += 1
-            if route == 'llm_candidate':
-                recommended += 1
-                pending += task['status'] in ('queued', 'running')
-        if task['status'] == 'done' and task['check_name'] == 'pair_cpu' and task.get('result') == 'low_overlap':
-            route = 'cpu_closed'
         routes[route] += 1
-    return dict(total_pairs=len(tasks), routes=routes, full_comparisons=complete,
-                recommended=recommended, pending_recommended=pending,
-                recommended_fraction=recommended / complete if complete else None)
+    return dict(total_pairs=len(tasks), routes=routes, full_comparisons=complete)
 
 
 def _reconcile(store, directory=None):
@@ -225,7 +214,7 @@ def _reconcile(store, directory=None):
     attempts, pairs, owners, assignments, blocked = _read_ledger(store, rows)
     projects, channels, languages, lines = (defaultdict(_stats) for _ in range(4))
     total, details, short_document_repos = _stats(), [], []
-    total['llm_recommendation'] = _review_routes(store, pairs)
+    total['pair_comparisons'] = _review_routes(store, pairs)
     issues = {n: text_issues(store, n) for n in owners}
     for key, spec in targets.items():
         project, channel, kind = spec['project'], spec['channel'], spec['kind']

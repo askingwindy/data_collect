@@ -29,7 +29,7 @@ class DevWorkers(unittest.TestCase):
             for name in ('collect', 'collect-2'):
                 workers.configure_github_token(name)
                 self.assertEqual(workers.os.environ[key], 'fixture_only')
-            for name in ('merge', 'metrics', 'low', 'cpu', 'quality'):
+            for name in ('merge', 'metrics', 'cpu', 'quality'):
                 workers.os.environ[key] = 'inherited'
                 workers.configure_github_token(name)
                 self.assertNotIn(key, workers.os.environ)

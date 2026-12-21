@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="原生代码长文的真实供给、原件边界、质量与来源复核难点，以及下一轮可核验的规模验证决策。">
+<title>当前方案难点与供给验证 · 2026-12-16</title>
+<style>
+:root{--paper:#f7f4ed;--surface:#fffdf8;--ink:#183e35;--text:#263b35;--muted:#64756b;--line:#d6dcd1;--green:#23614e;--pale:#eaf0e7;--amber:#9a6219;--warm:#fbefd8;--grey:#e8e7de}*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:24px}body{margin:0;background:var(--paper);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;line-height:1.85;font-size:16px}a{color:var(--green);text-underline-offset:4px}a:hover{color:var(--amber)}.layout{max-width:1480px;margin:auto;display:grid;grid-template-columns:200px minmax(0,1fr);gap:46px;padding:0 46px}aside{position:sticky;top:32px;align-self:start;padding-top:22px;font-size:13px;line-height:1.7}.wordmark{font-size:12px;letter-spacing:.12em;font-weight:750;margin:16px 0 22px;color:var(--green)}aside nav a{display:block;text-decoration:none;color:var(--muted);border-left:2px solid var(--line);padding:8px 0 8px 14px}aside nav a[aria-current],aside nav a:hover{border-color:var(--green);color:var(--ink)}aside .aside-note{font-size:12px;color:var(--muted);margin:26px 0}main{min-width:0;padding:0 0 48px}header{padding:66px 0 35px;border-bottom:3px solid var(--ink)}.eyebrow{color:var(--green);font-size:12px;letter-spacing:.12em;font-weight:750;margin:0 0 22px}h1,h2,h3{color:var(--ink);line-height:1.4}h1{font-size:clamp(32px,3.8vw,52px);font-weight:750;letter-spacing:-.04em;max-width:17em;margin:0 0 23px}h2{font-size:27px;letter-spacing:-.03em;margin:0 0 22px}h3{font-size:19px;margin:26px 0 12px}.lead{font-size:21px;max-width:39em;line-height:1.75;margin-bottom:24px}.meta{display:flex;flex-wrap:wrap;gap:8px 24px;color:var(--muted);font-size:12px}.index{font-size:12px;letter-spacing:.12em;font-weight:750;color:var(--green);display:block;margin-bottom:8px}section{padding:42px 0 30px;border-bottom:1px solid var(--line)}p{margin:12px 0 17px}strong{font-weight:700}small,.caption{font-size:13px;color:var(--muted);line-height:1.75}.caption{margin:12px 0 0}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin:26px 0}.metric{padding:22px 20px 22px 0}.metric+.metric{border-left:1px solid var(--line);padding-left:24px}.metric b{display:block;color:var(--ink);font-size:clamp(26px,3vw,36px);font-variant-numeric:tabular-nums;line-height:1.35;letter-spacing:-.04em}.metric span{font-size:13px;color:var(--muted)}.tag{display:inline-block;vertical-align:middle;padding:2px 8px;border:1px solid #a9b9a8;color:var(--green);font-size:11px;font-weight:650;border-radius:3px;line-height:1.8}.tag.pending{border-color:#d8bd88;background:var(--warm);color:var(--amber)}.note{border-left:3px solid var(--green);background:var(--pale);padding:17px 21px;margin:23px 0}.note.amber{border-color:var(--amber);background:var(--warm)}.note p{margin:0}.note p+p{margin-top:8px}.split{display:grid;grid-template-columns:1fr 1fr;gap:30px;margin:24px 0}.split>div{min-width:0}.split h3{margin-top:0}.list{padding-left:23px}li{padding:3px 0}.rail{list-style:none;padding:0;counter-reset:step;margin:24px 0;border-top:1px solid var(--line)}.rail li{counter-increment:step;display:grid;grid-template-columns:38px minmax(0,1fr);gap:12px;padding:17px 0;border-bottom:1px solid var(--line)}.rail li:before{content:counter(step,decimal-leading-zero);font-size:12px;color:var(--green);font-weight:750;padding-top:3px}.rail b{display:block;color:var(--ink)}.rail p{font-size:14px;margin:3px 0 0;color:var(--muted)}.process{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;list-style:none;padding:0;margin:24px 0;background:var(--surface);border:1px solid var(--line)}.process li{padding:19px 17px;position:relative;min-width:0}.process li+li{border-left:1px solid var(--line)}.process b{display:block;font-size:15px;color:var(--ink)}.process span{font-size:13px;color:var(--muted);display:block;margin-top:8px}.process em{font-size:11px;font-weight:700;color:var(--amber);font-style:normal;display:block;margin-top:10px}table{width:100%;border-collapse:collapse;font-size:14px;line-height:1.7;table-layout:fixed;margin:22px 0}caption{text-align:left;font-size:13px;font-weight:700;color:var(--ink);margin-bottom:11px}th,td{text-align:left;padding:12px 10px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}th{color:var(--ink);font-size:12px;background:var(--pale);font-weight:700}tfoot td{font-weight:700;border-bottom:2px solid var(--ink)}.numeric{font-variant-numeric:tabular-nums}.bars{margin:24px 0}.bar-row{display:grid;grid-template-columns:150px minmax(0,1fr) 65px;gap:15px;align-items:center;margin:13px 0;font-size:13px}.track{height:13px;background:var(--grey);border-radius:2px;overflow:hidden}.fill{height:100%;background:var(--green);min-width:0}.fill.amber{background:#bd8b41}.bar-row .value{text-align:right;font-variant-numeric:tabular-nums}.bar-caption{font-size:12px;color:var(--muted)}.example{border-top:1px solid var(--line);padding-top:16px}.example .case-label{font-size:11px;color:var(--amber);font-weight:750;letter-spacing:.06em}.example h3{margin-top:8px}.example p{font-size:14px}.formula{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--pale);padding:16px 19px;margin:20px 0;color:var(--ink);font-size:14px;overflow-wrap:anywhere}.calculator{margin:26px 0;border-top:2px solid var(--ink);border-bottom:1px solid var(--line);background:var(--surface);padding:24px}.calculator h3{margin-top:0}.controls{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin:22px 0}.controls label{font-size:14px;font-weight:650;display:block}.controls input{margin-top:9px;width:100%;font:inherit;color:var(--ink);border:1px solid #aab9a8;background:var(--paper);border-radius:3px;padding:11px 12px;min-height:46px}.controls small{display:block;margin-top:7px}.calc-results{display:grid;grid-template-columns:1fr 1fr;gap:24px;padding-top:18px;border-top:1px solid var(--line)}.calc-results output{display:block;font-size:clamp(26px,3vw,37px);line-height:1.35;color:var(--green);font-weight:700;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.calc-results span{font-size:13px;color:var(--muted)}.calc-message{font-size:13px;color:var(--amber);margin:15px 0 0}details{padding:15px 0;border-top:1px solid var(--line)}summary{cursor:pointer;font-weight:650;color:var(--ink)}.pending-field{border-bottom:1px dashed #ac7c2f;color:#865815;padding:2px 0;font-weight:600}.updates{background:var(--warm);padding:20px 23px;margin-top:25px}.updates h3{margin-top:0}footer{font-size:12px;color:var(--muted);padding:24px 0 0;display:flex;justify-content:space-between;gap:18px;flex-wrap:wrap}a:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #a97922;outline-offset:4px}main,section,p,li,div{overflow-wrap:break-word}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.87em;overflow-wrap:anywhere}::selection{background:#dce8d3}
+@media(max-width:1050px){.layout{grid-template-columns:160px minmax(0,1fr);gap:25px;padding:0 27px}.process{grid-template-columns:1fr 1fr}.process li:nth-child(3){border-left:0;border-top:1px solid var(--line)}.process li:nth-child(4){border-top:1px solid var(--line)}.split{gap:23px}}
+@media(max-width:760px){.layout{display:block;padding:0 21px}aside{position:static;padding-top:19px}.wordmark{margin:0 0 12px}aside nav{display:flex;flex-wrap:wrap;gap:5px 17px;padding-bottom:14px;border-bottom:1px solid var(--line)}aside nav a{border:0;padding:4px 0;font-size:12px}aside .aside-note{display:none}header{padding:32px 0 27px}.lead{font-size:18px}h1{font-size:34px}h2{font-size:24px}.metrics{grid-template-columns:1fr}.metric,.metric+.metric{padding:16px 0;border-left:0}.metric+.metric{border-top:1px solid var(--line)}.metric b{font-size:30px}.split{grid-template-columns:1fr;gap:17px}.bar-row{grid-template-columns:112px minmax(0,1fr) 54px;gap:9px;font-size:12px}.controls,.calc-results{grid-template-columns:1fr;gap:19px}.calculator{padding:20px 16px}section{padding-top:33px}.process li{padding:16px 13px}table.responsive,table.responsive tbody,table.responsive tfoot,table.responsive tr,table.responsive td{display:block;width:100%}table.responsive thead{display:none}table.responsive tr{padding:12px 0;border-bottom:1px solid var(--line)}table.responsive td{display:grid;grid-template-columns:minmax(85px,35%) minmax(0,1fr);gap:15px;border:0;padding:6px 0}table.responsive td:before{content:attr(data-label);font-size:12px;color:var(--muted);font-weight:500}table.responsive tfoot td{border:0}table.responsive caption{display:block}.updates{padding:17px}.note{padding:15px 16px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<div class="layout">
+<aside aria-label="报告书签">
+<div class="wordmark">工程技术简报 / 供给验证</div>
+<nav aria-label="章节目录">
+<a href="#judgment">01 当前判断</a><a href="#mechanisms">02 四项核心难点</a><a href="#lineage">03 正文与同源</a><a href="#field">04 新上游实采</a><a href="#scale">05 规模反推</a><a href="#production">06 量产验证</a><a href="#decisions">07 下一轮决策</a>
+</nav>
+<p class="aside-note">2026 年 12 月 16 日<br>双方技术评审稿<br><br>先看候选能留下多少，<br>再看新仓库能贡献多少。</p>
+</aside>
+<main>
+<header>
+<p class="eyebrow">供给验证工程简报 · 2026-12-16</p>
+<p>本页保留 12 月 16 日的供给分母。12 月 20 日更新见首包独立复核（Git <code>e840978:docs/原生代码长文采集与交付方案.html#manual</code>）、900 件单机观测（Git <code>e840978:docs/原生代码长文采集与交付方案.html#observation</code>）与全文核对后的模型候选占比（Git <code>e840978:docs/原生代码长文采集与交付方案.html#routing</code>）。</p>
+<h1>当前方案难点<br>与供给验证</h1>
+<p class="lead">从 114 份预筛候选中，已有 112 份通过内部回读。要判断能否交付 1,600 万条，还要验证独立原件有多少、近重复能否识别、质量检查能否自动化，以及每天究竟能稳定交付多少条。</p>
+<div class="meta"><span>原生代码长文</span><span>采购与工程联合评审</span><span>按完整单文件试算</span></div>
+</header>
+<section id="judgment">
+<h2><span class="index">01 / 当前判断</span>98.25% 的内部留存率适用于哪批文件？</h2>
+<p>我们重新检查了来自 17 个项目的 114 份候选，合计 6,197,739 Token。其中 87 份来自试采库，21 份来自 Maven 源码包，6 份来自完整发行树。这些文件都已经过至少一轮筛选。</p>
+<div class="metrics" aria-label="内部回读和候选留存">
+<div class="metric"><b>114 份</b><span>重新核验来源、质量和许可<br>两条审查线独立记录意见</span></div>
+<div class="metric"><b>112 份</b><span>内部 JSONL 逐条回读一致<br>6,122,197 Token</span></div>
+<div class="metric"><b>2 份</b><span>暂缓，需复核全文实现密度<br>两份均来自 Maven 单包</span></div>
+</div>
+<p><strong>两份暂缓文件都有真实业务逻辑。</strong>Commons IO 的 FileUtils 有递归复制流程，但重载、文档与委托调用占了较大篇幅。Hazelcast 的 MemberDomConfigProcessor 有配置校验逻辑，也有大量重复的读取和赋值。两件都需要进一步判断实现深度是否贯穿全文。</p>
+<div class="note amber"><p><strong>更换分母，结论随之变化。</strong>上轮 300 个上游共取回 1,225 份大文件，24 份进入优先复核，21 份进入本轮，最终有 19 份通过内部回读。按最初取回量计算，这条路径已观察到的留存为 <strong>19 / 1,225 = 1.55%</strong>。其他文件中仍有未核项，不能据此预测未来交付率。</p></div>
+<table class="responsive">
+<caption>每一层有自己的证据和完成条件</caption>
+<thead><tr><th scope="col">环节</th><th scope="col">本轮实测</th><th scope="col">仍需验证</th></tr></thead>
+<tbody>
+<tr><td data-label="环节">原件核对</td><td data-label="本轮实测">114 份与补取的对应来源原件逐字节一致。105 份清洗前后字节相同，9 份只统一了换行。</td><td data-label="仍需验证">来源时间与版本归属需和原件一起保留，主分支会变化。</td></tr>
+<tr><td data-label="环节">独立 AI 复核</td><td data-label="本轮实测">重新定位函数、分支、依赖和重复片段，112 份技术建议保留，2 份暂缓。</td><td data-label="仍需验证">静态阅读没有运行上游代码。相同函数名也不足以证明动态调用。</td></tr>
+<tr><td data-label="环节">许可和署名</td><td data-label="本轮实测">114 份已关联适用许可文本、声明和原始证据。遇到个人联系方式会检查声明与正文的适用范围。</td><td data-label="仍需验证">逐件落实随附要求，确认用途、署名、隐私及分发条件。材料齐备不能代替法律判断。</td></tr>
+<tr><td data-label="环节">验收与分布</td><td data-label="本轮实测">库内样本 87/87、单包 19/21、整树 6/6 通过本轮内部回读。独立人工抽检、正式入选、采购验收均为 0。</td><td data-label="仍需验证">112 份中，57 份来自 PostgreSQL，另有 3 份是 Flink 的完整测试源码。须确认分布与测试口径。</td></tr>
+</tbody></table>
+</section>
+<section id="mechanisms">
+<h2><span class="index">02 / 四项核心难点</span>哪些问题决定了交付规模和工期？</h2>
+<table class="responsive">
+<caption>从采集到交付，需要分别验证四件事</caption>
+<thead><tr><th scope="col">核心难点</th><th scope="col">今天的观察</th><th scope="col">下一步判断依据</th></tr></thead>
+<tbody>
+<tr><td data-label="核心难点">数据供给</td><td data-label="今天的观察">629 份新达长文件中有 212 份优先复核，分布在 61 个项目。</td><td data-label="判断依据">把零产和未测项目纳入统计，核实剩余独立上游及平均净产。</td></tr>
+<tr><td data-label="核心难点">近重复识别</td><td data-label="今天的观察">改名后的同源实现可能漏检，共用许可和模板可能误报。</td><td data-label="判断依据">复读重复段与关键差异，抽查未命中对象，分开报告误判和漏检。</td></tr>
+<tr><td data-label="核心难点">质量自动化</td><td data-label="今天的观察">程序能测量长度并定位生成标记。正文深度、测试语义与适用许可仍需结合上下文。</td><td data-label="判断依据">分层核对误收、误拒、复核工时及积压，确定人工检查范围。</td></tr>
+<tr><td data-label="核心难点">量产</td><td data-label="今天的观察">单机处理和隔离环境恢复已测。持续净日产与单位成本尚未测得。</td><td data-label="判断依据"><a href="#production">单机与双机对照</a>，验证并发正确性、断机恢复和净新增收益。</td></tr>
+</tbody></table>
+<h3>哪些材料即使达长也要再看？</h3>
+<ol class="rail">
+<li><div><b>模块边界要先于长度确定</b><p>此前发现 48 个模块没有达长单件，但每个模块的主源码分别计数后相加都超过门槛。例如 RocketMQ 存储模块的 153 份主源码合计 370,613 Token，按单文件计算仍是 0 条。在双方确认目录、依赖和连续性之前，保留原件，不拼接计量。</p></div></li>
+<li><div><b>高 Token 可能来自低有效信息密度</b><p>数值表、嵌入资源、声明、配置访问器、生成模板和测试数据都可撑长。C/C++ 实采中的 CRC 表和图片 / 证书字节表尤其明显。不能把分词成功当成实现深度通过。下一步按全文主体和可追踪调用 / 分支逐件复读。</p></div></li>
+<li><div><b>一份实现会通过多个渠道出现</b><p>同一份代码可以随原仓、源码包和第三方依赖分发。先直接比较最终正文。若只有包名、目录或发行点不同，回看构建声明和具体差异。每组只保留一个满足要求的原件。</p></div></li>
+<li><div><b>匿名化可能影响署名和代码含义</b><p>相同格式的邮箱可能是作者联系方式，也可能是测试输入。清洗后需同时核对修改位置、声明保留和测试语义，重新计算最终正文的 Token 数。无法兼顾的对象单独暂缓。</p></div></li>
+</ol>
+<p class="caption">这些机制会同时出现，不能把所有提示命中数相加当成淘汰件数。软件筛查只产生可回看的线索。拒收、暂缓和入选应各有逐件依据。</p>
+</section>
+<section id="lineage">
+<h2><span class="index">03 / 正文与同源</span>一次正文变化，会牵动整条证据链</h2>
+<ol class="process" aria-label="正文变化与复核交互">
+<li><b>① 原始发布对象</b><span>原站路径、发行时点、原生完整文件与许可材料。</span><em>原件变更 → 回查对应时点</em></li>
+<li><b>② 最终正文</b><span>保留边界和顺序，记录规范化与匿名化变化位置。</span><em>正文变更 → 精确重计</em></li>
+<li><b>③ 历史联查</b><span>直接比较全文、连续行段和可读差异，核对同源归属。</span><em>代表变化 → 重查是否双计</em></li>
+<li><b>④ 复核与回读</b><span>逐件结论、限定入选清单与实际分片行相符。</span><em>导出变化 → 逐行复验</em></li>
+</ol>
+<div class="split">
+<div><h3>182 对重合线索，哪些影响计数？</h3><p>在 771 份历史和发行材料中，有 182 对连续行重合涉及本次候选。其中 66 对发生在 114 份内部，均为头部或局部重合，例如公共许可段与 CTE 查询片段。未发现候选内部整篇全等。</p><p>另有 8 份在候选清单之外存在副本。2 份 jOOQ 正文完全相同，6 份 Byte Buddy 仅经构建过程改写 ASM 包名。每组都只保留一份代表，避免重复扣减。</p></div>
+<div><h3>今天的上游和采集时不一致怎么办？</h3><p>pandas 的 Index 文件采集后发生变化。根据两次取回时间回查 Git 历史，对应原件均为 <strong>330,563 字节</strong>，与留存原文完全一致。</p><p>随后上游增加整数转换前的上界检查，文件变成 <strong>330,794 字节</strong>。两侧许可正文也核对一致。原记录保留，新修订不计新增。</p></div>
+</div>
+<div class="note"><p><strong>许可复核会追到文件级。</strong>Byte Buddy 的六份源码对应的声明仍含未展开变量。用同一发行点的构建属性逐件核对文件头后，保留原声明和展开依据。TypeScript 一段实现引用了 Node.js 的历史源码，需同时核对那一段的来源和 MIT 声明。参考<a href="https://www.apache.org/licenses/LICENSE-2.0">Apache License 2.0 第 4 节</a>及各文件适用条款。</p></div>
+<p class="caption">内部预览实际读回 27,726,621 字节，最短 32,909 Token。逐行核对了编号、正文和元数据，重算了长度，112 份内全文相同的多余件为 0。行段比对仍可能漏过大面积改写和重排，尚不能据此判定最终全包重复率达标。</p>
+</section>
+<section id="field">
+<h2><span class="index">04 / 新上游实采</span>从仓库到候选，损失发生在哪里？</h2>
+<p>从 <a href="https://projects.apache.org/json/">Apache 项目与仓库目录</a>选出 206 个待核仓库，按项目群分层，在各组之间交替取回默认分支归档。先读取目录，优先处理 ≥64,000 字节的源码，每仓取至多 2 份小文件作对照。单仓归档响应上限 24 MB。184 仓目录遍历结束，22 仓只得到了部分范围。</p>
+<table class="responsive numeric">
+<caption>Apache 定向项目分层 · 非概率抽样，不外推全部 Apache 项目</caption>
+<thead><tr><th scope="col">来源族</th><th scope="col">项目数</th><th scope="col">成功计数文件</th><th scope="col">达长文件</th><th scope="col">达长项目</th></tr></thead>
+<tbody>
+<tr><td data-label="来源族">Maven</td><td data-label="项目数">77</td><td data-label="成功计数">196</td><td data-label="达长文件">13</td><td data-label="达长项目">5</td></tr>
+<tr><td data-label="来源族">Commons</td><td data-label="项目数">24</td><td data-label="成功计数">96</td><td data-label="达长文件">11</td><td data-label="达长项目">5</td></tr>
+<tr><td data-label="来源族">其他 Apache 项目</td><td data-label="项目数">105</td><td data-label="成功计数">2,682</td><td data-label="达长文件">502</td><td data-label="达长项目">66</td></tr>
+</tbody><tfoot><tr><td data-label="来源族">合计</td><td data-label="项目数">206</td><td data-label="成功计数">2,974</td><td data-label="达长文件">526</td><td data-label="达长项目">76</td></tr></tfoot></table>
+<p class="caption">2,974 份成功计数件含 407 份小文件对照。另有 422 份因预算未测，12 份处理失败。76 仓至少找到一件达长文件。其余 130 仓中，128 仓在本次限定范围内未发现达长件，2 仓测量不完整且未观察到达长件。小文件未全量测量。</p>
+<div class="bars" role="group" aria-label="按原分母计算的真实比例">
+<div class="bar-row"><span>目录遍历结束</span><div class="track" role="img" aria-label="184除以206，89.3%"><div class="fill" style="width:89.3204%"></div></div><span class="value">89.3%</span></div>
+<div class="bar-row"><span>项目至少一件达长</span><div class="track" role="img" aria-label="76除以206，36.9%"><div class="fill amber" style="width:36.8932%"></div></div><span class="value">36.9%</span></div>
+<div class="bar-row"><span>已计数文件达长</span><div class="track" role="img" aria-label="526除以2974，17.7%"><div class="fill" style="width:17.6866%"></div></div><span class="value">17.7%</span></div>
+<p class="bar-caption">前两条以 206 仓为分母，第三条以 2,974 份成功计数文件为分母。184 仓中，183 仓以目录读取结束和网络响应结束为依据，1 仓还验证了压缩包尾部。遍历结束不能保证所有文件都已测长。</p>
+</div>
+<div class="split">
+<div class="example"><span class="case-label">真实案例 A / 完整目录仍会有未测</span><h3>Arrow 的目录遍历结束后仍有文件未计数</h3><p>100 件计数、32 件达长，同时有 26 件预算未测。完整目录能证明发现范围，不能把未测项当成短件、失败或潜在合格件。下一轮应按原清单补测，再看技术 / 许可和同源去重后的净变化。</p></div>
+<div class="example"><span class="case-label">真实案例 B / 相同内容藏在另一个项目</span><h3>spdlog 的 bundled fmt 与 fmt 原项目同文</h3><p>C/C++ 线直接比较确认，两件 bundled 头文件与 fmt 原项目正文完全相同。项目标签不同不带来两份供给。这说明归档级新增与独立原件级新增之间存在实质差额。</p></div>
+</div>
+<h3>另取 24 个 C、C++ 和 Rust 上游交叉验证</h3>
+<p>另行选择 24 个上游，预选主语言各 8 个。扫描 5,952 件目标源码，处理全部 254 件大档和 47 件小档对照，共 301 件。299 件成功计数、2 件清洗失败，103 件达长。本线与 Apache 的选样、归档预算、后缀与混合语言构成都不同，不能直接比较两条线的达长率来判断语言优劣。</p>
+<table class="responsive numeric">
+<caption>按文件实际语言统计。头文件与模板后缀使用既定归类规则</caption>
+<thead><tr><th scope="col">实际语言</th><th scope="col">源码分母</th><th scope="col">大档文件</th><th scope="col">计数成功</th><th scope="col">达长文件</th></tr></thead>
+<tbody>
+<tr><td data-label="实际语言">C</td><td data-label="源码分母">2,522</td><td data-label="大档文件">68</td><td data-label="计数成功">80</td><td data-label="达长文件">28</td></tr>
+<tr><td data-label="实际语言">C++</td><td data-label="源码分母">2,340</td><td data-label="大档文件">127</td><td data-label="计数成功">146</td><td data-label="达长文件">53</td></tr>
+<tr><td data-label="实际语言">Rust</td><td data-label="源码分母">1,090</td><td data-label="大档文件">59</td><td data-label="计数成功">73</td><td data-label="达长文件">22</td></tr>
+</tbody><tfoot><tr><td data-label="实际语言">合计</td><td data-label="源码分母">5,952</td><td data-label="大档文件">254</td><td data-label="计数成功">299</td><td data-label="达长文件">103</td></tr></tfoot></table>
+<p>这批 103 份中有 4 组全文相同，去掉 5 份额外副本后剩下 98 个不同正文。其中仍有常量表、捆绑材料和嵌入测试。比如 Rust 正则解析文件后半段含大量单元测试，需要核对完整实现与测试数据各自所占的篇幅。</p>
+<div class="updates"><h3>两批新来源合在一起，还剩多少值得优先阅读？</h3>
+<p>526 + 103 = <strong>629 份达长文件</strong>。跨批直接比较全文，去掉 13 份额外副本，得到 616 个不同正文。其中 5 个已在 1,261 个可读历史文件中出现，剩 <strong>611 份未与可读历史正文全等的文件</strong>。还有 8 条历史记录缺可比较的清洗正文。</p>
+<p>按第一个待查原因分组，121 份存在大段重合或内容质量疑点，244 份需核对测试、生成或第三方路径，34 份另有捆绑前端、生成代码或数据表等线索。余 <strong>212 份</strong>来自 61 个项目，优先逐件复核。其中 Apache 181 份，另 24 个上游贡献 31 份，按文件语言分为 C 11 份、C++ 2 份、Rust 18 份。</p>
+<p>例如某个项目携带一份超过 112 万 Token 的压缩图表库。若只按长度排序，它会排在许多手写实现之前。新来源的优先清单尚未完成独立技术和授权复核，未并入前述 112 份。</p></div>
+</section>
+<section id="scale">
+<h2><span class="index">05 / 规模反推</span>1,600 万条的约束，最终落在每个上游的净件数</h2>
+<p>单件 32K 在内部按 <strong>32,768 Token</strong>处理。即使每件刚好达标，1,600 万条也至少需要 <strong>524,288,000,000 Token</strong>。这只是正文 Token 下界，尚未包含采集、失败、重复、暂缓与淘汰带来的工作量。</p>
+<div class="formula">16,000,000 条 × 32,768 Token / 条 = 524,288,000,000 Token</div>
+<table class="responsive numeric">
+<caption>不同净产量假设对应的上游规模</caption>
+<thead><tr><th scope="col">每独立上游最终净件</th><th scope="col">所需独立上游</th><th scope="col">这个假设要求什么</th></tr></thead>
+<tbody>
+<tr><td data-label="净件 / 上游">1 件</td><td data-label="所需上游">16,000,000 个</td><td data-label="假设条件">大量分散来源各贡献一个最终有效原件。</td></tr>
+<tr><td data-label="净件 / 上游">10 件</td><td data-label="所需上游">1,600,000 个</td><td data-label="假设条件">每个上游稳定留存多件，不能依靠镜像和修订重复。</td></tr>
+<tr><td data-label="净件 / 上游">100 件</td><td data-label="所需上游">160,000 个</td><td data-label="假设条件">大量上游均有丰富的完整、达长且独立材料，须另行实证。</td></tr>
+</tbody></table>
+<div class="calculator" aria-labelledby="calc-title">
+<h3 id="calc-title">交互反推 <span class="tag pending">演示假设，非实测</span></h3>
+<p class="caption">调整净件与期限，看规模要求如何变化。净件指经过完整性、质量、授权、全局去重并实际入选的独立原件。来源项目的修订、镜像、模块标签不另算上游。</p>
+<div class="controls">
+<div><label for="net-per-upstream">假设每独立上游最终净件数</label><input id="net-per-upstream" type="number" min="1" max="16000000" step="1" value="10" inputmode="numeric"><small>以净留存为单位，不填目录数或达长数。</small></div>
+<div><label for="delivery-days">假设交付天数</label><input id="delivery-days" type="number" min="1" max="3650" step="1" value="365" inputmode="numeric"><small>按全部日历天计算，未计爬坡、停机和返工。</small></div>
+</div>
+<div class="calc-results" aria-live="polite" aria-atomic="true">
+<div><output id="required-upstreams" for="net-per-upstream delivery-days">1,600,000</output><span>至少需覆盖的独立上游 / 个</span></div>
+<div><output id="daily-qualified" for="net-per-upstream delivery-days">43,836</output><span>每天至少产出最终合格件 / 件</span></div>
+</div>
+<p id="calc-message" class="calc-message">演示：10 净件 / 上游，365 天。计算结果向上取整。不代表已发现这些上游，也不代表已具备该产能。</p>
+<noscript><p class="calc-message">脚本未启用：上方保留默认演示值。可直接用“目标条数 ÷ 每上游净件”与“目标条数 ÷ 天数”向上取整复算。</p></noscript>
+</div>
+<p>本次查询 <a href="https://crates.io/api/v1/crates?page=1&amp;per_page=1">crates.io 目录</a>时返回 412,353 个包名。即使把每个包都当成一个独立来源，要单靠该目录达到目标，平均每个包也要贡献约 38.8 条合格原件。多个包可能来自同一上游，一个项目也可能被不同渠道重复收录。</p><p>再看 <a href="https://deb.debian.org/debian/dists/stable/main/source/">Debian stable 的源码包目录</a>，本次留存的目录有 37,591 个源码包名，其中 3,091 个以 rust- 开头。这一组只提取到 1,303 个不同的非空主页地址。主页也可能缺失或被多个项目共用。因此两个目录不能直接相加，必须核实真实上游和每个上游的净贡献。</p>
+</section>
+<section id="production">
+<h2><span class="index">06 / 量产验证</span>双机每天能多交付多少条？</h2>
+<p>当前程序按清单在单机运行，处理完便退出。三次离线试验每次使用 50 个合成对象，四进程速度达到单进程的 1.77～1.86 倍。试验没有包含真实网络、人工复核和持续出包，不能据此推算双机产量。</p>
+<div class="split">
+<div class="example"><span class="case-label">第一步 / 单机基准</span><h3>找出哪一步开始积压</h3><p>从同一来源清单开始，逐步记录取回、清洗、分词、重合复核、质量放行和写片回读。把失败、零产、重试、复核工时和存储峰值一起登记。</p></div>
+<div class="example"><span class="case-label">第二步 / 双机对照</span><h3>确认两台机器不会多交或漏交</h3><p>计划让两台机器共用任务库、原件和历史判重记录，统一出包。测试同时领取、跨来源同文、同长异文、断机接续和写片中断，逐行核对恢复结果。</p></div>
+</div>
+<div class="note amber"><p><strong>量产按实际结果计数。</strong>每日记录首次进入正式分片并回读一致的合格、唯一原件，另记撤回和整改。客户验收单列。若下载加快，待复核队列却持续增长，应先处理复核积压。只有净新增和单位成本支持扩容，才据实估算机器数量。</p></div>
+<p class="caption">按本轮内部预览 112 行共 27,726,621 字节的均值推算，1,600 万行 JSONL 约 3.96 TB。原件、数据库、清洗正文、备份和整改空间另计。实际容量取决于最终样本分布。</p>
+</section>
+<section id="decisions">
+<h2><span class="index">07 / 下一轮决策</span>哪些结果会改变扩量计划？</h2>
+<table class="responsive">
+<caption>下一轮最需要确认的验收与供给问题</caption>
+<thead><tr><th scope="col">决策问题</th><th scope="col">下一步与证据</th><th scope="col">做完才能回答</th></tr></thead>
+<tbody>
+<tr><td data-label="决策问题">从陌生项目起步，实际净留存多少？</td><td data-label="下一步与证据">固定来源分层清单，补 422 件预算未测与 12 件失败处置。把已测、未测、失败及零产全部保留。</td><td data-label="才能回答">观察范围内的逐项目净件分布、成本和淘汰原因。仍不能外推未知总体。</td></tr>
+<tr><td data-label="决策问题">完整测试能否作为合格主体？</td><td data-label="下一步与证据">提供达长且具系统性行为验证的完整测试，与纯数据 / 模板对照。按测试逻辑密度、调用和断言链复核。</td><td data-label="才能回答">哪类测试可收、哪些数据主导材料须排除，而非按 test 路径一刀切。</td></tr>
+<tr><td data-label="决策问题">模块能否算一条？</td><td data-label="下一步与证据">从 48 个模块数值试算中选代表，展示原生目录、依赖关系与完整起止，取得明确计量认可。</td><td data-label="才能回答">模块是否具有独立连续性。未认可前不拼正文、不计条数，也不与组成文件双计。</td></tr>
+<tr><td data-label="决策问题">哪些同源关系必须只留一份？</td><td data-label="下一步与证据">联查原仓、发行包、捆绑依赖与历史材料，保留全文相等证据或相同行段 / 差异，统一代表与处置记录。</td><td data-label="才能回答">真实净新增。项目名、路径与长度只能找候选，不能自动判重。</td></tr>
+<tr><td data-label="决策问题">抽检怎样支持交付判断？</td><td data-label="下一步与证据">分离随机抽检与风险定向复查，明确总体、样本数、问题数和复查范围。独立 AI、人工、法务与客户意见单列。</td><td data-label="才能回答">被验证范围内的质量与风险，不能用风险定向样本推全量缺陷率。</td></tr>
+</tbody></table>
+<div class="note"><p><strong>建议先验证两个决定。</strong>先以 Flink 的窗口行为测试和一份常量数据主导的测试作对照，确认完整测试的验收边界。再从未参与筛选规则调整的上游中分层抽取独立样本，按进入实际交付文件的数量、复核工时和重复处置结果估算下一批产能。</p></div>
+<p class="caption">本简报可单独离线阅读。完整系统交互和交付结构另见<a href="../原生代码长文采集与交付方案.html">《原生代码长文采集与交付方案》</a>。链接指向补充材料，离线阅读无需加载外部依赖。</p>
+</section>
+<footer><span>原生代码长文 · 供给验证工程简报</span><span>2026-12-16 · 双方技术评审稿</span></footer>
+</main>
+</div>
+<script>
+(function(){
+  'use strict';
+  var target=16000000;
+  var net=document.getElementById('net-per-upstream');
+  var days=document.getElementById('delivery-days');
+  var upstreams=document.getElementById('required-upstreams');
+  var daily=document.getElementById('daily-qualified');
+  var message=document.getElementById('calc-message');
+  var format=new Intl.NumberFormat('zh-CN');
+  function calculate(){
+    var n=Number(net.value), d=Number(days.value);
+    var good=net.value!==''&&days.value!==''&&Number.isInteger(n)&&Number.isInteger(d)&&n>=1&&n<=target&&d>=1&&d<=3650;
+    net.setAttribute('aria-invalid',String(!(net.value!==''&&Number.isInteger(n)&&n>=1&&n<=target)));
+    days.setAttribute('aria-invalid',String(!(days.value!==''&&Number.isInteger(d)&&d>=1&&d<=3650)));
+    if(!good){upstreams.textContent='—';daily.textContent='—';message.textContent='请输入有效整数：每上游净件 1–16,000,000，交付天数 1–3,650。未输入有效假设时不展示估计结果。';return;}
+    upstreams.textContent=format.format(Math.ceil(target/n));
+    daily.textContent=format.format(Math.ceil(target/d));
+    message.textContent='演示：'+format.format(n)+' 净件 / 上游，'+format.format(d)+' 天。计算结果向上取整。不代表已发现这些上游，也不代表已具备该产能。';
+  }
+  net.addEventListener('input',calculate);days.addEventListener('input',calculate);calculate();
+  if('IntersectionObserver' in window){
+    var links=Array.from(document.querySelectorAll('nav a'));
+    var observer=new IntersectionObserver(function(entries){entries.forEach(function(entry){if(entry.isIntersecting){links.forEach(function(a){if(a.hash==='#'+entry.target.id){a.setAttribute('aria-current','location');}else{a.removeAttribute('aria-current');}});}});},{rootMargin:'-10% 0px -65% 0px'});
+    document.querySelectorAll('main section').forEach(function(section){observer.observe(section);});
+  }
+})();
+</script>
+</body>
+</html>

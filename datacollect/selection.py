@@ -17,58 +17,42 @@ class QualityHoldError(ValueError):
     """This object needs a documented resolution and a fresh independent review."""
 
 
-def blocking_review(row):
+def blocking_review(row, text_id):
+    """Only a machine cleaning observation belongs exclusively to its own body."""
     result = row['result']
+    observed = row.get('text_id')
+    if (result == 'hold' and row['check_name'] == 'semantic_change'
+            and text_id and observed and observed != text_id):
+        try:
+            evidence = decode(row['reason'])
+            note = evidence['processing_note']
+            events = note.get('anonymization_events')
+            if (set(evidence) == {'processing_note'} and note.get('semantic_change_review_required') is True
+                    and isinstance(events, list) and events
+                    and all(isinstance(e, dict) and e.get('context') for e in events)):
+                return False
+        except (KeyError, TypeError, ValueError, AttributeError):
+            pass  # Unclear evidence remains a source-level hold.
     return (result in {'hold', 'deferred', 'rights_hold', 'technical_hold',
                        'technical_exclusion_suggested', 'privacy_conflict', 'near_dup_hold', 'conflict'}
             or result.endswith('_conflict'))
 
 
-def semantic_evidence(note):
-    return {key: note.get(key) for key in ('semantic_change_review_required', 'anonymization_events')}
-
-
-def automatic_semantic_note(row):
-    """Only the original automatic cleaning observation, never a reviewer finding."""
-    if row['check_name'] != 'semantic_change' or row['result'] != 'hold':
-        return None
-    try:
-        proof = json.loads(row['reason'])
-        if not isinstance(proof, dict) or set(proof) != {'processing_note'}:
-            return None
-        note = proof['processing_note']
-        if (isinstance(note, dict) and note.get('semantic_change_review_required') is True
-                and note.get('anonymization_events')):
-            return note
-    except (ValueError, TypeError):
-        pass
-    return None
-
-
 def review_state(store, item_id):
-    rows = store.query('SELECT * FROM data_review WHERE item_id=%s ORDER BY review_id', (item_id,))
-    return parse_review_state(rows, item_id)
+    rows = store.query('SELECT r.*,c.text_id AS current_text_id FROM data_review r '
+                       'LEFT JOIN data_candidate c USING(item_id) WHERE r.item_id=%s ORDER BY r.review_id',
+                       (item_id,))
+    text_id = rows[0]['current_text_id'] if rows else None
+    for row in rows:
+        del row['current_text_id']
+    return parse_review_state(rows, item_id, text_id)
 
 
-def parse_review_state(rows, item_id):
-    """Parse an ordered source-level ledger without additional queries."""
-    blockers = {r['review_id']: r for r in rows if blocking_review(r)}
+def parse_review_state(rows, item_id, text_id):
+    """Retain every ledger row and calculate unresolved findings for the current source."""
+    blockers = {r['review_id']: r for r in rows if blocking_review(r, text_id)}
     resolved, cutoff = set(), 0
     for row in rows:
-        if row['check_name'] == 'reprocess' and row['result'] == 'recomputed':
-            # Recleaning supersedes exactly one machine observation of the old
-            # text. Any outstanding new events have their own hold, never a pass.
-            try:
-                target = json.loads(row['reason'])['blocking_review_id']
-                previous = blockers[target]
-                if (type(target) is int and row['review_id'] > target and automatic_semantic_note(previous)
-                        and row['item_id'] == previous['item_id'] == item_id
-                        and (row['text_id'] is None or row['text_id'] != previous['text_id'])):
-                    resolved.add(target)
-                    cutoff = max(cutoff, row['review_id'])
-            except (ValueError, KeyError, TypeError):
-                pass
-            continue
         if row['check_name'] != 'hold_resolution' or row['result'] != 'resolved':
             continue
         try:

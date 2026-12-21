@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 if not __package__:
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -17,8 +18,10 @@ def main():
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--interval-seconds',type=float,help='Pause between cycles, default 60 or the saved interval')
     parser.add_argument('--duration-seconds',type=float,default=86400)
-    parser.add_argument('--once',action='store_true')
-    parser.add_argument('--report-only',action='store_true',help='Print the full summary without modifying any files')
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument('--once',action='store_true')
+    mode.add_argument('--mark-pause',action='store_true',help='Record a planned gap after stopping this observer. Does not stop workers.')
+    mode.add_argument('--report-only',action='store_true',help='Print the full summary without modifying any files')
     args=parser.parse_args()
     if os.getenv('DATACOLLECT_MODE','dev')!='dev':
         parser.error('Single-machine dev observations only')
@@ -51,20 +54,26 @@ def main():
         if not ended:
             with path.open('ab') as stream:
                 stream.write(b'\n')
+    if args.mark_pause:
+        now=time.time()
+        with path.open('a',encoding='utf-8') as stream:
+            stream.write(json.dumps(dict(start=now,end=now,paused=True,stages=[]))+'\n')
     events,malformed=read_events(path)
     result=summarize(events,args.interval_seconds,args.duration_seconds,malformed)
     with stop_on_signal() as stop:
         while not stop.is_set():
-            if result.get('remaining_seconds',args.duration_seconds)>0:
+            if not args.mark_pause and result.get('remaining_seconds',args.duration_seconds)>0:
                 events.append(run_cycle(config,args.output,stop=stop))
                 result=summarize(events,args.interval_seconds,args.duration_seconds,malformed)
             temporary=args.output/'summary.json.partial'
             temporary.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
             temporary.replace(args.output/'summary.json')
             keys=('cycles','elapsed_seconds','readback_elapsed_seconds','uncovered_seconds','coverage_complete',
+                  'internally_verified_change','internally_verified_per_hour','line_verified_change',
+                  'failed_attempt_change','failed_stage_observations','interrupted_cycles','paused_cycles',
                   'net_ready_body_change','net_ready_bodies_per_hour','pair_backlog_change_per_hour')
             print(json.dumps({k:v for k,v in result.items() if k in keys},ensure_ascii=False),flush=True)
-            if args.once or result['remaining_seconds']<=0:
+            if args.once or args.mark_pause or result['remaining_seconds']<=0:
                 return
             stop.wait(min(args.interval_seconds,result['remaining_seconds']))
 

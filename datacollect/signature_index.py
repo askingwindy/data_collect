@@ -153,7 +153,7 @@ def _finish_bucket():
 
 
 def stage(folder, rows, bitmap, workers):
-    """Merge one bounded batch with the entire historical index, without dropping inactive IDs."""
+    """Merge one bounded batch with the entire historical index, retaining all historical IDs."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     finish_renames(folder)

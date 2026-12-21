@@ -1,4 +1,4 @@
-"""One human disposition for one text issue, preserving task and model evidence."""
+"""One human disposition for one text issue, preserving task evidence."""
 from hashlib import sha256
 import json
 
@@ -42,9 +42,9 @@ def _refresh(store, row, review, rejected):
     pending, _ = text_issues(store, number)
     active_pair = open_pair(store, number)
     status = row['content_status']
-    if status in ('pending_review', 'pending_model', 'pending_human', 'selected', 'eligible', 'pending_dedup'):
+    if status in ('pending_review', 'pending_human', 'selected', 'eligible', 'pending_dedup'):
         status = ('rejected' if rejected else 'pending_human' if pending else
-                  'pending_model' if active_pair else 'pending_review')
+                  'pending_dedup' if active_pair else 'pending_review')
         store.execute('UPDATE data_text SET content_status=%s WHERE text_id=%s', (status, number))
     # A previous pass predates this decision, even on the surviving side.
     store.execute("UPDATE data_candidate SET status='pending_review',reason=%s "
@@ -58,11 +58,10 @@ def _refresh(store, row, review, rejected):
                 unresolved=[r['review_id'] for r in pending])
 
 
-def resolve_text(store, text_id, decision, reviewer, basis, *, review_id=None, task_id=None,
-                 expected_task=None, elapsed_seconds=None):
+def resolve_text(store, text_id, decision, reviewer, basis, *, review_id=None, task_id=None):
     if (not reviewer.strip() or not basis.strip() or decision not in ('independent', 'reject')
             or (review_id is None) == (task_id is None)):
-        raise ValueError('Specify one review or queued model task, decision, reviewer and basis')
+        raise ValueError('Specify one review or queued pair task, decision, reviewer and basis')
     finding = task = None
     if review_id is not None:
         pending, _ = text_issues(store, text_id)
@@ -82,11 +81,9 @@ def resolve_text(store, text_id, decision, reviewer, basis, *, review_id=None, t
         tasks = store.query("SELECT * FROM data_pair_review_task WHERE task_id=%s AND status='queued' "
                             "AND evidence_key IS NOT NULL", (task_id,))
         if not tasks or text_id not in (tasks[0]['text_id_a'], tasks[0]['text_id_b']):
-            raise ValueError('No matching queued model task with CPU evidence')
+            raise ValueError('No matching queued pair task with CPU evidence')
         task = tasks[0]
         a, b = task['text_id_a'], task['text_id_b']
-    if expected_task is not None and task != expected_task:
-        raise ValueError('Task changed from the explicitly reviewed evidence')
     numbers = [a, b] if b else [a]
     # Read immutable objects outside the transaction, then recheck their bindings under row locks.
     sql = ('SELECT text_id,text_sha256,text_location,content_status FROM data_text '
@@ -102,6 +99,7 @@ def resolve_text(store, text_id, decision, reviewer, basis, *, review_id=None, t
     if task:
         if digests != [task['sha_a'], task['sha_b']]:
             raise ValueError('Changed pair bodies')
+        # Earlier deferred findings still need an explicit human disposition.
         if finding and finding['check_name'] == 'pair_model':
             model = json.loads(finding['reason'])
             if (model.get('task_id') != task['task_id'] or model.get('evidence_key') != task['evidence_key']
@@ -113,10 +111,6 @@ def resolve_text(store, text_id, decision, reviewer, basis, *, review_id=None, t
                  check_name=finding['check_name'] if finding else 'queued_pair',
                  task_id=task['task_id'] if task else None, evidence_key=task['evidence_key'] if task else None,
                  sha256=[d.hex() for d in digests], rejected_text_id=text_id if decision == 'reject' else None)
-    if elapsed_seconds is not None:
-        if not isinstance(elapsed_seconds, (int, float)) or not 0 <= elapsed_seconds < float('inf'):
-            raise ValueError('Expected nonnegative finite review duration')
-        proof['elapsed_seconds'] = elapsed_seconds
     with transaction(store):
         if store.query(sql + ' FOR UPDATE', (numbers,)) != texts:
             raise ValueError('Text changed during review')

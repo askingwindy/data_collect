@@ -11,8 +11,25 @@ from unittest.mock import patch
 from datacollect import __main__ as cli
 from tests.release_fixtures import register_material
 from datacollect.selection import (QualityHoldError, eligible, record_quality, record_semantic_review,
-                                   resolve_hold, review_state)
+                                   parse_review_state, resolve_hold, review_state)
 from datacollect.store import Store, WORK
+
+
+class ReviewScopeTests(unittest.TestCase):
+    def test_only_definite_machine_observations_on_other_bodies_are_out_of_scope(self):
+        note = dict(semantic_change_review_required=True, anonymization_events=[dict(context='string')])
+        machine = dict(item_id=1, review_id=1, text_id=9, check_name='semantic_change',
+                       result='hold', reason=json.dumps(dict(processing_note=note)))
+        rows = [machine, dict(machine, review_id=2, text_id=10), dict(machine, review_id=3, text_id=None),
+                dict(machine, review_id=4, reason=json.dumps(dict(processing_note=note, reviewer='person'))),
+                dict(machine, review_id=5, check_name='rights'), dict(machine, review_id=6, reason='invalid'),
+                dict(machine, review_id=7, reason='{"processing_note": {}}'),
+                dict(machine, review_id=8, reason=json.dumps(dict(processing_note=dict(note, anonymization_events=[None]))))]
+        history, pending, cutoff = parse_review_state(rows, 1, 10)
+        self.assertEqual(history, rows)
+        self.assertEqual(pending, rows[1:])
+        self.assertEqual(cutoff, 0)
+        self.assertEqual(parse_review_state(rows, 1, None)[1], rows)
 
 
 class ConstantCounter:
@@ -98,6 +115,14 @@ class SelectionHoldTests(unittest.TestCase):
         self.hold(item, 'hold', 'semantic_change')
         with self.assertRaises(QualityHoldError): self.quality(item)
 
+    def test_explicit_reviewer_finding_cannot_be_absorbed_by_machine_hold(self):
+        item = self.fixture(raw=b'email = "person@example.org"\n')
+        note = json.loads(self.store.items([item])[0]['processing_note'])
+        auto = self.store.event(item, 'semantic_change', 'hold', json.dumps(dict(processing_note=note)))
+        manual = record_semantic_review(self.store, item, 'reviewer', 'Confirm retained meaning')
+        self.assertNotEqual(auto, manual['review_id'])
+        self.assertEqual(len(review_state(self.store, item)[1]), 2)
+
     def test_semantic_risk_has_an_operable_evidence_resolution_path(self):
         item = self.fixture(raw=b'email = "person@example.org"\n')
         observation = record_semantic_review(self.store, item, 'reviewer', 'Semantic evidence')
@@ -106,6 +131,33 @@ class SelectionHoldTests(unittest.TestCase):
         resolve_hold(self.store, item, observation['review_id'], 'reviewer', 'Meaning checked')
         self.quality(item)
         eligible(self.store, self.store.items([item])[0])
+
+    def test_machine_observation_scope_agrees_for_selection_and_delivery(self):
+        from datacollect.delivery import export_delivery, verify_delivery
+        item, other = self.fixture(), self.fixture('previous.py', b'previous = True')
+        previous = self.store.items([other])[0]['text_id']
+        note = dict(semantic_change_review_required=True, anonymization_events=[dict(context='string')])
+        def observe(**extra):
+            return self.store.execute(
+                "INSERT INTO data_review(item_id,text_id,check_name,result,reason) "
+                "VALUES(%s,%s,'semantic_change','hold',%s)",
+                (item, previous, json.dumps(dict(processing_note=note, **extra))))
+        old = observe()
+        reviews, pending, _ = review_state(self.store, item)
+        self.assertIn(old, [r['review_id'] for r in reviews])
+        self.assertEqual(pending, [])
+        with self.assertRaises(ValueError):
+            resolve_hold(self.store, item, old, 'reviewer', 'Outside this body')
+        self.quality(item)
+        self.assertEqual(export_delivery(self.store, self.folder.name, [item], None, 1, self.counter)['rows'], 1)
+        manual = observe(reviewer='reviewer', basis='Privacy concern about original')
+        with self.assertRaises(QualityHoldError):
+            verify_delivery(self.store, self.folder.name, self.counter)
+        resolve_hold(self.store, item, manual, 'reviewer', 'Rechecked')
+        with self.assertRaises(QualityHoldError):
+            verify_delivery(self.store, self.folder.name, self.counter)
+        self.quality(item)
+        self.assertEqual(verify_delivery(self.store, self.folder.name, self.counter)['rows'], 1)
 
     def test_cli_resolves_exact_hold_without_changing_source_record(self):
         item = self.fixture(); hold = self.hold(item)

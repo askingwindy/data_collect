@@ -14,13 +14,10 @@ from datacollect.text_review import list_text_reviews, resolve_text
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--show-task', type=int, help='Read one task and its immutable CPU evidence')
-    parser.add_argument('--priority', choices=['fifo', 'release'], default='fifo')
-    parser.add_argument('--cpu', action='store_true', help='List CPU tasks for release ordering')
-    parser.add_argument('--limit', type=int, default=50, help='Maximum priority rows')
     parser.add_argument('--text-id', type=int, help='For reject, the specific body being rejected')
     target = parser.add_mutually_exclusive_group()
     target.add_argument('--review-id', type=int, help='Unresolved hot bucket or pair finding')
-    target.add_argument('--task-id', type=int, help='Queued model task with CPU evidence')
+    target.add_argument('--task-id', type=int, help='Queued human review with CPU evidence')
     parser.add_argument('--decision', choices=['independent', 'reject'])
     parser.add_argument('--reviewer')
     parser.add_argument('--basis')
@@ -30,8 +27,6 @@ def main():
         parser.error('Provide text ID, one finding or task, decision, reviewer and basis')
     if args.show_task is not None and write:
         parser.error('--show-task is read-only')
-    if args.cpu and args.priority != 'release':
-        parser.error('--cpu requires --priority release')
     store = Store()
     try:
         if args.show_task is not None:
@@ -40,21 +35,13 @@ def main():
             if not tasks:
                 parser.error('Unknown task')
             task = tasks[0]
-            result = dict(task=task, evidence=evidence(store, task, require_snippets=False)
+            result = dict(task=task, evidence=evidence(store, task)
                           if task['evidence_key'] else None)
         elif write:
-            if args.priority != 'fifo' or args.cpu:
-                parser.error('Priority options only apply to read-only inspection')
             result = resolve_text(store, **{k: getattr(args, k) for k in
                                   ('text_id', 'review_id', 'task_id', 'decision', 'reviewer', 'basis')})
         else:
-            if args.priority == 'release':
-                from datacollect.pair_priority import priority_tasks
-                result = dict(priority='release', pairs=priority_tasks(store, cpu=args.cpu,
-                              text_id=args.text_id, limit=args.limit),
-                              scope='Scheduling estimate if independent; independent quality and rights still required')
-            else:
-                result = list_text_reviews(store, args.text_id)
+            result = list_text_reviews(store, args.text_id)
         print(json.dumps(result, ensure_ascii=False, default=str, indent=2))
     finally:
         store.close()

@@ -1,11 +1,15 @@
 """Compact logic, renamed skeleton and locally rare contiguous fingerprints."""
 from hashlib import blake2b
+import keyword
 import re
 
 import numpy as np
 
-from .screening import PAIR_TOKEN, RESERVED
 from .text import context_scan
+
+
+PAIR_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_$][\w$]*|(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)|==|!=|<=|>=|->|::|[^\s]')
+RESERVED = set(keyword.kwlist) | set('public private protected static final class interface struct const void int long double float boolean return if else while for switch case null true false new try catch throw throws package import using include'.split())
 
 
 def _grams(tokens, width):

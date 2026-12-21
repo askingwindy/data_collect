@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from datacollect import __main__ as cli
-from scripts import merge_signatures, review_pairs, verify_pairs
+from scripts import merge_signatures, verify_pairs
 
 
 class WorkerCommands(unittest.TestCase):
@@ -43,18 +43,10 @@ class WorkerCommands(unittest.TestCase):
 
     def test_invalid_bounds_fail_before_store(self):
         cases = [(verify_pairs, ['--max-tasks', '0']),
-                 (verify_pairs, ['--queued-low-overlap', '--continuous']),
-                 (verify_pairs, ['--queued-low-overlap', '--refresh-task-id', '1']),
-                 (verify_pairs, ['--queued-low-overlap', '--audit-rate', '0']),
-                 (verify_pairs, ['--queued-low-overlap', '--interval', '-1']),
-                 (verify_pairs, ['--interval', '1']),
-                 (verify_pairs, ['--allow-low']),
                  (verify_pairs, ['--contin']),
                  (merge_signatures, ['--inter', '15']),
-                 (review_pairs, ['--model', 'builtins:len', '--contin']),
                  (cli, ['run', '--contin']),
                  (verify_pairs, ['--max-tasks', '3', '--continuous']),
-                 (verify_pairs, ['--max-tasks', '1', '--refresh-task-id', '2']),
                  (cli, ['run', '--max-batches', '-1']),
                  (cli, ['run', '--max-batches', '2', '--manifest', 'foo.csv']),
                  (cli, ['run', '--max-batches', '2', '--continuous']),
@@ -67,35 +59,11 @@ class WorkerCommands(unittest.TestCase):
             self.assertEqual(exc.exception.code, 2)
             store.assert_not_called()
 
-    def test_low_overlap_sweep_is_preview_by_default_and_never_claims_cpu(self):
-        for apply in (False, True):
-            args = ['verify_pairs.py','--queued-low-overlap','--max-tasks','1','--worker','sweep']
-            if apply:
-                args += ['--allow-low-overlap','--interval','30']
-            def close(*args, **kwargs):
-                if apply:
-                    signal.raise_signal(signal.SIGTERM)
-                return dict(task_id=9,status='done' if apply else 'eligible')
-            with (self.subTest(apply=apply), patch.object(verify_pairs, 'Store') as store,
-                  patch.object(verify_pairs, 'queued_low_overlap_ids', return_value=[9]) as tasks,
-                  patch.object(verify_pairs, 'queued_low_overlap', side_effect=close) as check,
-                  patch.object(verify_pairs, 'verify_one') as claim,
-                  patch('sys.argv', args), redirect_stdout(StringIO()) as output):
-                verify_pairs.main()
-                tasks.assert_called_once_with(store.return_value, 0, 1)
-                check.assert_called_once_with(store.return_value, 9, 'sweep', apply=apply)
-                claim.assert_not_called()
-                report = json.loads(output.getvalue().splitlines()[-1])
-                self.assertEqual(report['mode'], 'apply' if apply else 'preview')
-                self.assertEqual(report['checked'], 1)
-
     def test_workers_finish_one_claim_on_interrupt_or_terminate_and_restore_handlers(self):
         for module, method, options in (
             (merge_signatures, 'merge_pending', ['--interval', '60']),
             (verify_pairs, 'verify_one', ['--continuous']),
             (verify_pairs, 'verify_one', ['--max-tasks', '4']),
-            (verify_pairs, 'refresh_one', ['--refresh-task-id', '1', '--refresh-task-id', '2']),
-            (review_pairs, 'consume', ['--model', 'builtins:len', '--continuous']),
         ):
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous = signal.getsignal(sig)

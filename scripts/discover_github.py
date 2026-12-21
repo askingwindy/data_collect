@@ -13,7 +13,8 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from datacollect.assembly import DOMAINS
-from datacollect.github_native import FIELDS, inventory, project_name, search
+from datacollect.github_native import FIELDS, candidate, inventory, project_name, search
+from datacollect.http_client import stats
 from datacollect.pipeline import manifest
 from datacollect.search_plan import RANGES
 from datacollect.store import Store
@@ -143,7 +144,7 @@ def main(argv=None):
         args.manifest.parent.mkdir(parents=True, exist_ok=True)
         if args.manifest.exists() and args.manifest.stat().st_size:
             seen.update((row['project'], row['native_key']) for row in manifest(args.manifest))
-    totals = dict(repo=0, pr=0, registered=0, manifest_new=0, pages=0)
+    totals = dict(repo=0, pr=0, registered=0, manifest_new=0, pages=0, likely_short=0, audit=0, over_limit=0)
     with closing(Store()) if args.register else nullcontext() as store:
         for name in unique:
             # Resume only if the count evidence is bound to a GitHub repository.
@@ -154,11 +155,15 @@ def main(argv=None):
                 continue
             cursor = cursors.get(name) if checkpoint and not checkpoint.get('complete') else None
             cursor = cursor or None
-            numbers = set(checkpoint.get('numbers', ()))
+            # Only a continuation cursor carries coverage from preceding pages.
+            # A fresh pass may reuse acknowledgements, but must see every PR again.
+            previous = checkpoint if cursor else {}
+            numbers = set(previous.get('numbers', ()))
             published = set(checkpoint.get('published', ()))
+            dispositions = {int(n): decision for n, decision in previous.get('decisions', {}).items()}
             repo_saved = checkpoint.get('repo_saved', False)
-            dirty = checkpoint.get('dirty', False)
-            visited = set(checkpoint.get('visited', ()))
+            dirty = previous.get('dirty', False)
+            visited = set(previous.get('visited', ()))
             try:
                 pages = 0
                 while True:
@@ -176,6 +181,7 @@ def main(argv=None):
                         # must not suppress registration in the new repository.
                         numbers.clear()
                         published.clear()
+                        dispositions.clear()
                         repo_saved = False
                         if cursor:
                             cursors[name] = ''
@@ -188,12 +194,34 @@ def main(argv=None):
                         # Keep this page's good rows but reconcile from the beginning.
                         errors.append(dict(project=name, error='GitHub cursor cycle', cursor=following))
                         following = None
+                    decisions = page.get('decisions', {})
+                    for number in sorted(decisions.keys() & dispositions.keys()):
+                        prior, current_decision = dispositions[number], decisions[number]
+                        if prior != current_decision and 'audit' not in (prior['reason'], current_decision['reason']):
+                            # Conflicting skip evidence across pages requires a full read.
+                            rows.append(candidate(page['project'], number=number))
+                            del decisions[number]
                     if name in labels:
                         for row in rows:
                             row['domain'] = labels[name]
                     current = {int(r['native_key'][5:]) for r in rows if r['kind'] == 'pr'}
                     # A reconciliation pass must see the numbers again, but a successful
                     # registration in a preceding pass need not be submitted a second time.
+                    # A skipped identity counts towards source coverage, never publication.
+                    # If an overlapping page now needs a previously skipped PR,
+                    # count it again only after successful publication.
+                    for number in current:
+                        prior = dispositions.pop(number, None)
+                        if prior and prior['reason'] != 'audit':
+                            numbers.discard(number)
+                    for number, decision in decisions.items():
+                        if number not in numbers and number not in published:
+                            totals[decision['reason']] += 1
+                        elif number not in current:
+                            prior = dispositions.get(number)
+                            if not prior or prior['reason'] == 'audit':
+                                continue  # Already published. A later skip cannot undo that.
+                        dispositions[number] = decision
                     needed = current - numbers - published
                     pending = [r for r in rows if (not repo_saved if r['kind'] == 'repo' else
                                int(r['native_key'][5:]) in needed)]
@@ -219,7 +247,7 @@ def main(argv=None):
                             repo_saved = True
                         else:
                             numbers.add(int(row['native_key'][5:]))
-                    numbers.update(current & published)
+                    numbers.update(decisions.keys() - current, current & published)
                     dirty |= len(errors) > before
                     pages += 1
                     totals['pages'] += 1
@@ -244,9 +272,13 @@ def main(argv=None):
                         # Start a fresh enumeration on the next invocation. Repeated
                         # pages are idempotent and cannot inflate the verified count.
                         cursor = ''
-                        published.update(numbers)
+                        skipped = {n for n, d in dispositions.items() if d['reason'] != 'audit'}
+                        published.update(numbers - skipped)
+                        dispositions.clear()
                         numbers.clear()
                         dirty = False
+                    if dispositions:
+                        checkpoint['decisions'] = dispositions
                     if not complete:
                         checkpoint.update(numbers=sorted(numbers), repo_saved=repo_saved, dirty=dirty)
                         if cursor:
@@ -258,7 +290,7 @@ def main(argv=None):
                     save(args.state, state)
                     print(json.dumps(dict(project=name, page_rows=len(rows), next_cursor=cursor, total=total,
                                           previous_total=previous_total, distinct=checkpoint['distinct'],
-                                          complete=complete)), flush=True)
+                                          complete=complete, decisions=decisions)), flush=True)
                     if not cursor or pages == args.pages:
                         break
             except Exception as exc:
@@ -266,12 +298,13 @@ def main(argv=None):
                     cursors[name] = ''
                     if checkpoint:
                         # Failed refresh: retry from page one, retaining the identity.
-                        progress[name] = dict(checkpoint, complete=False)
+                        progress[name] = dict(project=checkpoint['project'], repo_id=checkpoint['repo_id'],
+                                              complete=False, distinct=0)
                     else:
                         progress.pop(name, None)
                     save(args.state, state)
                 errors.append(dict(project=name, error=str(exc)[:500], cursor=cursor))
-    print(json.dumps(dict(discovered=totals, errors=errors), ensure_ascii=False))
+    print(json.dumps(dict(discovered=totals, errors=errors, traffic=stats()), ensure_ascii=False))
     return int(bool(errors))
 
 

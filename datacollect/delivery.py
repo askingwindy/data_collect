@@ -4,14 +4,15 @@ import io
 import json
 import os
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from .objects import checked
 from . import sampling
 from .sample import FILE_CATEGORIES, decode, file_counts, sample, validate_sample
 from .pair_review import open_pair
-from .selection import binding, check_eligibility, latest_quality, require_resolved
+from .selection import binding, checked_source, check_reviews, parse_review_state, require_resolved
+from .text_review import parse_text_issues
 
 
 def batch_row(store, name):
@@ -32,31 +33,54 @@ def mappings(store, batch_id, part_no=None):
     return store.query('SELECT * FROM output_delivery_sample WHERE batch_id=%s' + clause + ' ORDER BY part_no,line_no', args)
 
 
-def formal_sample(row, *, previous=None):
-    # Eligibility has already compared the actual saved body with its original.
-    obj = sample(row, row['_verified_text'])
-    obj['meta']['cleaning_status'] = dict(
-        deduplicated=row['_quality_verified'] and row['status'] == 'selected',
-        denoised=row['_quality_verified'],
-        format_normalized=True)
-    return validate_sample(obj, formal=True, check_privacy=previous != obj)
+def formal_sample(row, text):
+    obj = sample(row, text)
+    obj['meta']['cleaning_status'] = dict(deduplicated=True, denoised=True, format_normalized=True)
+    return obj
 
 
-def current_qualified(store, mapping):
-    row = store.items([mapping['item_id']])[0]
-    replay = check_eligibility(store, row)
-    row['_verified_text'] = replay.text
-    row['_file_counts'] = file_counts(replay.note)
-    decision = latest_quality(store, row['item_id'])
-    original_review = store.query("SELECT result FROM data_review WHERE review_id=%s AND item_id=%s "
-                                  "AND check_name IN ('independent_quality','machine_quality')", (mapping['review_id'], row['item_id']))
-    selected = store.query('SELECT * FROM data_selection WHERE item_id=%s', (row['item_id'],))
-    if (not decision or decision['result'] != 'passed' or not original_review
-            or original_review[0]['result'] != 'passed' or not selected or selected[0]['text_id'] != mapping['text_id']
-            or mapping['text_id'] != row['text_id'] or selected[0]['review_id'] != decision['review_id']):
-        raise ValueError(f'Quality/selection changed for assigned object {row["item_id"]}; correction required')
-    row['_quality_verified'] = True
-    return row
+def qualified_sources(store, planned):
+    """Fetch current source decisions and either side of open pairs in bounded windows."""
+    for start in range(0, len(planned), 64):
+        window = planned[start:start + 64]
+        ids = [m['item_id'] for m in window]
+        texts = [m['text_id'] for m in window]
+        rows = {r['item_id']: r for r in store.items(ids)}
+        selected = {r['item_id']: r for r in store.query(
+            'SELECT * FROM data_selection WHERE item_id IN %s', (ids,))}
+        pairs = store.query("SELECT text_id_a,text_id_b FROM data_pair_review_task WHERE status<>'done' "
+                            "AND (text_id_a IN %s OR text_id_b IN %s)", (texts, texts))
+        if pairs:
+            raise ValueError('Open pair affects an assigned object')
+        sources, issues = defaultdict(list), defaultdict(list)
+        for review in store.query('SELECT * FROM data_review WHERE item_id IN %s ORDER BY review_id', (ids,)):
+            sources[review['item_id']].append(review)
+        for review in store.query('SELECT * FROM data_review WHERE item_id IS NULL '
+                                  'AND (text_id IN %s OR related_text_id IN %s) ORDER BY review_id', (texts, texts)):
+            for number in {review['text_id'], review['related_text_id']}:
+                issues[number].append(review)
+        for mapping in window:
+            item, number = mapping['item_id'], mapping['text_id']
+            row, chosen = rows.get(item), selected.get(item)
+            reviews, blockers, cutoff = parse_review_state(sources[item], item)
+            pending, reset = parse_text_issues(issues[number])
+            decisions = [r for r in reviews if r['text_id'] == number
+                         and r['check_name'] in ('independent_quality', 'machine_quality')]
+            current = check_reviews(row or mapping, blockers + pending, max(cutoff, reset),
+                                    decisions[-1] if decisions else None)
+            if (not row or row['text_id'] != number or row['status'] != 'selected'
+                    or row['content_status'] != 'selected' or not chosen or chosen['text_id'] != number
+                    or chosen['review_id'] != current['review_id']
+                    or not any(r['review_id'] == mapping['review_id'] and r['result'] == 'passed' for r in decisions)):
+                raise ValueError(f'Quality or selection changed for assigned object {item}')
+            yield row, current
+
+
+def qualified_rows(store, planned):
+    for row, decision in qualified_sources(store, planned):
+        source = checked_source(store, row, decision)
+        row['_file_counts'] = file_counts(source.note)
+        yield row, formal_sample(row, source.text)
 
 
 def unassigned_failure(store, item_id, stage, error):
@@ -78,28 +102,16 @@ def reserve(store, batch, ids, counter):
         selection = store.query("SELECT * FROM data_selection WHERE item_id=%s", (row['item_id'],))
         if not selection:
             continue
-        try:
-            replay = check_eligibility(store, row)
-            if counter.count(replay.text) != row['token_count']:
-                raise ValueError('Stored token count changed before reservation')
-            row['_verified_text'] = replay.text
-        except (ValueError, OSError) as error:
-            unassigned_failure(store, row['item_id'], 'eligibility', error)
-            continue
-        row['_quality_verified'] = True
-        try:
-            validated = formal_sample(row)
-        except (ValueError, OSError) as error:
-            store.event(row['item_id'], 'metadata', 'hold',
-                        'Delivery metadata/privacy validation failed; explicit review required')
-            unassigned_failure(store, row['item_id'], 'metadata_or_final_body', error)
-            continue
         with store.group_lock(row['text_id']):
-            # Re-read immutable objects before taking any row lock, including on OSS.
+            # Verify immutable objects before taking SQL row locks.
             try:
-                check_eligibility(store, row, replay=replay)
+                decision = require_resolved(store, row, True)
+                if row['status'] != 'selected' or row['content_status'] != 'selected':
+                    raise ValueError('Selection is no longer active')
+                source = checked_source(store, row, decision)
+                validate_sample(formal_sample(row, source.text), formal=True)
             except (ValueError, OSError) as error:
-                unassigned_failure(store, row['item_id'], 'locked_eligibility_or_metadata', error)
+                unassigned_failure(store, row['item_id'], 'eligibility', error)
                 continue
             store.conn.begin()
             try:
@@ -113,22 +125,18 @@ def reserve(store, batch, ids, counter):
                 try:
                     if fresh['text_id'] != row['text_id'] or selected[0]['text_id'] != row['text_id']:
                         raise ValueError('Object changed comparison bucket during reservation')
-                    if binding(fresh) != replay.binding or any(fresh[k] != row[k] for k in
+                    if binding(fresh) != source.binding or any(fresh[k] != row[k] for k in
                                                               ('dedup_state','content_status','status')):
                         raise ValueError('Source eligibility changed during reservation')
                     if open_pair(store, fresh['text_id']):
                         raise ValueError('New pair during reservation')
-                    require_resolved(store, fresh, replay.note, True)
-                    fresh['_verified_text'] = replay.text
-                    fresh['_quality_verified'] = True
-                    formal_sample(fresh, previous=validated)
+                    current = require_resolved(store, fresh, True)
+                    if decision['review_id'] != current['review_id'] or selected[0]['review_id'] != current['review_id']:
+                        raise ValueError('Selection no longer matches quality decision')
                 except (ValueError, OSError) as error:
                     unassigned_failure(store, row['item_id'], 'locked_eligibility_or_metadata', error)
                     store.conn.commit()
                     continue
-                decision = latest_quality(store, row['item_id'])
-                if not decision or decision['result'] != 'passed' or decision['review_id'] != selected[0]['review_id']:
-                    raise ValueError('Selection no longer matches independent quality decision')
                 if store.query('SELECT item_id FROM output_delivery_sample WHERE text_id=%s', (row['text_id'],)):
                     store.event(row['item_id'], 'delivery', 'already_represented', 'Same final full body already assigned')
                     store.conn.commit()
@@ -151,20 +159,8 @@ def reserve(store, batch, ids, counter):
         raise ValueError('Quality decision changed during assignment; correction required')
 
 
-def assigned_body(store, record):
-    batch = store.query('SELECT directory,status FROM output_delivery_batch WHERE batch_id=%s', (record['batch_id'],))[0]
-    key = batch['directory'] + '/' + part_name(record['part_no'])
-    if not store.objects.exists(key):
-        raise ValueError('Historical delivery part is missing')
-    with store.objects.local(key) as path, path.open(encoding='utf-8') as stream:
-        for n, line in enumerate(stream, 1):
-            if n == record['line_no']:
-                return decode(line)['text']
-    raise ValueError('Historical assigned row is missing')
-
-
 def scan(store, batch, counter, part_totals=None, *, extra=None):
-    """Read one object at a time; candidate groups use DB indexes, not a body cache."""
+    """Validate each physical JSONL row and count its tokens exactly once."""
     parts = store.query('SELECT * FROM output_delivery_part WHERE batch_id=%s ORDER BY part_no', (batch['batch_id'],))
     audit = sampling.Sampling.from_ledger(store, batch)
     directory = batch['directory']
@@ -175,9 +171,14 @@ def scan(store, batch, counter, part_totals=None, *, extra=None):
              'exact_duplicate_excess': 0, 'scope': batch['scope']}
     stats['file_counts'] = {kind: Counter(dict.fromkeys(FILE_CATEGORIES, 0)) for kind in ('repo', 'pr')}
     dimensions = {k: Counter() for k in ('language', 'domain', 'source', 'project', 'line', 'type', 'is_truncated')}
-    for part in parts:
+    scanned = []
+    for index, part in enumerate(parts, 1):
+        if part['part_no'] != index:
+            raise ValueError('Noncontiguous registered parts')
         key = directory + '/' + part_name(part['part_no'])
         planned = mappings(store, batch['batch_id'], part['part_no'])
+        scanned.extend(planned)
+        qualified = qualified_rows(store, planned)
         count, tokens = 0, 0
         with store.objects.local(key) as path, path.open(encoding='utf-8', newline='') as stream:
             file_bytes = path.stat().st_size
@@ -187,23 +188,15 @@ def scan(store, batch, counter, part_totals=None, *, extra=None):
                 mapping = planned[line_no - 1]
                 if mapping['line_no'] != line_no:
                     raise ValueError('Noncontiguous registered line numbers')
-                row = current_qualified(store, mapping)
-                obj = decode(line)
-                expected = formal_sample(row)
-                # Equality alone equates bool/int and int/float. Keep field
-                # type checks on the actual JSON without scanning its text twice.
-                validate_sample(obj, formal=True, check_privacy=False)
+                row, expected = next(qualified)
+                obj = validate_sample(decode(line), formal=True)
                 if obj != expected:
                     raise ValueError(f'Wrong ID/body/meta at {path.name}:{line_no}')
                 text = obj['text']
                 actual = counter.count(text)
                 if actual < 32000 or actual != row['token_count']:
                     raise ValueError('Final exported token count differs or is short')
-                candidates = store.query('SELECT d.* FROM output_delivery_sample d JOIN data_text t USING(text_id) '
-                                         'WHERE t.text_bytes=%s AND t.line_breaks=%s AND d.item_id<>%s',
-                                         (len(text.encode()), text.count('\n'), row['item_id']))
-                if any(assigned_body(store, other) == text for other in candidates):
-                    raise ValueError('Same full body repeated across parts or batches')
+                # Each registered text_id and data_text.text_sha256 is unique across all batches.
                 stats['file_counts'][row['kind']].update(row['_file_counts'])
                 audit.bind(obj, row['item_id'])
                 if extra is not None:
@@ -225,6 +218,15 @@ def scan(store, batch, counter, part_totals=None, *, extra=None):
         stats['rows'] += count
         stats['file_bytes'] += file_bytes
         stats['total_tokens'] += tokens
+    # Tokenization may run for minutes. Recheck assignments, holds and open pairs
+    # in bulk before accepting a scan, without reading any body a second time.
+    current = mappings(store, batch['batch_id'])
+    if current != scanned or any((m['part_no'], m['line_no']) != (
+            n // batch['rows_per_part'] + 1, n % batch['rows_per_part'] + 1)
+            for n, m in enumerate(current)):
+        raise ValueError('Delivery positions changed during scan')
+    for _ in qualified_sources(store, current):
+        pass
     stats['mean_tokens'] = stats['total_tokens'] / stats['rows']
     stats['parts'] = len(parts)
     stats['exact_duplicate_rate'] = 0
@@ -245,7 +247,19 @@ def scan(store, batch, counter, part_totals=None, *, extra=None):
     return stats, dimensions
 
 
-def metadata(stats, dimensions):
+# A published report describes the checks performed at publication. Match all
+# three statements together, without rewriting a historical receipt on readback.
+DIGEST_CHECK = (
+    'decoded final SHA-256 compared with the globally unique registered text digest',
+    '全检含原件登记、许可摘要、元数据及顺序、隐私信号、Token、正文 SHA-256 和跨批唯一性。原件重建另行抽审。',
+    '跨批全等按最终正文 SHA-256 和唯一入包记录核对，历史分片由独立复验检查。')
+DIRECT_CHECK = (
+    'whole final body directly compared across assigned batches',
+    '全检含原件和许可摘要、整条重建、元数据及顺序、隐私信号、Token、正文 SHA-256 和精确重复。',
+    '全文直接比较去重，字节数与换行数仅找候选。')
+
+
+def metadata(stats, dimensions, method=DIGEST_CHECK):
     stream = io.StringIO(newline='')
     writer = csv.writer(stream)
     writer.writerow(['dimension', 'category', 'metric', 'value', 'unit', 'note'])
@@ -264,17 +278,17 @@ def metadata(stats, dimensions):
                              'Verified JSONL only. Repo files and PR post-files. Excludes diffs and omitted files.'])
     writer.writerow(['privacy', stats['scope'], 'strategy', 'per-sample aliases and decoded text and nested metadata privacy checks', '',
                      'Review evidence retained in MySQL; simulation is not real acceptance'])
-    writer.writerow(['duplicate', stats['scope'], 'method', 'whole final body directly compared across assigned batches', '',
+    writer.writerow(['duplicate', stats['scope'], 'method', method[0], '',
                      'Exact excess / decoded rows. Near-duplicate findings are reviewed separately'])
     return stream.getvalue()
 
 
-def quality_report(store, batch, stats):
+def quality_report(store, batch, stats, method=DIGEST_CHECK):
     lines = ['# 分片内部质检记录\n', f'批次 {batch["batch_id"]}，范围 {batch["scope"]}。\n',
              f'逐行实读 {stats["rows"]} 条，{stats["parts"]} 片，{stats["total_tokens"]} Token。\n',
              '内部文件核验与独立质审记录分开。尚未提交客户或开展验收。\n',
              '合成模拟不能计入真实入选、交付或人工抽检量。逐条列出审核方式和记录号。\n',
-             '全检含原件和许可摘要、整条重建、元数据及顺序、隐私信号、Token、正文 SHA-256 和精确重复。\n',
+             method[1] + '\n',
              f'抽样总体 {stats["rows"]} 条。第三方 SDK 许可及跨线局部重合需另行专项核实。\n',
              sampling.report(stats['sampling']), '\n## 逐件记录\n',
              '| 编号 | 分片 | 行号 | 质审记录 |\n| --- | --- | --- | --- |\n']
@@ -290,7 +304,7 @@ def quality_report(store, batch, stats):
     return ''.join(lines)
 
 
-def readme_text(batch, stats):
+def readme_text(batch, stats, method=DIGEST_CHECK):
     return f'''# 已登记分片的内部核验包
 
 批次 {batch['batch_id']}，范围 {batch['scope']}。仅内部核验，不表示已提交客户或采购验收。
@@ -303,7 +317,7 @@ meta 按顺序记录 source 来源、domain 领域、primary_language 主语言�
 public_date 最早可核文件首次提交日或 PR 创建日、url 原页、author 署名、vuln_related 漏洞标记（未知为 null）、
 is_truncated 有无省略项、cleaning_status 清洗状态和 assembly 组装方法、来源顺序及省略情况。PR 合并日单列。
 Token 对完整最终正文以 Qwen2.5 tokenizer 编码，不加特殊符号、不截断、不填充，至少 32,000。
-全文直接比较去重，字节数与换行数仅找候选。独立质审承担来源、隐私、禁收、深度及近重复判断并留据。
+{method[2]}独立质审承担来源、隐私、禁收、深度及近重复判断并留据。
 分片按对象编号排列，每个物理行 json.loads(line) 得到一个完整对象。
 共 {stats["parts"]} 片，自 part-000001.jsonl 至 {part_name(stats["parts"])}。metadata.csv、质检抽检报告.md 均依据实际分片回读。file_bytes 只统计JSONL，配套件磁盘字节未计入。
 metadata.csv 中 file_category 按本批逐行复验的整仓文件和 PR 变更后文件分别计次。同一文件出现在多条中按出现次数计。
@@ -330,11 +344,14 @@ def verify_documents(store, batch, stats, dimensions):
             raise ValueError('Missing registered companion file: ' + name)
         return store.objects.read(key).decode('utf-8')
 
-    if list(csv.reader(io.StringIO(read('metadata.csv')))) != list(csv.reader(io.StringIO(metadata(stats, dimensions)))):
+    rows = list(csv.reader(io.StringIO(read('metadata.csv'))))
+    statement = rows[-1][3] if rows and len(rows[-1]) >= 4 else None
+    method = next((m for m in (DIGEST_CHECK, DIRECT_CHECK) if m[0] == statement), None)
+    if not method or rows != list(csv.reader(io.StringIO(metadata(stats, dimensions, method)))):
         raise ValueError('Metadata differs from actual registered parts')
-    if read('质检抽检报告.md') != quality_report(store, batch, stats):
+    if read('质检抽检报告.md') != quality_report(store, batch, stats, method):
         raise ValueError('Report differs from assigned objects, positions or reviews')
-    if read('README.md') != readme_text(batch, stats):
+    if read('README.md') != readme_text(batch, stats, method):
         raise ValueError('README differs from the verified batch')
 
 
@@ -346,6 +363,8 @@ def verify_delivery(store, name, counter, check_documents=True, *, sampling_reco
     stats, dimensions = scan(store, batch, counter, extra=extra)
     if check_documents:
         verify_documents(store, batch, stats, dimensions)
+    if batch_row(store, name)['status'] == 'correction_required':
+        raise ValueError('Quality decision changed during verification')
     return stats
 
 
@@ -400,9 +419,9 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
                     raise ValueError('Published delivery part missing')
                 store.work.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(dir=store.work, mode='w', encoding='utf-8', newline='\n') as stream:
-                    for mapping in mappings(store, batch['batch_id'], part['part_no']):
-                        row = current_qualified(store, mapping)
-                        stream.write(json.dumps(formal_sample(row), ensure_ascii=False, separators=(',', ':')) + '\n')
+                    planned = mappings(store, batch['batch_id'], part['part_no'])
+                    for _, obj in qualified_rows(store, planned):
+                        stream.write(json.dumps(validate_sample(obj, formal=True, check_privacy=False), ensure_ascii=False, separators=(',', ':')) + '\n')
                     stream.flush()
                     os.fsync(stream.fileno())
                     store.objects.publish_file(key, Path(stream.name))
@@ -412,7 +431,7 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
         part_totals = []
         stats, dimensions = scan(store, batch, counter, part_totals, extra=extra)
         documents(store, batch, stats, dimensions)
-        # scan() has already re-read the actual JSONL and original bodies.
+        # scan() has already re-read the actual JSONL and committed bodies.
         # Recheck generated companion files without cleaning the whole batch again.
         # Independent delivery-verify still performs a fresh complete scan.
         verify_documents(store, batch, stats, dimensions)

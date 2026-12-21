@@ -6,11 +6,12 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from datacollect.assembly import build
 from datacollect import github_native as gh
 from datacollect.git_material import GitObjects
-from datacollect.pipeline import manifest
+from datacollect.pipeline import manifest, process
 from datacollect.store import runtime_work, WORK
 from scripts import discover_github
 
@@ -197,6 +198,161 @@ class GitHubTests(unittest.TestCase):
             self.assertEqual(updates, [(0, None, 1)])
             self.assertIsNone(calls[0].kwargs['after'])
 
+    def test_worker_once_peeks_same_source_without_claiming_the_rest(self):
+        from datacollect.pipeline import run
+        row = dict(gh.candidate('org/fixture', number=5), source_id=8, item_id=1)
+        store = Mock()
+        store.claim_batch.return_value = [row]
+        store.items.return_value = [dict(status='rejected', token_count=None)]
+        store.query.return_value = [dict(native_key='pull/6')]
+        git = Mock(root=self.work)
+        git.prefetch.side_effect = ConnectionError('missing PR ref')
+
+        def process_current(store, row, counter):
+            gh._prefetch(store, row, git, 5, 'a'*40)
+
+        with patch('datacollect.pipeline.process', side_effect=process_current):
+            run(store, [1, 2], 'worker', None, once=True)
+        store.claim_batch.assert_called_once()
+        self.assertEqual(store.query.call_args.args[1], (8, 1, 2))
+        git.prefetch.assert_called_once_with([5, 6], head='a'*40)
+        self.assertTrue(row['_prefetch_failed'])
+        store.finish.assert_not_called()
+
+    def test_small_change_requires_all_head_sizes_and_preserves_audit_sample(self):
+        def tiny(number):
+            return dict(number=number, headRefOid='a'*40, mergedAt='2021-02-01', body='fix', additions=1,
+                        deletions=1, changedFiles=1, files=page(dict(path=f'{number}.py', changeType='MODIFIED')),
+                        commits=page(1), comments=page(), reviews=page(), reviewThreads=page(),
+                        closingIssuesReferences=page())
+
+        records = [tiny(i) for i in range(1, 7)]
+        records[3]['files']['totalCount'] = 2
+        records[4]['comments']['totalCount'] = 17
+        records[5]['commits']['totalCount'] = 251
+        removed = tiny(7)
+        removed['files']['nodes'][0]['changeType'] = 'DELETED'
+        self.assertEqual(gh.prefilter('org/fixture', [removed]), {})
+        first = dict(repository=repo(pullRequests=page(*records)))
+        sizes = dict(repository=dict(f0=dict(byteSize=100), f1=dict(byteSize=240000), f2=None))
+        info = {}
+        with patch.object(gh, 'graphql', side_effect=[first, sizes]) as api:
+            rows, _ = gh.inventory('org/fixture', line='pr', page_info=info)
+        self.assertEqual([r['native_key'] for r in rows], [f'pull/{i}' for i in range(2, 6)])
+        self.assertIn('files(first:4)', api.call_args_list[0].args[0])
+        self.assertIn('a'*40 + ':1.py', api.call_args_list[1].args[0])
+        self.assertEqual(info['decisions'][1]['reason'], 'likely_short')
+        self.assertEqual(info['decisions'][6]['reason'], 'over_limit')
+        with patch.object(gh, 'graphql', side_effect=[first, TimeoutError()]):
+            rows, _ = gh.inventory('org/fixture', line='pr', page_info=info)
+        self.assertEqual([r['native_key'] for r in rows], [f'pull/{i}' for i in range(1, 6)])
+        self.assertEqual(set(info['decisions']), {6})
+        with patch.object(gh, '_blob_sizes', side_effect=lambda proj, group: dict.fromkeys(group, 1)):
+            values = [tiny(i) for i in range(1, 1001)]
+            decisions = gh.prefilter('org/fixture', values)
+            self.assertEqual(gh.prefilter('org/fixture', reversed(values)), decisions)
+            self.assertIn('audit', {d['reason'] for d in decisions.values()})
+
+    def test_optional_sizing_isolates_failed_groups_and_respects_cooldown_and_stop(self):
+        paths = [f'head:{i}' for i in range(101)]
+        with patch.object(gh, 'graphql', side_effect=[ConnectionError(), dict(repository=dict(f0=dict(byteSize=8)))]):
+            self.assertEqual(gh._blob_sizes('org/fixture', paths), {paths[100]: 8})
+        for error in (InterruptedError(), HTTPError('url', 429, 'limit', {}, None),
+                      HTTPError('url', 503, 'wait', {'Retry-After': '120'}, None)):
+            with patch.object(gh, 'graphql', side_effect=error) as query, self.assertRaises(type(error)):
+                gh._blob_sizes('org/fixture', paths)
+            query.assert_called_once()
+
+    def test_conflicting_duplicate_skip_evidence_queues_each_number_once(self):
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='a'*40, changedFiles=3001)
+        two = dict(one, number=2)
+        updates, _ = self.run_inventory(page(one, dict(one, changedFiles=2), one, two, total=2, cursor='next'),
+                                        page(dict(two, headRefOid='b'*40), total=2))
+        self.assertEqual(updates, [(0, 'next', 2), (0, None, 2)])
+        self.assertEqual([r['native_key'] for r in manifest(self.work / 'inventory.csv')], ['pull/1', 'pull/2'])
+        state = json.loads((self.work / 'inventory.json').read_text())
+        self.assertNotIn('decisions', state['progress']['org/fixture'])
+
+    def test_skips_reconcile_without_registration_across_pages(self):
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='b'*40, changedFiles=3001)
+        two = dict(one, number=2, changedFiles=3)
+        db = Mock()
+        db.register_group.return_value = [101]
+        with patch.object(discover_github, 'Store', return_value=db):
+            updates, calls = self.run_inventory(page(one, total=2, cursor='a'), page(two, total=2), register=True)
+        self.assertEqual(updates, [(0, 'a', 1), (0, None, 2)])
+        db.register_group.assert_called_once()
+        state = json.loads((self.work / 'inventory.json').read_text())
+        self.assertEqual(state['progress']['org/fixture']['decisions']['1']['reason'], 'over_limit')
+        self.assertEqual(db.register_group.call_args.args[0][0]['native_key'], 'pull/2')
+        self.assertEqual([r['native_key'] for r in manifest(self.work / 'inventory.csv')], ['pull/2'])
+
+    def test_failed_refresh_cannot_fill_a_missing_page_with_old_skips(self):
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='b'*40, changedFiles=3001)
+        two, three = dict(one, number=2), dict(one, number=3)
+        state = self.work / 'inventory.json'
+        args = ['--project', 'org/fixture', '--line', 'pr', '--state', str(state),
+                '--manifest', str(self.work / 'inventory.csv')]
+        responses = [dict(repository=repo(pullRequests=page(one, two))), TimeoutError(),
+                     dict(repository=repo(pullRequests=page(one, three, total=3))),
+                     dict(repository=repo(pullRequests=page(one, three, dict(one, number=4))))]
+        with patch.object(gh, 'graphql', side_effect=responses):
+            self.assertEqual(discover_github.main(args), 0)
+            self.assertEqual(discover_github.main(args + ['--refresh']), 1)
+            failed = json.loads(state.read_text())['progress']['org/fixture']
+            self.assertEqual(failed['repo_id'], 'R_fixture')
+            self.assertNotIn('decisions', failed)
+            self.assertEqual(discover_github.main(args), 1)
+            partial = json.loads(state.read_text())['progress']['org/fixture']
+            self.assertFalse(partial['complete'])
+            self.assertEqual(partial['distinct'], 2)
+            self.assertEqual(discover_github.main(args), 0)
+        final = json.loads(state.read_text())['progress']['org/fixture']
+        self.assertTrue(final['complete'])
+        self.assertEqual(set(final['decisions']), {'1', '3', '4'})
+
+    def test_overlapping_pages_promote_skip_once_and_keep_audit_receipt(self):
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='a'*40)
+        two = dict(one, number=2)
+        skip = {1: dict(reason='likely_short', post_bytes=200)}
+        audit = {1: dict(reason='audit', post_bytes=200)}
+        db = Mock()
+        db.register_group.side_effect = [[101], [102]]
+        with patch.object(discover_github, 'Store', return_value=db), \
+                patch.object(gh, 'prefilter', side_effect=[skip, audit, skip]):
+            updates, _ = self.run_inventory(page(one, total=2, cursor='A'), page(one, total=2, cursor='B'),
+                                            page(one, two), register=True)
+        self.assertEqual(updates, [(0, 'A', 1), (0, 'B', 1), (0, None, 2)])
+        self.assertEqual([[r['native_key'] for r in c.args[0]] for c in db.register_group.call_args_list],
+                         [['pull/1'], ['pull/2']])
+        entry = json.loads((self.work / 'inventory.json').read_text())['progress']['org/fixture']
+        self.assertEqual(entry['decisions']['1']['reason'], 'audit')
+
+    def test_skip_and_audit_numbers_kept_in_completed_state(self):
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='a'*40)
+        decisions = {1: dict(reason='likely_short', post_bytes=200), 2: dict(reason='audit', post_bytes=50)}
+        with patch.object(gh, 'prefilter', return_value=decisions):
+            updates, _ = self.run_inventory(page(one, dict(one, number=2)))
+        self.assertEqual(updates, [(0, None, 2)])
+        state = json.loads((self.work / 'inventory.json').read_text())['progress']['org/fixture']
+        self.assertEqual(state['decisions']['1']['reason'], 'likely_short')
+        self.assertEqual(state['decisions']['2']['reason'], 'audit')
+        self.assertEqual(state['decisions']['2']['head'], 'a'*40)
+        self.assertEqual([r['native_key'] for r in manifest(self.work / 'inventory.csv')], ['pull/2'])
+
+    def test_local_pr_caps_and_terminal_platform_truncation_are_not_retryable(self):
+        for count, files, reason in [(251, 2, 'over_limit'), (1, 3001, 'over_limit'),
+                                     (2, 1, 'platform_truncated')]:
+            pr = dict(merged=True, mergedAt='2021-01-01', state='MERGED', changedFiles=files,
+                      commits=page(total=count), comments=page(), reviews=page())
+            store, row = Mock(), gh.candidate('org/fixture', number=1)
+            with patch.object(gh, 'graphql') as api:
+                process(store, row, None, lambda *args: gh.pull_material(pr, {}))
+                api.assert_not_called()
+            store.finish.assert_called_once()
+            self.assertEqual(store.finish.call_args.args[1], 'rejected')
+            self.assertTrue(json.loads(store.finish.call_args.kwargs['processing_note'])[reason])
+
     def test_collection_matches_real_git_tree_and_pr_head_without_network(self):
         local = self.work / 'origin'
         local.mkdir()
@@ -226,6 +382,14 @@ class GitHubTests(unittest.TestCase):
         project = 'org/fixture'
         cache = GitObjects(self.work, project)
         cache.remote = local.as_uri()
+        git('update-ref', 'refs/pull/4/head', sha)
+        git('update-ref', 'refs/pull/5/head', parent)
+        warm = GitObjects(self.work / 'batch', project)
+        warm.remote = local.as_uri()
+        self.assertEqual(warm.prefetch([4, 5]), 1)
+        self.assertEqual(warm.prefetch([4, 5], head=sha), 0)
+        warm.ensure([sha, parent])
+        self.assertEqual(warm.fetches, 1)
         witness = dict(id='I', number=9, title='Bug report', body='Issue text', author=None,
                        repository=dict(nameWithOwner='Org/Fixture', isPrivate=False), url='fixture',
                        timelineItems=page(dict(id='event', closer={'id': 'target'})), comments=page(comment('linked')))

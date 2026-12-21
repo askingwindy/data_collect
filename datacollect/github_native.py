@@ -1,12 +1,16 @@
 """GitHub repository and merged pull request inventory and source collection."""
+from hashlib import sha256
 import json
 import os
 import re
 from http.client import IncompleteRead
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request
 
-from .http_client import Opener, graphql_throttled, stats
+import urllib3
+
+from .http_client import Opener, graphql_throttled, record_graphql, server_delay, stats
 from .search_plan import NON_ENGINEERING, PROHIBITED
 
 SHA = re.compile('[0-9a-f]{40}')
@@ -54,6 +58,7 @@ def license_url(project, sha, path):
 def graphql(query, **variables):
     if not os.getenv('DATACOLLECT_GITHUB_TOKEN'):
         raise ValueError('GitHub GraphQL requires DATACOLLECT_GITHUB_TOKEN')
+    query = query.replace('{', '{rateLimit{cost remaining resetAt} ', 1)
     request = Request('https://api.github.com/graphql', json.dumps(
         dict(query=query, variables=variables)).encode())
     with Opener(None).open(request, timeout=60) as response:
@@ -62,6 +67,7 @@ def graphql(query, **variables):
         if headers.get('Content-Range') or int(headers.get('Content-Length', len(data))) != len(data):
             raise IncompleteRead(b'')
     reply = json.loads(data)
+    record_graphql((reply.get('data') or {}).get('rateLimit'))
     if reply.get('errors'):
         errors = reply['errors']
         if (headers.get('X-RateLimit-Remaining') == '0' or headers.get('Retry-After')
@@ -88,13 +94,92 @@ def public_project(repo):
     return name
 
 
+class PullLimit(ValueError):
+    """A local size limit or a terminal page that demonstrably lacks requested data."""
+    def __init__(self, reason, detail):
+        self.reason = reason
+        super().__init__(f'{reason}: {detail}')
+
+
+def _over_limit(pr):
+    # Local collection limits, not an assertion about GraphQL server pagination.
+    for label, count, cap in (('commits', (pr.get('commits') or {}).get('totalCount'), 250),
+                              ('files', pr.get('changedFiles'), 3000)):
+        if type(count) is int and count > cap:
+            return f'{label} {count} > {cap}'
+
+
+def _small_change(pr):
+    """Unknown measurements, replacements and partial file lists always go to full collection."""
+    try:
+        comments, reviews, threads, issues, commits = (
+            pr[k]['totalCount'] for k in ('comments', 'reviews', 'reviewThreads', 'closingIssuesReferences', 'commits'))
+        n, added, removed = pr['changedFiles'], pr['additions'], pr['deletions']
+        files = pr['files']['nodes']
+        if (not all(type(v) is int and v >= 0 for v in (n, added, removed, comments, reviews, threads, issues, commits))
+                or not 1 <= commits <= 4 or not 1 <= n <= 4 or added + removed > 200 or issues
+                or comments + reviews + threads > 16 or len(pr['body'].encode()) > 4096
+                or n != pr['files']['totalCount'] or n != len(files) or len({f['path'] for f in files}) != n
+                or any(not isinstance(f['path'], str) or not f['path']
+                       or f['changeType'] not in ('ADDED', 'MODIFIED', 'DELETED') for f in files)):
+            return False
+    except (KeyError, TypeError, AttributeError):
+        return False
+    return True
+
+
+def _blob_sizes(project, expressions):
+    owner, name = project.split('/')
+    sizes = {}
+    for offset in range(0, len(expressions), 100):
+        group = expressions[offset:offset + 100]
+        fields = ' '.join(f'f{i}:object(expression:{json.dumps(expr)}){{... on Blob{{byteSize}}}}'
+                          for i, expr in enumerate(group))
+        try:
+            result = graphql('query($o:String!,$n:String!){repository(owner:$o,name:$n){' + fields + '}}',
+                             o=owner, n=name)['repository']
+        except HTTPError as error:
+            if (error.code not in (408, 500, 502, 503, 504) or getattr(error, 'retry_after', None) is not None
+                    or server_delay(error.headers) is not None):
+                raise
+            continue
+        except (ValueError, ConnectionError, TimeoutError, IncompleteRead, URLError, urllib3.exceptions.HTTPError):
+            # Missing optional sizes send only the affected PRs to full collection.
+            continue
+        for i, expr in enumerate(group):
+            size = ((result or {}).get(f'f{i}') or {}).get('byteSize')
+            if type(size) is int and size >= 0:
+                sizes[expr] = size
+    return sizes
+
+
+def prefilter(project, pulls):
+    """Return per-number dispositions. Keep a stable 1% of likely short PRs in the real queue."""
+    decisions, candidates = {}, {}
+    for pr in pulls:
+        n = pr['number']
+        if detail := _over_limit(pr):
+            decisions[n] = dict(reason='over_limit', detail=detail)
+        elif _small_change(pr):
+            candidates[n] = [pr['headRefOid'] + ':' + f['path'] for f in pr['files']['nodes']
+                             if f['changeType'] != 'DELETED']
+    sizes = _blob_sizes(project, list(dict.fromkeys(expr for group in candidates.values() for expr in group)))
+    for n, group in candidates.items():
+        if group and all(expr in sizes for expr in group) and (total := sum(sizes[e] for e in group)) <= 56_000:
+            sampled = int(sha256(f'{project}#{n}'.encode()).hexdigest(), 16) % 100 == 0
+            decisions[n] = dict(reason='audit' if sampled else 'likely_short', post_bytes=total)
+    return decisions
+
+
 def inventory(project, cursor=None, line='both', *, errors=None, page_info=None, newest_first=False):
     """Enumerate one merged-PR page. The caller reconciles distinct numbers across pages."""
     owner, name = project_name(project).split('/')
     query = '''query($o:String!, $n:String!, $after:String) {
       repository(owner:$o,name:$n){''' + REPO + '''
         pullRequests(states:[MERGED],first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){
-          ''' + PAGE + ''' nodes{number mergedAt headRefOid}
+          ''' + PAGE + ''' nodes{number mergedAt headRefOid additions deletions changedFiles body
+            comments{totalCount} reviews{totalCount} reviewThreads{totalCount} closingIssuesReferences{totalCount}
+            commits{totalCount} files(first:4){totalCount nodes{path changeType}}}
         }
       }}'''
     if newest_first:
@@ -120,7 +205,7 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
         raise ValueError('Invalid merged PR totalCount')
     if page_info is not None:
         page_info['total'] = total
-    numbers = set()
+    numbers = {}
     for pr in page['nodes']:
         if (not isinstance(pr, dict) or not pr.get('mergedAt') or not SHA.fullmatch(pr.get('headRefOid') or '')
                 or type(pr.get('number')) is not int or pr['number'] < 1):
@@ -129,9 +214,15 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
             errors.append(dict(project=project, number=pr.get('number') if isinstance(pr, dict) else None,
                                cursor=cursor, error='Unverified merged PR in inventory'))
             continue
-        if pr['number'] not in numbers:
-            numbers.add(pr['number'])
-            rows.append(candidate(project, number=pr['number']))
+        n = pr['number']
+        if numbers.setdefault(n, pr) != pr:
+            numbers[n] = None  # Conflicting evidence cannot support a skip.
+    decisions = prefilter(project, (pr for pr in numbers.values() if pr is not None))
+    if page_info is not None:
+        page_info['decisions'] = {n: dict(info, head=numbers[n]['headRefOid']) for n, info in decisions.items()}
+    for number in numbers:
+        if decisions.get(number, {}).get('reason') in (None, 'audit'):
+            rows.append(candidate(project, number=number))
     # The stateful enumerator checks the entire cursor chain, including a
     # repeated current cursor, after receiving this page's verified rows.
     following = next_cursor(page, cursor if page_info is None else None)
@@ -209,6 +300,8 @@ def pages(node, typename, field, body, counts):
             result.append(item)
         cursor = next_cursor(current, cursor)
         if not cursor:
+            if len(result) < total and field in ('files', 'commits'):
+                raise PullLimit('platform_truncated', f'Incomplete {field}: {len(result)} of {total}')
             if len(result) != total:
                 raise ValueError(f'Incomplete {field}: {len(result)} of {total}')
             return result
@@ -245,6 +338,8 @@ def changed_paths(entries, expected):
 def pull_material(pr, counts):
     if not pr['merged'] or not pr['mergedAt'] or pr['state'] != 'MERGED':
         raise ValueError('PR is not verified as merged')
+    if detail := _over_limit(pr):
+        raise PullLimit('over_limit', detail)
     parts = {k: pages(pr, 'PullRequest', k, v, counts) for k, v in CONNECTIONS.items()}
     commits = [item['commit'] for item in parts['commits']]
     if not commits or commits[-1]['oid'] != pr['headRefOid']:
@@ -280,6 +375,27 @@ def pull_material(pr, counts):
     return material, commits, files
 
 
+def _prefetch(store, row, git, number, head):
+    # Peek at nearby queued PRs within the same run. Only the current row is leased.
+    if '_prefetch_ids' not in row or not row.get('source_id'):
+        return
+    if (git.root / 'HEAD').exists() and b' commit ' in git.git(
+            'cat-file', '--batch-check', data=(head + '\n').encode()):
+        return
+    ids = row['_prefetch_ids']
+    scope = ' AND item_id IN (' + ','.join(['%s'] * len(ids)) + ')' if ids else ''
+    nearby = store.query("SELECT native_key FROM data_candidate WHERE source_id=%s AND kind='pr' "
+                         "AND status='queued' AND next_run_at<=NOW(6) AND raw_location IS NULL"
+                         + scope + ' ORDER BY item_id LIMIT 99', (row['source_id'], *(ids or ())))
+    numbers = [number] + [int(r['native_key'][5:]) for r in nearby if re.fullmatch(r'pull/[1-9]\d*', r['native_key'])]
+    if len(numbers) > 1:
+        try:
+            git.prefetch(numbers, head=head)
+        except (ConnectionError, TimeoutError):
+            # A missing remote ref must not disqualify other PRs. Read exact SHAs below.
+            row['_prefetch_failed'] = True
+
+
 def collect(store, row):
     from .assembly import DOMAINS
     from .git_material import GitObjects
@@ -306,6 +422,7 @@ def collect(store, row):
             if detail['number'] != number:
                 raise ValueError('Unexpected pull request identity')
             source.update(detail)
+            _prefetch(store, row, git, number, detail['sha'])
         else:
             source['sha'] = row['url'].rsplit('/', 1)[-1]
             commits, files = [], None
@@ -319,7 +436,10 @@ def collect(store, row):
         raw = json.dumps(source, ensure_ascii=False, separators=(',', ':')).encode()
         proof = dict(sha=source['sha'], license_path=witness['path'], license_paths=[l['path'] for l in source['licenses']],
                      pages=counts, file_count=len(source['files']), commit_count=len(commits), git_fetches=git.fetches,
+                     graphql_cost=stats(local=True)['graphql_cost'] - before['graphql_cost'],
                      retrieval='GitHub GraphQL and fixed Git objects')
+        if row.get('_prefetch_failed'):
+            proof['prefetch_failed'] = True
         if kind == 'pr':
             proof.update({key: source[key] for key in ('merged_at', 'created_at', 'closed_at', 'merge_sha')})
         else:

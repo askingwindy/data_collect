@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from datetime import date
 from hashlib import sha256
 
-from .assembly import build
+from .assembly import _day, build
 from .github_native import license_url
-from .pair_review import open_pair
-from .sample import decode, sample, validate_sample
+from .pair_review import open_pair, transaction
+from .objects import text_key
+from .sample import decode, file_counts, sample, validate_sample
 from .text_review import text_issues
 
 
@@ -82,16 +83,20 @@ def parse_review_state(rows, item_id):
     return rows, [r for key, r in blockers.items() if key not in resolved], cutoff
 
 
-def require_resolved(store, row, semantic_note, require_fresh_quality):
+def require_resolved(store, row, require_fresh_quality):
     _, unresolved, cutoff = review_state(store, row['item_id'])
     issues, text_cutoff = text_issues(store, row['text_id'])
+    quality = latest_quality(store, row['item_id']) if require_fresh_quality else None
     cutoff = max(cutoff, text_cutoff)
-    unresolved.extend(issues)
+    check_reviews(row, unresolved + issues, cutoff, quality, require_fresh_quality)
+    return quality if require_fresh_quality else cutoff
+
+
+def check_reviews(row, unresolved, cutoff, quality, require_fresh_quality=True):
     if unresolved:
         ids = ', '.join(str(r['review_id']) for r in unresolved)
         raise QualityHoldError(f'Object {row["item_id"]} has unresolved review(s) {ids}; resolve each review before new quality review')
     if require_fresh_quality:
-        quality = latest_quality(store, row['item_id'])
         if not quality or quality['result'] != 'passed' or quality['review_id'] <= cutoff:
             raise QualityHoldError(f'Object {row["item_id"]} needs a current independent quality pass')
         return quality
@@ -100,15 +105,31 @@ def require_resolved(store, row, semantic_note, require_fresh_quality):
 def resolve_hold(store, item_id, review_id, reviewer, basis):
     if type(review_id) is not int or review_id < 1 or not reviewer.strip() or not basis.strip():
         raise ValueError('Resolution requires a blocking review ID, reviewer and basis')
-    if not store.items([item_id]):
-        raise ValueError('Unknown object')
-    _, unresolved, _ = review_state(store, item_id)
-    if review_id not in {r['review_id'] for r in unresolved}:
-        raise ValueError('Review is not an unresolved blocker of this object')
-    proof = dict(blocking_review_id=review_id, item_id=item_id, reviewer=reviewer, basis=basis)
-    new_id = store.event(item_id, 'hold_resolution', 'resolved', json.dumps(proof, ensure_ascii=False))
+    with transaction(store):
+        if not store.query('SELECT item_id FROM data_candidate WHERE item_id=%s FOR UPDATE', (item_id,)):
+            raise ValueError('Unknown object')
+        _, unresolved, _ = review_state(store, item_id)
+        if review_id not in {r['review_id'] for r in unresolved}:
+            raise ValueError('Review is not an unresolved blocker of this object')
+        proof = dict(blocking_review_id=review_id, item_id=item_id, reviewer=reviewer, basis=basis)
+        new_id = store.event(item_id, 'hold_resolution', 'resolved', json.dumps(proof, ensure_ascii=False))
     return dict(item_id=item_id, review_id=new_id, resolved_review_id=review_id,
                 requires_new_independent_quality=True)
+
+
+def suspend_selection(store, selected):
+    """Caller has locked the text, source and selection in that order."""
+    tid = selected['text_id']
+    store.execute('DELETE FROM data_selection WHERE text_id=%s', (tid,))
+    store.execute("UPDATE data_candidate SET status='pending_review',reason='New review required' "
+                  "WHERE item_id=%s AND status='selected'", (selected['item_id'],))
+    store.execute("UPDATE data_text SET content_status='pending_review' "
+                  "WHERE text_id=%s AND content_status='selected'", (tid,))
+    store.execute("UPDATE output_delivery_batch b JOIN output_delivery_sample s USING(batch_id) "
+                  "SET b.status='correction_required',b.reason='New evidence after selection' "
+                  "WHERE s.text_id=%s", (tid,))
+    store.event(selected['item_id'], 'selection', 'pending_review',
+                json.dumps(dict(previous_review_id=selected['review_id'], reason='new_blocker')))
 
 
 def record_semantic_review(store, item_id, reviewer, basis):
@@ -117,21 +138,28 @@ def record_semantic_review(store, item_id, reviewer, basis):
     rows = store.items([item_id])
     if not rows:
         raise ValueError('Unknown object')
-    row = rows[0]
-    _, note = rebuild(store, row)
-    if not note.get('semantic_change_review_required'):
-        raise ValueError('Current original has no cleaning semantic risk')
-    # Reuse an existing observation of the same current risk; retain every old record.
-    _, reviews, _ = review_state(store, item_id)
-    for review in reversed(reviews):
-        if review['check_name'] == 'semantic_change' and blocking_review(review):
-            try:
-                if semantic_evidence(json.loads(review['reason']).get('processing_note') or {}) == semantic_evidence(note):
-                    return dict(item_id=item_id, review_id=review['review_id'])
-            except (ValueError, TypeError, AttributeError):
-                pass
-    proof = dict(reviewer=reviewer, basis=basis, processing_note=note)
-    review_id = store.event(item_id, 'semantic_change', 'hold', json.dumps(proof, ensure_ascii=False))
+    tid = rows[0]['text_id']
+    with transaction(store):
+        store.query('SELECT text_id FROM data_text WHERE text_id=%s FOR UPDATE', (tid,))
+        row, = store.query('SELECT text_id,processing_note FROM data_candidate WHERE item_id=%s FOR UPDATE', (item_id,))
+        note = decode(row['processing_note'] or '{}')
+        if not tid or tid != row['text_id'] or not note.get('semantic_change_review_required'):
+            raise ValueError('Current original has no cleaning semantic risk')
+        _, unresolved, _ = review_state(store, item_id)
+        for review in reversed(unresolved):
+            if (review['check_name'] == 'semantic_change' and review['result'] == 'hold'
+                    and review['text_id'] == tid):
+                try:
+                    if decode(review['reason']).get('reviewer') == reviewer:
+                        return dict(item_id=item_id, review_id=review['review_id'])
+                except (ValueError, TypeError, AttributeError):
+                    continue
+        proof = dict(reviewer=reviewer, basis=basis, processing_note=note)
+        review_id = store.event(item_id, 'semantic_change', 'hold', json.dumps(proof, ensure_ascii=False))
+        selected = store.query('SELECT * FROM data_selection WHERE text_id=%s AND item_id=%s FOR UPDATE',
+                               (tid, item_id))
+        if selected:
+            suspend_selection(store, selected[0])
     return dict(item_id=item_id, review_id=review_id)
 
 
@@ -143,12 +171,13 @@ def latest_quality(store, item_id):
 
 
 @dataclass(frozen=True)
-class EligibilityReplay:
-    raw: bytes
+class CheckedSource:
+    rights: bytes
     binding: tuple
     text: str
     note: dict
-    rights_sha256: str
+    boundary: dict
+    review_cutoff: int
 
 
 def binding(row):
@@ -179,7 +208,15 @@ def checked_rights(store, row, decision=None):
     if not row['rights_location']:
         raise FileNotFoundError('Missing source rights')
     rights = store.objects.read(row['rights_location'])
+    return check_evidence(row, rights, decision)['rights_sha256']
+
+
+def check_evidence(row, rights, decision):
     boundary = checked_boundary(row, rights)
+    if (any(boundary.get(k) != row[k] for k in ('native_key', 'url', 'expected_bytes'))
+            or boundary.get('received_bytes') != row['expected_bytes']
+            or not boundary.get('raw_sha256')):
+        raise ValueError('Source identity differs from the retained boundary')
     digest = boundary['rights_sha256']
     if decision:
         proof = json.loads(decision['reason'])
@@ -188,7 +225,10 @@ def checked_rights(store, row, decision=None):
         if (proof['rights_sha256'] != digest or proof['rights_url'] != row['rights_url']
                 or proof.get('raw_sha256') != boundary.get('raw_sha256')):
             raise QualityHoldError('Source rights changed after independent quality review')
-    return digest
+        if (proof.get('token_count', row['token_count']) != row['token_count']
+                or proof.get('text_sha256', row['text_sha256'].hex()) != row['text_sha256'].hex()):
+            raise QualityHoldError('Reviewed text or token count changed')
+    return boundary
 
 
 def _same_assembly(saved, rebuilt):
@@ -242,12 +282,7 @@ def rebuild(store, row, *, body=None, text=None):
         raise ValueError('Invalid retained material') from exc
     if rebuilt != text:
         raise ValueError('Final body differs from the cleaned original')
-    for name in ('domain', 'primary_language', 'type', 'url', 'author', 'public_date'):
-        value = row[name]
-        if isinstance(value, date):
-            value = value.isoformat()
-        if value != note[name]:
-            raise ValueError('Source metadata differs from assembled material: ' + name)
+    check_metadata(row, note)
     # MySQL may reorder JSON objects. Arrays and JSON scalar types still matter.
     if (not _same_assembly(saved.get('assembly'), note['assembly'])
             or any(k not in saved or json.dumps(v, sort_keys=True) != json.dumps(saved[k], sort_keys=True)
@@ -256,8 +291,17 @@ def rebuild(store, row, *, body=None, text=None):
     return rebuilt, note
 
 
-def check_eligibility(store, row, require_fresh_quality=True, *, replay=None):
-    """Reuse assembly only for identical bytes with the same source and review evidence."""
+def check_metadata(row, note):
+    for name in ('domain', 'primary_language', 'type', 'url', 'author', 'public_date'):
+        value = row[name]
+        if isinstance(value, date):
+            value = value.isoformat()
+        if name not in note or value != note[name]:
+            raise ValueError('Source metadata differs from assembled material: ' + name)
+
+
+def checked_source(store, row, decision, *, review_cutoff=0):
+    """Check stored source facts against the committed body or its exported row."""
     if row['channel'] == 'Test' and not store.simulation:
         raise ValueError('Synthetic tests cannot enter real selection')
     if row['status'] not in ('pending_review', 'duplicate', 'selected', 'quality_rejected'):
@@ -267,34 +311,52 @@ def check_eligibility(store, row, require_fresh_quality=True, *, replay=None):
         raise ValueError('Missing complete original, final body or required token threshold')
     if row['dedup_state'] != 'checked' or row['content_status'] not in ('pending_review','eligible','selected'):
         raise QualityHoldError('Pending deduplication or unresolved text status')
+    if not row.get('rights_location') or not store.objects.exists(row['raw_location']):
+        raise FileNotFoundError('Missing source original')
+    rights = store.objects.read(row['rights_location'])
+    boundary = check_evidence(row, rights, decision)
+    note = decode(row['processing_note'] or '{}')
+    if not isinstance(note, dict) or not isinstance(note.get('assembly'), dict):
+        raise ValueError('Missing processing evidence')
+    check_metadata(row, note)
+    file_counts(note)
+    method = 'repo-level' if row['kind'] == 'repo' else 'pull-request'
+    if note['assembly'].get('method') != method or note.get('over_limit') or note.get('screened_out'):
+        raise ValueError('Inconsistent processing evidence')
+    if row['kind'] == 'repo':
+        expected = f"https://github.com/{row['project']}/tree/{boundary['sha']}"
+        if row['native_key'] != 'repo' or note['url'].lower() != expected.lower():
+            raise ValueError('Repository commit changed')
+    elif note['url'].lower() != f"https://github.com/{row['project']}/{row['native_key']}".lower():
+        raise ValueError('PR identity changed')
+    elif (('merged_at' in boundary and _day(boundary['merged_at']) != note['assembly'].get('merged_date'))
+          or ('created_at' in boundary and _day(boundary['created_at']) != note['public_date'])):
+        raise ValueError('PR dates differ from retained source evidence')
+    data = store.objects.read(row['text_location'])
+    if (row['text_location'] != text_key(row['text_sha256']) or len(data) != row['text_bytes']
+            or data.count(b'\n') != row['line_breaks'] or sha256(data).digest() != row['text_sha256']):
+        raise ValueError('Stored body differs from the recorded final text')
+    text = data.decode('utf-8')
+    return CheckedSource(rights, binding(row), text, note, boundary, review_cutoff)
+
+
+def check_eligibility(store, row, require_fresh_quality=True):
     if open_pair(store, row['text_id']):
         raise QualityHoldError('Unresolved direct pair')
-    body = store.objects.read(row['raw_location'])
-    data = store.objects.read(row['text_location'])
-    if replay is None:
-        text, note = rebuild(store, row, body=body, text=data.decode('utf-8'))
-        validate_sample(sample(row, text))
-    elif body != replay.raw or binding(row) != replay.binding:
-        raise ValueError('Original or source binding changed during reservation')
+    if require_fresh_quality:
+        checked = checked_source(store, row, require_resolved(store, row, True))
     else:
-        text, note = replay.text, replay.note
-    decision = require_resolved(store, row, note, require_fresh_quality)
-    rights_sha256 = checked_rights(store, row, decision)
-    if replay is None:
-        replay = EligibilityReplay(body, binding(row), text, note, rights_sha256)
-    elif replay.rights_sha256 != rights_sha256:
-        raise ValueError('Licence changed during reservation')
-    if (sha256(data).digest() != row['text_sha256'] or data != replay.text.encode('utf-8') or len(data) != row['text_bytes']
-            or replay.text.count('\n') != row['line_breaks']):
-        raise ValueError('Final body differs from the cleaned original; reprocess before selection or delivery')
-    return replay
+        cutoff = require_resolved(store, row, False)
+        checked = checked_source(store, row, None, review_cutoff=cutoff)
+    validate_sample(sample(row, checked.text))
+    return checked
 
 
 def eligible(store, row, require_fresh_quality=True):
     return check_eligibility(store, row, require_fresh_quality).text
 
 
-def record_quality(store, item_id, decision, reviewer, basis, counter, *, review_precondition=None, machine_evidence=None):
+def record_quality(store, item_id, decision, reviewer, basis, counter, *, review_precondition=None, machine_evidence=None, checked=None):
     if decision not in ('passed', 'rejected') or not reviewer.strip() or not basis.strip():
         raise ValueError('Quality decision requires passed/rejected, independent reviewer and basis')
     rows = store.items([item_id])
@@ -308,23 +370,23 @@ def record_quality(store, item_id, decision, reviewer, basis, counter, *, review
         raise ValueError('No qualified body for quality selection')
     replay = None
     if decision == 'passed':
-        text_cutoff = text_issues(store, text_id)[1]
-        replay = check_eligibility(store, row, require_fresh_quality=False)
-        if counter.count(replay.text) != row['token_count']:
-            raise ValueError('Final body count changed; reprocess original object before review')
+        replay = checked or check_eligibility(store, row, require_fresh_quality=False)
+        if replay.binding != binding(row):
+            raise QualityHoldError('Source changed during machine review')
     check = 'independent_quality'
     if machine_evidence is not None:
         if (decision != 'passed' or machine_evidence.get('passed') is not True
                 or machine_evidence.get('reasons') != [] or review_precondition is None
-                or machine_evidence.get('rights_sha256') != replay.rights_sha256
+                or machine_evidence.get('rights_sha256') != replay.boundary['rights_sha256']
                 or machine_evidence.get('text_id') != text_id
                 or machine_evidence.get('item_id') != item_id):
             raise QualityHoldError('Machine evidence no longer matches this source')
         check = 'machine_quality'
     reason = json.dumps(dict(reviewer=reviewer, basis=basis, scope=store.mode,
                              **({'machine_checks': machine_evidence} if machine_evidence is not None else {}),
-                             raw_sha256=sha256(replay.raw).hexdigest() if replay else None,
-                             rights_sha256=replay.rights_sha256 if replay else None, rights_url=row['rights_url'],
+                             raw_sha256=replay.boundary['raw_sha256'] if replay else None,
+                             text_sha256=row['text_sha256'].hex(), token_count=row['token_count'],
+                             rights_sha256=replay.boundary['rights_sha256'] if replay else None, rights_url=row['rights_url'],
                              covers='rights, privacy, prohibited content, completeness, depth, near duplicates'),
                         ensure_ascii=False)
     with store.group_lock(text_id):
@@ -340,7 +402,9 @@ def record_quality(store, item_id, decision, reviewer, basis, counter, *, review
             sources[key] = member
             q = latest_quality(store, key)
             if key == item_id and decision == 'passed':
-                valid[key] = check_eligibility(store, member, False, replay=replay)
+                if binding(member) != replay.binding:
+                    raise QualityHoldError('Source changed during quality review')
+                valid[key] = replay
             elif key != item_id and q and q['result'] == 'passed':
                 try:
                     valid[key] = check_eligibility(store, member)
@@ -354,8 +418,8 @@ def record_quality(store, item_id, decision, reviewer, basis, counter, *, review
             locked_ids = [r['item_id'] for r in locked]
             if item_id not in set(locked_ids):
                 raise ValueError('Source changed body during review')
-            if decision == 'passed' and text_issues(store, text_id)[1] != text_cutoff:
-                raise QualityHoldError('Text decision changed during quality review')
+            if decision == 'passed' and require_resolved(store, row, False) != replay.review_cutoff:
+                raise QualityHoldError('Review resolution changed during quality review')
             if review_precondition is not None:
                 # Each path rechecks its own evidence and decisions
                 # after locking the current body and source group.
@@ -376,7 +440,7 @@ def record_quality(store, item_id, decision, reviewer, basis, counter, *, review
                         previous = row if key == item_id else sources[key]
                         if binding(previous) != binding(current):
                             raise QualityHoldError('Source changed during quality review')
-                        require_resolved(store, current, valid[key].note, True)
+                        require_resolved(store, current, True)
                         if (current['dedup_state'] != 'checked' or open_pair(store, text_id)
                                 or current['content_status'] not in ('pending_review','eligible','selected')):
                             raise QualityHoldError('Text eligibility changed during review')

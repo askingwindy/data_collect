@@ -11,7 +11,7 @@ from .text_review import text_issues
 METRICS = """
 discovered target registered attempted attempts deferred_attempts retries failed_attempts requests bytes_in
 rights_requests rights_bytes_in rights_cache_hits network_requests network_bytes retry_requests retry_bytes
-complete complete_bytes counted below_32000 over_limit qualified no_count failed_no_count
+complete complete_bytes counted below_32000 over_limit platform_truncated qualified no_count failed_no_count
 screen_passed exact_excess unique_texts pending_merge checked pending_human pending_model
 pending_quality pending_rights source_holds quality_passed quality_rejected selected
 assigned internal_verified correction_required ready_for_quality machine_selected independent_selected machine_deferred
@@ -63,10 +63,11 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
     if row['raw_location'] and row['rights_location']:
         stats['complete'] += 1
         stats['complete_bytes'] += row['expected_bytes']
-    if note.get('over_limit') is True:
-        stats['over_limit'] += 1
-        stats['counted' if count is not None else 'no_count'] += 1
-        return 'over_limit'
+    for reason in ('over_limit', 'platform_truncated'):
+        if note.get(reason) is True:
+            stats[reason] += 1
+            stats['counted' if count is not None else 'no_count'] += 1
+            return reason
     if count is None:
         stats['no_count'] += 1
         stats['failed_no_count'] += status == 'failed'

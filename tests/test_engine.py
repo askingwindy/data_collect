@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from datacollect.delivery import batch_row, export_delivery, formal_sample, current_qualified, mappings, scan, verify_delivery
+from datacollect.delivery import batch_row, export_delivery, verify_delivery
 from datacollect.pipeline import process, write_once
 from tests.release_fixtures import register_material
 from tests.assembly_fixtures import material
@@ -187,7 +187,7 @@ class EngineTests(unittest.TestCase):
         meta.write_bytes(original_meta)
         self.assertEqual(verify_delivery(self.db, self.name, self.counter)['rows'], 2)
 
-    def test_cross_batch_duplicate_detection_reads_actual_historical_part(self):
+    def test_digest_bound_current_batch_does_not_reread_history(self):
         a, b = self.fixture(1, 'alpha'), self.fixture(2, 'bravo')
         for item in (a, b):
             self.quality(item)
@@ -198,8 +198,9 @@ class EngineTests(unittest.TestCase):
         original = path.read_bytes()
         try:
             path.write_bytes((self.db.work / 'delivery' / other / 'part-000001.jsonl').read_bytes())
-            with self.assertRaisesRegex(ValueError, 'Same full body repeated'):
-                verify_delivery(self.db, other, self.counter)
+            self.assertEqual(verify_delivery(self.db, other, self.counter)['rows'], 1)
+            with self.assertRaisesRegex(ValueError, 'Wrong ID/body/meta'):
+                verify_delivery(self.db, self.name, self.counter)
         finally:
             path.write_bytes(original)
         self.assertEqual(verify_delivery(self.db, other, self.counter)['rows'], 1)

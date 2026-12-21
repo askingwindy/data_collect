@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from datacollect.delivery import export_delivery, verify_delivery
+from scripts.audit_rebuild import audit
 from datacollect.selection import record_quality
 from datacollect.store import Store
 from datacollect.sampling import FIELDS
@@ -169,6 +170,33 @@ class DeliveryReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_delivery(self.store, self.batch_name('delivery'), self.counter)
 
+    def test_published_check_descriptions_match_across_all_three_files(self):
+        from datacollect.delivery import DIGEST_CHECK, DIRECT_CHECK
+        item = self.fixture()
+        self.export(item)
+        name = self.batch_name('delivery')
+        folder = self.directory / 'delivery' / name
+        for filename, digest, direct in zip(('metadata.csv', '质检抽检报告.md', 'README.md'),
+                                            DIGEST_CHECK, DIRECT_CHECK):
+            path = folder / filename
+            path.write_bytes(path.read_bytes().replace(digest.encode(), direct.encode()))
+            if filename != 'README.md':
+                with self.assertRaises(ValueError):
+                    verify_delivery(self.store, name, self.counter)
+        self.assertEqual(verify_delivery(self.store, name, self.counter)['rows'], 1)
+        path.write_bytes(path.read_bytes().replace(direct.encode(), b'Unchecked.'))
+        with self.assertRaises(ValueError):
+            verify_delivery(self.store, name, self.counter)
+
+    def test_new_hold_during_token_count_invalidates_scan(self):
+        item = self.fixture()
+        self.export(item)
+        def count(text):
+            self.store.event(item, 'source', 'hold', 'New finding while reading')
+            return 32768
+        with patch.object(self.counter, 'count', side_effect=count), self.assertRaisesRegex(ValueError, 'unresolved'):
+            verify_delivery(self.store, self.batch_name('delivery'), self.counter)
+
     def test_optional_verified_metadata_and_assignment_immutability(self):
         item_id = self.fixture()
         self.store.set_metadata(item_id,
@@ -231,6 +259,75 @@ class DeliveryReviewTests(unittest.TestCase):
         self.assertEqual(result['sampling']['random']['rows'], 0)
         report = (self.directory / 'delivery' / self.batch_name('delivery') / '质检抽检报告.md').read_text()
         self.assertIn('机器质审 2 条和独立质审 0 条', report)
+
+    def test_hold_resolved_between_machine_runs_still_requires_fresh_pass(self):
+        from datacollect.machine_review import History, review_one, suspend_blocked
+        from datacollect.selection import resolve_hold
+        from tests.test_machine_checks import CODE, MIT
+        item = register_material(self.store, self.counter, self.project, CODE, rights=MIT)
+        first = review_one(self.store, item, History([]), self.counter, apply=True)
+        self.assertEqual(first['status'], 'selected')
+        hold = self.store.event(item, 'rights', 'rights_hold', 'New evidence')
+        resolve_hold(self.store, item, hold, 'reviewer', 'Verified')
+        suspend_blocked(self.store)
+        self.assertEqual(self.store.items([item])[0]['status'], 'pending_review')
+        second = review_one(self.store, item, History([]), self.counter, apply=True)
+        self.assertEqual(second['status'], 'selected')
+        self.assertGreater(second['review_id'], first['review_id'])
+
+    def test_late_manual_hold_invalidates_batch_without_changing_assignment(self):
+        from datacollect import delivery
+        from datacollect.selection import record_semantic_review, resolve_hold
+        item = self.fixture(body=b'email = "person@example.org"\n')
+        documents = delivery.documents
+
+        def late_hold(*args):
+            documents(*args)
+            finding = record_semantic_review(self.store, item, 'reviewer', 'Check literal')
+            resolve_hold(self.store, item, finding['review_id'], 'reviewer', 'Verified')
+
+        with patch.object(delivery, 'documents', side_effect=late_hold):
+            with self.assertRaisesRegex(ValueError, 'correction required'):
+                self.export(item)
+        self.assertEqual(len(self.assignments(item)), 1)
+        self.assertEqual(self.store.items([item])[0]['status'], 'pending_review')
+        self.assertEqual(delivery.batch_row(self.store, self.batch_name('delivery'))['status'], 'correction_required')
+
+    def test_review_started_before_resolution_cannot_publish_a_stale_pass(self):
+        from datacollect import selection
+        item = self.fixture(passed=False)
+        check = selection.check_eligibility
+
+        def resolve_during_review(*args, **kwargs):
+            checked = check(*args, **kwargs)
+            hold = self.store.event(item, 'rights', 'rights_hold', 'Fresh evidence')
+            selection.resolve_hold(self.store, item, hold, 'reviewer', 'Verified')
+            return checked
+
+        with patch.object(selection, 'check_eligibility', side_effect=resolve_during_review):
+            with self.assertRaisesRegex(ValueError, 'resolution changed'):
+                self.quality(item, 'passed')
+        self.assertIsNone(selection.latest_quality(self.store, item))
+        self.assertEqual(self.quality(item, 'passed')['selected_item_id'], item)
+
+    def test_pr_dates_bound_to_retained_timestamps_before_selection_and_export(self):
+        item = register_material(self.store, self.counter, self.project, 'print(1)\n', kind='pr')
+        row, = self.store.items([item])
+        boundary = dict(json.loads(row['boundary_note']), created_at='2020-01-01T00:00:00Z',
+                        merged_at='2020-01-01T20:00:00-05:00')
+        for field in ('created_at', 'merged_at'):
+            self.store.execute('UPDATE data_candidate SET boundary_note=%s WHERE item_id=%s',
+                               (json.dumps(dict(boundary, **{field: '2021-01-02'})), item))
+            with self.assertRaisesRegex(ValueError, 'PR dates'):
+                self.quality(item, 'passed')
+        self.store.execute('UPDATE data_candidate SET boundary_note=%s WHERE item_id=%s', (json.dumps(boundary), item))
+        self.quality(item, 'passed')
+        note = json.loads(row['processing_note'])
+        note['assembly']['merged_date'] = '2021-01-02'
+        self.store.execute('UPDATE data_candidate SET processing_note=%s WHERE item_id=%s', (json.dumps(note), item))
+        with self.assertRaisesRegex(ValueError, 'No qualified'):
+            self.export(item)
+        self.assertFalse(self.assignments(item))
 
     def test_history_exempts_sibling_pr_and_flags_same_identity(self):
         from datacollect.machine_review import History
@@ -334,8 +431,12 @@ class DeliveryReviewTests(unittest.TestCase):
             retained = self.directory / row[key]
             data = retained.read_bytes()
             retained.write_bytes(b'X' + data[1:])
-            with self.assertRaises(ValueError):
-                verify_delivery(self.store, self.batch_name('delivery'), self.counter)
+            if key == 'rights_location':
+                with self.assertRaises(ValueError):
+                    verify_delivery(self.store, self.batch_name('delivery'), self.counter)
+            result = audit(self.store, [item], self.counter)
+            self.assertEqual(result['passed'], 0)
+            self.assertEqual(result['failures'][0]['stage'], 'rights' if key == 'rights_location' else 'rebuild')
             retained.write_bytes(data)
 
     def test_personal_information_url_blocked_before_part_publication(self):
@@ -347,7 +448,7 @@ class DeliveryReviewTests(unittest.TestCase):
         self.assertFalse((self.directory/'delivery'/self.batch_name('delivery')/'part-000001.jsonl').exists())
 
     def test_invalid_unassigned_originals_do_not_block_independent_object(self):
-        for damage in ('same_size_change', 'missing_final', 'invalid_raw'):
+        for damage in ('same_size_change', 'missing_final', 'missing_raw'):
             with self.subTest(damage=damage):
                 bad=self.fixture(damage+'-bad.py')
                 good=self.fixture(damage+'-good.py')
@@ -358,15 +459,16 @@ class DeliveryReviewTests(unittest.TestCase):
                 def damaged_read(path):
                     if path==text_path and damage=='missing_final':
                         raise FileNotFoundError('Synthetic scoped missing final body')
-                    if path==raw_path and damage=='invalid_raw':
-                        return b'\xff'*row['expected_bytes']
                     body=read_bytes(path)
                     if path==text_path and damage=='same_size_change':
                         return body.replace(b'"alpha"',b'"bravo"')
                     return body
                 # Limit damage to this export call. Persistent engine-test records
                 # and their originals remain readable for subsequent test runs.
-                with patch.object(Path,'read_bytes',damaged_read):
+                exists = self.store.objects.exists
+                with patch.object(Path,'read_bytes',damaged_read), patch.object(
+                        self.store.objects, 'exists', side_effect=lambda key:
+                        False if damage == 'missing_raw' and key == row['raw_location'] else exists(key)):
                     self.assertEqual(self.export(good,suffix=damage,ids=[bad,good])['rows'],1)
                     self.assertEqual(self.assignments(bad),[])
                     reasons=self.store.query("SELECT reason FROM data_review WHERE item_id=%s AND check_name='delivery_validation'",(bad,))
@@ -394,26 +496,25 @@ class DeliveryReviewTests(unittest.TestCase):
             self.assertEqual(self.export(good,ids=[held,good])['rows'],1)
         self.assertEqual(self.assignments(held),[])
         records=self.store.query("SELECT reason FROM data_review WHERE item_id=%s AND check_name='delivery_validation'",(held,))
-        self.assertEqual(json.loads(records[-1]['reason'])['stage'],'locked_eligibility_or_metadata')
+        self.assertEqual(json.loads(records[-1]['reason'])['stage'],'eligibility')
 
-    def test_quality_replays_unchanged_original_once_and_rejects_mid_review_change(self):
+    def test_quality_reuses_final_text_and_rejects_changed_binding(self):
         from datacollect import selection
         one = self.fixture('quality-one.py', passed=False)
         with patch.object(selection, 'build', wraps=selection.build) as clean_call:
             self.assertEqual(self.quality(one, 'passed')['selected_item_id'], one)
-            self.assertEqual(clean_call.call_count, 1)
+            self.assertEqual(clean_call.call_count, 0)
         two = self.fixture('quality-two.py', passed=False)
-        raw = self.directory/self.store.items([two])[0]['raw_location']
         group_lock = self.store.group_lock
 
         @contextmanager
         def change_before_lock(*args):
-            raw.write_bytes(raw.read_bytes().replace(b'alpha', b'bravo'))
+            self.store.execute("UPDATE data_candidate SET author='Changed' WHERE item_id=%s", (two,))
             with group_lock(*args) as lock:
                 yield lock
 
         with patch.object(self.store, 'group_lock', side_effect=change_before_lock):
-            with self.assertRaisesRegex(ValueError, 'Original or source binding changed'):
+            with self.assertRaisesRegex(ValueError, 'Source changed during quality review'):
                 self.quality(two, 'passed')
         self.assertIsNone(selection.latest_quality(self.store, two))
         self.assertEqual(self.assignments(two), [])
@@ -433,17 +534,36 @@ class DeliveryReviewTests(unittest.TestCase):
         part.write_text(original)
         self.assertEqual(verify_delivery(self.store, self.batch_name('delivery'), self.counter)['rows'], 1)
 
-    def test_reserve_reuses_clean_only_and_independent_readback_recleans(self):
+    def test_single_pass_tokens_batched_queries_and_offline_reconstruction(self):
         from datacollect import selection
-        item = self.fixture()
-        with patch.object(selection, 'build', wraps=selection.build) as clean_call:
-            self.assertEqual(self.export(item)['rows'], 1)
-            self.assertEqual(clean_call.call_count, 3)
-            verify_delivery(self.store, self.batch_name('delivery'), self.counter)
+        ids = [self.fixture(f'stream-{i}.py') for i in range(16)]
+        name = self.batch_name('window')
+        with patch.object(selection, 'build', wraps=selection.build) as clean_call, patch.object(
+                self.counter, 'count', wraps=self.counter.count) as count:
+            self.assertEqual(export_delivery(self.store, name, ids, None, 16, self.counter)['rows'], 16)
+            self.assertEqual(count.call_count, 16)
+            with patch.object(self.store, 'query', wraps=self.store.query) as query:
+                verify_delivery(self.store, name, self.counter)
+                self.assertLess(query.call_count, 20)
+            self.assertEqual(count.call_count, 32)
+            self.assertEqual(clean_call.call_count, 0)
+            result = audit(self.store, ids, self.counter, rate=0.25, seed=92)
+            self.assertEqual(result['passed'], 4)
             self.assertEqual(clean_call.call_count, 4)
+            self.assertEqual(audit(self.store, reversed(ids), self.counter, rate=0.25, seed=92), result)
+            bad, good = ids[:2]
+            path = self.directory / self.store.items([bad])[0]['raw_location']
+            original = path.read_bytes()
+            try:
+                path.write_bytes(original.replace(b'alpha', b'bravo'))
+                report = audit(self.store, [bad, good, 99999999999], self.counter)
+                self.assertEqual(report['passed'], 1)
+                self.assertEqual([f['stage'] for f in report['failures']], ['rebuild', 'lookup'])
+            finally:
+                path.write_bytes(original)
 
-    def test_equal_length_original_or_final_change_after_preflight_is_skipped(self):
-        for changed_path in ('raw_location', 'text_location'):
+    def test_equal_length_final_or_rights_change_under_lock_is_skipped(self):
+        for changed_path in ('rights_location', 'text_location'):
             with self.subTest(changed_path=changed_path):
                 bad = self.fixture('bad-race-' + changed_path + '.py')
                 good = self.fixture('good-race-' + changed_path + '.py')
@@ -465,7 +585,7 @@ class DeliveryReviewTests(unittest.TestCase):
                 def change_only_in_lock(path):
                     data = read(path)
                     if path == target and locked:
-                        return data.replace(b'alpha', b'bravo')
+                        return b'X' + data[1:]
                     return data
 
                 with patch.object(self.store, 'group_lock', side_effect=locked_group):
@@ -474,7 +594,7 @@ class DeliveryReviewTests(unittest.TestCase):
                 self.assertEqual(self.assignments(bad), [])
                 self.assertEqual(len(self.assignments(good)), 1)
                 rows = self.store.query("SELECT reason FROM data_review WHERE item_id=%s AND check_name='delivery_validation'", (bad,))
-                self.assertEqual(json.loads(rows[-1]['reason'])['stage'], 'locked_eligibility_or_metadata')
+                self.assertEqual(json.loads(rows[-1]['reason'])['stage'], 'eligibility')
 
     def test_existing_assigned_anomaly_preserves_old_part_and_allows_new_object(self):
         old=self.fixture('assigned.py')

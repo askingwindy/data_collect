@@ -1,4 +1,5 @@
 """Read immutable Git trees and patch objects without checking out or running repository code."""
+from contextlib import contextmanager
 import fcntl
 import os
 import re
@@ -34,15 +35,32 @@ class GitObjects:
             raise ValueError(f'Git {args[0]} failed: {result.stderr.decode(errors="replace")[:240]}')
         return result.stdout
 
-    def ensure(self, commits):
-        ids = sorted(set(commits))
-        if not ids or not all(SHA.fullmatch(oid) for oid in ids):
-            raise ValueError('Invalid Git commit id')
+    @contextmanager
+    def _locked_cache(self):
         self.root.mkdir(parents=True, exist_ok=True)
         with (self.root / 'fetch.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not (self.root / 'HEAD').exists():
                 self.git('init', '--bare')
+            yield
+
+    def prefetch(self, numbers, *, head=None):
+        """Warm one repository. Exact commit and parent verification still runs in read()."""
+        if not 1 <= len(numbers) <= 100 or any(type(n) is not int or n <= 0 for n in numbers):
+            raise ValueError('Expected 1..100 positive PR numbers')
+        with self._locked_cache():
+            if head and b' commit ' in self.git('cat-file', '--batch-check', data=(head + '\n').encode()):
+                return 0
+            refs = [f'+refs/pull/{n}/head:refs/cache/pull/{n}' for n in numbers]
+            self.fetches += 1
+            self.git('fetch', '--no-tags', '--no-auto-gc', '--depth=6', self.remote, *refs)
+            return 1
+
+    def ensure(self, commits):
+        ids = sorted(set(commits))
+        if not ids or not all(SHA.fullmatch(oid) for oid in ids):
+            raise ValueError('Invalid Git commit id')
+        with self._locked_cache():
             known = self.git('cat-file', '--batch-check', data=('\n'.join(ids) + '\n').encode())
             missing = [oid for oid, line in zip(ids, known.decode().splitlines(), strict=True)
                        if ' commit ' not in line]

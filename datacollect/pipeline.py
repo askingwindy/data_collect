@@ -11,7 +11,7 @@ from pathlib import Path
 from pymysql import err
 from pymysql.constants import ER
 
-from .github_native import FIELDS, collect, normalize, license_url
+from .github_native import FIELDS, PullLimit, collect, normalize, license_url
 from .generated import generated_header
 from .http_client import MAX_WAIT, HostDeferred, retry_delay
 from .objects import text_key
@@ -257,7 +257,11 @@ def _process(store, row, counter, fetcher):
         label = store.repo_label(row['source_id'])
         if label and label['domain'] in DOMAINS:
             row['_repo_label'] = label
-    raw, rights, boundary = (fetcher or fetch)(store, row)
+    try:
+        raw, rights, boundary = (fetcher or fetch)(store, row)
+    except PullLimit as exc:
+        store.finish(row, 'rejected', str(exc), processing_note=json.dumps({exc.reason: True}))
+        return
     if row.get('_repo_label'):
         boundary['repo_label'] = row['_repo_label']
     fetched = time.perf_counter()
@@ -318,6 +322,7 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
                 if fetcher:
                     process(store, row, counter, fetcher)
                 else:
+                    row['_prefetch_ids'] = ids
                     process(store, row, counter)
             except TaskOwnershipError:
                 superseded = True

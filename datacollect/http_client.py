@@ -1,4 +1,5 @@
 """Read-only GitHub transport. The queue, not the connection pool, owns source retries."""
+from datetime import datetime
 import math
 import os
 import threading
@@ -18,7 +19,8 @@ MAX_ATTEMPTS = 3
 MAX_WAIT = 60
 _next = {}
 _lock = threading.Lock()
-_totals = dict(requests=0, bytes_in=0)
+_totals = dict(requests=0, bytes_in=0, graphql_cost=0)
+_quota = {}
 _thread = threading.local()
 
 
@@ -44,7 +46,7 @@ def _wait(seconds):
 
 def stats(*, local=False):
     if local:
-        return dict(requests=getattr(_thread, 'requests', 0), bytes_in=getattr(_thread, 'bytes_in', 0))
+        return {field: getattr(_thread, field, 0) for field in ('requests', 'bytes_in', 'graphql_cost')}
     with _lock:
         return _totals.copy()
 
@@ -52,9 +54,9 @@ def stats(*, local=False):
 def _count(field, amount):
     setattr(_thread, field, getattr(_thread, field, 0) + amount)
     with _lock:
-        _totals[field] += amount
+        _totals[field] = _totals.get(field, 0) + amount
     counters = getattr(_thread, 'discovery_counters', None)
-    if counters is not None:
+    if counters is not None and field in ('requests', 'bytes_in'):
         with counters.get_lock():
             counters[0 if field == 'requests' else 1] += amount
 
@@ -163,6 +165,28 @@ def _remember_limit(url, response):
     return delay
 
 
+def graphql_quota():
+    with _lock:
+        return _quota.copy()
+
+
+def record_graphql(limit):
+    if not isinstance(limit, dict):
+        return
+    cost, remaining, reset = limit.get('cost'), limit.get('remaining'), limit.get('resetAt')
+    if type(cost) is int and cost >= 0:
+        _count('graphql_cost', cost)
+    with _lock:
+        _quota.update(cost=cost, remaining=remaining, resetAt=reset)
+    if remaining == 0 and reset:
+        try:
+            wait = math.ceil(datetime.fromisoformat(reset).timestamp() - time.time())
+        except (ValueError, TypeError):
+            wait = MAX_WAIT
+        if wait > 0:
+            _host_delay('api.github.com.graphql', wait, cooldown=True)
+
+
 def graphql_throttled(url, headers):
     """GitHub can report throttling in a successful HTTP response."""
     delay = server_delay(headers)
@@ -183,14 +207,22 @@ def github_wait(resource):
 def _pace(url):
     host = urlsplit(url).hostname
     resource = _resource(url)
-    interval = float(os.environ.get('DATACOLLECT_HTTP_INTERVAL', '1'))
+    graphql = resource == 'graphql'
+    setting = 'DATACOLLECT_GRAPHQL_INTERVAL' if graphql else 'DATACOLLECT_HTTP_INTERVAL'
+    interval = float(os.environ.get(setting, '0' if graphql else '1'))
     if not 0 <= interval <= MAX_WAIT:
-        raise ValueError('DATACOLLECT_HTTP_INTERVAL must be between 0 and 60 seconds')
+        raise ValueError(f'{setting} must be between 0 and 60 seconds')
     while True:
         _check_stop()
-        delay = _host_delay(host + '.' + resource) if resource else 0
-        if delay <= 0:
-            delay = _host_delay(host, interval)
+        if graphql:
+            # Reads may overlap. Honor both the shared secondary and GraphQL primary deadline.
+            delay = _host_delay(host)
+            if delay <= 0:
+                delay = _host_delay(host + '.graphql', interval or None)
+        else:
+            delay = _host_delay(host + '.' + resource) if resource else 0
+            if delay <= 0:
+                delay = _host_delay(host, interval)
         if delay <= 0:
             return
         if delay > MAX_WAIT:

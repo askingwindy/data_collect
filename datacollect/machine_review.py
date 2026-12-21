@@ -6,7 +6,6 @@ from pathlib import Path
 
 from . import selection
 from .pair_review import open_pair, transaction
-from .text_review import text_issues
 from .signature_index import BUCKETS, POSTING, split
 from .sample import decode, validate_sample
 from .signatures import overlap, same_project_pr, signature
@@ -96,8 +95,9 @@ def suspend_blocked(store):
         "OR EXISTS (SELECT 1 FROM data_pair_review_task p WHERE p.text_id_a=s.text_id AND p.status<>'done') "
         "OR EXISTS (SELECT 1 FROM data_pair_review_task p WHERE p.text_id_b=s.text_id AND p.status<>'done') "
         "OR EXISTS (SELECT 1 FROM data_review h WHERE h.item_id=s.item_id AND h.review_id>s.review_id "
-        "AND h.result IN ('hold','rights_hold','deferred','privacy_conflict','conflict','technical_hold',"
-        "'technical_exclusion_suggested','near_dup_hold')))")
+        "AND (h.result IN ('hold','rights_hold','deferred','privacy_conflict','conflict','technical_hold',"
+        "'technical_exclusion_suggested','near_dup_hold') OR RIGHT(h.result,9)='_conflict' "
+        "OR h.check_name='hold_resolution')))")
     for selected in rows:
         tid = selected['text_id']
         with transaction(store):
@@ -106,20 +106,14 @@ def suspend_blocked(store):
             if not store.query('SELECT * FROM data_selection WHERE text_id=%s AND review_id=%s FOR UPDATE',
                                (tid, selected['review_id'])):
                 continue
-            if (text['content_status'] == 'selected' and text['dedup_state'] == 'checked'
-                    and not open_pair(store, tid) and not selection.review_state(store, selected['item_id'])[1]
-                    and not text_issues(store, tid)[0]):
-                continue
-            store.execute('DELETE FROM data_selection WHERE text_id=%s', (tid,))
-            store.execute("UPDATE data_candidate SET status='pending_review',reason='New review required' "
-                          "WHERE item_id=%s AND status='selected'", (selected['item_id'],))
-            store.execute("UPDATE data_text SET content_status='pending_review' "
-                          "WHERE text_id=%s AND content_status='selected'", (tid,))
-            store.execute("UPDATE output_delivery_batch b JOIN output_delivery_sample s USING(batch_id) "
-                          "SET b.status='correction_required',b.reason='New evidence after machine selection' "
-                          "WHERE s.text_id=%s", (tid,))
-            store.event(selected['item_id'], 'selection', 'pending_review',
-                        json.dumps(dict(previous_review_id=selected['review_id'], reason='new_blocker')))
+            if text['content_status'] == 'selected' and text['dedup_state'] == 'checked' and not open_pair(store, tid):
+                try:
+                    selection.require_resolved(store, selected, True)
+                except selection.QualityHoldError:
+                    pass
+                else:
+                    continue
+            selection.suspend_selection(store, selected)
             removed += 1
     return removed
 
@@ -147,16 +141,15 @@ def review_one(store, item, history, counter, *, apply=False, recheck=False):
         return dict(item_id=item, status='ineligible')
     _source_unchanged(store, source, recheck)
     replay = selection.check_eligibility(store, source, require_fresh_quality=False)
-    rights = store.objects.read(source['rights_location'])
-    if sha256(rights).hexdigest() != replay.rights_sha256:
-        raise selection.QualityHoldError('License material changed')
-    proof = assess(source, replay.text, rights, replay.note, replay.raw)
+    raw = store.objects.read(source['raw_location'])
+    if len(raw) != source['expected_bytes'] or sha256(raw).hexdigest() != replay.boundary['raw_sha256']:
+        raise selection.QualityHoldError('Original material changed')
+    proof = assess(source, replay.text, replay.rights, replay.note, raw)
+    del raw
     hits = history.matches(source, replay.text)
     if hits:
         proof['reasons'].append('historical_exact' if hits == ['exact'] else 'historical_pair')
-    if counter.count(replay.text) != source['token_count']:
-        proof['reasons'].append('token_count_changed')
-    proof.update(item_id=item, text_id=source['text_id'], rights_sha256=replay.rights_sha256,
+    proof.update(item_id=item, text_id=source['text_id'], rights_sha256=replay.boundary['rights_sha256'],
                  historical_documents=history.counts, historical_hits=hits,
                  passed=proof['passed'] is True and not proof['reasons'])
     result = dict(item_id=item, text_id=source['text_id'], reasons=proof['reasons'],
@@ -173,7 +166,7 @@ def review_one(store, item, history, counter, *, apply=False, recheck=False):
     outcome = selection.record_quality(
         store, item, 'passed', 'machine_checks', 'Automated source, content, license and duplication checks',
         counter, review_precondition=lambda: _source_unchanged(store, source, recheck),
-        machine_evidence=proof)
+        machine_evidence=proof, checked=replay)
     return dict(result, **outcome, status='selected' if outcome['selected_item_id'] == item else 'reviewed')
 
 

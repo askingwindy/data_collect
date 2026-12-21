@@ -11,7 +11,7 @@ from pathlib import Path
 import pymysql
 
 from .objects import Objects
-from .github_native import PR_BATCH, normalize
+from .github_native import INVENTORY_TTL, MAX_PR_BATCH, normalize
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / 'work'
@@ -208,46 +208,73 @@ class Store:
         return self.register_group([row])[0]
 
     def register_group(self, rows):
-        """Publish one discovery page atomically."""
+        """Publish a page under its source locks. A replay always keeps the first registration."""
+        entries = []
+        for row in rows:
+            if not (self.simulation and row.get('channel') == 'Test'):
+                row = normalize(row)
+            identity = tuple(row[k].encode('utf-8') for k in ('channel', 'project', 'kind', 'native_key'))
+            if any(not v or len(v) > cap for v, cap in zip(identity, (64, 512, 64, 2048))):
+                raise ValueError('Empty or too-long business key; never truncate native paths')
+            entries.append((identity, row))
+        if not entries:
+            return []
         self.conn.begin()
         try:
-            sources = {}
-            ids = [self._register(row, sources) for row in rows]
+            sources = sorted({key[:2] for key, _ in entries})
+            with self.conn.cursor() as cur:
+                cur.executemany('INSERT INTO data_source_registry(channel,project) VALUES(%s,%s) '
+                                'ON DUPLICATE KEY UPDATE source_id=source_id', sources)
+                cur.execute('SELECT channel,project,source_id FROM data_source_registry '
+                            'WHERE (channel,project) IN %s', (sources,))
+                source_ids = {(r['channel'], r['project']): r['source_id'] for r in cur.fetchall()}
+                ordered, unique = [], {}
+                for (channel, project, kind, native), row in entries:
+                    key = (source_ids[channel, project], kind, sha256(native).digest())
+                    if unique.setdefault(key, row)['native_key'] != row['native_key']:
+                        raise ValueError('Source digest conflicts with original key')
+                    ordered.append(key)
+                # Bound tuple predicates even for a large import. Keep the original
+                # transaction and read actual IDs, never infer an auto-increment range.
+                keys, ids = list(unique), {}
+                for offset in range(0, len(keys), 250):
+                    group = keys[offset:offset + 250]
+                    self._registered(cur, group, unique, ids)
+                    missing = [key for key in group if key not in ids]
+                    if not missing:
+                        continue
+                    values = []
+                    for source, kind, digest in missing:
+                        row = unique[source, kind, digest]
+                        note = None
+                        if kind == b'repo' and row.get('_repo_inventory'):
+                            note = json.dumps({'inventory': row['_repo_inventory']})
+                        elif kind == b'pr' and row.get('_pull_counts'):
+                            note = json.dumps({'pull_counts': row['_pull_counts']})
+                        values.append((source, kind, row['native_key'].encode(), row['url'], row.get('rights_url'),
+                                       row.get('domain'), row.get('primary_language'), row.get('type'),
+                                       row.get('expected_bytes'), digest, note))
+                    cur.executemany(
+                        'INSERT INTO data_candidate(source_id,kind,native_key,url,rights_url,domain,primary_language,'
+                        'type,expected_bytes,native_key_sha256,boundary_note) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                        values)
+                    self._registered(cur, missing, unique, ids)
+            result = [ids[key] for key in ordered]
             self.conn.commit()
-            return ids
+            return result
         except BaseException:
             self.conn.rollback()
             raise
 
-    def _register(self, row, sources):
-        if not (self.simulation and row.get('channel') == 'Test'):
-            row = normalize(row)
-        channel, project, kind, native = (row[k].encode('utf-8') for k in
-                                          ('channel', 'project', 'kind', 'native_key'))
-        for value, limit in zip((channel, project, kind, native), (64, 512, 64, 2048)):
-            if not value or len(value) > limit:
-                raise ValueError('Empty or too-long business key; never truncate native paths')
-        digest = sha256(native).digest()
-        if (channel, project) not in sources:
-            sources[channel, project] = self.execute(
-                'INSERT INTO data_source_registry(channel,project) VALUES(%s,%s) '
-                'ON DUPLICATE KEY UPDATE source_id=LAST_INSERT_ID(source_id)', (channel, project))
-        source_id = sources[channel, project]
-        fields = ('url', 'rights_url', 'domain', 'primary_language', 'type', 'expected_bytes')
-        existing = self.query('SELECT item_id,native_key FROM data_candidate WHERE source_id=%s AND kind=%s AND native_key_sha256=%s FOR UPDATE',
-                              (source_id, kind, digest))
-        values = [row.get(k) for k in fields]
-        if existing:
-            old = existing[0]
-            # First registration pins the repo revision. Replays never replace its
-            # URL, inferred labels, evidence, lease or previous delivery.
-            if old['native_key'] != row['native_key']:
+    @staticmethod
+    def _registered(cur, keys, unique, ids):
+        cur.execute('SELECT source_id,kind,native_key_sha256,native_key,item_id FROM data_candidate '
+                    'WHERE (source_id,kind,native_key_sha256) IN %s', (keys,))
+        for row in cur.fetchall():
+            key = row['source_id'], row['kind'], row['native_key_sha256']
+            if row['native_key'] != unique[key]['native_key'].encode():
                 raise ValueError('Source digest conflicts with original key')
-            return old['item_id']
-        return self.execute(
-            'INSERT INTO data_candidate(source_id,kind,native_key,url,rights_url,domain,primary_language,type,'
-            'expected_bytes,native_key_sha256) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
-            (source_id, kind, native, *values, digest))
+            ids[key] = row['item_id']
 
     def repo_label(self, source_id):
         # Exact native_object lookup. Do not scan the PR inventory of large repositories.
@@ -275,10 +302,13 @@ class Store:
             if not ids:
                 return []
         where = '' if ids is None else ' WHERE c.item_id IN (' + ','.join(['%s'] * len(ids)) + ')'
+        # A single repository's JSON evidence can exceed sort_buffer_size.
+        # Sort references to the already materialized rows, never the JSON in MySQL.
         rows = self.query('SELECT c.*,channel,project,t.text_location,t.text_bytes,t.line_breaks,t.token_count,'
                           't.text_sha256,t.dedup_state,t.content_status FROM data_candidate c '
                           'JOIN data_source_registry USING(source_id) LEFT JOIN data_text t USING(text_id)' +
-                          where + ' ORDER BY c.item_id', ids or ())
+                          where, ids or ())
+        rows.sort(key=lambda r: r['item_id'])
         for row in rows:
             if row['text_id'] is None and row['processing_note']:
                 row.update(json.loads(row['processing_note']).get('screened_out', {}))
@@ -290,6 +320,12 @@ class Store:
 
     # A source is common to the pinned repository and all of its PRs.
     _available = "(owner_node=%s OR owner_until IS NULL OR owner_until<=NOW(6))"
+    # Fresh inventory binds a canonical public repository to its pinned commit.
+    # This path still needs Git, but does not consume the GraphQL quota.
+    _without_graphql = (" AND ((raw_location IS NOT NULL AND rights_location IS NOT NULL) OR "
+                        "(kind='repo' AND raw_location IS NULL AND rights_location IS NULL AND "
+                        "UNIX_TIMESTAMP(NOW(6))-JSON_EXTRACT(boundary_note,'$.inventory.checked_at') "
+                        f"BETWEEN 0 AND {INVENTORY_TTL - 1}))")
 
     def queued_delay(self, ids, *, local_only=False):
         if not ids:
@@ -297,7 +333,7 @@ class Store:
         row = self.query("SELECT TIMESTAMPDIFF(MICROSECOND,NOW(6),MIN(next_run_at)) AS remaining "
                          "FROM data_candidate JOIN data_source_registry USING(source_id) "
                          "WHERE status='queued' AND item_id IN %s AND " + self._available +
-                         (" AND raw_location IS NOT NULL AND rights_location IS NOT NULL" if local_only else ''),
+                         (self._without_graphql if local_only else ''),
                          (tuple(ids), self.node_id))[0]
         return None if row['remaining'] is None else row['remaining'] / 1_000_000
 
@@ -331,9 +367,9 @@ class Store:
     def claim_batch(self, ids, worker, bundle=True, *, local_only=False, pr_limit=1):
         if ids is not None and not ids:
             return []
-        if type(pr_limit) is not int or not 1 <= pr_limit <= PR_BATCH:
-            raise ValueError(f'Expected a PR batch size from 1 to {PR_BATCH}')
-        saved = ' AND raw_location IS NOT NULL AND rights_location IS NOT NULL' if local_only else ''
+        if type(pr_limit) is not int or not 1 <= pr_limit <= MAX_PR_BATCH:
+            raise ValueError(f'Expected a PR batch size from 1 to {MAX_PR_BATCH}')
+        saved = self._without_graphql if local_only else ''
         conditions = ("status='working' AND lease_until<=NOW(6)" + saved,
                       "status='queued' AND next_run_at<=NOW(6)" + saved)
         args = (tuple(ids),) if ids is not None else ()
@@ -366,20 +402,20 @@ class Store:
                     continue
                 if rows[0]['kind'] != 'pr' or rows[0]['raw_location'] is not None:
                     rows = rows[:1]
-                attempts = {}
-                for entry in rows:
-                    if attempts and (entry['kind'] != 'pr' or entry['raw_location'] is not None):
-                        continue
-                    item = entry['item_id']
-                    if entry['status'] == 'working':
-                        self.execute("UPDATE data_collection_attempt SET outcome='interrupted',reason='Lease expired',"
-                                     "ended_at=NOW(6) WHERE item_id=%s AND outcome='working'", (item,))
-                    self.execute("UPDATE data_candidate SET status='working',worker=%s,attempts=attempts+1,"
-                                 "lease_until=NOW(6)+INTERVAL 10 MINUTE,reason=NULL WHERE item_id=%s", (worker, item))
-                    attempts[item] = self.execute('INSERT INTO data_collection_attempt(item_id,worker) VALUES(%s,%s)',
-                                                  (item, worker))
+                items = tuple(r['item_id'] for i, r in enumerate(rows)
+                              if i == 0 or (r['kind'] == 'pr' and r['raw_location'] is None))
+                if rows[0]['status'] == 'working':
+                    self.execute("UPDATE data_collection_attempt SET outcome='interrupted',reason='Lease expired',"
+                                 "ended_at=NOW(6) WHERE item_id IN %s AND outcome='working'", (items,))
+                self.execute("UPDATE data_candidate SET status='working',worker=%s,attempts=attempts+1,"
+                             "lease_until=NOW(6)+INTERVAL 10 MINUTE,reason=NULL WHERE item_id IN %s", (worker, items))
+                self.executemany('INSERT INTO data_collection_attempt(item_id,worker) VALUES(%s,%s)',
+                                 [(item, worker) for item in items])
+                attempts = {r['item_id']: r['attempt_id'] for r in self.query(
+                    "SELECT item_id,MAX(attempt_id) attempt_id FROM data_collection_attempt "
+                    "WHERE item_id IN %s GROUP BY item_id", (items,))}
                 self._extend_source(source)
-                claimed = self.items(attempts)
+                claimed = self.items(items)
                 for row in claimed:
                     row['attempt_id'] = attempts[row['item_id']]
                 self.conn.commit()
@@ -461,12 +497,13 @@ class Store:
         finally:
             self.conn.rollback()
 
-    def record_traffic(self, row, requests, bytes_in):
+    def record_traffic(self, row, requests, bytes_in, *, usage=None):
         self.conn.begin()
         try:
             self.require_owner(row)
-            self.execute('UPDATE data_collection_attempt SET requests=%s,bytes_in=%s WHERE attempt_id=%s',
-                         (requests, bytes_in, row['attempt_id']))
+            self.execute('UPDATE data_collection_attempt SET requests=%s,bytes_in=%s,'
+                         'boundary_note=COALESCE(%s,boundary_note) WHERE attempt_id=%s',
+                         (requests, bytes_in, json.dumps(usage) if usage else None, row['attempt_id']))
             self.conn.commit()
         except BaseException:
             self.conn.rollback()

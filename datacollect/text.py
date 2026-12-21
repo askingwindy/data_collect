@@ -200,6 +200,30 @@ def _contact_pattern(pattern, value, lowered):
     return pattern
 
 
+_PACKAGE_PATCH = re.compile(r'[\w.-]+@\d+\.\d+\.\d+\.patch')
+_SNAPSHOT_ID = re.compile(r'\w+__\w+@[\w-]+(?:\.yaml)?\.snap')
+_TASK_TITLE = re.compile(r'Replace-@[a-z0-9]+(?:-[a-z0-9]+){2,}-with-[a-zA-Z0-9-]+\.md')
+_ICON_SCALE = re.compile(r'[\w.-]+@[23]x\.png')
+
+
+def _artifact_path(value, match):
+    """Recognize complete technical filenames, including in decoded blob links."""
+    start, end = match.span()
+    if end < len(value) and value[end] not in '\r\n\t "\')]>,':
+        return False
+    name = match[0]
+    if name.endswith('.png'):
+        return value.endswith('.appiconset/', 0, start) and _ICON_SCALE.fullmatch(name) is not None
+    for directory, pattern in (('snapshots/', _SNAPSHOT_ID), ('patches/', _PACKAGE_PATCH)):
+        if value.endswith(directory, 0, start):
+            pos = start - len(directory)
+            return (pos == 0 or value[pos-1] in '/ "\n\t') and pattern.fullmatch(name) is not None
+    if name.startswith('Replace-@') and _TASK_TITLE.fullmatch(name):
+        # A task title describing replacement of a scoped package in a Markdown filename.
+        return bool(re.search(r'(?:^|/)tasks/[a-zA-Z]+-\d+ - $', value[max(0, start-96):start]))
+    return False
+
+
 def _pii_spans(value):
     decoded, original = _decoded_view(value)
     found = []
@@ -211,6 +235,8 @@ def _pii_spans(value):
             # Recognizable original addresses take precedence over decoded suffixes.
             # Consume connected @ components so one pass cannot leave another address.
             for raw_match in (EMAIL.finditer(value) if '@' in value else ()):
+                if _artifact_path(value, raw_match):
+                    continue
                 left, right = raw_match.span()
                 while right < len(value) and value[right] == '@':
                     right += 1
@@ -225,6 +251,8 @@ def _pii_spans(value):
         if active is None:
             continue
         for match in active.finditer(decoded):
+            if pattern is EMAIL and _artifact_path(decoded, match):
+                continue
             if 'value' in match.groupdict():
                 a, b = match.span('value')
                 identity = match['value']

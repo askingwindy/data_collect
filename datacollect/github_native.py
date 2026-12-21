@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 import os
 import re
+import time
 from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -10,8 +11,10 @@ from urllib.request import Request
 
 import urllib3
 
+from . import http_client
 from .http_client import Opener, graphql_throttled, record_graphql, server_delay, stats
 from .search_plan import NON_ENGINEERING, PROHIBITED
+from .source_filter import DOCUMENTS, PR_FILE_LIMIT, language_for, path_reason
 
 SHA = re.compile('[0-9a-f]{40}')
 FIELDS = ['channel', 'project', 'kind', 'native_key', 'url', 'rights_url', 'domain',
@@ -55,7 +58,7 @@ def license_url(project, sha, path):
     return f'https://github.com/{project}/blob/{sha}/{quote(path)}'
 
 
-def graphql(query, *, partial_aliases=(), **variables):
+def graphql(query, *, partial_aliases=(), repo_aliases=(), **variables):
     if not os.getenv('DATACOLLECT_GITHUB_TOKEN'):
         raise ValueError('GitHub GraphQL requires DATACOLLECT_GITHUB_TOKEN')
     query = query.replace('{', '{rateLimit{cost remaining resetAt} ', 1)
@@ -72,17 +75,22 @@ def graphql(query, *, partial_aliases=(), **variables):
     record_graphql(limit)
     if reply.get('errors'):
         errors = reply['errors']
-        if (headers.get('X-RateLimit-Remaining') == '0' or headers.get('Retry-After')
-                or (limit or {}).get('remaining') == 0
+        exhausted = headers.get('X-RateLimit-Remaining') == '0' or (limit or {}).get('remaining') == 0
+        if (headers.get('Retry-After')
                 or any(e.get('type') == 'RATE_LIMITED' or
                        'rate limit' in str(e.get('message', '')).lower() for e in errors)):
             raise graphql_throttled(request.full_url, headers)
-        # Trust siblings only if every error is scoped to a known PR. Discard
+        # Trust siblings only if every error is scoped to a known repo or PR. Discard
         # the entire affected alias, even when GitHub returned partial fields.
         for error in errors:
             path = error.get('path') or []
+            if path and path[0] in repo_aliases:
+                result.pop(path[0], None)
+                continue
             if (len(path) < 2 or path[0] != 'repository' or path[1] not in partial_aliases
                     or not isinstance(result.get('repository'), dict)):
+                if exhausted:
+                    raise graphql_throttled(request.full_url, headers)
                 raise ValueError('GitHub GraphQL partial response: ' + str(error.get('message'))[:300])
             result['repository'].pop(path[1], None)
     if not result:
@@ -102,6 +110,30 @@ def public_project(repo):
     if PROHIBITED.search(name):
         raise ValueError('Prohibited repository')
     return name
+
+
+REPO_BATCH = 20
+INVENTORY_TTL = 3600
+
+
+def repository_page(projects):
+    """Resolve public identity and default commit in one call for a bounded list of repositories."""
+    if not 1 <= len(projects) <= REPO_BATCH:
+        raise ValueError('Invalid repository page size')
+    if len(projects) == 1:
+        owner, name = project_name(projects[0]).split('/')
+        result = graphql('query($o:String!, $n:String!){repository(owner:$o,name:$n){' + REPO + '}}',
+                         o=owner, n=name)
+        return {projects[0]: result['repository']}
+    aliases = {}
+    fields = []
+    for i, project in enumerate(projects):
+        owner, name = project_name(project).split('/')
+        alias = f'r{i}'
+        aliases[alias] = project
+        fields.append(f'{alias}:repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{{REPO}}}')
+    result = graphql('query{' + ' '.join(fields) + '}', repo_aliases=aliases)
+    return {project: result.get(alias) for alias, project in aliases.items()}
 
 
 class PullLimit(ValueError):
@@ -138,16 +170,41 @@ def _small_change(pr):
     return True
 
 
-def _blob_sizes(project, expressions):
+# These are independent object lookups, not paginated connections. Bound the
+# number of aliases and the encoded field list for long or non-ASCII paths.
+BLOB_BATCH = 200
+
+
+def _blob_queries(expressions, extras=()):
+    aliases, fields, length = {}, [], 0
+    for optional, group in ((False, expressions), (True, extras)):
+        if optional and (not fields or len(fields) == BLOB_BATCH):
+            break  # Ordering hints can fill the last batch, never start another.
+        for expr in group:
+            lookup = f':object(expression:{json.dumps(expr)}){{... on Blob{{byteSize}}}}'
+            alias = f'f{len(aliases)}'
+            if fields and (len(fields) == BLOB_BATCH or length + len(alias) + len(lookup) > 32 * 1024):
+                if optional:
+                    if len(fields) == BLOB_BATCH:
+                        break
+                    continue
+                yield aliases, ' '.join(fields)
+                aliases, fields, length = {}, [], 0
+                alias = 'f0'
+            aliases[alias] = expr
+            fields.append(alias + lookup)
+            length += len(fields[-1]) + 1
+    if fields:
+        yield aliases, ' '.join(fields)
+
+
+def _blob_sizes(project, expressions, extras=()):
     owner, name = project.split('/')
     sizes = {}
-    for offset in range(0, len(expressions), 100):
-        group = expressions[offset:offset + 100]
-        fields = ' '.join(f'f{i}:object(expression:{json.dumps(expr)}){{... on Blob{{byteSize}}}}'
-                          for i, expr in enumerate(group))
+    for aliases, fields in _blob_queries(expressions, extras):
         try:
             result = graphql('query($o:String!,$n:String!){repository(owner:$o,name:$n){' + fields + '}}',
-                             o=owner, n=name)['repository']
+                             o=owner, n=name, partial_aliases=aliases)['repository']
         except HTTPError as error:
             if (error.code not in (408, 500, 502, 503, 504) or getattr(error, 'retry_after', None) is not None
                     or server_delay(error.headers) is not None):
@@ -156,16 +213,67 @@ def _blob_sizes(project, expressions):
         except (ValueError, ConnectionError, TimeoutError, IncompleteRead, URLError, urllib3.exceptions.HTTPError):
             # Missing optional sizes send only the affected PRs to full collection.
             continue
-        for i, expr in enumerate(group):
-            size = ((result or {}).get(f'f{i}') or {}).get('byteSize')
+        for alias, expr in aliases.items():
+            size = ((result or {}).get(alias) or {}).get('byteSize')
             if type(size) is int and size >= 0:
                 sizes[expr] = size
     return sizes
 
 
-def prefilter(project, pulls):
+def _signals(pr, sizes):
+    """Only the first four file nodes are available during inventory."""
+    connection_data = pr.get('files')
+    files = connection_data.get('nodes') if isinstance(connection_data, dict) else None
+    if not isinstance(files, list):
+        files = []
+    paths, measured = [], []
+    for entry in files[:4]:
+        path = entry.get('path') if isinstance(entry, dict) else None
+        if (not isinstance(path, str) or not path or path in paths or path_reason(path)
+                or entry.get('changeType') not in ('ADDED', 'MODIFIED', 'RENAMED')):
+            continue
+        size = sizes.get(pr['headRefOid'] + ':' + path)
+        if size is not None:
+            if size > PR_FILE_LIMIT:
+                continue
+            measured.append(size)
+        paths.append(path)
+    count = pr.get('changedFiles')
+    return dict(paths=paths, post_bytes=sum(measured) if measured else None, sized_paths=len(measured),
+                changedFiles=count if type(count) is int and count >= 0 else None)
+
+
+def _priority(signal):
+    # Three UTF-8 bytes per token is a scheduling heuristic, never a length check.
+    if (signal['post_bytes'] or 0) >= 3 * 32_000:
+        return 'large_post'
+    if (signal['changedFiles'] or 0) > 4:
+        return 'many_files'
+    return 'other'
+
+
+def _extra_paths(pulls, required):
+    """One file per PR per round. Try recognized source files first in each round."""
+    seen, choices = set(required), []
+    for pr in pulls:
+        paths = []
+        for path in _signals(pr, {})['paths']:
+            expr = pr['headRefOid'] + ':' + path
+            if expr in seen:
+                continue
+            seen.add(expr)
+            language = language_for(path)
+            later = not language or language in DOCUMENTS or language in ('JSON', 'YAML', 'TOML', 'XML')
+            paths.append((later, expr))
+        for index, (later, expr) in enumerate(sorted(paths, key=lambda p: p[0])):
+            choices.append((index, later, expr))
+    for _, _, expr in sorted(choices, key=lambda p: p[:2]):
+        yield expr
+
+
+def prefilter(project, pulls, *, priorities=None, signals=None, fill_sizes=False):
     """Return per-number dispositions. Keep a stable 1% of likely short PRs in the real queue."""
-    decisions, candidates = {}, {}
+    decisions, candidates, pending = {}, {}, {}
     for pr in pulls:
         n = pr['number']
         if detail := _over_limit(pr):
@@ -173,15 +281,56 @@ def prefilter(project, pulls):
         elif _small_change(pr):
             candidates[n] = [pr['headRefOid'] + ':' + f['path'] for f in pr['files']['nodes']
                              if f['changeType'] != 'DELETED']
-    sizes = _blob_sizes(project, list(dict.fromkeys(expr for group in candidates.values() for expr in group)))
+        if priorities is not None:
+            pending[n] = pr
+    required = list(dict.fromkeys(expr for group in candidates.values() for expr in group))
+    if fill_sizes and priorities is not None:
+        remaining = (pr for n, pr in pending.items() if n not in candidates and n not in decisions)
+        sizes = _blob_sizes(project, required, _extra_paths(remaining, required))
+    else:
+        sizes = _blob_sizes(project, required)
     for n, group in candidates.items():
         if group and all(expr in sizes for expr in group) and (total := sum(sizes[e] for e in group)) <= 56_000:
             sampled = int(sha256(f'{project}#{n}'.encode()).hexdigest(), 16) % 100 == 0
             decisions[n] = dict(reason='audit' if sampled else 'likely_short', post_bytes=total)
+    for n, pr in pending.items():
+        if n in decisions and decisions[n]['reason'] != 'audit':
+            continue
+        signal = _signals(pr, sizes)
+        priorities[n] = 'audit' if n in decisions else _priority(signal)
+        if signals is not None:
+            signals[n] = signal
     return decisions
 
 
-def inventory(project, cursor=None, line='both', *, errors=None, page_info=None, newest_first=False):
+PRIORITY_ORDER = ('audit', 'large_post', 'many_files', 'other')
+
+
+def order_by_signals(numbers, priorities, signals):
+    """Order a single page without dropping audits, unknown sizes or expensive PRs."""
+    def rank(number):
+        tier = priorities.get(number, 'other')
+        signal = signals.get(number, {})
+        count = signal.get('changedFiles') or 0
+        # Each files page after the first consumes another request. An
+        # unusually large nested diff may also tie up the rest of its batch.
+        pages = 0 if tier == 'audit' else max(0, (count - 1) // 100)
+        return pages, PRIORITY_ORDER.index(tier), -(signal.get('post_bytes') or 0)
+
+    seen, ordered, later = set(), [], []
+    for number in sorted(numbers, key=rank):
+        paths = signals.get(number, {}).get('paths', [])
+        if priorities.get(number) != 'audit' and not seen.isdisjoint(paths):
+            later.append(number)
+        else:
+            ordered.append(number)
+            seen.update(paths)
+    # Prefer unseen paths within each tier. Preserve the page-cost ordering.
+    return sorted(ordered + later, key=lambda n: rank(n)[:2])
+
+
+def inventory(project, cursor=None, line='both', *, errors=None, page_info=None, newest_first=False,
+              repositories=None, prioritize=False, fill_sizes=False):
     """Enumerate one merged-PR page. The caller reconciles distinct numbers across pages."""
     owner, name = project_name(project).split('/')
     query = '''query($o:String!, $n:String!, $after:String) {
@@ -194,11 +343,23 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
       }}'''
     if newest_first:
         query = query.replace('direction:ASC', 'direction:DESC')
-    if line == 'repo':
-        repo = graphql('query($o:String!, $n:String!){repository(owner:$o,name:$n){' + REPO + '}}',
-                       o=owner, n=name)['repository']
+    if repositories is not None:
+        repo = repositories[project]
+    elif line == 'repo':
+        repo = repository_page([project])[project]
     else:
-        repo = graphql(query, o=owner, n=name, after=cursor)['repository']
+        # Retry only the failed page request, before screening or publishing any rows.
+        for attempt in range(1, http_client.MAX_ATTEMPTS + 1):
+            try:
+                repo = graphql(query, o=owner, n=name, after=cursor)['repository']
+                break
+            except (OSError, IncompleteRead, urllib3.exceptions.HTTPError) as error:
+                if isinstance(error, HTTPError) and not 500 <= error.code < 600:
+                    raise
+                delay = http_client.retry_delay(error, attempt)
+                if delay is None or delay > http_client.MAX_WAIT:
+                    raise
+                http_client._wait(delay)
     project = public_project(repo)
     if not isinstance(repo.get('id'), str) or not repo['id'].strip():
         raise ValueError('Missing GitHub repository identity')
@@ -207,6 +368,10 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
         rows.append(candidate(project, repo['defaultBranchRef']['target']['oid']))
     if page_info is not None:
         page_info.update(project=project, repo_id=repo['id'], total=0)
+        if rows:
+            # Only the direct registration path receives this evidence. The public
+            # manifest never carries a flag that would let it bypass source checks.
+            page_info['repository'] = {k: v for k, v in repo.items() if k != 'pullRequests'}
     if line == 'repo':
         return rows, None
     page = repo['pullRequests']
@@ -227,12 +392,31 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
         n = pr['number']
         if numbers.setdefault(n, pr) != pr:
             numbers[n] = None  # Conflicting evidence cannot support a skip.
-    decisions = prefilter(project, (pr for pr in numbers.values() if pr is not None))
+    priorities = {} if prioritize else None
+    signals = {} if prioritize and (fill_sizes or page_info is not None) else None
+    decisions = prefilter(project, (pr for pr in numbers.values() if pr is not None),
+                          priorities=priorities, signals=signals, fill_sizes=fill_sizes)
     if page_info is not None:
         page_info['decisions'] = {n: dict(info, head=numbers[n]['headRefOid']) for n, info in decisions.items()}
-    for number in numbers:
-        if decisions.get(number, {}).get('reason') in (None, 'audit'):
-            rows.append(candidate(project, number=number))
+        # These sizes only shape the first query. Always read actual connections
+        # and use their current totals, identities and cursors at collection time.
+        page_info['pull_counts'] = {
+            n: {key: pr[key]['totalCount'] for key in FIRST
+                if isinstance(pr.get(key), dict) and type(pr[key].get('totalCount')) is int
+                and pr[key]['totalCount'] >= 0}
+            for n, pr in numbers.items() if pr is not None
+        }
+    kept = [n for n in numbers if decisions.get(n, {}).get('reason') in (None, 'audit')]
+    if prioritize:
+        # Preserve original order within tiers and the very same candidate set.
+        if fill_sizes:
+            kept = order_by_signals(kept, priorities, signals)
+        else:
+            kept.sort(key=lambda n: PRIORITY_ORDER.index(priorities.get(n, 'other')))
+        if page_info is not None:
+            page_info['priorities'] = {n: priorities.get(n, 'other') for n in kept}
+            page_info['signals'] = {n: signals[n] if n in signals else _signals({}, {}) for n in kept}
+    rows.extend(candidate(project, number=number) for number in kept)
     # The stateful enumerator checks the entire cursor chain, including a
     # repeated current cursor, after receiving this page's verified rows.
     following = next_cursor(page, cursor if page_info is None else None)
@@ -287,23 +471,78 @@ def connection(field, body, after=False, *, first=100):
 
 
 PR_BATCH = 5
-# These connections contain child connections per commit, thread and issue.
-# Keep the common case in one query. Continuations below still use pages of 100.
+MAX_PR_BATCH = 20
+
+
+def pr_batch_size():
+    value = os.getenv('DATACOLLECT_PR_BATCH', str(PR_BATCH))
+    if not value.isdecimal() or not 1 <= int(value) <= MAX_PR_BATCH:
+        raise ValueError(f'DATACOLLECT_PR_BATCH must be 1..{MAX_PR_BATCH}')
+    return int(value)
+
+
+# No inventory hint: size the first page conservatively. Each commit or thread
+# has one child connection, and an issue has both closure events and comments.
 FIRST = {'commits': 12, 'reviewThreads': 8, 'closingIssuesReferences': 1}
+CHILDREN = {'commits': 1, 'reviewThreads': 1, 'closingIssuesReferences': 2}
 ISSUE_DISCUSSION = ' ' + connection('timelineItems', CLOSE, first=4) + ' ' + connection('comments', COMMENT, first=32)
-PULL_FIELDS = '''{ id number title body author{login} createdAt closedAt
-    state merged mergedAt mergeCommit{oid} headRefOid changedFiles ''' + ' '.join(
-        connection(k, v + (ISSUE_DISCUSSION if k == 'closingIssuesReferences' else ''), first=FIRST.get(k, 100))
-        for k, v in CONNECTIONS.items()) + '}'
+PULL_HEADER = '''{ id number title body author{login} createdAt closedAt
+    state merged mergedAt mergeCommit{oid} headRefOid changedFiles '''
 
 
-def _repository(project, numbers):
+def nested_connections(sizes):
+    return sum(sizes[key] * weight for key, weight in CHILDREN.items())
+
+
+def first_pages(rows):
+    """Spend spare child connections on the cheapest whole page savings first."""
+    pages, expansions = [], []
+    for index, row in enumerate(rows):
+        hints = json.loads(row.get('boundary_note') or '{}').get('pull_counts') or {}
+        sizes = {}
+        for key, cap in FIRST.items():
+            count = hints.get(key)
+            if type(count) is not int or count < 0:
+                count = cap
+            if key == 'commits':
+                count = max(1, count)
+            sizes[key] = min(count, cap)
+            # Later pages hold up to 100 items. For 118 commits, asking for
+            # 18 on the first page saves one request, as would asking for 100.
+            target = (count - 1) % 100 + 1 if count else 0
+            if target > cap:
+                expansions.append(((target - cap) * CHILDREN[key], index, key, target))
+        pages.append(sizes)
+    spare = len(pages) * nested_connections(FIRST) - sum(map(nested_connections, pages))
+    for cost, index, key, target in sorted(expansions):
+        if cost > spare:
+            break
+        pages[index][key] = target
+        spare -= cost
+    return pages
+
+
+def _pull_fields(sizes):
+    fields = []
+    for key, body in CONNECTIONS.items():
+        size = sizes.get(key, 100)
+        # Even when inventory saw no children, request current IDs. New
+        # discussions are fetched via pages() by ID, including closure events.
+        if key == 'reviewThreads' and size == 0:
+            body = 'id'
+        if key == 'closingIssuesReferences' and size:
+            body += ISSUE_DISCUSSION
+        fields.append(connection(key, body, first=max(1, size)))
+    return PULL_HEADER + ' '.join(fields) + '}'
+
+
+def _repository(project, numbers, rows=()):
     owner, name = project.split('/')
     aliases = [f'p{n}' for n in numbers] if len(numbers) > 1 else []
     fields = [REPO]
-    for i, number in enumerate(numbers):
+    for i, (number, sizes) in enumerate(zip(numbers, first_pages(rows), strict=True)):
         prefix = aliases[i] + ':' if aliases else ''
-        fields.append(f'{prefix}pullRequest(number:{number})' + PULL_FIELDS)
+        fields.append(f'{prefix}pullRequest(number:{number})' + _pull_fields(sizes))
     query = 'query($o:String!, $n:String!){repository(owner:$o,name:$n){' + ' '.join(fields) + '}}'
     repo = graphql(query, o=owner, n=name, partial_aliases=aliases)['repository']
     if public_project(repo) != project:
@@ -325,11 +564,11 @@ def prefetch_details(rows):
         except (ValueError, TypeError):
             return  # Leave malformed rows to individual source validation.
         numbers.append(int(row['native_key'][5:]))
-    if len(numbers) > PR_BATCH or len(set(numbers)) != len(numbers):
+    if len(numbers) > MAX_PR_BATCH or len(set(numbers)) != len(numbers):
         return
     before = stats(local=True)
     try:
-        repo = _repository(project, numbers)
+        repo = _repository(project, numbers, rows)
     except Exception as exc:
         # A transport error, unscoped error or throttle must not fan out into N retries.
         for row in rows:
@@ -351,16 +590,24 @@ def pages(node, typename, field, body, counts):
     cursor, total, result, seen, cursors = None, None, [], set(), set()
     while True:
         if current is None:
+            # Request only the remaining parent/comment connections. Counts
+            # and cursors still come exclusively from the live responses.
+            first = 100
+            if total is not None and field in ('commits', 'reviewThreads'):
+                first = min(first, total - len(result))
             query = ('query($id:ID!, $after:String){node(id:$id){id ... on ' + typename + '{'
-                     + connection(field, body, True) + '}}}')
+                     + connection(field, body, True, first=first) + '}}}')
             following = graphql(query, id=node['id'], after=cursor)['node']
             if not following or following.get('id') != node['id']:
                 raise ValueError(f'Mismatched GitHub {field} page identity')
             current = following[field]
         counts[field] = counts.get(field, 0) + 1
+        observed = current.get('totalCount')
+        if type(observed) is not int or observed < 0:
+            raise ValueError(f'Invalid GitHub {field} totalCount')
         if total is None:
-            total = current['totalCount']
-        if type(current['totalCount']) is not int or total < 0 or current['totalCount'] != total:
+            total = observed
+        elif observed != total:
             raise ValueError(f'GitHub {field} changed during collection')
         for item in current['nodes']:
             if not item:
@@ -469,6 +716,29 @@ def _prefetch(store, row, git, number, head):
             row['_prefetch_failed'] = True
 
 
+def _repo_source(row):
+    """Use only a fresh original-site inventory bound to this exact pinned repository."""
+    saved = json.loads(row.get('boundary_note') or '{}').get('inventory')
+    if saved:
+        repo = saved['repository']
+        if (not repo.get('id') or public_project(repo) != row['project'] or
+                repo['defaultBranchRef']['target']['oid'] != row['url'].rsplit('/', 1)[-1]):
+            raise ValueError('Repository inventory differs from the registered identity or commit')
+        if 0 <= time.time() - saved['checked_at'] < INVENTORY_TTL:
+            return repo, saved['checked_at']
+    repo = _repository(row['project'], [])
+    if saved and repo.get('id') != saved['repository']['id']:
+        raise ValueError('Repository identity changed after inventory')
+    return repo, None
+
+
+def _usage(before, after):
+    requests = after['graphql_requests'] - before['graphql_requests']
+    priced = after['graphql_priced'] - before['graphql_priced']
+    return dict(graphql_cost=after['graphql_cost'] - before['graphql_cost'],
+                graphql_requests=requests, graphql_unknown=max(0, requests - priced))
+
+
 def collect(store, row):
     from .assembly import DOMAINS
     from .git_material import GitObjects
@@ -483,10 +753,13 @@ def collect(store, row):
     try:
         if '_detail_error' in row:
             raise row.pop('_detail_error')
-        if '_detail' in row:
+        checked_at = None
+        if kind == 'repo':
+            repo, checked_at = _repo_source(row)
+        elif '_detail' in row:
             repo, pr = row.pop('_detail')
         else:
-            repo = _repository(project, [number] if kind == 'pr' else [])
+            repo = _repository(project, [number], [row])
             pr = repo.get('pullRequest')
         source = dict(kind=kind, project=project, description=repo['description'],
                       topics=[n['topic']['name'] for n in repo['repositoryTopics']['nodes']])
@@ -509,8 +782,10 @@ def collect(store, row):
         raw = json.dumps(source, ensure_ascii=False, separators=(',', ':')).encode()
         proof = dict(sha=source['sha'], license_path=witness['path'], license_paths=[l['path'] for l in source['licenses']],
                      pages=counts, file_count=len(source['files']), commit_count=len(commits), git_fetches=git.fetches,
-                     graphql_cost=stats(local=True)['graphql_cost'] - before['graphql_cost'],
-                     retrieval='GitHub GraphQL and fixed Git objects')
+                     **_usage(before, stats(local=True)), retrieval='GitHub GraphQL and fixed Git objects')
+        if checked_at is not None:
+            proof.update(retrieval='GitHub inventory and fixed Git objects',
+                         repository_id=repo['id'], inventory_checked_at=checked_at)
         if row.get('_prefetch_failed'):
             proof['prefetch_failed'] = True
         if row.get('_detail_fallback'):
@@ -523,4 +798,4 @@ def collect(store, row):
     finally:
         after = stats(local=True)
         store.record_traffic(row, after['requests'] - before['requests'] + git.fetches,
-                             after['bytes_in'] - before['bytes_in'])
+                             after['bytes_in'] - before['bytes_in'], usage=_usage(before, after))

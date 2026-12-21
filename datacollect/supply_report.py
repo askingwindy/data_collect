@@ -99,7 +99,7 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
     stats['machine_deferred'] += int(row.get('_machine_deferred', False))
     if assignment and assignment['batch_id']:
         stats['assigned'] += 1
-        stats['internal_verified'] += assignment['status'] == 'internal_verified'
+        stats['internal_verified'] += bool(assignment['verified'])
         stats['correction_required'] += assignment['status'] == 'correction_required'
         stats['external_states'][assignment['external_status']] += 1
     if not owner:
@@ -154,10 +154,15 @@ def _read_ledger(store, rows):
             a['rights_cache_hit'] = (a['requests'] > 0 and not a['rights_requests']
                                      and note.get('rights_cache_hit') is True)
             attempts[a['item_id']].append(a)
-        for a in store.query('SELECT c.item_id,s.review_id AS selected,d.batch_id,b.status,b.external_status '
+        scope = 'simulation' if store.simulation else 'real'
+        for a in store.query('SELECT c.item_id,s.review_id AS selected,d.batch_id,b.status,b.external_status, '
+                             "(b.status='internal_verified' AND b.scope=%s AND p.status='complete' "
+                             'AND d.line_no BETWEEN 1 AND p.row_count) AS verified '
                              'FROM data_candidate c LEFT JOIN data_selection s USING(item_id,text_id) '
                              'LEFT JOIN output_delivery_sample d USING(item_id,text_id) '
-                             'LEFT JOIN output_delivery_batch b USING(batch_id) WHERE c.item_id IN %s', (ids,)):
+                             'LEFT JOIN output_delivery_batch b USING(batch_id) '
+                             'LEFT JOIN output_delivery_part p ON p.batch_id=d.batch_id AND p.part_no=d.part_no '
+                             'WHERE c.item_id IN %s', (scope, ids)):
             assignments[a['item_id']] = a
         for row in rows.values():
             if row['text_id']:
@@ -225,7 +230,7 @@ def _reconcile(store, directory=None):
         if row:
             item, number = row['item_id'], row['text_id']
             row['_note'] = json.loads(row['processing_note'] or '{}')
-            if assignments[item]['status'] == 'internal_verified':
+            if assignments[item]['verified']:
                 file_scope = 'internal_verified'
             elif (row['raw_location'] and row['token_count'] is not None and row['token_count'] < 32000
                   and not row['_note'].get('over_limit')):

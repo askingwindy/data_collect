@@ -6,12 +6,143 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from datacollect.assembly import build
+from datacollect.assembly import MissingPRFile, build
 from datacollect.git_material import GitObjects
 from tests.assembly_fixtures import material, row_for
 
 
 class MergeEvidenceTests(unittest.TestCase):
+    @patch.dict('os.environ', GIT_ALLOW_PROTOCOL='file')
+    def test_pre_merge_change_already_present_on_both_parents_keeps_its_patch(self):
+        with TemporaryDirectory() as temp:
+            local = Path(temp)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ['git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                     '-c', 'commit.gpgsign=false', *args], cwd=local, text=True).strip()
+
+            def commit(message, files):
+                for path, value in files.items():
+                    (local / path).write_text(value)
+                git('add', '.')
+                git('commit', '-qm', message)
+                return git('rev-parse', 'HEAD')
+
+            git('init', '-qb', 'main')
+            base = commit('base', {'LICENSE': 'fixture terms\n', 'a.py': 'a = 0\n', 'b.py': 'b = 0\n'})
+            git('switch', '-qc', 'feature')
+            first = commit('local change', {'a.py': 'a = 1\n'})
+            feature = commit('independent change', {'b.py': 'b = 2\n'})
+            git('switch', '-q', 'main')
+            earlier = commit('unrelated upstream work', {'c.py': 'c = 3\n'})
+            git('switch', '-q', 'feature')
+            git('merge', '-q', '--no-ff', '-m', 'first merge', 'main')
+            merge = git('rev-parse', 'HEAD')
+            git('switch', '-q', 'main')
+            upstream = commit('same change upstream', {'a.py': 'a = 1\n'})
+            git('switch', '-q', 'feature')
+            git('merge', '-q', '--no-ff', '-m', 'merge upstream', 'main')
+            head = git('rev-parse', 'HEAD')
+            self.assertEqual(git('diff', '--name-only', upstream, head), 'b.py')
+            cache = GitObjects(local, 'demo/cache')
+            cache.root = local / '.git'
+            data = material('pr', sha=head)
+            commits = [dict(oid=oid, parents=dict(nodes=[dict(oid=parent)]), message='change')
+                       for oid, parent in ((first, base), (feature, first), (merge, feature), (head, merge))]
+            cache.read(data, commits, [dict(path='b.py', changeType='MODIFIED')])
+            row, raw = row_for(data), json.dumps(data).encode()
+            with self.assertRaises(MissingPRFile):
+                build(row, raw)
+            proof = cache.restore_evidence(data)
+            self.assertEqual(proof['base'], upstream)
+            self.assertEqual(data['commits'][2]['second_parent'], earlier)
+            self.assertEqual(proof['restored'], {'a.py': dict(mode='100644', blob=git('rev-parse', 'HEAD:a.py'))})
+            row['boundary_note'] = json.dumps({'upstream_restore': proof})
+            text, note = build(row, raw)
+            self.assertEqual(note['retained_patches'], [[first, 'a.py'], [feature, 'b.py']])
+            self.assertIn('+a = 1', text)
+            self.assertNotIn('+c = 3', text)
+            self.assertEqual([p['path'] for p in note['assembly']['parts'] if p['role'] == 'post-file'], ['b.py'])
+            with self.assertRaisesRegex(ValueError, 'ancestry'):
+                cache.restore_evidence(dict(data, commits=[data['commits'][0], *data['commits'][2:]]))
+            with patch.dict(data['commits'][2], second_parent=upstream):
+                with self.assertRaisesRegex(ValueError, 'ancestry'):
+                    cache.restore_evidence(data)
+            data['commits'][0]['patches'][0]['after'] = 'f' * 40
+            with self.assertRaisesRegex(ValueError, 'final patch'):
+                cache.restore_evidence(data)
+
+    @patch.dict('os.environ', GIT_ALLOW_PROTOCOL='file')
+    def test_later_commit_restores_upstream_after_conflict_without_losing_rounds(self):
+        with TemporaryDirectory() as temp:
+            local = Path(temp)
+
+            def git(*args, expected=0):
+                result = subprocess.run(
+                    ['git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                     '-c', 'commit.gpgsign=false', *args], cwd=local, capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                return result.stdout.strip()
+
+            def commit(message, value):
+                (local / 'a.py').write_text(f'a = {value}\n')
+                git('add', '.')
+                git('commit', '-qm', message)
+                return git('rev-parse', 'HEAD')
+
+            git('init', '-qb', 'main')
+            (local / 'LICENSE').write_text('fixture terms\n')
+            (local / 'b.py').write_text('b = 0\n')
+            base = commit('base', 0)
+            git('switch', '-qc', 'feature')
+            (local / 'b.py').write_text('b = 1\n')
+            feature = commit('feature', 1)
+            git('switch', '-q', 'main')
+            upstream = commit('upstream', 2)
+            git('switch', '-q', 'feature')
+            git('merge', '--no-ff', 'main', expected=1)
+            merge = commit('resolve', 3)
+            (local / 'b.py').write_text('b = 2\n')
+            head = commit('restore upstream', 2)
+            self.assertEqual(git('diff', '--name-only', upstream, head), 'b.py')
+            cache = GitObjects(local, 'demo/cache')
+            cache.root = local / '.git'
+            cache.remote = local.as_uri()
+            data = material('pr', sha=head)
+            commits = [dict(oid=oid, parents=dict(nodes=[dict(oid=parent)]), message=message)
+                       for oid, parent, message in [(feature, base, 'feature'), (merge, feature, 'resolve'),
+                                                    (head, merge, 'restore upstream')]]
+            data['review_comments'] = [dict(body='Keep upstream behavior.', author='member',
+                                            created_at='2020-01-01', path='a.py',
+                                            originalCommit=dict(oid=merge), diff_hunk='+a = 3')]
+            cache.read(data, commits, [dict(path='b.py', changeType='MODIFIED')])
+            raw = json.dumps(data).encode()
+            row = row_for(data)
+            with self.assertRaises(MissingPRFile):
+                build(row, raw)
+            proof = cache.restore_evidence(data)
+            self.assertEqual((proof['head'], proof['base']), (head, upstream))
+            self.assertEqual(proof['changes'], {'b.py': 'modified'})
+            self.assertEqual(proof['restored']['a.py']['blob'], git('rev-parse', 'HEAD:a.py'))
+            row['boundary_note'] = json.dumps({'upstream_restore': proof})
+            text, note = build(row, raw)
+            for oid in (feature, merge, head):
+                self.assertIn([oid, 'a.py'], note['retained_patches'])
+            self.assertIn('+a = 3', text)
+            self.assertIn('+a = 2', text)
+            self.assertEqual(text.count('Keep upstream behavior.'), 1)
+            self.assertLess(text.index('Keep upstream behavior.'), text.index('restore upstream'))
+            self.assertEqual([p['path'] for p in note['assembly']['parts'] if p['role'] == 'post-file'], ['b.py'])
+            proof['restored']['a.py']['blob'] = 'f' * 40
+            row['boundary_note'] = json.dumps({'upstream_restore': proof})
+            with self.assertRaises(ValueError):
+                build(row, raw)
+            # Equal path counts cannot authenticate a different net change.
+            data['files'][0]['path'] = 'a.py'
+            with self.assertRaisesRegex(ValueError, 'net change inventory'):
+                cache.restore_evidence(data)
+
     def test_second_parent_change_discarded_only_for_verified_full_merge_diff(self):
         data = material('pr')
         data['merge_sha'] = data['sha']

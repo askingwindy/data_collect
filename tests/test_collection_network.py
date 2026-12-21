@@ -2,6 +2,7 @@
 import json
 import os
 import signal
+import ssl
 import threading
 import time
 import unittest
@@ -9,6 +10,8 @@ from email.utils import formatdate
 from http.client import IncompleteRead
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
+
+import urllib3
 
 from datacollect import http_client as http
 from datacollect.__main__ import main
@@ -25,6 +28,16 @@ def error(code, **headers):
 
 
 class TransportTests(unittest.TestCase):
+    def test_tls_eof_retries_within_budget_but_certificate_errors_stop(self):
+        wrapped = urllib3.exceptions.SSLError
+        eof = ssl.SSLEOFError(8, 'EOF occurred in violation of protocol')
+        abrupt = ssl.SSLError(1, 'handshake aborted')
+        abrupt.reason = 'UNEXPECTED_EOF_WHILE_READING'
+        for exc in (eof, wrapped(eof), wrapped(abrupt), URLError(eof)):
+            self.assertEqual([http.retry_delay(exc, n) for n in (1, 2, 3)], [1, 2, None])
+        for exc in (ssl.SSLCertVerificationError(), ssl.SSLError(1, 'protocol'), wrapped('bad tls')):
+            self.assertIsNone(http.retry_delay(wrapped(exc), 1))
+
     def test_short_graphql_wait_is_interruptible_before_network_claim(self):
         store, stop = Mock(), threading.Event()
         store.claim_batch.return_value = []
@@ -112,6 +125,25 @@ class RetryTests(unittest.TestCase):
 
     def history(self, item):
         return self.db.query('SELECT * FROM data_collection_attempt WHERE item_id=%s ORDER BY attempt_id', (item,))
+
+    def test_shared_failure_cost_is_recorded_once_and_unpriced_requests_stay_unknown(self):
+        ids = self.db.register_group([candidate(self.project, number=n) for n in range(1, 12)])
+        with (patch.dict(os.environ, DATACOLLECT_GITHUB_TOKEN='fixture', DATACOLLECT_PR_BATCH='10',
+                         DATACOLLECT_HTTP_PACE_DIR=''),
+              patch.object(http, '_next', {}), patch.object(http, 'proxy_bypass', return_value=True),
+              patch.object(http, '_pool') as pool):
+            priced = Mock(status=200, headers={})
+            priced.read.return_value = json.dumps(dict(data=dict(rateLimit=dict(cost=3)),
+                                                       errors=[dict(message='unscoped')])).encode()
+            pool.return_value.request.side_effect = [priced, TimeoutError('offline')]
+            self.assertEqual(len(run(self.db, ids, 'w', self.counter, once=True)), 10)
+            self.assertEqual(len(run(self.db, ids, 'w', self.counter, once=True)), 1)
+            self.assertEqual(pool.return_value.request.call_count, 2)
+        history = [self.history(i)[0] for i in ids]
+        notes = [json.loads(a['boundary_note']) for a in history]
+        self.assertEqual(sum(n['graphql_cost'] for n in notes), 3)
+        self.assertEqual([n['graphql_requests'] for n in notes], [1] + [0]*9 + [1])
+        self.assertEqual([n['graphql_unknown'] for n in notes], [0]*10 + [1])
 
     def test_host_cooldown_without_request_preserves_all_three_network_attempts(self):
         item = self.register('paused.py')

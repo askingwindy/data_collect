@@ -1,13 +1,19 @@
 """Repository leases across independent InnoDB sessions. No GitHub or OSS requests."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Barrier
-from time import time_ns
+from time import time, time_ns
 import unittest
 from unittest.mock import patch
 
+from datacollect import github_native as gh
 from datacollect.github_native import candidate
+from datacollect.pipeline import manifest
 from datacollect.store import Store, TABLES, TaskOwnershipError
+from scripts import discover_github
 
 
 @unittest.skipUnless(os.getenv('DATACOLLECT_MYSQL_TESTS') == '1' and
@@ -31,6 +37,93 @@ class RepositoryClaimTests(unittest.TestCase):
 
     def prs(self, project='org/one', count=3):
         return self.a.register_group([candidate(project, number=n + 1) for n in range(count)])
+
+    def test_bulk_registration_replays_original_ids_and_claims_actual_attempt_ids(self):
+        page = [candidate('org/one', number=n) for n in range(1, 261)]
+        page.insert(10, candidate('org/two', 'a' * 40))
+        page.extend([candidate('org/two', 'b' * 40), page[0]])
+        ids = self.a.register_group(page)
+        self.assertEqual(ids[-2:], [ids[10], ids[0]])
+        self.assertEqual(len(set(ids)), 261)
+        self.assertEqual(self.b.register_group(reversed(page)), ids[::-1])
+        self.assertTrue(self.a.items([ids[10]])[0]['url'].endswith('a' * 40))
+        rows = self.a.claim_batch(ids, 'worker', pr_limit=20)
+        self.assertEqual([r['item_id'] for r in rows], ids[:10] + ids[11:21])
+        for r in rows:
+            self.a.check_fetch_owner(r)
+        with self.assertRaises(ValueError):
+            self.a.claim_batch(None, 'worker', pr_limit=21)
+        self.assertEqual(self.b.register_group(page), ids)
+        self.assertEqual(len(self.b.query("SELECT item_id FROM data_candidate WHERE status='working'")), 20)
+
+    def test_read_large_repository_notes_in_item_order_with_small_sort_buffer(self):
+        ids = self.a.register_group([candidate('example/large', 'a'*40),
+                                     candidate('example/two', 'b'*40)])
+        ids.extend(self.prs('example/large', 64))
+        self.a.execute("UPDATE data_candidate SET processing_note=JSON_OBJECT('entry',REPEAT('x',990000)) "
+                       "WHERE item_id=%s", (ids[0],))
+        self.a.execute('SET SESSION sort_buffer_size=262144')
+        for records in (self.a.items(), self.a.items(reversed(ids))):
+            self.assertEqual([r['item_id'] for r in records], ids)
+            self.assertEqual(len(json.loads(records[0]['processing_note'])['entry']), 990000)
+
+    def test_registered_inventory_sizes_each_pr_query_without_changing_manifest(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / 'items.csv'
+        pulls = [dict(number=n, mergedAt='2026-01-01', headRefOid='a'*40, commits=dict(totalCount=n),
+                      reviewThreads=dict(totalCount=n-1), closingIssuesReferences=dict(totalCount=n-1))
+                 for n in (1, 2)]
+        repo = dict(nameWithOwner='Org/One', id='r1', isPrivate=False, isFork=False, isMirror=False,
+                    defaultBranchRef=dict(target=dict(oid='a'*40)), description='source',
+                    pullRequests=dict(nodes=pulls, totalCount=2, pageInfo=dict(hasNextPage=False, endCursor=None)))
+        args = ['--project', 'org/one', '--register', '--line', 'pr', '--manifest', str(path)]
+        with (patch.object(gh, 'graphql', return_value=dict(repository=repo)),
+              patch.object(discover_github, 'github_wait', return_value=0), patch('builtins.print')):
+            self.assertEqual(discover_github.main(args), 0)
+        self.assertEqual(manifest(path), [candidate('org/one', number=n) for n in (1, 2)])
+        rows = self.a.claim_batch(None, 'worker', pr_limit=10)
+        with patch.object(gh, 'graphql', return_value=dict(repository=dict(repo, p1=pulls[0], p2=pulls[1]))) as api:
+            gh.prefetch_details(rows)
+        first, second = api.call_args.args[0].split('p2:pullRequest')
+        self.assertIn('commits(first:1)', first)
+        self.assertIn('reviewThreads(first:1)', first)
+        self.assertNotIn('timelineItems', first)
+        self.assertNotIn('diffHunk', first)
+        self.assertIn('commits(first:2)', second)
+        self.assertIn('timelineItems', second)
+        self.assertIn('diffHunk', second)
+
+    def test_verified_repo_inventory_is_reused_during_graphql_cooldown(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        path = root / 'projects.csv'
+        repo = dict(nameWithOwner='Org/One', id='r1', isPrivate=False, isFork=False, isMirror=False,
+                    defaultBranchRef=dict(target=dict(oid='a'*40)), description='source', repositoryTopics=dict(nodes=[]))
+        args = ['--project', 'org/one', '--project', 'org/two', '--project', 'org/three',
+                '--register', '--line', 'repo', '--manifest', str(path)]
+        with (patch.object(gh, 'graphql', return_value=dict(
+                r0=repo, r1=None, r2=dict(repo, id='r3', nameWithOwner='org/three'))) as query,
+              patch.object(discover_github, 'github_wait', return_value=0), patch('builtins.print')):
+            self.assertEqual(discover_github.main(args), 1)
+            query.assert_called_once()
+        self.assertEqual([r['project'] for r in manifest(path)], ['org/one', 'org/three'])
+        first, other = self.a.items()
+        self.a.execute("UPDATE data_candidate SET boundary_note=JSON_SET(boundary_note,"
+                       "'$.inventory.checked_at',%s) WHERE item_id=%s", (time()-7200, other['item_id']))
+        self.prs('org/one', 1)
+        row, = self.a.claim_batch(None, 'worker', local_only=True)
+        self.assertEqual(row['item_id'], first['item_id'])
+        self.assertFalse(self.a.claim_batch(None, 'worker', local_only=True))
+        with (patch.object(gh, 'graphql', side_effect=AssertionError('GraphQL during cooldown')),
+              patch('datacollect.git_material.GitObjects') as objects):
+            git = objects.return_value
+            git.fetches = 1
+            git.read.side_effect = lambda source, *_: source.update(
+                licenses=[dict(path='LICENSE', text='x')], files=[], first_date_basis='shallow')
+            raw, _, proof = gh.collect(self.a, row)
+        self.assertEqual((json.loads(raw)['sha'], proof['repository_id'], proof['graphql_requests']), ('a'*40,'r1',0))
+        with patch.object(gh, '_repository', return_value=dict(repo, id='new')) as query:
+            with self.assertRaisesRegex(ValueError, 'identity changed'):
+                gh._repo_source(self.a.items([other['item_id']])[0])
+            query.assert_called_once()
 
     def race(self, ids):
         barrier = Barrier(2)

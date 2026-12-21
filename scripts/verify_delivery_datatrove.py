@@ -17,22 +17,41 @@ import struct
 from tempfile import TemporaryDirectory
 
 
+def _unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError('Duplicate JSON key')
+    return obj
+
+
+def _invalid_number(value):
+    raise ValueError('Non-finite JSON number')
+
+
+def _read_row(line):
+    return json.loads(line.decode('utf-8'), object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
+
+
 def records(parts, ids, first, copies, positions=None, identities=None, diagnostics=None):
     for part in parts:
         with part.open('rb') as stream:
             for line_no, line in enumerate(stream, 1):
-                row = json.loads(line.decode('utf-8'))
-                if positions is not None:
-                    positions.append((part, stream.tell() - len(line)))
-                    identities.append(_identity(row))
-                    if diagnostics:
-                        diagnostics.add(row, identities[-1])
-                    if row.get('id') != sha256(row['text'].encode()).hexdigest():
-                        raise ValueError(f'{part.name}:{line_no} body SHA-256 mismatch')
+                row = _read_row(line)
                 if (not isinstance(row, dict) or not isinstance(row.get('id'), str)
                         or not row['id'].strip() or (not isinstance(ids, list) and row['id'] in ids)
                         or not isinstance(row.get('text'), str) or not row['text'].strip()):
                     raise ValueError(f'{part.name}:{line_no} invalid text or missing/duplicate ID')
+                if positions is not None:
+                    if row['id'] != sha256(row['text'].encode()).hexdigest():
+                        raise ValueError(f'{part.name}:{line_no} body SHA-256 mismatch')
+                    positions.append((part, stream.tell() - len(line)))
+                    identities.append(_identity(row))
+                    if diagnostics:
+                        declared = row['meta'].get('token_count')
+                        if (type(declared) is not int or declared < 32000 or
+                                len(diagnostics.tokenizer.encode(row['text'], add_special_tokens=False).ids) != declared):
+                            raise ValueError(f'{part.name}:{line_no} invalid full body Token count')
+                        diagnostics.add(row, identities[-1])
                 index = len(ids)
                 if isinstance(ids, list):
                     ids.append(row['id'])
@@ -103,28 +122,94 @@ def _candidates(path, width):
             yield from combinations((entry[1] for entry in group), 2)
 
 
+def _exempt(left, right):
+    return left[0] == right[0] and left[1] is not None and right[1] is not None and left[1] != right[1]
+
+
+def _hit(common, left, right):
+    return bool(common and (common * 100 >= 88 * (left + right - common)
+                            or common * 10 >= 7 * min(left, right)))
+
+
 def _check(candidates, positions, identities):
     @lru_cache(maxsize=8)
     def windows(index):
         path, offset = positions[index]
         with path.open('rb') as stream:
             stream.seek(offset)
-            words = re.findall(r'\w+', json.loads(stream.readline().decode('utf-8'))['text'])
+            words = re.findall(r'\w+', _read_row(stream.readline())['text'])
         return {tuple(words[i:i+5]) for i in range(len(words)-4)}
 
     verified, skipped = set(), 0
     for a, b in candidates:
-        project, number = identities[a]
-        other, second = identities[b]
-        if project == other and number and second and number != second:
+        if _exempt(identities[a], identities[b]):
             skipped += 1
             continue
         left, right = windows(a), windows(b)
         common = len(left & right)
-        if common and (common * 100 >= 88 * (len(left)+len(right)-common)
-                       or common * 10 >= 7 * min(len(left), len(right))):
+        if _hit(common, len(left), len(right)):
             verified.add((a, b))
     return verified, skipped
+
+
+def _all_pairs(positions, identities, ids, nominated, top):
+    """Small independent audits only. Count exact shared word tuples, including exempt pairs."""
+    vocabulary, postings, sizes = {}, {}, []
+    for i, (path, offset) in enumerate(positions):
+        with path.open('rb') as stream:
+            stream.seek(offset)
+            row = _read_row(stream.readline())
+        if (row['id'] != ids[i] or _identity(row) != identities[i]
+                or sha256(row['text'].encode()).hexdigest() != ids[i]):
+            raise ValueError('Shard changed during pair verification')
+        # Lossless integer encoding, no truncated fingerprints or probabilistic decisions.
+        words = [vocabulary.setdefault(w, len(vocabulary)) for w in re.findall(r'\w+', row['text'])]
+        grams = set(zip(words, words[1:], words[2:], words[3:], words[4:]))
+        sizes.append(len(grams))
+        bit = 1 << i
+        for gram in grams:
+            postings[gram] = postings.get(gram, 0) | bit
+    # Equal posting lists contribute the same number of shared grams to every pair.
+    shared = Counter()
+    frequencies = Counter(postings.values())
+    del vocabulary, postings
+    for mask, count in frequencies.items():
+        if mask.bit_count() < 2:
+            continue
+        indices = []
+        while mask:
+            bit = mask & -mask
+            indices.append(bit.bit_length()-1)
+            mask ^= bit
+        for pair in combinations(indices, 2):
+            shared[pair] += count
+    hits, exempt_hits, exempt_count = set(), set(), 0
+    for a, b in combinations(range(len(ids)), 2):
+        exempt = _exempt(identities[a], identities[b])
+        exempt_count += exempt
+        if _hit(shared[a, b], sizes[a], sizes[b]):
+            (exempt_hits if exempt else hits).add((a, b))
+    total = len(ids) * (len(ids)-1) // 2
+    missed = hits - nominated
+
+    def diagnostic(pair):
+        a, b = pair
+        common = shared[pair]
+        return dict(left=ids[a], right=ids[b], shared=common, left_windows=sizes[a],
+                    right_windows=sizes[b], jaccard=common/(sizes[a]+sizes[b]-common),
+                    containment=common/min(sizes[a], sizes[b]), exempt=pair in exempt_hits,
+                    nominated=pair in nominated)
+
+    details = sorted(map(diagnostic, hits | exempt_hits),
+                     key=lambda d: (-d['containment'], -d['jaccard'], d['left'], d['right']))
+    return hits, dict(possible_pairs=total, compared_pairs=total-exempt_count, exempt_pairs=exempt_count,
+                      threshold_hits=len(hits), missed_by_minhash=len(missed),
+                      missed_ids=[[ids[a], ids[b]] for a, b in sorted(missed)[:top]],
+                      exempt_threshold_hits=len(exempt_hits),
+                      exempt_involved=len({i for pair in exempt_hits for i in pair}),
+                      threshold_pairs=details[:top], omitted_pairs=max(0, len(details)-top),
+                      exempt_ids=[[ids[a], ids[b]] for a, b in sorted(exempt_hits)[:top]],
+                      without_exemption=summary(hits | exempt_hits, ids, top))
 
 
 def _file_bodies(row, paths, project, is_pr):
@@ -281,7 +366,7 @@ def _duplicates(values):
     return {pair for group in groups.values() if len(group) > 1 for pair in combinations(group, 2)}
 
 
-def verify(parts, scratch, params, top, tokenizer=None):
+def verify(parts, scratch, params, top, tokenizer=None, *, all_pairs=False):
     from datatrove.data import Document
     from datatrove.pipeline.dedup.minhash import MinhashConfig, MinhashDedupSignature
 
@@ -306,7 +391,14 @@ def verify(parts, scratch, params, top, tokenizer=None):
     for band in range(config.num_buckets):
         path = sig / f'bucket_{band:03d}/00000.minhash.sig'
         candidates.update((min(a,b), max(a,b)) for a,b in _candidates(path, width))
-    verified, skipped = _check(candidates, positions, identities)
+    exhaustive = None
+    if all_pairs:
+        hits, exhaustive = _all_pairs(positions, identities, ids, candidates, top)
+        verified = hits & candidates
+        skipped = sum(_exempt(identities[a], identities[b]) for a, b in candidates)
+    else:
+        verified, skipped = _check(candidates, positions, identities)
+        hits = verified
     report = aggregate(ids, copies, verified, top, identities)
     exact, business = _duplicates(ids), _duplicates(identities)
     errors = []
@@ -316,8 +408,9 @@ def verify(parts, scratch, params, top, tokenizer=None):
         errors.append('duplicate_repository_or_pr')
     report.update(exact=summary(exact, ids, top), business=summary(business, ids, top),
                   invalid=bool(errors), errors=errors,
-                  residual=summary(verified | exact | business, ids, top, identities),
+                  residual=summary(hits | exact | business, ids, top, identities),
                   pair_scopes=_pair_scopes(identities, candidates, verified, exact, business),
+                  full_body_tokens_checked=len(ids) if diagnostics else 0,
                   file_diagnostics=diagnostics.report() if diagnostics else None)
     signed = path.stat().st_size // (width+4)
     report.update(parts=len(parts), datatrove=version('datatrove'), config=params, unsigned_rows=len(ids)-signed,
@@ -325,6 +418,10 @@ def verify(parts, scratch, params, top, tokenizer=None):
                   verified_pairs=len(verified), scope='Exact body and business identity checks cover all rows. '
                   'Similarity checks cover direct MinHash collisions only. Unrecalled similarities are unmeasured.',
                   metric_definition='Unicode word 5-grams, Jaccard >= .88 or containment >= .70')
+    if exhaustive is not None:
+        report.update(all_pairs=exhaustive, scope='All rows checked for identity and exact duplicates. '
+                      'Residual includes every non-exempt pair. MinHash pair scopes describe nominations only. '
+                      'Same-project distinct PR similarities are diagnostic only.')
     return report
 
 
@@ -336,7 +433,8 @@ def main(argv=None):
     parser.add_argument('--num-buckets', type=int, default=14)
     parser.add_argument('--hashes-per-bucket', type=int, default=8)
     parser.add_argument('--also', action='append', type=Path, default=[], help='Another shard directory, repeatable')
-    parser.add_argument('--tokenizer', type=Path, help='Local Qwen tokenizer JSON for file equality diagnostics')
+    parser.add_argument('--tokenizer', type=Path, help='Recount full bodies and diagnose repeated files with local Qwen JSON')
+    parser.add_argument('--all-pairs', action='store_true', help='Small audits only. Check every pair with an in-memory word index')
     parser.add_argument('--top-n', type=int, default=20)
     parser.add_argument('--max-dup-rate', type=float, default=.02)
     parser.add_argument('--metric', choices=['extra_rate', 'involved_rate'], default='extra_rate')
@@ -354,7 +452,7 @@ def main(argv=None):
         parser.error('Keep reports outside the shard directory')
     args.output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=args.output) as tmp:
-        report = verify(parts, Path(tmp), params, args.top_n, args.tokenizer)
+        report = verify(parts, Path(tmp), params, args.top_n, args.tokenizer, all_pairs=args.all_pairs)
     report.update(input_directories=len(directories), duplicate_directories_skipped=len(requested)-len(directories))
     exceeded = report['residual'][args.metric] > args.max_dup_rate
     report.update(metric=args.metric, max_dup_rate=args.max_dup_rate, exceeded=exceeded)

@@ -5,13 +5,14 @@ import re
 import tempfile
 import time
 from hashlib import sha256
+from itertools import islice
 from threading import Event, Thread
 from contextlib import closing, contextmanager
 from pathlib import Path
 from pymysql import err
 from pymysql.constants import ER
 
-from .github_native import FIELDS, PR_BATCH, PullLimit, collect, normalize, license_url, prefetch_details
+from .github_native import FIELDS, PullLimit, collect, normalize, license_url, prefetch_details, pr_batch_size
 from .generated import generated_header
 from .http_client import MAX_WAIT, HostDeferred, github_wait, retry_delay
 from .objects import text_key
@@ -74,16 +75,40 @@ def manifest(path):
     return [row for _, row in _manifest_rows(path)]
 
 
-def register_manifest(store, path):
-    ids, errors = [], []
-    for line, row in _manifest_rows(path, errors):
+def register_rows(store, rows):
+    """Isolate page-local failures without retrying a broken connection or a partial commit."""
+    recoverable = (ValueError, err.DataError, err.IntegrityError, err.OperationalError)
+
+    def check_error(exc):
+        if isinstance(exc, err.OperationalError) and (
+                not exc.args or exc.args[0] not in (ER.LOCK_WAIT_TIMEOUT, ER.LOCK_DEADLOCK)):
+            raise exc
+
+    try:
+        return store.register_group(rows), {}
+    except recoverable as exc:
+        check_error(exc)
+    # The page was rolled back. Keep the exact input positions, including failures.
+    ids, failed = [], {}
+    for index, row in enumerate(rows):
         try:
             ids.append(store.register(row))
-        except (ValueError, err.DataError, err.IntegrityError, err.OperationalError) as exc:
-            if isinstance(exc, err.OperationalError) and (
-                    not exc.args or exc.args[0] not in (ER.LOCK_WAIT_TIMEOUT, ER.LOCK_DEADLOCK)):
-                raise
-            errors.append(_manifest_error(line, row, 'register', exc))
+        except recoverable as exc:
+            check_error(exc)
+            failed[index] = str(exc)[:500]
+            ids.append(None)
+    return ids, failed
+
+
+def register_manifest(store, path):
+    ids, errors = [], []
+    remaining = _manifest_rows(path, errors)
+    while page := list(islice(remaining, 100)):
+        registered, failed = register_rows(store, [r for _, r in page])
+        ids.extend(i for i in registered if i is not None)
+        for index, reason in failed.items():
+            errors.append(_manifest_error(*page[index], 'register', reason))
+    errors.sort(key=lambda e: e['line'])
     return ids, errors
 
 
@@ -146,7 +171,8 @@ def fetch(store, row):
             or note['raw_sha256'] != sha256(raw).hexdigest() or note['rights_sha256'] != sha256(rights).hexdigest()
             or row['expected_bytes'] != len(raw)):
         raise ValueError('Retained source or rights evidence changed')
-    note['retrieval'] = 'reuse saved full original; no network request'
+    note.update(retrieval='reuse saved full original; no network request',
+                graphql_cost=0, graphql_requests=0, graphql_unknown=0, git_fetches=0)
     return raw, rights, note
 
 
@@ -250,7 +276,7 @@ def process(store, row, counter, fetcher=None, *, pending=(), prime=False):
 
 
 def _process(store, row, counter, fetcher, batch_tail):
-    from .assembly import AssemblyRejected, DOMAINS, build
+    from .assembly import AssemblyRejected, DOMAINS, MissingPRFile, build
     start = time.perf_counter()
     if (row['kind'] == 'pr' and not row.get('raw_location') and row.get('source_id')
             and row.get('domain') not in DOMAINS):
@@ -275,7 +301,15 @@ def _process(store, row, counter, fetcher, batch_tail):
     retain(store, row, raw, rights, boundary)
     row.update(row['_retained'])
     try:
-        text, note = build(row, raw)
+        try:
+            text, note = build(row, raw)
+        except MissingPRFile:
+            from .git_material import GitObjects
+            if 'upstream_restore' in boundary:
+                raise
+            boundary['upstream_restore'] = GitObjects(store.work, row['project']).restore_evidence(json.loads(raw))
+            row['_retained']['boundary_note'] = row['boundary_note'] = json.dumps(boundary, ensure_ascii=False)
+            text, note = build(row, raw)
     except AssemblyRejected as exc:
         store.finish(row, 'rejected', str(exc), **row['_retained'])
         return
@@ -313,10 +347,11 @@ def download_failed(store, rows, error):
 def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
     results = []
     stop = stop or Event()
+    batch_size = 1 if fetcher else pr_batch_size()
     while not stop.is_set():
         cooldown = 0 if fetcher else github_wait('graphql')
         rows = store.claim_batch(ids, worker, bundle=fetcher is None, local_only=cooldown > 0,
-                                 pr_limit=1 if cooldown or fetcher else PR_BATCH)
+                                 pr_limit=1 if cooldown else batch_size)
         if not rows:
             delay = store.queued_delay(ids) if ids and not once else None
             if cooldown and (not ids or once or delay is not None):

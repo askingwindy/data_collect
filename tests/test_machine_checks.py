@@ -154,6 +154,21 @@ class MachineChecks(unittest.TestCase):
                         'Licensed under MIT or GPLv3'):
             self.hold('license_conflict', text=CODE + '# ' + message + '\n')
 
+    def test_attribution_and_serial_comma_variants_still_require_complete_terms(self):
+        mit = MIT.replace(b'2025 Example Project', b'2017 to present Sample Services Inc. and individual contributors.')
+        bsd = BSD.replace(b'this list of conditions and', b'this list of conditions, and')
+        self.assertTrue(evaluate(rights=mit)['passed'])
+        self.assertTrue(evaluate(rights=bsd)['passed'])
+        for changed in (mit.replace(b'Inc.', b'Inc. No resale.'),
+                        mit.replace(b'Inc.', b'Inc. under additional terms'),
+                        mit.replace(b'Inc.', b'Inc. Additional fees apply.'),
+                        bsd.replace(b'and the following disclaimer', b'if separately approved'),
+                        bsd.split(b'THIS SOFTWARE IS PROVIDED')[0], bsd + b' Exclusive terms.'):
+            self.hold('license_unconfirmed', rights=changed)
+        self.hold('additional_license_review', rights=mit,
+                  extra_licenses=[dict(path='LICENSE.other', text='Component terms')],
+                  proof_updates={'license_paths': ['LICENSE', 'LICENSE.other']})
+
     def test_complete_grants_with_standard_preamble_and_project_name(self):
         reordered = MIT.replace(b'MIT License\n\n', b'').replace(b'\n\nPermission', b'\n\nMIT License\n\nPermission')
         self.assertTrue(evaluate(rights=reordered)['passed'])
@@ -201,6 +216,29 @@ class MachineChecks(unittest.TestCase):
             self.hold('additional_license_review', rights=root.encode(), text=APACHE_HEADER + CODE,
                       proof_updates={'license_paths': ['LICENSE', 'NOTICE']},
                       extra_licenses=[dict(path='NOTICE', text='Licensed under the MIT License')])
+
+    def test_apache_filled_example_requires_full_grant_and_separate_attribution(self):
+        placeholder = 'Copyright [yyyy] [name of copyright owner]'
+        holder = 'Copyright 2025 Example Author'
+        root = ('Apache License\nVersion 2.0, January 2004\nComplete fixture terms.\n'
+                'APPENDIX: How to apply the Apache License to your work.\n\n'
+                f'   {placeholder}\n\n   Licensed under the Apache License, Version 2.0 (the "License");\n')
+        digest = sha256(' '.join(root.lower().split()).encode()).hexdigest()
+        with patch.dict('datacollect.machine_checks._TERMS', {digest: 'Apache-2.0'}):
+            filled = root.replace(placeholder, holder)
+            self.assertTrue(evaluate(rights=filled.encode(), text=APACHE_HEADER + CODE)['passed'])
+            self.hold('attribution_missing', rights=filled.encode())
+            self.hold('additional_license_review', rights=filled.encode(), text=APACHE_HEADER + CODE,
+                      proof_updates={'license_paths': ['LICENSE', 'src/LICENSE']},
+                      extra_licenses=[dict(path='src/LICENSE', text=filled.replace('Example Author', 'Another Author'))])
+            for value in ('Copyright Example Author', 'Copyright 2025', 'Copyright 2025 Restricted Use',
+                          'Copyright 2025 Confidential Material', 'Copyright 2025 Extra Fees',
+                          holder + ' <user@example.org>', holder + '. Additional terms apply.',
+                          holder + '\nCopyright 2024 Another Holder'):
+                self.hold('license_unconfirmed', rights=root.replace(placeholder, value).encode())
+            for changed in (filled.replace('Complete fixture terms.', ''), filled.split('Licensed under')[0],
+                            filled + 'No redistribution.'):
+                self.hold('license_unconfirmed', rights=changed.encode())
 
     def test_non_net_patch_licenses_and_scope(self):
         path = 'tools/temp.py'
@@ -307,6 +345,34 @@ class MachineChecks(unittest.TestCase):
 
         self.assertTrue(evaluate(text=CODE + 'value = "user@example.org"\n', mutate=old_marker)['passed'])
         self.assertTrue(evaluate(text='# @param values\n' + CODE + 'value = 1234567890123456\n')['passed'])
+
+    def test_documentation_references_require_matching_technical_context_and_host(self):
+        link = 'https://demo.org/docs/rules/guide/#examples'
+        metric = f'[Labels for metrics created by recording rules]({link}).\n'
+        target = 'https://demo.org/docs/concepts/process/#definitions'
+        field = f'"description": "Set by a task author. More info: {target}",\n'
+        reference = f'"help": "{target}",\n'
+        valid = metric + field + reference
+        self.assertTrue(evaluate(text=valid + CODE)['passed'])
+        for suspect in (metric.replace('recording rules', 'A. Person'),
+                        metric.replace('demo.org', 'another.org'),
+                        metric.replace('/rules/', '/profiles/'),
+                        metric.replace('Labels for metrics', 'Guide'),
+                        field, field.replace('a task', 'A. Example,') + reference,
+                        valid + '# Author: https://example.org/contact\n'):
+            with self.subTest(suspect=suspect):
+                self.hold('privacy_signal', text=suspect + CODE)
+        self.hold('privacy_signal', author=metric.strip())
+
+    def test_project_hostname_needs_explicit_site_sentence_and_matching_link(self):
+        site = 'The Cache project site at docs.demo.org has moved.\n'
+        link = '[Section](https://docs.demo.org/guide/)\n'
+        self.assertTrue(evaluate(key='manual.md', text=DOC + site + link)['passed'])
+        for suspect in (site, site + link.replace('demo.org', 'different.org'),
+                        site.replace('site at', 'author at') + link,
+                        site.replace('site at', 'site [at]') + link,
+                        site + link + 'Contact: site at docs.demo.org\n'):
+            self.hold('privacy_signal', key='manual.md', text=DOC + suspect)
 
     def test_retain_tests_and_check_third_party_or_prohibited_content(self):
         self.assertTrue(evaluate(key='tests/core.py')['passed'])

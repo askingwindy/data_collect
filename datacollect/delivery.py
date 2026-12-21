@@ -76,9 +76,9 @@ def qualified_sources(store, planned):
             yield row, current
 
 
-def qualified_rows(store, planned):
+def qualified_rows(store, planned, *, verify_original=False):
     for row, decision in qualified_sources(store, planned):
-        source = checked_source(store, row, decision)
+        source = checked_source(store, row, decision, verify_original=verify_original)
         row['_file_counts'] = file_counts(source.note)
         yield row, formal_sample(row, source.text)
 
@@ -108,7 +108,7 @@ def reserve(store, batch, ids, counter):
                 decision = require_resolved(store, row, True)
                 if row['status'] != 'selected' or row['content_status'] != 'selected':
                     raise ValueError('Selection is no longer active')
-                source = checked_source(store, row, decision)
+                source = checked_source(store, row, decision, verify_original=True)
                 validate_sample(formal_sample(row, source.text), formal=True)
             except (ValueError, OSError) as error:
                 unassigned_failure(store, row['item_id'], 'eligibility', error)
@@ -165,20 +165,29 @@ def scan(store, batch, counter, part_totals=None, *, extra=None):
     audit = sampling.Sampling.from_ledger(store, batch)
     directory = batch['directory']
     expected_names = {part_name(p['part_no']) for p in parts}
-    if not parts or {n for n in store.objects.names(directory) if n.endswith('.jsonl')} != expected_names:
+    names = store.objects.names(directory)
+    if not parts or {n for n in names if n.endswith('.jsonl')} != expected_names:
         raise ValueError('Missing or extra delivery part')
+    # An interrupted write may leave a temporary sibling of a registered part.
+    partials = {n.removesuffix('.jsonl') + '.partial' for n in expected_names}
+    if names - expected_names - partials - {'metadata.csv', 'README.md', '质检抽检报告.md'}:
+        raise ValueError('Unexpected file in the delivery directory')
     stats = {'rows': 0, 'file_bytes': 0, 'total_tokens': 0, 'min_tokens': None,
              'exact_duplicate_excess': 0, 'scope': batch['scope']}
+    if names & partials:
+        stats['excluded_temporary_files'] = sorted(names & partials)
     stats['file_counts'] = {kind: Counter(dict.fromkeys(FILE_CATEGORIES, 0)) for kind in ('repo', 'pr')}
     dimensions = {k: Counter() for k in ('language', 'domain', 'source', 'project', 'line', 'type', 'is_truncated')}
     scanned = []
     for index, part in enumerate(parts, 1):
         if part['part_no'] != index:
             raise ValueError('Noncontiguous registered parts')
+        if part_totals is None and part['status'] != 'complete':
+            raise ValueError('Delivery part has not completed verification')
         key = directory + '/' + part_name(part['part_no'])
         planned = mappings(store, batch['batch_id'], part['part_no'])
         scanned.extend(planned)
-        qualified = qualified_rows(store, planned)
+        qualified = qualified_rows(store, planned, verify_original=True)
         count, tokens = 0, 0
         with store.objects.local(key) as path, path.open(encoding='utf-8', newline='') as stream:
             file_bytes = path.stat().st_size
@@ -190,7 +199,10 @@ def scan(store, batch, counter, part_totals=None, *, extra=None):
                     raise ValueError('Noncontiguous registered line numbers')
                 row, expected = next(qualified)
                 obj = validate_sample(decode(line), formal=True)
-                if obj != expected:
+                # Python considers 1.0 == 1 == True. Preserve the registered JSON
+                # scalar types without re-encoding the potentially large text.
+                if (obj['id'] != expected['id'] or obj['text'] != expected['text']
+                        or json.dumps(obj['meta'], sort_keys=True) != json.dumps(expected['meta'], sort_keys=True)):
                     raise ValueError(f'Wrong ID/body/meta at {path.name}:{line_no}')
                 text = obj['text']
                 actual = counter.count(text)
@@ -251,7 +263,7 @@ def scan(store, batch, counter, part_totals=None, *, extra=None):
 # three statements together, without rewriting a historical receipt on readback.
 DIGEST_CHECK = (
     'decoded final SHA-256 compared with the globally unique registered text digest',
-    '全检含原件登记、许可摘要、元数据及顺序、隐私信号、Token、正文 SHA-256 和跨批唯一性。原件重建另行抽审。',
+    '全检含原件字节数及 SHA-256、许可摘要、元数据及顺序、隐私信号、Token、正文 SHA-256 和跨批唯一性。原件重建另行抽审。',
     '跨批全等按最终正文 SHA-256 和唯一入包记录核对，历史分片由独立复验检查。')
 DIRECT_CHECK = (
     'whole final body directly compared across assigned batches',
@@ -294,21 +306,35 @@ def quality_report(store, batch, stats, method=DIGEST_CHECK):
              '| 编号 | 分片 | 行号 | 质审记录 |\n| --- | --- | --- | --- |\n']
     # Only compact metadata is accumulated; exported bodies are never retained in the report.
     quality = Counter()
-    for row in store.query(
+    rows = store.query(
             'SELECT d.part_no,d.line_no,d.review_id,LOWER(HEX(t.text_sha256)) AS sample_id,r.check_name '
-            'FROM output_delivery_sample d JOIN data_text t USING(text_id) JOIN data_review r USING(review_id) '
-            'WHERE d.batch_id=%s ORDER BY d.part_no,d.line_no', (batch['batch_id'],)):
+            'FROM output_delivery_sample d JOIN data_text t USING(text_id) '
+            'JOIN data_review r ON r.review_id=d.review_id AND r.item_id=d.item_id AND r.text_id=d.text_id '
+            "AND r.result='passed' "
+            'WHERE d.batch_id=%s ORDER BY d.part_no,d.line_no', (batch['batch_id'],))
+    if len(rows) != stats['rows']:
+        raise ValueError('Quality records do not cover all verified rows')
+    for index, row in enumerate(rows):
+        part, line = divmod(index, batch['rows_per_part'])
+        if (row['check_name'] not in ('machine_quality', 'independent_quality')
+                or (row['part_no'], row['line_no']) != (part + 1, line + 1)):
+            raise ValueError('Invalid quality record or position')
         quality[row['check_name']] += 1
         lines.append(f'| {row["sample_id"]} | {part_name(row["part_no"])} | {row["line_no"]} | {row["review_id"]} ({row["check_name"]}) |\n')
+    stats['quality'] = {k: quality[k] for k in ('machine_quality', 'independent_quality')}
     lines.insert(3, f'入选依据分为机器质审 {quality["machine_quality"]} 条和独立质审 {quality["independent_quality"]} 条。\n')
     return ''.join(lines)
+
+
+QUALITY_BASIS = '对象来自限定清单，逐件对应有效入选明细。机器质审与独立质审分列，详见质检抽检报告。'
+QUALITY_SCOPE = '机器质审不计入独立质审或人工抽检。'
 
 
 def readme_text(batch, stats, method=DIGEST_CHECK):
     return f'''# 已登记分片的内部核验包
 
 批次 {batch['batch_id']}，范围 {batch['scope']}。仅内部核验，不表示已提交客户或采购验收。
-对象来自限定清单，必须有独立质审通过依据与有效入选明细。合成测试只在独立测试库模拟。
+{QUALITY_BASIS}
 本数据用于长上下文代码理解。每条对应一个固定提交的 GitHub 仓库或一个已合并 PR。文件不单独计件。
 仓库列目录及逐文件全文，PR 按变更过程列讨论、逐提交补丁与评审和变更后文件。保留路径、围栏与导航标题。
 清洗包含噪声和生成物过滤、条内一致代称匿名化及换行规范化，不补写原文。
@@ -317,7 +343,7 @@ meta 按顺序记录 source 来源、domain 领域、primary_language 主语言�
 public_date 最早可核文件首次提交日或 PR 创建日、url 原页、author 署名、vuln_related 漏洞标记（未知为 null）、
 is_truncated 有无省略项、cleaning_status 清洗状态和 assembly 组装方法、来源顺序及省略情况。PR 合并日单列。
 Token 对完整最终正文以 Qwen2.5 tokenizer 编码，不加特殊符号、不截断、不填充，至少 32,000。
-{method[2]}独立质审承担来源、隐私、禁收、深度及近重复判断并留据。
+{method[2]}{QUALITY_SCOPE}
 分片按对象编号排列，每个物理行 json.loads(line) 得到一个完整对象。
 共 {stats["parts"]} 片，自 part-000001.jsonl 至 {part_name(stats["parts"])}。metadata.csv、质检抽检报告.md 均依据实际分片回读。file_bytes 只统计JSONL，配套件磁盘字节未计入。
 metadata.csv 中 file_category 按本批逐行复验的整仓文件和 PR 变更后文件分别计次。同一文件出现在多条中按出现次数计。
@@ -344,26 +370,44 @@ def verify_documents(store, batch, stats, dimensions):
             raise ValueError('Missing registered companion file: ' + name)
         return store.objects.read(key).decode('utf-8')
 
-    rows = list(csv.reader(io.StringIO(read('metadata.csv'))))
+    try:
+        rows = list(csv.reader(io.StringIO(read('metadata.csv'), newline=''), strict=True))
+    except csv.Error as exc:
+        raise ValueError('Malformed metadata CSV') from exc
     statement = rows[-1][3] if rows and len(rows[-1]) >= 4 else None
     method = next((m for m in (DIGEST_CHECK, DIRECT_CHECK) if m[0] == statement), None)
     if not method or rows != list(csv.reader(io.StringIO(metadata(stats, dimensions, method)))):
         raise ValueError('Metadata differs from actual registered parts')
-    if read('质检抽检报告.md') != quality_report(store, batch, stats, method):
-        raise ValueError('Report differs from assigned objects, positions or reviews')
-    if read('README.md') != readme_text(batch, stats, method):
+    report = quality_report(store, batch, stats, method)
+    readme = read('README.md')
+    expected = readme_text(batch, stats, method)
+    # Existing published packages are immutable. Recognize only the complete
+    # published statements and surface the discrepancy in the readback result.
+    if batch['status'] == 'internal_verified' and readme == expected.replace(
+            QUALITY_BASIS, '对象来自限定清单，必须有独立质审通过依据与有效入选明细。合成测试只在独立测试库模拟。').replace(
+            QUALITY_SCOPE, '独立质审承担来源、隐私、禁收、深度及近重复判断并留据。'):
+        stats['readme_notice'] = '历史 README 中的独立质审要求不能作为人审凭据，实际入选依据见 quality 分类统计。'
+        report = report.replace('原件字节数及 SHA-256、许可摘要', '原件登记、许可摘要')
+    elif readme != expected:
         raise ValueError('README differs from the verified batch')
+    if read('质检抽检报告.md') != report:
+        raise ValueError('Report differs from assigned objects, positions or reviews')
 
 
 def verify_delivery(store, name, counter, check_documents=True, *, sampling_records=None):
     batch = batch_row(store, name)
     if batch['status'] == 'correction_required':
         raise ValueError('Batch has an outstanding quality correction')
+    if batch['status'] != 'internal_verified':
+        raise ValueError('Batch has not completed export')
+    if (batch['directory'] != 'delivery/' + checked(name)
+            or batch['scope'] != ('simulation' if store.simulation else 'real')):
+        raise ValueError('Batch directory or scope differs from the requested environment')
     extra = sampling.Sampling.read(batch, sampling_records) if sampling_records else None
     stats, dimensions = scan(store, batch, counter, extra=extra)
     if check_documents:
         verify_documents(store, batch, stats, dimensions)
-    if batch_row(store, name)['status'] == 'correction_required':
+    if batch_row(store, name)['status'] != 'internal_verified':
         raise ValueError('Quality decision changed during verification')
     return stats
 

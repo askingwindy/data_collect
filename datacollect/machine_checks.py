@@ -100,9 +100,10 @@ def _copyright(line):
 
 def _family(rights):
     try:
-        declaration = rights.decode('utf-8-sig').strip().lower()
+        original = rights.decode('utf-8-sig').strip()
     except UnicodeDecodeError:
         return None
+    declaration = original.lower()
     start = re.search(r'(?m)^[ \t]*(?:permission is hereby granted|redistribution and use in source)', declaration)
     if start:
         prefix = declaration[:start.start()].strip()
@@ -115,15 +116,34 @@ def _family(rights):
             lines.pop()
         if lines and re.fullmatch(r'all rights reserved\.?', lines[-1]):
             lines.pop()
+        # A corporate attribution can use "YEAR to present" and end in
+        # "Inc. and individual contributors." Only normalize the whole form
+        # for classification. Do not remove arbitrary sentences after a period.
+        lines = [re.sub(r'^(copyright (?:\(c\) )?\d{4}) to (present (?:[a-z][\w-]* )+inc)\.'
+                        r'( and individual contributors\.)$', r'\1-\2\3', line) for line in lines]
         if _RESTRICTION.search(prefix) or not lines or not all(map(_copyright, lines)):
             return None
         declaration = declaration[start.start():]
     normalized = _apache_template(declaration)
     family = _TERMS.get(sha256(normalized.encode()).hexdigest())
+    if not family and not start and 'APPENDIX: How to apply the Apache License to your work.' in original:
+        # A filled example is not independent attribution. Keep actual holders distinct
+        # in _scope, and check the complete grant after restoring just the example.
+        holder = re.search(r'(?m)^[ \t]*(Copyright (?:19|20)[0-9]{2} [A-Z][a-z]+ [A-Z][a-z]+)[ \t]*\r?$',
+                           original)
+        if holder and _copyright(holder[1].lower()) and not _RESTRICTION.search(holder[1]):
+            template = (original[:holder.start(1)] + 'Copyright [yyyy] [name of copyright owner]'
+                        + original[holder.end(1):])
+            if _TERMS.get(sha256(_apache_template(template).encode()).hexdigest()) == 'Apache-2.0':
+                family = 'Apache-2.0'
     if not family and normalized.startswith('redistribution and use in source'):
         # BSD clause 3 names a project. Parameterize just that one name, then match the entire grant.
         standard = re.sub(r'3\. neither the name of [a-z][a-z0-9_-]* nor the names of its contributors',
                           '3. neither the name of <name> nor the names of its contributors', normalized)
+        # The serial comma in the first two clauses is the only difference
+        # in this form. The entire remaining grant must still match.
+        standard = standard.replace('the above copyright notice, this list of conditions, and the following disclaimer',
+                                    'the above copyright notice, this list of conditions and the following disclaimer')
         family = _TERMS.get(sha256(standard.encode()).hexdigest())
     return family
 
@@ -189,6 +209,34 @@ _CONTACT = re.compile(
 _ATTRIBUTED = re.compile(r'(?i)\b(?:author|contact|thanks|credit|maintainer|written by|copyright)\b'
                          r'[^\n]{0,100}(?<!\w)@(?!ANON_USER_[1-9]\d*\b)[\w-]+')
 _COMMENT_ACCOUNT = re.compile(r'(?m)^[+ -]?[ \t]*(?:#|//|/\*|\* |-- |<!--)[ \t]*@[\w-]+[^\n]*')
+_DOC_REFERENCE = re.compile(
+    r'(?m)(?:created by recording rules\]\(|author\. More info: )'
+    r'(?P<url>https://(?P<site>[a-z0-9-]+)\.[a-z]{2,}/docs/[-a-z0-9_/]+#[-a-z0-9_]+)(?=\)\.?$|",?$)')
+_PROJECT_SITE = re.compile(r'site at ((?:[a-z0-9-]+\.){2,}[a-z]{2,})(?= )')
+
+
+def _text_contact(text, project):
+    """Require supporting syntax in the final body. Metadata stays on the stricter check."""
+    for hit in _CONTACT.finditer(text):
+        start = hit.start()
+        prefix = text[text.rfind('\n', 0, start) + 1:start]
+        ref = _DOC_REFERENCE.match(text, start)
+        if ref and ref['site'] in project.lower().split('/') and not _CONTACT.search(ref['url']):
+            # The full Markdown link names the rules that produced a metric.
+            if (ref[0].startswith('created by') and text[ref.end()] == ')' and '/rules/' in ref['url']
+                    and re.fullmatch(r'\[[A-Za-z ]+metrics ', prefix)):
+                continue
+            # A generic role ends a sentence. The following field links to a shared docs anchor.
+            if (ref[0].startswith('author.') and text[ref.end()] == '"' and '/docs/concepts/' in ref['url']
+                    and re.search(r'\bby a [a-z]+ $', prefix) and text.count(ref['url']) > 1):
+                continue
+        # The literal hostname must also occur as a Markdown link to a section of this site.
+        site = _PROJECT_SITE.match(text, start)
+        if (site and re.fullmatch(r'The [A-Za-z0-9-]+ project ', prefix)
+                and re.search(r'\]\(https://' + re.escape(site[1]) + r'/[a-z-]+/\)', text)):
+            continue
+        return True
+    return False
 
 
 def _private_key_block(text):
@@ -342,7 +390,7 @@ def assess(row, text, rights, note, raw):
         reasons.append('restricted_or_prohibited')
     fields = ('project', 'channel', 'native_key', 'url', 'domain', 'type', 'primary_language', 'author')
     documents = [lang for path in sorted(included) if (lang := language_for(path)) in DOCUMENTS]
-    privacy = (find_pii_candidates(text) or _CONTACT.search(text)
+    privacy = (find_pii_candidates(text) or _text_contact(text, row['project'])
                or _residual_mentions(text, note, row['project'], documents)
                or any(find_pii_candidates(row.get(k)) or _CONTACT.search(row.get(k) or '')
                       or _ATTRIBUTED.search(row.get(k) or '') for k in fields)

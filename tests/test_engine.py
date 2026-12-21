@@ -150,6 +150,7 @@ class EngineTests(unittest.TestCase):
         (directory / 'part-000002.partial').write_text('unfinished partial')
         stats = export_delivery(self.db, self.name, [*ids, undecided], directory, 2, self.counter)
         self.assertEqual((stats['rows'], stats['parts'], stats['scope']), (3, 2, 'simulation'))
+        self.assertEqual(stats['excluded_temporary_files'], ['part-000002.partial'])
         self.assertEqual(first.read_bytes(), first_bytes)
         self.assertEqual(first.stat().st_mtime_ns, first_time)
         self.assertEqual(verify_delivery(self.db, self.name, self.counter), stats)

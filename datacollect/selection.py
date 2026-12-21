@@ -284,7 +284,7 @@ def check_metadata(row, note):
             raise ValueError('Source metadata differs from assembled material: ' + name)
 
 
-def checked_source(store, row, decision, *, review_cutoff=0):
+def checked_source(store, row, decision, *, review_cutoff=0, verify_original=False):
     """Check stored source facts against the committed body or its exported row."""
     if row['channel'] == 'Test' and not store.simulation:
         raise ValueError('Synthetic tests cannot enter real selection')
@@ -299,13 +299,20 @@ def checked_source(store, row, decision, *, review_cutoff=0):
         raise FileNotFoundError('Missing source original')
     rights = store.objects.read(row['rights_location'])
     boundary = check_evidence(row, rights, decision)
+    if verify_original:
+        # Existence and size alone cannot detect an in-place change to a retained object.
+        original = store.objects.read(row['raw_location'])
+        if len(original) != row['expected_bytes'] or sha256(original).hexdigest() != boundary['raw_sha256']:
+            raise ValueError('Retained original differs from reviewed material')
+        del original
     note = decode(row['processing_note'] or '{}')
     if not isinstance(note, dict) or not isinstance(note.get('assembly'), dict):
         raise ValueError('Missing processing evidence')
     check_metadata(row, note)
     file_counts(note)
     method = 'repo-level' if row['kind'] == 'repo' else 'pull-request'
-    if note['assembly'].get('method') != method or note.get('over_limit') or note.get('screened_out'):
+    if (note['assembly'].get('method') != method or note.get('over_limit')
+            or note.get('platform_truncated') or note.get('screened_out')):
         raise ValueError('Inconsistent processing evidence')
     if row['kind'] == 'repo':
         expected = f"https://github.com/{row['project']}/tree/{boundary['sha']}"

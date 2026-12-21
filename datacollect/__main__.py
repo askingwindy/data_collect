@@ -1,4 +1,5 @@
 import argparse
+from collections import Counter
 from contextlib import closing, nullcontext
 import json
 import os
@@ -145,7 +146,12 @@ def main():
                 worker = args.worker or f'{socket.gethostname()}:{os.getpid()}'
                 counter = CounterTokens(args.tokenizer)
                 results = run(store, ids, worker, counter, stop=stop) if ids else []
-                summary['processed_this_run'] = len({r['item_id'] for r in results})
+                # A retried item may appear several times, including a failed
+                # attempt shared with every other item in the same PR request.
+                latest = {r['item_id']: r['status'] for r in results}
+                summary['processed_this_run'] = len(latest)
+                if latest:
+                    summary['last_status_this_run'] = Counter(latest.values())
             print(json.dumps(summary, ensure_ascii=False))
             return
         if args.command == 'status' and not args.manifest:

@@ -1,4 +1,5 @@
 """Read immutable Git trees and patch objects without checking out or running repository code."""
+from collections import defaultdict
 from contextlib import contextmanager
 import fcntl
 import os
@@ -13,6 +14,24 @@ from .source_filter import PR_FILE_LIMIT, path_reason
 
 
 LICENSE = re.compile(r'(?:licen[cs]es?|copying|copyright|notice)(?:[-._].*)?$', re.I)
+
+
+class _MissingPullRef(ConnectionError):
+    """Git rejected a named pull ref before it fetched the rest of the group."""
+
+
+def _directory_groups(ancestors):
+    """A trailing slash asks ls-tree for that directory's immediate children."""
+    group, size = {}, 0
+    for path in sorted(ancestors | {'.'}):
+        spec = '.' if path == '.' else path + '/'
+        cost = len(spec.encode()) + 1
+        if group and size + cost > 65536:
+            yield group
+            group, size = {}, 0
+        group[path] = spec
+        size += cost
+    yield group
 
 
 class GitObjects:
@@ -31,6 +50,10 @@ class GitObjects:
             raise TimeoutError(f'Git {args[0]} timed out') from error
         if result.returncode:
             if args[0] == 'fetch':
+                missing = re.search(rb"(?m)^fatal: couldn't find remote ref (refs/pull/[0-9]+/head)$",
+                                    result.stderr)
+                if missing:
+                    raise _MissingPullRef(missing[1].decode())
                 raise ConnectionError('Cannot fetch pinned Git objects')
             raise ValueError(f'Git {args[0]} failed: {result.stderr.decode(errors="replace")[:240]}')
         return result.stdout
@@ -60,8 +83,18 @@ class GitObjects:
                     if b' commit ' not in line or (head and n == numbers[0])]
             if not refs:
                 return 0
+            args = ('fetch', '--no-tags', '--no-auto-gc', '--depth=6', self.remote)
             self.fetches += 1
-            self.git('fetch', '--no-tags', '--no-auto-gc', '--depth=6', self.remote, *refs)
+            try:
+                self.git(*args, *refs)
+            except _MissingPullRef as exc:
+                # One bounded salvage attempt for peers. Preserve the original
+                # failure for the attempt log and normal pinned-object fallback.
+                peers = [ref for ref in refs if ref.partition(':')[0] != '+' + str(exc)]
+                if 0 < len(peers) < len(refs):
+                    self.fetches += 1
+                    self.git(*args, *peers)
+                raise
             return 1
 
     def ensure(self, commits):
@@ -90,34 +123,42 @@ class GitObjects:
             sizes[oid] = int(size)
         return sizes
 
-    def blobs(self, files):
-        for i in range(0, len(files), 128):
-            group = files[i:i + 128]
-            data = self.git('cat-file', '--batch', data=''.join(f['blob'] + '\n' for f in group).encode())
+    def _contents(self, ids, kind):
+        for i in range(0, len(ids), 128):
+            group = ids[i:i + 128]
+            data = self.git('cat-file', '--batch', data=('\n'.join(group) + '\n').encode())
             cursor = 0
-            for entry in group:
+            for expected in group:
                 end = data.index(b'\n', cursor)
-                oid, kind, size = data[cursor:end].decode().split()
+                oid, actual, size = data[cursor:end].decode().split()
                 start = end + 1
                 cursor = start + int(size) + 1
                 raw = data[start:cursor - 1]
-                digest = sha1(f'blob {size}\0'.encode() + raw).hexdigest()
-                if (oid != entry['blob'] or kind != 'blob' or len(raw) != entry['size']
+                digest = sha1(f'{kind} {size}\0'.encode() + raw).hexdigest()
+                if (oid != expected or actual != kind or len(raw) != int(size)
                         or digest != oid or data[cursor - 1:cursor] != b'\n'):
-                    raise ValueError('Git file differs from registered blob or size')
-                try:
-                    if b'\0' in raw:
-                        entry['why'] = 'binary'
-                    else:
-                        entry['text'] = raw.decode()
-                except UnicodeDecodeError:
-                    entry['why'] = 'encoding'
+                    raise ValueError(f'Git {kind} differs from requested object or size')
+                yield raw
             if cursor != len(data):
                 raise ValueError('Unexpected Git batch result')
 
+    def blobs(self, files):
+        contents = self._contents([f['blob'] for f in files], 'blob')
+        for entry, raw in zip(files, contents, strict=True):
+            if len(raw) != entry['size']:
+                raise ValueError('Git file differs from registered blob or size')
+            try:
+                if b'\0' in raw:
+                    entry['why'] = 'binary'
+                else:
+                    entry['text'] = raw.decode()
+            except UnicodeDecodeError:
+                entry['why'] = 'encoding'
+
     def patches(self, sha, parent):
         args = ('--raw', '-z', '--patch', '--full-index', '--no-abbrev', '--no-color',
-                '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none')
+                '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none',
+                '--submodule=short')
         raw = (self.git('diff', *args, parent, sha) if parent else
                self.git('diff-tree', '--root', '-r', '--no-commit-id', *args, sha))
         if not raw:
@@ -191,22 +232,27 @@ class GitObjects:
         if ancestors is None:
             yield from self.git('ls-tree', '-r', '-z', head).split(b'\0')
             return
-        # Only visit ancestor trees of the PR paths. A small patch in a large
-        # project should not require rescanning every unrelated file.
-        pending = [(b'', head)]
-        while pending:
-            prefix, tree = pending.pop()
-            for entry in self.git('ls-tree', '-z', tree).split(b'\0'):
+        # Request all needed directories together, including their license siblings.
+        # Regroup the result to keep the original root-first, last-child-first order.
+        folders = defaultdict(list)
+        for group in _directory_groups(ancestors):
+            raw = self.git('ls-tree', '-t', '-z', head, '--', *group.values())
+            for entry in raw.split(b'\0'):
                 if not entry:
                     continue
-                meta, name = entry.split(b'\t', 1)
-                path = prefix + name
-                _, kind, oid = meta.split()
-                if kind == b'tree':
-                    if path.decode() in ancestors:
-                        pending.append((path + b'/', oid.decode()))
+                path = entry.partition(b'\t')[2]
+                parent = path.rpartition(b'/')[0].decode() or '.'
+                if parent in group:
+                    folders[parent].append(entry)
+        pending = ['.']
+        while pending:
+            for entry in folders.pop(pending.pop(), ()):
+                if entry.startswith(b'040000 tree '):
+                    path = entry.partition(b'\t')[2].decode()
+                    if path in ancestors:
+                        pending.append(path)
                 else:
-                    yield meta + b'\t' + path
+                    yield entry
 
     def root_readme(self, commit):
         """Use the already fetched pre-PR tree. Only the root directory and one blob are needed."""
@@ -217,11 +263,72 @@ class GitObjects:
             mode, kind, oid = meta.decode().split()
             path = name.decode()
             if kind == 'blob' and mode.startswith('100') and PurePosixPath(path).stem.lower() == 'readme':
-                readme = dict(blob=oid, size=self.sizes([oid])[oid])
-                self.blobs([readme])
-                if readme.get('text'):
-                    return dict(sha=commit, path=path, blob=oid, excerpt=readme['text'][:4096])
+                raw, = self._contents([oid], 'blob')
+                if raw and b'\0' not in raw:
+                    try:
+                        return dict(sha=commit, path=path, blob=oid, excerpt=raw.decode()[:4096])
+                    except UnicodeDecodeError:
+                        continue
         return None
+
+    def restore_evidence(self, data):
+        """Prove an upstream-equivalent final path using only the cached Git trees."""
+        from .assembly import patch_inventory
+
+        commits, head = data['commits'], data['sha']
+        index = next((i for i in reversed(range(len(commits))) if commits[i].get('second_parent')), None)
+        _, missing = patch_inventory(data)
+        if index is None or not missing or commits[-1]['sha'] != head:
+            raise ValueError('Missing PR file at HEAD')
+        base = commits[index]['second_parent']
+        later = {p['path'] for c in commits[index+1:] for p in c['patches']}
+        earlier = missing.keys() - later
+        if not SHA.fullmatch(base) or (earlier and (
+                not earlier <= {p['path'] for c in commits[:index] for p in c['patches']}
+                or any(p['path'] in earlier for p in commits[index]['patches']))):
+            raise ValueError('Missing PR file at HEAD')
+        # A change already present on both parents can disappear from the net
+        # inventory at the merge. Require the actual first-parent chain back
+        # through the original rounds in this case, including the merge itself.
+        start = 0 if earlier else index
+        headers = self._contents([c['sha'] for c in commits[start:]], 'commit')
+        for n, raw in enumerate(headers, start):
+            parents = [line[7:].decode() for line in raw.partition(b'\n\n')[0].splitlines()
+                       if line.startswith(b'parent ')]
+            first = commits[n]['parent']
+            # Prior rounds can also be two-parent merges. Check each against
+            # its own recorded upstream, keeping the last merge as the net base.
+            second = commits[n].get('second_parent')
+            expected = [first, second] if second else ([first] if first else [])
+            if parents != expected or (n > start and first != commits[n-1]['sha']):
+                raise ValueError('Restored path merge ancestry disagrees with Git')
+        if earlier:
+            changed = self.git('diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none',
+                               commits[index]['parent'], head, '--').split(b'\0')
+            if earlier.intersection(path.decode() for path in changed):
+                raise ValueError('Pre-merge path differs from first parent')
+
+        changes = {}
+        fields = self.git('diff', '--raw', '-z', '--no-renames', '--no-abbrev',
+                          '--ignore-submodules=none', base, head, '--').split(b'\0')[:-1]
+        for meta, path in zip(fields[::2], fields[1::2], strict=True):
+            status = meta.split()[-1]
+            changes[path.decode()] = {b'A': 'added', b'D': 'removed', b'M': 'modified'}.get(status)
+        if None in changes.values() or changes != {f['path']: f['status'] for f in data['files']}:
+            raise ValueError('PR net change inventory disagrees with Git')
+
+        # Absence from the full diff proves identical mode and object in both trees.
+        restored = {}
+        for path, oid in missing.items():
+            entry = self.git('ls-tree', '-z', head, '--', path)
+            meta, _, name = entry.partition(b'\t')
+            if name != path.encode() + b'\0':
+                raise ValueError('Missing PR file at HEAD')
+            mode, kind, blob = meta.decode().split()
+            if mode not in ('100644', '100755') or kind != 'blob' or blob != oid:
+                raise ValueError('Restored path differs from final patch')
+            restored[path] = dict(mode=mode, blob=blob)
+        return dict(head=head, base=base, changes=changes, restored=restored)
 
     def read(self, source, commits, changed):
         head = source['sha']
@@ -231,8 +338,9 @@ class GitObjects:
             targets = {f['path']: f['changeType'].lower() for f in changed}
             # Read the underlying commit headers: shallow revision walks hide parents.
             parents = []
-            for commit, expected in zip(commits, first, strict=True):
-                header = self.git('cat-file', 'commit', commit['oid']).split(b'\n\n', 1)[0]
+            contents = self._contents([c['oid'] for c in commits], 'commit')
+            for raw, expected in zip(contents, first, strict=True):
+                header = raw.split(b'\n\n', 1)[0]
                 ids = [line[7:].decode() for line in header.splitlines() if line.startswith(b'parent ')]
                 if (ids[0] if ids else None) != expected:
                     raise ValueError('PR commit parent evidence disagrees with Git')

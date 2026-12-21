@@ -11,6 +11,57 @@ from scripts.verify_delivery_datatrove import aggregate, main, records, _check
 
 
 class IndependentAuditTests(unittest.TestCase):
+    def test_full_pairs_find_containment_missed_by_nominations_without_rejecting_sibling_prs(self):
+        from hashlib import sha256
+        from scripts.verify_delivery_datatrove import _all_pairs
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'part-1.jsonl'
+            sources = ['GitHub PR: a/b#1', 'GitHub PR: a/b#2', 'GitHub: a/b (aaaaaaaaaaaa) 仓库级序列',
+                       'GitHub PR: x/y#1']
+            # 10 distinct windows. Seven are also present in the longer repository.
+            base = ' '.join('词'+str(i) for i in range(14))
+            texts = [base, base + ' more', ' '.join(base.split()[:11]) + ' ' + 'new ' * 80, 'tiny']
+            rows = [dict(id=sha256(t.encode()).hexdigest(), text=t, meta=dict(source=s))
+                    for s, t in zip(sources, texts)]
+            path.write_text(''.join(json.dumps(r)+'\n' for r in rows))
+            ids, positions, identities = [], [], []
+            list(records([path], ids, {}, {}, positions, identities))
+            hits, report = _all_pairs(positions, identities, ids, set(), 2)
+            self.assertEqual(hits, {(0, 2)})
+            self.assertEqual(report['missed_by_minhash'], 1)
+            self.assertEqual(report['exempt_threshold_hits'], 1)
+            self.assertEqual(report['exempt_involved'], 2)
+            self.assertEqual(report['omitted_pairs'], 0)
+            sibling, missed = report['threshold_pairs']
+            self.assertTrue(sibling['exempt'])
+            self.assertFalse(missed['nominated'] or missed['exempt'])
+            self.assertEqual((missed['shared'], missed['containment']), (7, .70))
+            self.assertEqual(missed['jaccard'], 7/(missed['right_windows']+3))
+            self.assertEqual((report['possible_pairs'], report['compared_pairs']), (6, 5))
+            pairs = {(a, b) for a in range(4) for b in range(a+1, 4)}
+            self.assertEqual(_check(pairs, positions, identities), (hits, 1))
+            path.write_text(json.dumps(dict(rows[0], text=base+'!'))+'\n')
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                _all_pairs(positions, identities, ids, set(), 2)
+
+    def test_independent_parse_and_whole_body_tokens(self):
+        from hashlib import sha256
+        from unittest.mock import Mock
+        with TemporaryDirectory() as tmp:
+            part = Path(tmp) / 'part-1.jsonl'
+            row = dict(id=sha256(b'body').hexdigest(), text='body',
+                       meta=dict(source='GitHub PR: a/b#7', token_count=32000))
+            diagnostic = Mock()
+            diagnostic.tokenizer.encode.return_value.ids = range(32000)
+            def read(data):
+                part.write_text(data+'\n')
+                return list(records([part], [], {}, {}, [], [], diagnostic))
+            self.assertEqual(len(read(json.dumps(row))), 1)
+            diagnostic.tokenizer.encode.assert_called_once_with('body', add_special_tokens=False)
+            for value in ('31999', '32001', '32000.0', 'NaN', '32000, "token_count": 32000'):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    read(json.dumps(row).replace('32000', value))
+
     def test_exact_is_global_and_uses_decoded_bytes(self):
         with TemporaryDirectory() as tmp:
             parts = [Path(tmp)/f'part-{i}.jsonl' for i in range(3)]

@@ -5,6 +5,24 @@ from datacollect.text import clean, find_pii_candidates, context_scan
 
 
 class PrivacyContextTests(unittest.TestCase):
+    def test_technical_paths_require_both_structure_and_filename_and_preserve_other_contacts(self):
+        from urllib.parse import quote
+        from datacollect.source_filter import content_reason
+        for path in ['patches/my-lib@3.2.1.patch', 'src/snapshots/db__run@check_3.yaml.snap',
+                     'backlog/tasks/id-42 - Replace-@org-foo-bar-with-other-tool.md',
+                     'asset/AppIcon.appiconset/icon-60@2x.png']:
+            self.assertFalse(find_pii_candidates(path), path)
+            self.assertFalse(find_pii_candidates('https://host/a/' + quote(path)), path)
+            self.assertEqual(find_pii_candidates(path + ' user@example.org'), {'email'})
+        for path in ['notes/a@2x.png', 'src/snapshots/name@user.snap',
+                     'tasks/id-2 - author@example.md', 'patches/name@private.patch',
+                     'icons.appiconset/icon@2x.png.org', 'xpatches/name@2.0.1.patch']:
+            self.assertIn('email', find_pii_candidates(path), path)
+        snapshot = '---\nsource: src/config.rs\nexpression: config\n---\ndata\n'
+        self.assertEqual(content_reason('snapshots/id.snap', snapshot), 'generated')
+        self.assertIsNone(content_reason('snapshots/id.snap', 'manual data\n'))
+        self.assertIsNone(content_reason('src/input.snap', snapshot))
+
     def test_all_labels_and_encoded_metadata(self):
         for value in ['phone: 13800138000', 'social_account: @alice_dev', 'social_account: 12345678',
                       '电话：13800138000', '手机：13800138000', 'phone=+8613800138000', '联系电话：13800138000', '手机号：13800138000', '身份证号: 110101199001011234', '银行卡号: 6222021234567890123',

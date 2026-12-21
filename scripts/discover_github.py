@@ -6,16 +6,15 @@ import os
 from contextlib import closing, nullcontext
 from pathlib import Path
 import sys
-
-from pymysql import err
+import time
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from datacollect.assembly import DOMAINS
-from datacollect.github_native import FIELDS, candidate, inventory, project_name, search
+from datacollect.github_native import FIELDS, REPO_BATCH, candidate, inventory, project_name, repository_page, search
 from datacollect.http_client import MAX_WAIT, HostDeferred, github_wait, stats
-from datacollect.pipeline import manifest
+from datacollect.pipeline import manifest, register_rows
 from datacollect.search_plan import RANGES
 from datacollect.store import Store
 from scripts.catalog_projects import load_catalogs
@@ -56,25 +55,94 @@ def register_page(store, rows, errors):
     """Report only successfully acknowledged identities; failed peers stay eligible to retry."""
     if not rows or store is None:
         return rows
-    try:
-        ids = store.register_group(rows)
-    except (ValueError, err.DataError, err.IntegrityError):
-        saved, ids = [], set()
-        for row in rows:
-            try:
-                item = store.register(row)
-                if type(item) is not int or item <= 0 or item in ids:
-                    raise ValueError('Missing or conflicting registration ID')
-                ids.add(item)
-                saved.append(row)
-            except (ValueError, err.DataError, err.IntegrityError) as exc:
-                errors.append(dict(project=row['project'], native_key=row['native_key'], error=str(exc)))
-        return saved
+    ids, failed = register_rows(store, rows)
+    if failed:
+        for index, error in failed.items():
+            row = rows[index]
+            errors.append(dict(project=row['project'], native_key=row['native_key'], error=error))
+        rows = [row for i, row in enumerate(rows) if i not in failed]
+        ids = [item for i, item in enumerate(ids) if i not in failed]
+        if not rows:
+            return []
     if (not isinstance(ids, (tuple, list)) or len(ids) != len(rows)
             or any(type(item) is not int or item <= 0 for item in ids) or len(set(ids)) != len(rows)):
         errors.append(dict(project=rows[0]['project'], error='Incomplete or conflicting GitHub registration results'))
         return []
     return rows
+
+
+def append_manifest(path, rows, seen):
+    if not path or not rows:
+        return 0
+    initial = len(seen)
+    with path.open('a', newline='', encoding='utf-8') as stream:
+        writer = csv.DictWriter(stream, FIELDS)
+        if not stream.tell():
+            writer.writeheader()
+        for row in rows:
+            key = row['project'], row['native_key']
+            if key not in seen:
+                writer.writerow({k: row[k] for k in FIELDS})
+                seen.add(key)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return len(seen) - initial
+
+
+def discover_repos(pending, args, store, labels, state, seen, totals, errors, deferred):
+    """One metadata request, registration transaction and checkpoint per repository page."""
+    progress, cursors = state['progress'], state['cursors']
+    for start in range(0, len(pending), REPO_BATCH):
+        group = pending[start:start + REPO_BATCH]
+        try:
+            check_graphql()
+            checked_at = time.time()
+            repos = repository_page(group)
+        except HostDeferred as exc:
+            deferred.update(retry_after=exc.retry_after)
+            return pending[start:]
+        except Exception as exc:
+            # Keep the entire page pending without repeating the shared failure.
+            for name in group:
+                cursors[name] = ''
+                errors.append(dict(project=name, error=str(exc)[:500], cursor=None))
+            save(args.state, state)
+            continue
+        unique, verified = {}, {}
+        for name in group:
+            cursors[name] = ''
+            try:
+                page = {}
+                rows, _ = inventory(name, line='repo', page_info=page, repositories=repos)
+                prior = progress.get(name, {}).get('repo_id')
+                if prior and prior != page['repo_id']:
+                    raise ValueError(f"GitHub repository identity changed from {prior} to {page['repo_id']}")
+                row, = rows
+                row['domain'] = labels.get(name)
+                row['_repo_inventory'] = dict(repository=page['repository'], checked_at=checked_at)
+                project = row['project']
+                first = unique.setdefault(project, row)
+                if (first['url'] != row['url'] or
+                        first['_repo_inventory']['repository']['id'] != page['repo_id']):
+                    raise ValueError('Conflicting canonical repository in inventory')
+                verified[name] = dict(project=project, repo_id=page['repo_id'], total=0, distinct=0)
+            except (ValueError, TypeError, AttributeError, KeyError) as exc:
+                errors.append(dict(project=name, error=str(exc)[:500], cursor=None))
+        rows = list(unique.values())
+        saved = register_page(store, rows, errors)
+        acknowledged = {r['project'] for r in saved}
+        totals['repo'] += len(saved)
+        totals['registered'] += len(saved) if store else 0
+        totals['manifest_new'] += append_manifest(args.manifest, rows, seen)
+        totals['pages'] += 1
+        for name, evidence in verified.items():
+            complete = evidence['project'] in acknowledged
+            progress[name] = dict(evidence, complete=complete)
+            cursors[name] = None if complete else ''
+            print(json.dumps(dict(project=name, page_rows=1, next_cursor=cursors[name], total=0,
+                                  distinct=0, complete=complete, decisions={})), flush=True)
+        save(args.state, state)
+    return []
 
 
 def main(argv=None):
@@ -87,6 +155,10 @@ def main(argv=None):
     parser.add_argument('--search-pages', type=int, default=1, help='1 to 10 pages per query')
     parser.add_argument('--line', choices=['repo', 'pr', 'both'], default='both')
     parser.add_argument('--newest-first', action='store_true', help='Order merged PRs by creation time descending')
+    parser.add_argument('--prioritize', action='store_true',
+                        help='Within each PR page, register audit samples and likely long changes first')
+    parser.add_argument('--fill-sizes', action='store_true',
+                        help='Use remaining space in the final size query for PR ranking, requires --prioritize')
     parser.add_argument('--pages', type=int, help='Maximum PR pages per project per run')
     parser.add_argument('--manifest', type=Path, help='Append discovery rows to this CSV')
     parser.add_argument('--register', action='store_true', help='Publish pages directly to the configured MySQL queue')
@@ -112,6 +184,14 @@ def main(argv=None):
                                   port=int(os.getenv('DATACOLLECT_DB_PORT', '3306'))))
     if args.newest_first:
         scope['newest_first'] = True
+    if args.fill_sizes:
+        if not args.prioritize:
+            parser.error('--fill-sizes requires --prioritize')
+        scope['fill_sizes'] = True
+    if args.prioritize:
+        if args.line == 'repo':
+            parser.error('--prioritize needs PR inventory')
+        scope['prioritize'] = True
     if state.setdefault('scope', scope) != scope:
         parser.error('Discovery cursor belongs to another output scope')
     cursors = state.setdefault('cursors', {})
@@ -166,6 +246,8 @@ def main(argv=None):
         except HostDeferred as exc:
             deferred.update(retry_after=exc.retry_after)
     with closing(Store()) if args.register and pending and not deferred else nullcontext() as store:
+        if args.line == 'repo' and not deferred:
+            pending = discover_repos(pending, args, store, labels, state, seen, totals, errors, deferred)
         for index, name in enumerate(pending):
             if deferred:
                 break
@@ -188,10 +270,12 @@ def main(argv=None):
                 pages = 0
                 while True:
                     check_graphql()
+                    checked_at = time.time()
                     page = {}
                     before = len(errors)
                     rows, following = inventory(name, cursor, args.line, errors=errors, page_info=page,
-                                                newest_first=args.newest_first)
+                                                newest_first=args.newest_first, prioritize=args.prioritize,
+                                                **({'fill_sizes': True} if args.fill_sizes else {}))
                     if checkpoint and checkpoint['repo_id'] != page['repo_id']:
                         # A deleted and re-created owner/name is a different repository.
                         # Keep the original binding so a retry cannot mix the two.
@@ -244,24 +328,20 @@ def main(argv=None):
                                 continue  # Already published. A later skip cannot undo that.
                         dispositions[number] = decision
                     needed = current - numbers - published
-                    pending = [r for r in rows if (not repo_saved if r['kind'] == 'repo' else
-                               int(r['native_key'][5:]) in needed)]
-                    saved = register_page(store, pending, errors)
+                    unpublished = [r for r in rows if (not repo_saved if r['kind'] == 'repo' else
+                                   int(r['native_key'][5:]) in needed)]
+                    if store:
+                        for row in unpublished:
+                            if row['kind'] == 'repo' and page.get('repository'):
+                                row['_repo_inventory'] = dict(repository=page['repository'], checked_at=checked_at)
+                            elif row['kind'] == 'pr':
+                                counts = page.get('pull_counts', {}).get(int(row['native_key'][5:]))
+                                if counts:
+                                    row['_pull_counts'] = counts
+                    saved = register_page(store, unpublished, errors)
                     if store:
                         totals['registered'] += len(saved)
-                    if args.manifest:
-                        with args.manifest.open('a', newline='', encoding='utf-8') as stream:
-                            writer = csv.DictWriter(stream, FIELDS)
-                            if not stream.tell():
-                                writer.writeheader()
-                            for row in rows:
-                                key = row['project'], row['native_key']
-                                if key not in seen:
-                                    writer.writerow(row)
-                                    seen.add(key)
-                                    totals['manifest_new'] += 1
-                            stream.flush()
-                            os.fsync(stream.fileno())
+                    totals['manifest_new'] += append_manifest(args.manifest, rows, seen)
                     for row in saved:
                         totals[row['kind']] += 1
                         if row['kind'] == 'repo':
@@ -311,7 +391,8 @@ def main(argv=None):
                     save(args.state, state)
                     print(json.dumps(dict(project=name, page_rows=len(rows), next_cursor=cursor, total=total,
                                           previous_total=previous_total, distinct=checkpoint['distinct'],
-                                          complete=complete, decisions=decisions)), flush=True)
+                                          complete=complete, decisions=decisions,
+                                          **({'priorities': page['priorities']} if args.prioritize else {}))), flush=True)
                     if not cursor or pages == args.pages:
                         break
             except HostDeferred as exc:

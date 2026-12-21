@@ -1,0 +1,331 @@
+# GitHub 获取架构升级方案
+
+## 实施结论与原提案修正
+
+**2026-12-21 19 时新仓实跑。** 冻结架构，本轮没有更换数据源、存储和交付格式。用空余查询位置补测大小，页内优先较少续页且路径分散的长件。两组 168 件中 20 条内部回读，已知盘点 16 点、取件 72 点。Wails 占取件 51 点，含中断和恢复。次组 61 个 PR 已知共 17 点、12 条回读，全部来自同一仓。详见[实测与成本下限](项目进度.md#三项-p0-与新仓实跑)。以下固定样本详情对照用于解释单环节耗点。
+
+**2026-12-21 五仓对照。** 同批内按盘点计数调配首屏请求量，优先覆盖只差少量条目就能省一次续页的连接。固定五仓 100 条 PR 同一提交，每批 10 条的详情实测从 27 点降至 12 点，续页从 17 次减至 0，摘要一致。每批 20 条同样 12 点。首轮连接展开从 456 增至 556，说明单看首屏大小不能判断总成本。结合 GH Archive、已登记身份、历史产出和本地生态目录离线排仓，保留新仓抽样。按[同批结果与高重合风险](项目进度.md#交付复核与取件优化)核算有效供给，不能只按机审通过数推算。
+
+**2026-12-21 真网复测。** 固定 Tokio 100 条 PR 的详情查询，每批 5、10、15、20 条分别为 20、10、9、10 点，四档内容一致。15 条一批在这组耗点最低，20 条一批耗时最短。其他仓的长讨论、分页和断网成本仍需实测，默认保持 5。GH Archive 实读 1 个 UTC 小时，获得 2,750 条 PR 线索。实际登记、取件失败与内部回读见[实跑记录](项目进度.md#两线真网运行与风险)。
+
+**P0 完全停采期间的复验。** 新增按仓产出清单、页内优先排序、分批成本预演和人工抽样核对工具。5 仓 500 个 PR 中，修正代码语法误判后机审拟通过 123 个。按同一规则比较每仓先取 20 件，拟通过 40 → 54，全部候选处理完的总数不随排序变化。每批 5 至 20 条的对照限于本地预演，实际扣点和新仓召回率待验证。查看[结果](项目进度.md#合格率与取件成本复验)与[取件安排](运行手册.md#按仓和按页安排取件)。
+
+2026-12-21，以 `138b9a9` 为本轮实现对照。下方折叠区保存最初提案及当时估算。执行、数据和验收分别以[运行手册](运行手册.md#按小时发现候选)、[本轮对照](项目进度.md#面向千万条的取件与登记优化)和[系统分析与设计](系统分析与设计.md#两条产线的交付判断)为准。未改 11 表结构或交付字段，未恢复实采。
+
+| 关键判断 | 本轮处理和依据 |
+| --- | --- |
+| 以实际扣点核算 | GitHub [主额度估算](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api)按展开连接所需请求数计算，节点上限另计。不能按 429 个节点直接折成每 PR 点数。历史 Tokio 100 条冷启动已从 238 点降到 20 点。按原站盘点计数调整详情首屏，500 条回放连接展开量降低 68%，实际扣点待测。保留默认同仓 5 条，开放 1 至 20 条对照，逐次记录返回点数及缺失情况。继续由原站核对提交、文件和讨论，Git 批量读取提交与目录 |
+| 降低整仓盘点和数据库往返 | 每页合查最多 20 个仓，按页登记、同步清单、保存进度。直接登记的整仓可在 1 小时内复用核验信息。固定提交仍走 Git。10 仓本地对照中，`jqlang/jq` 的 Git 树 440 个路径，归档 434 个非目录项，少 5 个按 [export-ignore](https://git-scm.com/docs/git-archive#_attributes) 排除的路径和 1 个子模块。按路径筛选后 399 与 394 份文件不同，故未以打包下载替换 Git |
+| GH Archive 只做发现 | [公开事件字段有过缩减](https://github.blog/changelog/2025-08-08-upcoming-changes-to-github-events-api-payloads/)，按[合并动作或明确合并标志](https://docs.github.com/en/rest/using-the-rest-api/github-event-types#pullrequestevent)识别线索。按小时流读、独立续跑、按原业务键登记。提案的行数与评论预筛用已有 500 个 PR 的原件近似回放，以行内评审代替归档评审评论数。预判过短 121 个，按现有抽样保留 3 个，剩余 118 个中含 10 个达长且机审拟通过的 PR。该对照没有使用真实 GH Archive，保留现行原站末态大小预筛与抽样，不按稀疏事件或作者类别硬删 |
+| 实际可用额度与有效产量 | 同一用户多个 PAT 共享主额度，沿用既有凭据和冷却机制，未增加轮换凭据或 GitHub App 授权池。按[平台使用条款](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#h-api-terms)核实可用预算。40 天预留 5 天、有效时间 80% 对应 672 小时，每小时 5,000 点对应 336 万点。净合格率假设 20% 时，1,600 万条要求每候选全程平均不超过 0.042 点。两次内部回读净增、独立人工抽检与采购验收分别报告 |
+
+<details>
+<summary>原提案全文，保留最初假设、分阶段建议和待验证指标</summary>
+
+更新于 2026-12-21。本方案基于 [研发规则](../AGENTS.md)、[系统分析与设计](系统分析与设计.md)、[项目进度](项目进度.md) 及现行代码基线 `9b36bae`，聚焦解决**千万级原生代码长文采集阶段最核心的硬瓶颈——GitHub GraphQL 额度与上游发现吞吐**。
+
+> **状态说明**：本文件为待实施的全量架构升级设计，尚未改动现行代码、11 张 MySQL 表结构、既有本机 dev 账本或已回读样包。严守“禁止过度安全防控”与“版本管理只用 Git”两条硬规则，不引入管理后台、外部消息队列或新建数据库表。
+
+---
+
+## 一、问题诊断与硬账本
+
+### 1.1 为什么现有获取架构撑不起千万级目标
+
+经过前三阶段瘦身与优化，下游吞吐瓶颈已经打通（单进程模拟出包 **~15.7 条/秒**，高于 40 天五机全量所需的 6.61 条/秒；46 桶归并百万签名仅 ~25 秒；离线机审通过率已从 3.4% 提至 22.4%）。当前唯一卡死放量的墙在**上游 GitHub GraphQL 额度**：
+
+| 指标 | 现行实测 / 约束 | 放大到 1,600 万条的缺口 |
+| --- | --- | --- |
+| PR 详情取件消耗 | Tokio 100 PR 消耗 **139 次请求 / 238 点**（含批查预取） | 叠加预筛跳过 ~40–50% 短件、按乐观 22.4% 通过率算，每成品仍需约 **6 点** → 全量约 **9,600 万点** |
+| 单主体 GraphQL 额度 | 5,000 点/小时（40 天满跑仅 480 万点） | 单账号 40 天满跑仅够 **70–80 万条**（不到 1,600 万的 5%）；672 有效小时跑完需持续 **~14.3 万点/小时** |
+| Repo 盘点与取件 | 每次 Repo 盘点与取件仍调用 GraphQL `REPO` 查询 | 扩展到几十万公开仓库时白白消耗大量 GraphQL 点数与配额 |
+| PR 盘点与预筛 | 逐仓翻 `pullRequests(first:100)` + `_blob_sizes()` 额外查文件大小 | 盘点上亿历史 PR 本身就需要数百万次 GraphQL 请求 |
+
+### 1.2 现行 GraphQL 扣点过高的代码根因
+
+GitHub GraphQL 的计费公式是**按查询声明的 `first:N` 上限静态预扣点**（各嵌套 connection 上限累加后除以 100 向上取整），**不按实际返回条数扣点**。
+
+核对当前 [datacollect/github_native.py](../datacollect/github_native.py#L270-L312) 的 `PULL_FIELDS`：
+
+```text
+单条 PR 静态声明节点上限：
+  comments(first:100)                                        = 100
+  reviews(first:100)                                         = 100
+  files(first:100)                                           = 100
+  commits(first:12) × parents(first:1)                       =  12
+  reviewThreads(first:8) × comments(first:10)                =  80
+  closingIssuesReferences(first:1) × (timeline 4 + comments 32) = 36
+  PR 自身节点                                                 =   1
+  ------------------------------------------------------------------
+  单条 PR 静态配额                                           ≈ 429 节点（~4.3 点）
+  外加每批 _repository() 重复携带 repositoryTopics(first:100) = +100 节点（+1 点/批）
+```
+
+即使一个真实 PR 只有 3 条评论、2 条评审、4 个文件、0 个关联 Issue，GitHub 仍按 **429 个节点**静态扣费；同时本可从已拉取的本地 Git 裸库直接算出的 `commits`（12）和 `files`（100）也在 GraphQL 中重复付费拉取。
+
+---
+
+## 二、升级后的总体获取架构
+
+核心思路：**把能离线和本地算的全部移出 GitHub API，把 GraphQL 压缩到“只取 Git 仓库里不存在的平台讨论与合并事实”的极简最小集，并用合规多授权池横向扩容。**
+
+```mermaid
+flowchart TD
+  subgraph 发现层_零API["1. 发现与预筛层（零 GitHub API）"]
+    GHA["GH Archive 公开小时归档<br/>data.gharchive.org/*.json.gz"] --> PR_PRE["离线筛已合并 PR<br/>去机器人 / 按规模预筛 / 1% 抽审"]
+    ECO["生态包索引 + GH Archive<br/>Homebrew / Debian / PyPI / crates.io / Go / npm"] --> REPO_LIST["原创公开仓清单"]
+  end
+
+  subgraph 队列层["2. 现行 MySQL 11 表任务队列（无 DDL 变更）"]
+    PR_PRE --> DB[("data_source_registry<br/>data_candidate")]
+    REPO_LIST --> DB
+  end
+
+  subgraph 取件层["3. 双线分工取件层"]
+    DB -->|"Repo 线（零 GraphQL）"| GIT_REPO["git ls-remote 拿固定 SHA<br/>codeload tar.gz / --depth=1 拉整仓<br/>本地 README+清单推领域"]
+    DB -->|"PR 线（代码走 Git）"| GIT_PR["同仓批量 git fetch<br/>+refs/pull/N/head（≤100 条/次）<br/>本地算 commits / diff / changedFiles / LICENSE"]
+    DB -->|"PR 线（讨论走极简 GraphQL）"| GQL["紧凑 Alias 批查（10–20 PR/次）<br/>仅取合并事实/描述/讨论/评审/Issue 引用<br/>同仓 REPO 元数据缓存"]
+    POOL["合规多 Token / GitHub App 授权池<br/>按令牌独立限流与自动切换"] --> GQL
+    GIT_PR --> MERGE_MAT["合并组装原件 JSON"]
+    GQL --> MERGE_MAT
+  end
+
+  subgraph 下游主链["4. 现行两线下游主链（零破坏复用）"]
+    GIT_REPO --> PIPE["assembly 组装脱敏 → Qwen2.5 分词 ≥32K<br/>→ SHA-256 原子登记 → 46 桶 5 词判重<br/>→ 仓级许可与机审 → 流式出包 → DataTrove 独立复验"]
+    MERGE_MAT --> PIPE
+  end
+```
+
+### 升级前后点数与能力对比（目标值）
+
+| 环节 | 升级前 | 升级后目标 | 节省比例 |
+| --- | --- | --- | --- |
+| **Repo 线发现与取件** | GraphQL 盘点 + GraphQL `REPO` 查询 | 生态索引/GH Archive + `git ls-remote` + `codeload`/Git | **100% 归零** |
+| **PR 线盘点与预筛** | GraphQL `pullRequests(first:100)` + `_blob_sizes()` | GH Archive 离线事件流解析与预筛 | **100% 归零**（存量补漏才按需用 API） |
+| **PR 线详情取件** | ~429 节点/PR（~2.4–4.4 点/PR，含 commits/files 与重复 topics） | ~70–80 节点/PR（**~0.5–0.8 点/PR**，批查 10–20 条） | **节省 75%–85%** |
+| **单授权主体有效产能** | ~800 合格 PR/小时（按 22.4% 通过率） | **~4,000+ 合格 PR/小时**（同等额度 5× 放大） | **5× 提升** |
+| **多主体扩展能力** | 硬编码单一 `DATACOLLECT_GITHUB_TOKEN` | 多 Token + GitHub App Installation 自动池化 | **线性扩展** |
+
+---
+
+## 三、四大改造模块详细设计
+
+### 模块一（P0）：PR 线 GraphQL 瘦身与 `commits/files` 下沉本地 Git
+
+**目标文件**：`datacollect/github_native.py`、`datacollect/git_material.py`、`datacollect/store.py`、`datacollect/pipeline.py`
+
+#### 1.1 精简 `PULL_FIELDS` 与按需续页策略
+
+从 GraphQL 移除 `commits` 与 `files` 两个高节点 connection，改为取标量提交指针，并将讨论/评审的首轮 `first:N` 压至贴合真实长尾中位数的紧凑值：
+
+```graphql
+# 升级后单条 PR 首轮查询（静态节点 ≈ 70–75，仅为原来的 1/6）
+{
+  id number title body author{login} createdAt closedAt
+  state merged mergedAt
+  baseRefOid headRefOid mergeCommit{oid}
+  changedFiles
+  commits{totalCount}
+  comments(first:15){totalCount pageInfo{hasNextPage endCursor} nodes{id author{login} createdAt body url}}
+  reviews(first:10){totalCount pageInfo{hasNextPage endCursor} nodes{id author{login} createdAt body url commit{oid} state submittedAt}}
+  reviewThreads(first:6){totalCount pageInfo{hasNextPage endCursor} nodes{id comments(first:5){totalCount pageInfo{hasNextPage endCursor} nodes{id author{login} createdAt body url path originalCommit{oid} diffHunk}}}}
+  closingIssuesReferences(first:5){totalCount pageInfo{hasNextPage endCursor} nodes{id number title body author{login} url repository{nameWithOwner isPrivate}}}
+}
+```
+
+- **点数精算**：`1 + 15 + 10 + (6 × 5) + 5 = 61 节点/PR`（加上标量字段约 65–70 节点）。
+- **关联 Issue 零浪费**：首轮**不预查** `timelineItems` 和 `issue.comments`（绝大多数 PR 为 0 个关联关闭 Issue，原方案每条白扣 36 节点）。仅当 `closingIssuesReferences.nodes` 非空时，才对实际返回的 Issue 用 `node(id:...)` 补查 `timelineItems(itemTypes:[CLOSED_EVENT])` 与 `comments`。
+- **超长讨论无损续页**：凡任一 connection 返回 `hasNextPage == true`，沿用现有 `pages()` 用 `first:100` 翻页取全，保持**完整性零妥协**。
+- **同仓 `REPO` 元数据缓存**：
+  - 将 `REPO` 查询（含 `repositoryTopics(first:100)`）从每次 `_repository(project, numbers)` 批查中剥离；
+  - 同一进程内按 `project` 缓存 `repo_meta`（`id / nameWithOwner / isPrivate / isFork / isMirror / description / topics`），并在工作根目录 `work/<mode>/repo-meta/<owner>/<name>.json` 落只读缓存（TTL 如 24 小时），批量详情查询只带轻量字段 `repository(owner:$o,name:$n){ id nameWithOwner isPrivate isFork isMirror }`（0 嵌套节点）。
+- **扩大 Alias 批查窗口**：
+  - 将 `PR_BATCH` 从 `5` 提升至可配置项 `DATACOLLECT_PR_BATCH`（默认 `10`，上限 `20`），同步在 [store.py](../datacollect/store.py#L331) 的 `claim_batch(..., pr_limit=...)` 中支持一次领取同仓最多 `PR_BATCH` 条待采 PR，让 `prefetch_details()` 与 `git.prefetch()` 一次覆盖整批。
+  - 10 条 PR 一批总静态节点 ≈ **650 节点 ≈ 7 点/批（0.7 点/PR）**。
+
+#### 1.2 本地 Git 裸库还原 `commits` 与 `changedFiles` 的精确设计
+
+不再向 GraphQL 索要 `commits` 节点列表和 `files` 列表，改为由 [git_material.py](../datacollect/git_material.py) 在本地裸库计算并交叉核验：
+
+1. **前置本地限额校验**：先核对 GraphQL 返回的标量 `commits.totalCount <= 250` 与 `changedFiles <= 3000`，超出直接抛 `PullLimit('over_limit', ...)`，不做 Git 计算。
+2. **对象预取与可达性保证**：
+   - 优先沿用 `git.prefetch(numbers)`（`+refs/pull/<N>/head:refs/cache/pull/<N>`）批量预取同仓 PR；
+   - 根据 PR 的 `baseRefOid`、`headRefOid` 和可选的 `mergeCommit.oid`，调用 `ensure_pr_history(base_oid, head_oid, merge_oid, expected_commits)`：
+     - 拉取 `head_oid` 时按 `depth = min(expected_commits + 4, 260)` 一次性确保整条 PR 提交链及第一父提交可达，并同时获取 `base_oid`（及需要时的 `merge_oid`）。
+3. **提交链还原（`commits`）**：
+   - 使用 `git rev-list --reverse --topo-order <base_oid>..<head_oid>`（若 `base_oid` 与 `head_oid` 之间存在共同祖先 `M = git merge-base <base_oid> <head_oid>`，等价于 `M..head_oid`）；
+   - 读取每个 commit 的完整头（`oid`、`parents`、`message`）；
+   - **一致性门禁**：
+     - 还原出的提交末项必须等于 `headRefOid`；
+     - 还原出的提交数必须等于 GraphQL 的 `commits.totalCount`；
+     - 若因 rebase/history rewrite/merge-base 不可达导致无法在本地唯一还原（例如 GitHub 已清理 `baseRefOid` 对象或浅历史截断），**自动单条降级回退到 GraphQL 补查该 PR 的 `commits` 与 `files`**，绝不静默丢数据或错算。
+4. **净变更文件清单还原（`changedFiles`）**：
+   - 使用 `git diff --name-status -z --no-renames --ignore-submodules=none <base_oid>...<head_oid>`（三点语法，等价于 `merge-base(base, head)` 到 `head` 的净变更，与 GitHub PR Files 页口径完全一致）；
+   - 映射 Git 状态码：`A -> ADDED`、`D -> DELETED`、`M/T/C -> MODIFIED`；
+   - **一致性门禁**：还原出的净变更文件总数必须严格等于 GraphQL 标量 `pr['changedFiles']`；若出现罕见偏差（如 GitHub 计算 PR diff 时的特殊 merge-base 规则差异），同样**单条降级回退到 GraphQL 补查该 PR 的 `files`** 并记录降级计数供监控。
+5. **保持 `assembly.py` 零改动**：`git_material.py` 输出给 `source['commits']` 和 `source['files']` 的数据结构与现行格式完全一致，`assembly.py`、`sample.py`、`machine_checks.py` 与 `audit_rebuild.py` 无需改变契约。
+
+---
+
+### 模块二（P1）：Repo 线彻底脱钩 GitHub API（GraphQL 消耗归零）
+
+**目标文件**：`scripts/discover_github.py`、`scripts/catalog_projects.py`、`datacollect/git_material.py`、`datacollect/github_native.py`、`datacollect/assembly.py`
+
+#### 2.1 多生态零 API 仓库发现
+
+扩展 [scripts/catalog_projects.py](../scripts/catalog_projects.py) 的离线目录提取器，统一输出标准 `owner/repo` 列表（去重、规范小写、过滤 `NON_ENGINEERING` 与 `PROHIBITED`）：
+
+- **已有**：Homebrew (`formula.json`)、Debian `Sources` 索引；
+- **新增**：
+  - **GH Archive 活跃仓提取**（见模块三，从 `PushEvent`/`CreateEvent`/`ReleaseEvent` 按星标/活跃度提取非 Fork 原创公开仓）；
+  - **主流语言包索引**（按需分批接入）：crates.io (`db-dump.tar.gz`)、PyPI 元数据快照、Go Module Index (`index.golang.org`)、npm registry、Libraries.io / deps.dev 公开数据集。
+
+#### 2.2 零 API 固定提交解析（替代 GraphQL `inventory --line repo`）
+
+- 对 Repo 线盘点，不再调 GraphQL `repository { defaultBranchRef { target { oid } } }`；
+- 改用 **`git ls-remote --symref https://github.com/<owner>/<repo>.git HEAD`**：
+  - 直接返回 `HEAD` 指向的默认分支与 40 位固定 Commit SHA；
+  - 不占 REST/GraphQL 额度；
+  - 遇到私有仓（返回鉴权提示，因 `GIT_TERMINAL_PROMPT=0` 直接失败）、已删除/404、空仓（无 HEAD）时，单条记失败原因跳过；
+  - 注意：`git ls-remote` 无法直接获知 `isFork` / `isMirror` / `isArchived`，因此：
+    - 来自 GH Archive 的仓在离线阶段即可直接读取事件的 `fork` / `public` 属性；
+    - 来自包索引（Homebrew/Debian/crates.io 等）的均为上游公式/包主页，本身极少为无意义个人 Fork，另在拉取后的 `assembly` / 机审与 46 桶全局判重中兜底过滤镜像与副本。
+
+#### 2.3 `codeload` tarball 优先直拉与体积保护
+
+- Repo 取件支持两种零 API 传输通道（默认优先 `codeload`，失败或需 Git 元数据时回退浅裸库）：
+  1. **通道 A：`https://codeload.github.com/<owner>/<repo>/tar.gz/<sha>` 流式解压读取**
+     - 单次 HTTPS GET 即得固定提交全树，无需初始化本地 `.git` 裸库（节省本地磁盘与对象解包开销）；
+     - 强校验 gzip/tar 完整性（流结束标志）、单一根目录前缀、硬上限保护（如压缩体 ≤ 128 MiB、展开有效文本 ≤ 512 MiB，超限记 `over_limit` 不 OOM）；
+     - 流式边读边按 `source_filter.path_reason()` 跳过二进制、图片、依赖、锁文件与生成物，内存仅保留有效文本文件与 `LICENSE*` 文件。
+  2. **通道 B：`git fetch --depth=1` 裸库读取**（保留现有 [git_material.py](../datacollect/git_material.py#L67) 实现作为回退及共用 PR 裸库缓存的仓）。
+- **脱离 GraphQL 后的 `domain` 推断**：
+  - Repo 线现行 [assembly.py](../datacollect/assembly.py) 在没有 `description`/`topics` 时已支持从根目录 `README` 前 4,096 字节推断 `domain`；
+  - 补充从根构建清单（`Cargo.toml` 的 `description`/`keywords`、`package.json` 的 `description`/`keywords`、`pyproject.toml`、`go.mod`）提取项目描述与关键词，进一步提高离线领域归类准确率（且补充规范 §5 明确分类偏差不判退）。
+
+---
+
+### 模块三（P1）：PR 线接入 GH Archive 离线发现与预筛（盘点 API 归零）
+
+**新增文件**：`datacollect/gharchive.py`、`scripts/discover_gharchive.py`
+
+#### 3.1 数据源与流式消费设计
+
+- **数据来源**：公开免费的 `https://data.gharchive.org/YYYY-MM-DD-H.json.gz`（按 UTC 小时切分，支持指定日期区间 `--from 2024-01-01 --to 2026-12-20` 或本地已下载目录 `--local-dir` 离线消费）。
+- **单遍流式处理**：逐行 gzip 解压读取 NDJSON，内存占用恒定（<100 MiB），每处理完一个小时文件原子更新进度文件 `--state`（按 `YYYY-MM-DD-H` 记完成位点），中断无缝续跑。
+
+#### 3.2 离线筛选与预筛规则
+
+仅处理满足以下条件的 `PullRequestEvent`：
+
+1. **合并与公开硬门槛**：
+   - `event['type'] == 'PullRequestEvent'`；
+   - `event['public'] is True`；
+   - `payload['action'] == 'closed'` 且 `payload['pull_request']['merged'] is True`；
+   - `payload['pull_request']['base']['repo']['fork'] is False` 且 `archived is False`（从事件内嵌 repo 对象直接过滤 Fork/归档仓）；
+   - 项目名通过 `project_name()` 且不命中 `PROHIBITED` / `NON_ENGINEERING`。
+2. **过滤低质机器人 PR**：
+   - 过滤已知自动化依赖更新/同步机器人账号发起的 PR（如 `dependabot[bot]`、`renovate[bot]`、`pre-commit-ci[bot]`、`allcontributors[bot]` 等，`author.type == 'Bot'` 且无人工评审评论），减少无效消耗。
+3. **离线规模预筛（替代 GraphQL `_blob_sizes()`）**：
+   - 直接读取 `pull_request` 自带的免费整数字段：`commits`、`changed_files`、`additions`、`deletions`、`comments`、`review_comments` 及 `len(body)`；
+   - **超限跳过（`over_limit`）**：`commits > 250` 或 `changed_files > 3000`；
+   - **极短跳过（`likely_short`）**：结合现行 500 条实测标定极保守下限（例如 `changed_files <= 2` 且 `additions + deletions <= 80` 且 `comments + review_comments <= 5` 且 `len(body) <= 2048` 且 `commits <= 2`），同时保留 **1% 确定性抽样（`audit`）** 进入队列持续监测漏筛率；
+   - **高价值优先队列（可选分级输出）**：可按预估信息量（如 `additions + deletions >= 300` 或 `changed_files >= 5` 或 `review_comments >= 5`）优先投喂高星/白名单许可仓的 PR。
+4. **顺手产出 Repo 线高质量仓清单**：
+   - 同一遍流式解析顺手收集满足 `fork == false`、`archived == false`、有明确开源 `license.spdx_id` 且高活跃的 `owner/repo` 清单，直接喂给模块二 Repo 线。
+5. **输出与登记**：
+   - 输出标准 10 列 `manifest.csv`（或 `--register` 直接通过 `store.register_group()` 批量写入 `data_candidate`），按 `(project, 'pr', 'pull/<N>')` 去重，完全复用现行 MySQL 11 表。
+
+#### 3.3 严格的数据新鲜度与合规边界
+
+- **GH Archive 只做“线索发现与规模预筛”，绝不直接拼装为最终交付样本**：
+  - 事件流只记录合并瞬间的快照，可能缺少合并后的追评、后续编辑过的正文或准确 `closingIssuesReferences`；
+  - 所有进入 `data_candidate` 的 PR，仍由 `collect()` 从 GitHub 原站（极简 GraphQL + 固定 Git 对象）完成**权威核验与完整取件**；
+  - 完全符合技术规范书 §4.2“从原始仓库自行采集、非直接交付已发布数据集成品”的合规要求。
+
+---
+
+### 模块四（P0）：合规多 Token / GitHub App 授权池
+
+**新增文件**：`datacollect/github_auth.py`  
+**改造文件**：`datacollect/http_client.py`、`scripts/dev_workers.py`
+
+#### 4.1 支持的凭据形态（全部不入 Git、不入日志、不建平台）
+
+1. **单 Token 向后兼容**：继续支持 `DATACOLLECT_GITHUB_TOKEN`（dev 单机零改动）。
+2. **多 Token 本地配置文件**：`DATACOLLECT_GITHUB_TOKENS_FILE=/path/to/tokens.json`（权限 `0600`），JSON 数组支持两种条目：
+   - 个人/组织 PAT：`{"id": "acct-1", "type": "token", "token": "ghp_..."}`
+   - GitHub App Installation：`{"id": "app-1", "type": "github_app", "app_id": "12345", "installation_id": "67890", "private_key_path": "/path/to/app.pem"}`
+3. **GitHub App 自动续签**：
+   - 用标准 RS256 签发 9 分钟有效期 JWT，调 `POST https://api.github.com/app/installations/{id}/access_tokens` 获取 1 小时有效的 Installation Token，提前 5 分钟自动刷新；
+   - 仅依赖轻量化加密库（`PyJWT` + `cryptography`，或复用 `openssl`），不引入重型框架。
+
+#### 4.2 独立限流记账与自动择优切换
+
+- **按令牌隔离状态文件**：
+  - 沿用现有 `DATACOLLECT_HTTP_PACE_DIR` 跨进程文件锁机制，将原单一 `api.github.com.graphql.pace` 扩展为按令牌不可逆短指纹隔离的状态文件 `graphql.<sha256(id)[:12]>.json`（存 `remaining`、`reset_at`、`cooldown_until`、`secondary_until`，**绝不写明文令牌**）；
+  - 每次发 GraphQL 请求前，扫描全池选出**未在冷却且 `remaining` 最大**的令牌；
+  - 请求返回后，用响应头和 `rateLimit { cost remaining resetAt }` 回写该令牌的状态文件；
+  - 单令牌遇到 `remaining <= 50`、403/429 或 GraphQL `RATE_LIMITED` / 二次限流时，立即把该令牌置入冷却，**自动无缝切换到池中下一个可用令牌重试**（不直接算作任务失败）；
+  - 仅当池中**全部令牌**均处于冷却状态时，取最早恢复时间 `min(cooldown_until)`，若超过 `MAX_WAIT`（60 秒）则抛 `HostDeferred` 让任务回队列等待。
+- **监控与统计**：`http_client.stats()` 新增按 `token_id` 维度的 `requests / graphql_cost / switches / throttles` 统计（不含任何密钥明文），便于 24 小时观测核算真实单点成本。
+
+---
+
+## 四、兼容性与不动项清单
+
+| 系统模块 | 是否改动 | 说明 |
+| --- | :---: | --- |
+| **MySQL 11 表 DDL**（`schema.sql`） | **不改** | 保持 11 张无外键 InnoDB 表，零字段/表结构变更 |
+| **交付格式与回读**（`sample.py`、`delivery.py`） | **不改** | 顶层 3 键、12 键有序 `meta`、正文 SHA-256 作 `id`、Qwen2.5 ≥32,000 Token 契约不变 |
+| **正文组装与脱敏**（`assembly.py`、`text.py`、`source_filter.py`） | **极微调** | 仅在 `assembly.py` 增补从根构建清单提取 Repo 描述辅助推断 `domain`，其余不动 |
+| **判重与机审**（`dedup.py`、`pair_review.py`、`machine_checks.py`、`repository_licenses.py`） | **不改** | 46 桶 5 词直连裁决、同仓异号 PR 豁免、仓级许可台账与第五层 DataTrove 复验全部保持不变 |
+| **多平台扩展预留** | **预留接口** | 待甲方确认非 GitHub 的 `meta.source`/`assembly` 格式后，GitLab（MR/Repo）与独立官方文档（Linux man 等）可作为独立来源适配器接入同一 11 表主链 |
+
+---
+
+## 五、分阶段实施与量化验收门禁
+
+每阶段独立提交 Git，必须通过本阶段实测门禁才进入下一阶段：
+
+- [ ] **阶段 A（P0）· PR GraphQL 瘦身 + `commits/files` 下沉本地 Git**
+  - **改动**：重构 `github_native.py` 精简 `PULL_FIELDS`、缓存同仓 `REPO`、延迟补查关联 Issue、扩大 `PR_BATCH=10`；在 `git_material.py` 实现 `base..head` 本地提交链与净变更文件还原及单条自动回退机制；联动调整 `store.claim_batch(pr_limit=...)`。
+  - **门禁**：
+    1. 隔离 MySQL 回归全通过（覆盖多父 merge commit、同路径类型转换 `T`、超过首轮 `first:N` 的长讨论翻页、有/无关联关闭 Issue、本地 Git 无法还原时的单条自动回退、超 250 commits / 3,000 files 拦截）；
+    2. **Tokio 同一组 100 个真实 PR 冷启动对照**：100 条组装出的最终 `text` 和 `assembly` 与基线 **100% 逐字节一致**；GraphQL 消耗从基线 **238 点**降至 **≤ 80 点**（降幅 ≥ 65%）；总耗时持平或更低。
+
+- [ ] **阶段 B（P0）· 合规多 Token / GitHub App 授权池**
+  - **改动**：新增 `datacollect/github_auth.py`，改造 `datacollect/http_client.py` 按令牌独立记账、自动择优与故障切换。
+  - **门禁**：
+    1. 隔离单元测试覆盖单 Token 兼容、多 Token 轮换、单令牌 403/429/二次限流无缝切票、全池冷却触发 `HostDeferred`、GitHub App JWT 签名与过期前自动续签、日志与 `.pace` 文件零明文泄露；
+    2. 真网双 Token 实测验证跨令牌点数均匀分摊且无并发锁死。
+
+- [ ] **阶段 C（P1）· Repo 线彻底零 GitHub API 化**
+  - **改动**：`discover_github.py --line repo` 改走 `git ls-remote HEAD`；`git_material.py` / `github_native.py` 支持 `codeload` tar.gz 流式直拉整仓与体积硬上限；补充构建清单辅助推断 `domain`。
+  - **门禁**：
+    1. 在现有 10 个真实 Repo 上复验：**GraphQL 请求 = 0、点数 = 0**；拉取的文件清单、正文与 `assembly` 与基线逐项一致；
+    2. 补充测试覆盖私有/404/空仓、截断压缩包、超 128 MiB 体积上限保护。
+
+- [ ] **阶段 D（P1）· GH Archive 离线发现与预筛**
+  - **改动**：新增 `datacollect/gharchive.py` 与 `scripts/discover_gharchive.py`，支持流式消费 `data.gharchive.org` 小时文件与本地归档目录、离线预筛 + 1% `audit` 抽样、断点续跑和产出 Repo/PR 清单。
+  - **门禁**：
+    1. 下载连续 24 小时真实 GH Archive 归档离线实测：单机解析速度、产出高价值已合并 PR 数、机器人剔除率、短件预筛跳过率及 0 GraphQL 消耗；
+    2. 抽取 100 条 GH Archive 产出的 PR 走阶段 A+B 真实取件，核对合并事实一致率、达长率、漏筛审计结果与单条成品真实 GraphQL 点数。
+
+- [ ] **阶段 E（量产前终验）· 五机自建 MySQL + 已有 OSS 24 小时持续观测**
+  - **改动**：部署五台服务器（1 台承载自建 MySQL + 46 桶归并机，其余并行采集/核验/出包）+ 已有 OSS，完成双机只读预检（`scripts/check_prod.py`）。
+  - **门禁**：连续运行 24 小时真网观测，分别实测并核算：**① 实际日净入包条数（Repo / PR 分列）；② 每条合格成品实际消耗的 GraphQL 点数、带宽与 CPU 秒；③ 仓级许可与抽检漏放率；④ 断机重领与 SSD 索引恢复正确性**，据此给出最终可承诺的排产与交期结论。
+
+---
+
+## 六、已知风险与边界应对
+
+| 风险 | 表现与影响 | 应对措施 |
+| --- | --- | --- |
+| **本地 Git 无法唯一还原旧 PR 的 `commits/files`** | 某些历史 PR 的 `baseRefOid` 已被上游清理或存在复杂多路合并，导致 `git rev-list` 数量与 GraphQL `commits.totalCount` 不符 | 不硬凑、不错算；命中不一致时**单条自动回退**到 GraphQL 补查该 PR 的 `commits` 与 `files`，并在统计中记录回退比例（目标 <3%） |
+| **GitHub 二次限流（Secondary Rate Limit）** | 多 Token 同 IP 高并发发 GraphQL 或高并发 `git fetch` 可能触发 GitHub 按 IP 的二次限流（403 + `Retry-After`） | 保留合理的单机并发上限与 `Retry-After` 共享冷却；将 5 台服务器分散部署并控制每机并发连接数；优先用 `codeload` 与同仓批量 `git fetch` 压低连接频次 |
+| **GH Archive 历史延迟与删仓** | 历史事件中的少数仓库事后可能已删除、转私有或改名 | GH Archive 仅做发现线索，采集阶段遇 404/私有/改名按单条失败留因跳过，不影响同批其他对象 |
+| **超大仓库磁盘与内存峰值** | 少数超大 Repo（如 `chromium`、`linux`、`llvm`）展开后可达数 GB | `codeload` 流式解压先按路径规则过滤后再加载文本，超整仓体积硬上限直接 `over_limit` 拦截；本地 Git 裸库按仓加 LRU 磁盘配额定期清理已完成仓库 |
+| **仓级许可台账扩展压力** | 扩到数百上千个新仓库时，硬编码 8 仓的 `repository_licenses.py` 会导致新仓批量转复核 | 在阶段 D 放量前同步将 `GRANTS` 外置为独立配置文件，并待甲方确认 5.1 许可清单后扩展标准 SPDX 模板族识别 |
+
+</details>

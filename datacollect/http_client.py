@@ -1,7 +1,9 @@
 """Read-only GitHub transport. The queue, not the connection pool, owns source retries."""
 from datetime import datetime
+import json
 import math
 import os
+import ssl
 import threading
 import time
 from email.message import Message
@@ -19,7 +21,7 @@ MAX_ATTEMPTS = 3
 MAX_WAIT = 60
 _next = {}
 _lock = threading.Lock()
-_totals = dict(requests=0, bytes_in=0, graphql_cost=0)
+_totals = dict(requests=0, bytes_in=0, graphql_cost=0, graphql_requests=0, graphql_priced=0)
 _quota = {}
 _thread = threading.local()
 
@@ -46,7 +48,8 @@ def _wait(seconds):
 
 def stats(*, local=False):
     if local:
-        return {field: getattr(_thread, field, 0) for field in ('requests', 'bytes_in', 'graphql_cost')}
+        return {field: getattr(_thread, field, 0) for field in
+                ('requests', 'bytes_in', 'graphql_cost', 'graphql_requests', 'graphql_priced')}
     with _lock:
         return _totals.copy()
 
@@ -91,6 +94,13 @@ def retry_delay(error, attempt):
     else:
         if isinstance(error, URLError):
             error = error.reason
+        # urllib3 wraps an abrupt TLS disconnect during the handshake or read.
+        # Certificate validation and other TLS failures stay terminal.
+        if isinstance(error, urllib3.exceptions.SSLError) and error.args:
+            error = error.args[0]
+        if isinstance(error, ssl.SSLError) and (isinstance(error, ssl.SSLEOFError)
+                or getattr(error, 'reason', None) == 'UNEXPECTED_EOF_WHILE_READING'):
+            return 2 ** (attempt - 1)
         if not isinstance(error, (ConnectionError, TimeoutError, IncompleteRead,
                                   urllib3.exceptions.ProtocolError, urllib3.exceptions.TimeoutError,
                                   urllib3.exceptions.ProxyError)):
@@ -147,11 +157,30 @@ def _resource(url):
     return None
 
 
+def _github_rate_message(response):
+    """A 403 can be either an access denial or a throttle with no Retry-After."""
+    try:
+        body = json.loads(response.read(8192))
+    except (ValueError, OSError, IncompleteRead, urllib3.exceptions.HTTPError):
+        return False
+    if not isinstance(body, dict):
+        return False
+    errors = body.get('errors')
+    for item in [body, *(errors if isinstance(errors, list) else [])]:
+        if not isinstance(item, dict):
+            continue
+        message = str(item.get('message', '')).lower()
+        if item.get('type') == 'RATE_LIMITED' or 'secondary rate limit' in message or 'rate limit exceeded' in message:
+            return True
+    return False
+
+
 def _remember_limit(url, response):
     """Honor an explicit primary quota even on the last successful response."""
     headers = response.headers
     delay = server_delay(headers)
-    if response.status == 429 and delay is None:
+    if delay is None and (response.status == 429 or (
+            response.status == 403 and urlsplit(url).hostname == 'api.github.com' and _github_rate_message(response))):
         delay = MAX_WAIT
     if not delay:
         return delay
@@ -178,6 +207,7 @@ def record_graphql(limit):
     cost, remaining, reset = limit.get('cost'), limit.get('remaining'), limit.get('resetAt')
     if type(cost) is int and cost >= 0:
         _count('graphql_cost', cost)
+        _count('graphql_priced', 1)
     with _lock:
         _quota.update(cost=cost, remaining=remaining, resetAt=reset)
     if remaining == 0:
@@ -285,6 +315,8 @@ class Opener:
             pool = _pool(proxy)
             _pace(url)
             _count('requests', 1)
+            if url == 'https://api.github.com/graphql':
+                _count('graphql_requests', 1)
             raw = pool.request(request.get_method(), url, headers=headers, timeout=timeout, retries=False,
                                **({'body': request.data} if request.data is not None else {}),
                                redirect=False, preload_content=False, decode_content=False)

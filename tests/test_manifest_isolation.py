@@ -27,6 +27,7 @@ class ManifestIsolationTests(unittest.TestCase):
         self.path = Path(directory.name) / 'input.csv'
         self.store = Mock()
         self.store.register.side_effect = lambda row: {'a.py': 11, 'c.py': 33}[row['project'].split('/')[1]]
+        self.store.register_group.side_effect = lambda rows: [self.store.register(row) for row in rows]
         self.run_worker = Mock(return_value=[])
 
     def write(self, *rows):
@@ -64,6 +65,15 @@ class ManifestIsolationTests(unittest.TestCase):
             main()
         return json.loads(output.getvalue())
 
+    def test_run_reports_only_last_status_per_processed_identity(self):
+        self.write(native('a.py'))
+        self.run_worker.return_value = [
+            dict(item_id=11, status='queued'), dict(item_id=33, status='failed'),
+            dict(item_id=11, status='pending_review')]
+        report = self.invoke('run')
+        self.assertEqual(report['processed_this_run'], 2)
+        self.assertEqual(report['last_status_this_run'], {'failed': 1, 'pending_review': 1})
+
     def test_run_skips_bad_values_missing_extra_columns_and_bad_origin(self):
         foreign = native('foreign.py')
         foreign[4] = 'https://example.invalid/private-source'
@@ -81,6 +91,7 @@ class ManifestIsolationTests(unittest.TestCase):
     def test_register_conflict_and_mysql_row_errors_exclude_only_failed_ids(self):
         self.write(native('a.py', '99'), native('long.py'), native('locked.py'),
                    native('deadlock.py'), native('clash.py'))
+        self.store.register_group.side_effect = err.DataError(1406, 'Page rolled back')
         self.store.register.side_effect = [
             11, ValueError('Existing object 11 has different registration'),
             err.DataError(1406, 'Data too long'), err.OperationalError(1205, 'Lock wait timeout'),

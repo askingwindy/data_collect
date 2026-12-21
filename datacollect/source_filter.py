@@ -89,6 +89,11 @@ def content_reason(path, text, *, patch=False):
         return 'lfs'
     if _RESTRICTED.search(text[:4096]):
         return 'restricted'
+    # Generated Rust test snapshots carry a source file and expression.
+    # Keep hand-authored fixtures without that generator metadata.
+    if (path.endswith('.snap') and 'snapshots' in path.split('/')[:-1]
+            and re.match(r'---\nsource: [^\n]+\.rs\nexpression: [^\n]+\n---\n', text)):
+        return 'generated'
     if generated_header(path, text) or _GENERATED.search(text[:4096]):
         return 'generated'
     if path.lower().endswith(('.js', '.mjs', '.cjs', '.css')):
@@ -200,6 +205,24 @@ _LINK = re.compile(r'\[([^\[\]]+)\]\(' + _PROFILE + r'\)|'
 _BYLINE = re.compile(r'(?i)\b(?:by|thanks(?: to)?|author)\s*[:,-]?\s*\[@[\w-]+\]\(https?://(?:www\.)?github\.com/[\w-]+/?\)'
                      r'(?:\s+in\s+\[#[0-9]+\]\(https?://[^\s)]+\))?[.!\s]*$')
 _LITERAL_SPAN = re.compile(r'`+[^`\n]+`+|<(code|pre|script|style)\b[^>]*>.*?</\1>', re.I)
+_SYNTAX_ACTION = re.compile(r'(?i)\b(?:support(?:s|ed|ing)?|add(?:s|ed|ing)?|use[sd]?|using|revert(?:s|ed|ing)?)'
+                            r'\s+(?:(?:the|an?)\s+)?$')
+_PY_DECORATOR_OPEN = re.compile(r'[ \t]*@[^\W\d]\w*(?:\.[^\W\d]\w*)+\([ \t]*')
+_PY_SIMPLE_CALL = re.compile(r'[ \t]*@([^\W\d]\w*)\([ \t]*')
+_PY_API_MESSAGE = re.compile(
+    r'''\s*(["'])(?:Use )?@([^\W\d]\w*)(?:\.[^\W\d]\w*)+ '''
+    r'''(?:is deprecated\.|instead[;.][^@"'\n]*)(?:\\n)?\1,?\s*''')
+# In grammar sources these are declarations and node annotations, not users.
+_GRAMMAR_DECL = re.compile(
+    r'\s*(?:@(?:skip|tokens)\s*\{[\w |}]*|\w+\[@name=\w+\]|'
+    r'@external\s+(?:tokens\s+\w+|specialize\s+\{\w+\}\s+\w+)\s+from\s+'
+    r'"\.[\w./-]+"\s*\{[\w ,}]*)\s*')
+_SERIES_TIMES = re.compile(r'\s*[\w:]+\{[^@{}\n]*\}@st(?:[ \t]+(?:_|-?\d+(?:ms|s|m|h)))+\s*')
+_BATS_TEST = re.compile(r'\s*@test\s+"[^"@\n]+"\s*\{\s*')
+_CSS_RULE = re.compile(r'\s*@(?:font-face|media\s+\([a-z-]+:\s*[\w.-]+\))\s*\{\s*')
+_INSTA_SNAPSHOT = re.compile(
+    r'\s*insta::assert_(?:json_|debug_)?snapshot!\([^@\n]+,\s*@r#+"\s*')
+_MAKE_LOOP = re.compile(r'\t@for\s+[a-zA-Z_]\w*\s+in\s+\$\([\w.-]+\);\s*do\s*\\?')
 _INLINE = re.compile(r'</?[a-z][\w:-]*(?:\s+[^>]*)?/?>|https?://[^\s<>]+', re.I)
 _LOGIN = re.compile(r'''((?<![\w?&])(?:github_)?login["']?\s*[:=]\s*["']?)@?([\w-]+)(?![\w.@/-])(?:(\s*/\s*name:\s*)[^<>(\n]+(?<!\s))?''', re.I)
 _LABEL = re.compile(r'(?<=>)@?[\w-]+(?=</a>)|(?<=\[)@?[\w-]+(?:,\s*@?[\w-]+)*(?=\](?!\())', re.I)
@@ -295,6 +318,11 @@ class Mentions:
             if token.startswith('`') and (handle := _HANDLE.fullmatch(token.strip('`'))):
                 if _ADDRESS.search(line[:part.start()]) or _PERSON_ROLE.match(line[part.end():]):
                     token = token.replace(handle[0], '@' + self.author(handle[1]))
+                elif (handle[1].isidentifier() and handle[1].lower() not in self.participants
+                      and _SYNTAX_ACTION.search(line[:part.start()])
+                      and re.match(r'(?i)\s+(?:annotation|decorator)\b', line[part.end():])):
+                    # An explicit syntax description can put the keyword after the literal.
+                    pass
                 elif (not (language == 'reStructuredText' and token.startswith('``'))
                       and handle[1].lower() not in _ANNOTATIONS and not handle[1].lower().startswith('anon_user_')
                       and not handle[1].endswith(('Decorator', 'Annotation', 'Mapping'))
@@ -351,6 +379,12 @@ class Mentions:
     def document(self, text, *, language=None, participants=None):
         if '@' not in text and participants is None and 'github.com/' not in text.lower():
             return text
+        # Some projects store reStructuredText as .txt. A tilde underline
+        # matching a section title is not an unclosed Markdown code fence.
+        if (language == 'Text' and re.search(r'(?m)^\.\. [\w-]+::', text)
+                and any(len(title) == len(rule) and any(c.isalpha() for c in title)
+                        for title, rule in re.findall(r'(?m)^(\S[^\n]*)\n(~{5,})$', text))):
+            language = 'reStructuredText'
         lines, block = text.split('\n'), ''
         for i, line in enumerate(lines):
             lines[i], block = self._line(line, block, participants, language)
@@ -384,6 +418,35 @@ class Mentions:
             elif re.match(r'^\s*(?:#|//|/\*|\* |-- |<!--)', line):
                 lines[i] = prefix + self._comment(line)
             elif _HANDLE.search(line):
+                # A diff hunk may end before a Python decorator's closing parenthesis.
+                # Match only the opening line and keep scanning subsequent arguments.
+                if language == 'Python' and _PY_DECORATOR_OPEN.fullmatch(line):
+                    continue
+                if language == 'Python':
+                    # A bare @name( at a hunk boundary is still ambiguous.
+                    # Require a keyword argument on the same side of this diff.
+                    call = _PY_SIMPLE_CALL.fullmatch(line)
+                    following = lines[i+1] if i+1 < len(lines) else ''
+                    if (call and call[1].lower() not in self.participants
+                            and following and following[0] in (' ', prefix)
+                            and re.match(r'^[ \t]+[^\W\d]\w*[ \t]*=(?!=)', following[1:])):
+                        continue
+                    message = _PY_API_MESSAGE.fullmatch(line)
+                    if message and message[2].lower() not in self.participants:
+                        continue
+                if path.endswith('.grammar') and _GRAMMAR_DECL.fullmatch(line):
+                    continue
+                if path.endswith('_test.go') and _SERIES_TIMES.fullmatch(line):
+                    continue
+                if path.endswith('.bats') and _BATS_TEST.fullmatch(line):
+                    continue
+                if path.endswith(('.css', '.ts')) and _CSS_RULE.fullmatch(line):
+                    continue
+                if path.endswith('.rs') and _INSTA_SNAPSHOT.fullmatch(line):
+                    continue
+                if (_MAKE_LOOP.fullmatch(line) and (language == 'Makefile' or
+                        (language is None and PurePosixPath(path).name.lower().startswith('makefile.')))):
+                    continue
                 # An isolated patch may lack the context to classify a source string.
                 if not re.match(r'^\s*@[\w.]+(?:\(.*\))?\s*$', line):
                     self.review_required = True

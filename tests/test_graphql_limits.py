@@ -6,11 +6,46 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.request import Request
 
 from datacollect import github_native, http_client
 
 
 class GraphQLLimits(unittest.TestCase):
+    def test_headerless_403_retries_explicit_throttle_only_and_shares_cooldown(self):
+        for body, delay in ((b'{"message":"You have exceeded a secondary rate limit."}', 60),
+                            (b'{"errors":[{"type":"RATE_LIMITED"}]}', 60),
+                            (b'{"message":"Resource not accessible by integration"}', None),
+                            (b'Forbidden', None)):
+            with (self.subTest(body=body), patch.object(http_client, '_next', {}),
+                  patch.object(http_client.os, 'getenv', side_effect=lambda key, default=None: default),
+                  patch.object(http_client, 'proxy_bypass', return_value=True),
+                  patch.object(http_client, '_pool') as pool):
+                raw = pool.return_value.request.return_value
+                raw.status, raw.headers, raw.reason = 403, {}, 'Forbidden'
+                raw.read.return_value = body
+                with self.assertRaises(HTTPError) as caught:
+                    http_client.Opener(None).open(Request('https://api.github.com/graphql'), timeout=5)
+                self.assertEqual(caught.exception.code, 403)
+                self.assertEqual(http_client.retry_delay(caught.exception, 1), delay)
+                self.assertEqual(http_client.github_wait('graphql') > 0, bool(delay))
+                self.assertEqual(http_client.github_wait('core') > 0, bool(delay))
+                pool.return_value.request.assert_called_once()
+
+    def test_final_point_keeps_siblings_of_a_missing_repository_and_pauses_next_page(self):
+        with (patch.dict(os.environ, DATACOLLECT_GITHUB_TOKEN='fixture', DATACOLLECT_HTTP_PACE_DIR=''),
+              patch.object(http_client, '_next', {}), patch.object(github_native, 'Opener') as opener):
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.headers = {'X-RateLimit-Remaining': '0'}
+            response.read.return_value = json.dumps(dict(
+                data=dict(rateLimit=dict(cost=1, remaining=0), r0=dict(id='found'), r1=dict(id='partial')),
+                errors=[dict(path=['r1', 'repositoryTopics'], type='NOT_FOUND')])).encode()
+            result = github_native.repository_page(['org/one', 'org/two'])
+            query = json.loads(opener.return_value.open.call_args.args[0].data)['query']
+            self.assertEqual(query.count(':repository(owner:'), 2)
+            self.assertEqual(result, {'org/one': dict(id='found'), 'org/two': None})
+            self.assertGreater(http_client.github_wait('graphql'), 0)
+
     def test_headerless_429_and_body_zero_without_reset_pause_new_claims(self):
         with patch.dict(os.environ, DATACOLLECT_HTTP_PACE_DIR=''), patch.object(http_client, '_next', {}) as slots:
             http_client._remember_limit('https://api.github.com/graphql', SimpleNamespace(headers={}, status=429))

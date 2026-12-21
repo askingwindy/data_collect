@@ -2,11 +2,83 @@
 import json
 import unittest
 
+from datacollect.source_filter import Mentions
 from tests.assembly_fixtures import material
 from tests.test_assembly import render
 
 
 class StructuredAnonymization(unittest.TestCase):
+    def test_patch_language_markers_require_matching_syntax_and_do_not_hide_contacts(self):
+        for path, body in (
+                ('lang.grammar', '+@skip { whitespace | LineComment }\n+  Type[@name=Label]'),
+                ('lang.grammar', '+@external tokens names from "./tokens" { Identifier }'),
+                ('metrics_test.go', '+  metric{foo="bar"}@st _ -1s -2s'),
+                ('args.bats', '+@test "it prints help" {'),
+                ('style.css', '+@media (max-width: 500px) {'),
+                ('style.ts', '+  @font-face {'),
+                ('test.rs', '+    insta::assert_json_snapshot!(resp, @r#"'),
+                ('demo.py', '+    @config(\n+        option=True,'),
+                ('demo.py', '+    "Use @lib.test instead; both are equivalent."')):
+            mentions = Mentions('org/test')
+            self.assertEqual(mentions.patch(path, body), body)
+            self.assertFalse(mentions.review_required)
+            mentions.patch(path, body + '\n+    help = "ask @user"')
+            self.assertTrue(mentions.review_required)
+        for path, body in (('demo.py', '+@config(\n-   old=True'),
+                           ('demo.py', '+@config(\n+   note="@user"'),
+                           ('main.go', '+  metric{x="y"}@st _ -1s'),
+                           ('args.bats', '+@test "ask @user" {'),
+                           ('note.txt.example', '+@test "it prints help" {'),
+                           ('style.ts', '+@media (hover: hover) { // @user'),
+                           ('test.rs', '+insta::assert_snapshot!("@user", @r#"'),
+                           ('lang.grammar', '+@tokens { x @user }'),
+                           ('demo.py', '+    "Use @lib.test instead; ask @user."')):
+            mentions = Mentions('org/test')
+            mentions.patch(path, body)
+            self.assertTrue(mentions.review_required)
+
+    def test_text_rst_underlines_require_directives_and_a_matching_heading(self):
+        text = '.. method:: call\n\nExample\n~~~~~~~\n\n    @lib.option\n\nThanks @alice'
+        mentions = Mentions('org/test')
+        rendered = mentions.document(text, language='Text')
+        self.assertIn('@lib.option', rendered)
+        self.assertNotIn('@alice', rendered)
+        self.assertFalse(mentions.review_required)
+        for unconfirmed in [text.replace('.. method::', 'see'), text.replace('~~~~~~~', '~~~~~~')]:
+            mentions = Mentions('org/test')
+            mentions.document(unconfirmed, language='Text')
+            self.assertTrue(mentions.review_required)
+
+    def test_multiline_decorator_and_silent_make_loop_require_matching_code_context(self):
+        decorator = '+    @suite.mark.parametrize(\n'
+        recipe = '+\t@for arch in $(ARCHES); do ' + '\\' + '\n'
+        for path, snippet in [('tests/test_a.py', decorator), ('build/Makefile.common', recipe)]:
+            mentions = Mentions('demo/cache')
+            self.assertEqual(mentions.patch(path, snippet), snippet)
+            self.assertFalse(mentions.review_required)
+        for path, snippet in [('values.json', decorator), ('a.py', '+    @person(\n'),
+                              ('a.py', decorator + '+        user="@someone",\n'),
+                              ('a.py', recipe), ('Makefile', '+\t@for help ask @someone\n')]:
+            mentions = Mentions('demo/cache')
+            mentions.patch(path, snippet)
+            self.assertTrue(mentions.review_required, (path, snippet))
+
+    def test_inline_syntax_requires_code_action_and_type_and_preserves_contacts(self):
+        data = material('pr')
+        data['author'] = 'samplelogin'
+        data['body'] = 'Support `@stamp` annotation in `load` blocks. Reverting the `@retry` decorator.'
+        text, note = render(data)
+        self.assertIn(data['body'], text)
+        self.assertFalse(note['mention_review_required'])
+        for body in ('Support `@somebody`.', 'See `@someone` annotation.', 'Add `@user-name` annotation.',
+                     'Use `@samplelogin` decorator.'):
+            data['body'] = body
+            self.assertTrue(render(data)[1]['mention_review_required'], body)
+        data['body'] = 'Contact `@someone` annotation maintainer.'
+        text, note = render(data)
+        self.assertNotIn('@someone', text)
+        self.assertIn('@ANON_USER_', text)
+
     def test_approval_owners_and_signing_status_keep_evidence_and_share_aliases(self):
         data = material('pr')
         data['author'] = 'sample-signer'

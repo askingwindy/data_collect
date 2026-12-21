@@ -44,6 +44,10 @@ class AssemblyRejected(ValueError):
     """Complete materials are ineligible under the content and filtering rules."""
 
 
+class MissingPRFile(ValueError):
+    """A non-deleted patch is absent from the platform's net change list."""
+
+
 def _domain(data, row):
     for value in (row.get('domain'), data.get('domain')):
         if value in DOMAINS:
@@ -166,7 +170,7 @@ def _source(data, row):
             or proof.get('commit_count', len(data.get('commits', []))) != len(data.get('commits', []))
             or proof.get('sha', sha) != sha or data.get('complete') is False):
         raise ValueError('Material does not match registered native key or fixed commit')
-    return url
+    return url, proof.get('upstream_restore')
 
 
 def _files(data):
@@ -291,7 +295,34 @@ def change_kind(status, diff):
     return 'tiny' if count <= 2 else 'substantive'
 
 
-def _rounds(data, files, skipped, omissions):
+def patch_inventory(data):
+    initial, latest = {}, {}
+    for commit in data['commits']:
+        for patch in commit['patches']:
+            initial.setdefault(patch['path'], patch.get('before'))
+            latest[patch['path']] = patch
+    final = {f['path'] for f in data['files']}
+    missing = {path: p.get('after') for path, p in latest.items()
+               if path not in final and p.get('status') not in ('removed', 'deleted')
+               and not p.get('merge_parent_sync') and not (initial[path] and initial[path] == p.get('after'))}
+    return latest, missing
+
+
+def _check_restore(data, missing, proof):
+    merges = [c for c in data['commits'] if c.get('second_parent')]
+    if not merges or not proof:
+        raise MissingPRFile('Missing PR file at HEAD')
+    base = merges[-1]['second_parent']
+    restored = proof['restored']
+    if (not _OID.fullmatch(base) or proof['base'] != base or proof['head'] != data['sha']
+            or proof['changes'] != {f['path']: f['status'] for f in data['files']}
+            or set(restored) != set(missing)
+            or any(not _OID.fullmatch(oid or '') or restored[path]['blob'] != oid
+                   or restored[path]['mode'] not in ('100644', '100755') for path, oid in missing.items())):
+        raise ValueError('Restored path evidence disagrees with PR')
+
+
+def _rounds(data, files, skipped, omissions, restore):
     rounds, changes, paths, filtered = {}, Counter(), set(), set()
     if not data['commits'] or data['commits'][-1]['sha'] != data['sha']:
         raise ValueError('Missing PR head commit')
@@ -330,11 +361,7 @@ def _rounds(data, files, skipped, omissions):
             patches[path] = diff
             changes[change_kind(patch.get('status'), diff)] += 1
     # A file added then removed, or a reverted change, need not appear in PR.files.
-    latest, initial = {}, {}
-    for commit in data['commits']:
-        for patch in commit['patches']:
-            initial.setdefault(patch['path'], patch.get('before'))
-            latest[patch['path']] = patch
+    latest, missing = patch_inventory(data)
     # For a merged branch tip, the last diff against its first parent may be
     # the entire PR. An earlier change on the second parent can be discarded
     # by conflict resolution without showing up in that first-parent diff.
@@ -344,15 +371,13 @@ def _rounds(data, files, skipped, omissions):
                       and _OID.fullmatch(tip.get('parent') or '')
                       and tip['parent'] != tip['second_parent']
                       and {p['path'] for p in tip['patches']} == set(final))
+    if missing and not complete_merge:
+        _check_restore(data, missing, restore)
     for path, patch in latest.items():
         removed = patch.get('status') in ('removed', 'deleted')
         item = final.get(path)
-        if not item:
-            if not complete_merge and not removed and not patch.get('merge_parent_sync') and not (
-                    initial[path] and initial[path] == patch.get('after')):
-                raise ValueError('Missing PR file at HEAD')
-        elif removed != (item.get('status') == 'removed') or (
-                not removed and patch.get('after') and patch['after'] != item.get('blob')):
+        if item and (removed != (item.get('status') == 'removed') or (
+                not removed and patch.get('after') and patch['after'] != item.get('blob'))):
             raise ValueError('Patch and HEAD inventory disagree')
     if paths and not any(rounds.values()):
         raise AssemblyRejected('No eligible PR file diffs')
@@ -363,7 +388,7 @@ def _rounds(data, files, skipped, omissions):
     return rounds, dict(changes), filtered
 
 
-def _pr(data, url, files, skipped, mentions):
+def _pr(data, url, files, skipped, mentions, restore):
     number, project = data['number'], data['project']
     key = f'pull/{number}'
     if (not data.get('merged_at') or data.get('merged') is False
@@ -373,7 +398,7 @@ def _pr(data, url, files, skipped, mentions):
     if any(o.get('critical') or o['role'] in ('commits', 'files') for o in omitted):
         raise ValueError('Missing critical PR context')
     omitted.extend(dict(role='post-file', path=p, why=why) for p, why in skipped.items())
-    rounds, changes, filtered = _rounds(data, files, skipped, omitted)
+    rounds, changes, filtered = _rounds(data, files, skipped, omitted, restore)
     # A reviewer may appear in a bot's summary before their own review. Do not
     # preallocate aliases here: keep numbering in the original rendering order.
     participants = mentions.participants = {item['author'].lower() for group in (
@@ -481,14 +506,14 @@ def _pr(data, url, files, skipped, mentions):
 
 
 def _build(row, data):
-    url = _source(data, row)
+    url, restore = _source(data, row)
     files, skipped, sizes, language, stats = _files(data)
     mentions, aliases = Mentions(data['project']), {}
     if data['kind'] == 'repo':
         lines, fields = _repo(data, url, files, skipped, sizes, mentions)
         fields['retained_patches'] = []
     else:
-        lines, fields = _pr(data, url, files, skipped, mentions)
+        lines, fields = _pr(data, url, files, skipped, mentions, restore)
     domain = _domain(data, row)
     fields.update(domain=domain, type=_type(data, domain, language), primary_language=language,
                   is_truncated=bool(fields['assembly'].get('omitted_parts')), file_stats=stats)

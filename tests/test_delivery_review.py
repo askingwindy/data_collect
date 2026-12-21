@@ -1,6 +1,6 @@
-"""Opt-in delivery regressions; keep synthetic evidence in the engine test database.
+"""Offline companion-file tests and opt-in delivery regressions.
 
-Run only with DATACOLLECT_MYSQL_TESTS=1 and
+Run DeliveryReviewTests only with DATACOLLECT_MYSQL_TESTS=1 and
 DATACOLLECT_DB_NAME=datacollect_engine_test. Every test retains its own directory
 under work/engine-test; no real collection, network access or ledger cleanup.
 """
@@ -11,9 +11,11 @@ from contextlib import contextmanager
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from datacollect import delivery, sampling
 from datacollect.delivery import export_delivery, verify_delivery
+from datacollect.objects import Objects
 from scripts.audit_rebuild import audit
 from datacollect.selection import record_quality
 from datacollect.store import Store
@@ -27,6 +29,69 @@ class FixtureCounter:
 
     def count(self, text):
         return 32768
+
+
+class DeliveryFileTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name) / 'delivery' / 'fixture'
+        self.store = Mock(objects=Objects(tmp.name))
+        self.review = dict(part_no=1, line_no=1, review_id=7, sample_id='a' * 64, check_name='machine_quality')
+        self.store.query.return_value = [self.review]
+        self.batch = dict(batch_id=1, name='fixture', scope='simulation', directory='delivery/fixture',
+                          rows_per_part=1, status='internal_verified')
+        self.stats = dict(scope='simulation', rows=1, parts=1, file_bytes=100, total_tokens=32768,
+                          mean_tokens=32768, min_tokens=32768, exact_duplicate_excess=0,
+                          exact_duplicate_rate=0, file_counts={}, sampling=sampling.Sampling('fixture', []).summary())
+        delivery.documents(self.store, self.batch, self.stats, {})
+
+    def test_companion_csv_requires_valid_quotes_and_quality_rows_must_cover_batch(self):
+        path = self.folder / 'metadata.csv'
+        original = path.read_bytes()
+        # A permissive CSV parser silently turns this malformed field back into "dimension".
+        path.write_bytes(original.replace(b'dimension,', b'"dim"ension,', 1))
+        with self.assertRaisesRegex(ValueError, 'CSV'):
+            delivery.verify_documents(self.store, self.batch, self.stats, {})
+        path.write_bytes(original)
+        for rows in ([], [dict(self.review, line_no=2)], [dict(self.review, check_name='delivery_sampling')]):
+            self.store.query.return_value = rows
+            with self.assertRaises(ValueError):
+                delivery.quality_report(self.store, self.batch, self.stats)
+
+    def test_published_readme_is_diagnosed_only_with_matching_historical_report(self):
+        path = self.folder / 'README.md'
+        readme = path.read_text().replace(delivery.QUALITY_BASIS,
+            '对象来自限定清单，必须有独立质审通过依据与有效入选明细。合成测试只在独立测试库模拟。').replace(
+            delivery.QUALITY_SCOPE, '独立质审承担来源、隐私、禁收、深度及近重复判断并留据。')
+        path.write_text(readme)
+        with self.assertRaises(ValueError):
+            delivery.verify_documents(self.store, self.batch, dict(self.stats), {})
+        report = self.folder / '质检抽检报告.md'
+        report.write_text(report.read_text().replace('原件字节数及 SHA-256、许可摘要', '原件登记、许可摘要'))
+        delivery.verify_documents(self.store, self.batch, self.stats, {})
+        self.assertIn('readme_notice', self.stats)
+        self.assertEqual(self.stats['quality'], dict(machine_quality=1, independent_quality=0))
+        self.assertEqual(path.read_text(), readme)
+        with self.assertRaises(ValueError):
+            delivery.verify_documents(self.store, dict(self.batch, status='writing'), self.stats, {})
+
+    def test_incomplete_packages_and_unregistered_files_fail_readback(self):
+        self.store.query.return_value = [dict(self.batch, status='writing')]
+        with self.assertRaisesRegex(ValueError, 'completed export'):
+            verify_delivery(self.store, 'fixture', FixtureCounter())
+        for change in [dict(scope='real'), dict(directory='delivery/other')]:
+            self.store.query.return_value = [dict(self.batch, **change)]
+            with self.assertRaisesRegex(ValueError, 'directory or scope'):
+                verify_delivery(self.store, 'fixture', FixtureCounter())
+        (self.folder / 'part-000001.jsonl').touch()
+        self.store.query.side_effect = [[dict(part_no=1, status='writing')], []]
+        with self.assertRaisesRegex(ValueError, 'completed verification'):
+            delivery.scan(self.store, self.batch, FixtureCounter())
+        (self.folder / 'debug.log').touch()
+        self.store.query.side_effect = [[dict(part_no=1, status='complete')], []]
+        with self.assertRaisesRegex(ValueError, 'Unexpected file'):
+            delivery.scan(self.store, self.batch, FixtureCounter())
 
 
 @unittest.skipUnless(
@@ -259,6 +324,10 @@ class DeliveryReviewTests(unittest.TestCase):
         self.assertEqual(result['sampling']['random']['rows'], 0)
         report = (self.directory / 'delivery' / self.batch_name('delivery') / '质检抽检报告.md').read_text()
         self.assertIn('机器质审 2 条和独立质审 0 条', report)
+        self.assertEqual(result['quality'], dict(machine_quality=2, independent_quality=0))
+        readme = (self.directory / 'delivery' / self.batch_name('delivery') / 'README.md').read_text()
+        self.assertIn('机器质审不计入独立质审或人工抽检', readme)
+        self.assertNotIn('必须有独立质审通过依据', readme)
 
     def test_hold_resolved_between_machine_runs_still_requires_fresh_pass(self):
         from datacollect.machine_review import History, review_one, suspend_blocked
@@ -431,13 +500,19 @@ class DeliveryReviewTests(unittest.TestCase):
             retained = self.directory / row[key]
             data = retained.read_bytes()
             retained.write_bytes(b'X' + data[1:])
-            if key == 'rights_location':
+            try:
                 with self.assertRaises(ValueError):
                     verify_delivery(self.store, self.batch_name('delivery'), self.counter)
-            result = audit(self.store, [item], self.counter)
-            self.assertEqual(result['passed'], 0)
-            self.assertEqual(result['failures'][0]['stage'], 'rights' if key == 'rights_location' else 'rebuild')
-            retained.write_bytes(data)
+                result = audit(self.store, [item], self.counter)
+                self.assertEqual(result['passed'], 0)
+                self.assertEqual(result['failures'][0]['stage'], 'rights' if key == 'rights_location' else 'rebuild')
+            finally:
+                retained.write_bytes(data)
+        exists = self.store.objects.exists
+        with patch.object(self.store.objects, 'exists', side_effect=lambda key: key != row['raw_location'] and exists(key)):
+            with self.assertRaises(FileNotFoundError):
+                verify_delivery(self.store, self.batch_name('delivery'), self.counter)
+        self.assertEqual(path.read_bytes(), original)
 
     def test_personal_information_url_blocked_before_part_publication(self):
         item_id = self.fixture()
@@ -448,7 +523,7 @@ class DeliveryReviewTests(unittest.TestCase):
         self.assertFalse((self.directory/'delivery'/self.batch_name('delivery')/'part-000001.jsonl').exists())
 
     def test_invalid_unassigned_originals_do_not_block_independent_object(self):
-        for damage in ('same_size_change', 'missing_final', 'missing_raw'):
+        for damage in ('same_size_change', 'same_size_raw', 'missing_final', 'missing_raw'):
             with self.subTest(damage=damage):
                 bad=self.fixture(damage+'-bad.py')
                 good=self.fixture(damage+'-good.py')
@@ -462,6 +537,8 @@ class DeliveryReviewTests(unittest.TestCase):
                     body=read_bytes(path)
                     if path==text_path and damage=='same_size_change':
                         return body.replace(b'"alpha"',b'"bravo"')
+                    if path == raw_path and damage == 'same_size_raw':
+                        return b'X' + body[1:]
                     return body
                 # Limit damage to this export call. Persistent engine-test records
                 # and their originals remain readable for subsequent test runs.
@@ -524,10 +601,14 @@ class DeliveryReviewTests(unittest.TestCase):
         self.export(item)
         part = self.directory / 'delivery' / self.batch_name('delivery') / 'part-000001.jsonl'
         original = part.read_text()
-        for key, value in [('token_count', 32768.0), ('is_truncated', 0)]:
+        for key, value in [('token_count', 32768.0), ('is_truncated', 0), ('coverage', 1)]:
             with self.subTest(key=key):
                 obj = json.loads(original)
-                obj['meta'][key] = value
+                if key == 'coverage':
+                    assembly = obj['meta']['assembly']
+                    assembly[key] = value if type(assembly[key]) is float else float(value)
+                else:
+                    obj['meta'][key] = value
                 part.write_text(json.dumps(obj, ensure_ascii=False, separators=(',', ':')) + '\n')
                 with self.assertRaises(ValueError):
                     verify_delivery(self.store, self.batch_name('delivery'), self.counter)
@@ -538,14 +619,18 @@ class DeliveryReviewTests(unittest.TestCase):
         from datacollect import selection
         ids = [self.fixture(f'stream-{i}.py') for i in range(16)]
         name = self.batch_name('window')
+        originals = {row['raw_location'] for row in self.store.items(ids)}
         with patch.object(selection, 'build', wraps=selection.build) as clean_call, patch.object(
-                self.counter, 'count', wraps=self.counter.count) as count:
+                self.counter, 'count', wraps=self.counter.count) as count, patch.object(
+                self.store.objects, 'read', wraps=self.store.objects.read) as reads:
             self.assertEqual(export_delivery(self.store, name, ids, None, 16, self.counter)['rows'], 16)
             self.assertEqual(count.call_count, 16)
+            self.assertEqual(sum(call.args[0] in originals for call in reads.call_args_list), 32)
             with patch.object(self.store, 'query', wraps=self.store.query) as query:
                 verify_delivery(self.store, name, self.counter)
                 self.assertLess(query.call_count, 20)
             self.assertEqual(count.call_count, 32)
+            self.assertEqual(sum(call.args[0] in originals for call in reads.call_args_list), 48)
             self.assertEqual(clean_call.call_count, 0)
             result = audit(self.store, ids, self.counter, rate=0.25, seed=92)
             self.assertEqual(result['passed'], 4)

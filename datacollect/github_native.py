@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import re
 import time
 from http.client import IncompleteRead
@@ -11,7 +12,7 @@ from urllib.request import Request
 
 import urllib3
 
-from . import http_client
+from . import github_auth, http_client, reference
 from .http_client import Opener, graphql_throttled, record_graphql, server_delay, stats
 from .search_plan import NON_ENGINEERING, PROHIBITED
 from .source_filter import DOCUMENTS, PR_FILE_LIMIT, language_for, path_reason
@@ -59,8 +60,8 @@ def license_url(project, sha, path):
 
 
 def graphql(query, *, partial_aliases=(), repo_aliases=(), **variables):
-    if not os.getenv('DATACOLLECT_GITHUB_TOKEN'):
-        raise ValueError('GitHub GraphQL requires DATACOLLECT_GITHUB_TOKEN')
+    if not github_auth.has_credentials():
+        raise ValueError('GitHub GraphQL requires DATACOLLECT_GITHUB_TOKEN or DATACOLLECT_GITHUB_TOKENS_FILE')
     query = query.replace('{', '{rateLimit{cost remaining resetAt} ', 1)
     request = Request('https://api.github.com/graphql', json.dumps(
         dict(query=query, variables=variables)).encode())
@@ -99,8 +100,70 @@ def graphql(query, *, partial_aliases=(), repo_aliases=(), **variables):
 
 
 PAGE = 'totalCount pageInfo{hasNextPage endCursor}'
-REPO = '''id nameWithOwner isPrivate isFork isMirror isArchived description
+REPO = '''id nameWithOwner isPrivate isFork isMirror isArchived description licenseInfo{spdxId}
 defaultBranchRef{target{oid}} repositoryTopics(first:100){nodes{topic{name}}}'''
+REPO_LIGHT = 'id nameWithOwner isPrivate isFork isMirror'
+_REPO_META_CACHE = {}
+
+
+def pr_slim_mode():
+    return os.getenv('DATACOLLECT_PR_SLIM', '0') == '1'
+
+
+def clear_repo_meta_cache():
+    _REPO_META_CACHE.clear()
+
+
+def _repo_meta_ttl():
+    raw = os.getenv('DATACOLLECT_REPO_META_TTL', '86400').strip()
+    return int(raw) if raw.isdecimal() else 86400
+
+
+def _repo_meta_file(project, cache_dir):
+    if not cache_dir:
+        return None
+    owner, name = project_name(project).split('/')
+    return Path(cache_dir) / f'{owner}__{name}.json'
+
+
+def _read_repo_meta(project, expected_id, cache_dir=None):
+    ttl = _repo_meta_ttl()
+    if ttl <= 0 or not expected_id:
+        return None
+    now = time.time()
+    key = project_name(project)
+    entry = _REPO_META_CACHE.get(key)
+    if entry and entry['repo'].get('id') == expected_id and 0 <= now - entry['checked_at'] < ttl:
+        return entry['repo']
+    path = _repo_meta_file(key, cache_dir)
+    if path and path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding='utf-8'))
+            repo = loaded.get('repo') or {}
+            checked_at = float(loaded.get('checked_at', 0))
+            if repo.get('id') == expected_id and 'repositoryTopics' in repo and 0 <= now - checked_at < ttl:
+                _REPO_META_CACHE[key] = dict(checked_at=checked_at, repo=repo)
+                return repo
+        except (OSError, ValueError, TypeError):
+            pass
+    return None
+
+
+def _write_repo_meta(project, repo, cache_dir=None):
+    if _repo_meta_ttl() <= 0 or not isinstance(repo, dict) or not repo.get('id') or 'repositoryTopics' not in repo:
+        return
+    key = project_name(project)
+    entry = dict(checked_at=time.time(), repo=repo)
+    _REPO_META_CACHE[key] = entry
+    path = _repo_meta_file(key, cache_dir)
+    if path:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f'.{path.name}.{os.getpid()}')
+            tmp.write_text(json.dumps(entry, ensure_ascii=False), encoding='utf-8')
+            tmp.replace(path)
+        except OSError:
+            pass
 
 
 def public_project(repo):
@@ -222,6 +285,7 @@ def _blob_sizes(project, expressions, extras=()):
 
 def _signals(pr, sizes):
     """Only the first four file nodes are available during inventory."""
+    gate = reference.checks()
     connection_data = pr.get('files')
     files = connection_data.get('nodes') if isinstance(connection_data, dict) else None
     if not isinstance(files, list):
@@ -229,7 +293,8 @@ def _signals(pr, sizes):
     paths, measured = [], []
     for entry in files[:4]:
         path = entry.get('path') if isinstance(entry, dict) else None
-        if (not isinstance(path, str) or not path or path in paths or path_reason(path)
+        if (not isinstance(path, str) or not path or path in paths or path_reason(path, pr=True)
+                or (gate and gate.file_reject(path))
                 or entry.get('changeType') not in ('ADDED', 'MODIFIED', 'RENAMED')):
             continue
         size = sizes.get(pr['headRefOid'] + ':' + path)
@@ -348,6 +413,7 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
     elif line == 'repo':
         repo = repository_page([project])[project]
     else:
+        lightweight_used = False
         # Retry only the failed page request, before screening or publishing any rows.
         for attempt in range(1, http_client.MAX_ATTEMPTS + 1):
             try:
@@ -359,7 +425,15 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
                 delay = http_client.retry_delay(error, attempt)
                 if delay is None or delay > http_client.MAX_WAIT:
                     raise
+                if isinstance(error, HTTPError) and error.code in (502, 504):
+                    # A timed-out diff is not evidence of a small change. Keep the cursor,
+                    # fetch identifiers only and let the normal detail reader recover all fields.
+                    query = query[:query.index('nodes{number mergedAt')] + (
+                        'nodes{number mergedAt headRefOid}}}}')
+                    lightweight_used = True
                 http_client._wait(delay)
+        if lightweight_used and page_info is not None:
+            page_info['lightweight_page'] = True
     project = public_project(repo)
     if not isinstance(repo.get('id'), str) or not repo['id'].strip():
         raise ValueError('Missing GitHub repository identity')
@@ -522,7 +596,21 @@ def first_pages(rows):
     return pages
 
 
-def _pull_fields(sizes):
+SLIM_FIRST = {'comments': 15, 'reviews': 10, 'reviewThreads': 6, 'closingIssuesReferences': 5}
+SLIM_CONNECTIONS = {
+    'comments': COMMENT,
+    'reviews': COMMENT + ' commit{oid} state submittedAt',
+    'closingIssuesReferences': 'id number title body author{login} url repository{nameWithOwner isPrivate}',
+    'reviewThreads': 'id comments(first:5){' + PAGE + ' nodes{' + COMMENT + ' path originalCommit{oid} diffHunk}}',
+}
+PULL_HEADER_SLIM = '''{ id number title body author{login} createdAt closedAt
+    state merged mergedAt baseRefOid mergeCommit{oid} headRefOid changedFiles commits{totalCount} '''
+
+
+def _pull_fields(sizes, *, slim=False):
+    if slim:
+        fields = [connection(key, body, first=SLIM_FIRST[key]) for key, body in SLIM_CONNECTIONS.items()]
+        return PULL_HEADER_SLIM + ' '.join(fields) + '}'
     fields = []
     for key, body in CONNECTIONS.items():
         size = sizes.get(key, 100)
@@ -536,18 +624,39 @@ def _pull_fields(sizes):
     return PULL_HEADER + ' '.join(fields) + '}'
 
 
-def _repository(project, numbers, rows=()):
+def _repository(project, numbers, rows=(), *, cache_dir=None, slim=False):
     owner, name = project.split('/')
     aliases = [f'p{n}' for n in numbers] if len(numbers) > 1 else []
-    fields = [REPO]
+    expected_ids = {json.loads(r.get('boundary_note') or '{}').get('repository_id') for r in rows} - {None}
+    cached = _read_repo_meta(project, next(iter(expected_ids)), cache_dir) if (numbers and len(expected_ids) == 1) else None
+    repo_fields = REPO_LIGHT if cached else REPO
+    fields = [repo_fields]
     for i, (number, sizes) in enumerate(zip(numbers, first_pages(rows), strict=True)):
         prefix = aliases[i] + ':' if aliases else ''
-        fields.append(f'{prefix}pullRequest(number:{number})' + _pull_fields(sizes))
+        fields.append(f'{prefix}pullRequest(number:{number})' + _pull_fields(sizes, slim=slim))
     query = 'query($o:String!, $n:String!){repository(owner:$o,name:$n){' + ' '.join(fields) + '}}'
     repo = graphql(query, o=owner, n=name, partial_aliases=aliases)['repository']
+    if cached:
+        if repo.get('id') == cached['id']:
+            repo = dict(cached, **repo)
+        else:
+            # Identity changed relative to the inventory-pinned cache; drop stale cache
+            # and let caller-side identity checks reject without an extra API call.
+            _REPO_META_CACHE.pop(project_name(project), None)
+            return repo
     if public_project(repo) != project:
         raise ValueError('Repository changed canonical name')
+    if 'repositoryTopics' in repo:
+        _write_repo_meta(project, repo, cache_dir)
     return repo
+
+
+def _pull_request(row, repo, field):
+    # A repository name and PR number can both be reused after a deletion.
+    expected = json.loads(row.get('boundary_note') or '{}').get('repository_id')
+    if expected is not None and repo.get('id') != expected:
+        raise ValueError('Repository identity changed after inventory')
+    return repo.get(field)
 
 
 def prefetch_details(rows):
@@ -567,16 +676,24 @@ def prefetch_details(rows):
     if len(numbers) > MAX_PR_BATCH or len(set(numbers)) != len(numbers):
         return
     before = stats(local=True)
+    cache_dir = os.getenv('DATACOLLECT_REPO_META_DIR') or (
+        Path(os.environ['DATACOLLECT_WORK_ROOT']) / 'repo-meta' if os.getenv('DATACOLLECT_WORK_ROOT') else None)
     try:
-        repo = _repository(project, numbers, rows)
+        repo = _repository(project, numbers, rows, cache_dir=cache_dir, slim=pr_slim_mode())
     except Exception as exc:
         # A transport error, unscoped error or throttle must not fan out into N retries.
         for row in rows:
             row['_detail_error'] = exc
     else:
+        verified = []
         for row, number in zip(rows, numbers):
-            row['_batch_numbers'] = numbers
-            pr = repo.get(f'p{number}')
+            try:
+                pr = _pull_request(row, repo, f'p{number}')
+            except ValueError as exc:
+                row['_detail_error'] = exc
+                continue
+            verified.append(number)
+            row['_batch_numbers'] = verified
             if isinstance(pr, dict) and type(pr.get('number')) is int and pr['number'] == number:
                 row['_detail'] = (repo, pr)
             else:
@@ -658,18 +775,37 @@ def changed_paths(entries, expected):
     return list(files.values()), replacements
 
 
-def pull_material(pr, counts):
+def pull_material(pr, counts, *, git=None, slim=False):
     if not pr['merged'] or not pr['mergedAt'] or pr['state'] != 'MERGED':
         raise ValueError('PR is not verified as merged')
     if detail := _over_limit(pr):
         raise PullLimit('over_limit', detail)
-    parts = {k: pages(pr, 'PullRequest', k, v, counts) for k, v in CONNECTIONS.items()}
-    commits = [item['commit'] for item in parts['commits']]
+    merge = (pr.get('mergeCommit') or {}).get('oid')
+    if slim and ('files' not in pr or 'nodes' not in (pr.get('commits') or {})):
+        from .git_material import ReconstructionMismatch
+        parts = {k: pages(pr, 'PullRequest', k, v, counts)
+                 for k, v in SLIM_CONNECTIONS.items()}
+        expected_commits = (pr.get('commits') or {}).get('totalCount')
+        try:
+            if git is None:
+                raise ReconstructionMismatch('No Git reader provided for slim PR reconstruction')
+            commits, files_raw = git.reconstruct_pr(
+                pr.get('baseRefOid'), pr['headRefOid'], merge, expected_commits, pr['changedFiles'])
+            counts['_git_reconstruct'] = 'used'
+        except ReconstructionMismatch as exc:
+            counts['_git_reconstruct'] = 'fallback'
+            counts['_git_reconstruct_reason'] = str(exc)[:200]
+            node = {'id': pr['id']}
+            commits = [item['commit'] for item in pages(node, 'PullRequest', 'commits', CONNECTIONS['commits'], counts)]
+            files_raw = pages(node, 'PullRequest', 'files', CONNECTIONS['files'], counts)
+    else:
+        parts = {k: pages(pr, 'PullRequest', k, v, counts) for k, v in CONNECTIONS.items()}
+        commits = [item['commit'] for item in parts['commits']]
+        files_raw = parts['files']
     if not commits or commits[-1]['oid'] != pr['headRefOid']:
         raise ValueError('Missing PR HEAD commit or changed file evidence')
-    files, replacements = changed_paths(parts['files'], pr['changedFiles'])
+    files, replacements = changed_paths(files_raw, pr['changedFiles'])
     issues, inline = [], []
-    merge = (pr.get('mergeCommit') or {}).get('oid')
     for issue in parts['closingIssuesReferences']:
         if issue['repository']['isPrivate']:
             raise ValueError('Linked issue is not public')
@@ -719,6 +855,12 @@ def _prefetch(store, row, git, number, head):
 def _repo_source(row):
     """Use only a fresh original-site inventory bound to this exact pinned repository."""
     saved = json.loads(row.get('boundary_note') or '{}').get('inventory')
+    if saved and saved.get('mode') == 'ls-remote':
+        if saved.get('project') != row['project'] or saved.get('sha') != row['url'].rsplit('/', 1)[-1]:
+            raise ValueError('Repository ls-remote inventory differs from the registered identity or commit')
+        repo = dict(id=None, nameWithOwner=row['project'], description=None,
+                    repositoryTopics={'nodes': []}, _inventory_mode='ls-remote')
+        return repo, saved['checked_at']
     if saved:
         repo = saved['repository']
         if (not repo.get('id') or public_project(repo) != row['project'] or
@@ -741,7 +883,7 @@ def _usage(before, after):
 
 def collect(store, row):
     from .assembly import DOMAINS
-    from .git_material import GitObjects
+    from .git_material import GitObjects, fetch_codeload_repo
     project, kind = row['project'], row['kind']
     if kind == 'pr':
         number = int(row['native_key'].split('/')[1])
@@ -750,6 +892,7 @@ def collect(store, row):
         before[field] -= amount
     counts = {}
     git = GitObjects(store.work, project)
+    cache_dir = os.getenv('DATACOLLECT_REPO_META_DIR') or (store.work / 'repo-meta' if store.work else None)
     try:
         if '_detail_error' in row:
             raise row.pop('_detail_error')
@@ -759,14 +902,18 @@ def collect(store, row):
         elif '_detail' in row:
             repo, pr = row.pop('_detail')
         else:
-            repo = _repository(project, [number], [row])
-            pr = repo.get('pullRequest')
+            repo = _repository(project, [number], [row], cache_dir=cache_dir, slim=pr_slim_mode())
+            pr = _pull_request(row, repo, 'pullRequest')
         source = dict(kind=kind, project=project, description=repo['description'],
                       topics=[n['topic']['name'] for n in repo['repositoryTopics']['nodes']])
+        if repo.get('_inventory_mode') == 'ls-remote':
+            source['github_api_metadata'] = False
+        if 'licenseInfo' in repo:
+            source['repository_spdx'] = (repo['licenseInfo'] or {}).get('spdxId')
         if kind == 'pr':
             if not pr or type(pr.get('number')) is not int or pr['number'] != number:
                 raise ValueError('Unexpected pull request identity')
-            detail, commits, files = pull_material(pr, counts)
+            detail, commits, files = pull_material(pr, counts, git=git, slim=pr_slim_mode())
             source.update(detail)
             _prefetch(store, row, git, number, detail['sha'])
         else:
@@ -776,21 +923,44 @@ def collect(store, row):
             source['domain'] = row['domain']
         elif row.get('_repo_label'):
             source['domain'] = row['_repo_label']['domain']
-        git.read(source, commits, files)
+        reconstruct_state = counts.pop('_git_reconstruct', None)
+        reconstruct_reason = counts.pop('_git_reconstruct_reason', None)
+        codeload_bytes = None
+        if kind == 'repo' and os.getenv('DATACOLLECT_REPO_TRANSPORT', 'git') == 'codeload':
+            loaded = fetch_codeload_repo(store.work, project, source['sha'])
+            codeload_bytes = loaded['compressed_bytes']
+            source.update(files=loaded['files'], licenses=loaded['licenses'],
+                          first_date_basis=loaded['first_date_basis'])
+        else:
+            git.read(source, commits, files)
         witness = source['licenses'][0]
         rights = witness['text'].encode()
         raw = json.dumps(source, ensure_ascii=False, separators=(',', ':')).encode()
+        retrieval = ('git ls-remote and fixed Git objects' if repo.get('_inventory_mode') == 'ls-remote'
+                     else 'GitHub GraphQL and fixed Git objects')
+        if codeload_bytes is not None:
+            retrieval = ('git ls-remote and codeload archive' if repo.get('_inventory_mode') == 'ls-remote'
+                         else 'GitHub GraphQL and codeload archive')
         proof = dict(sha=source['sha'], license_path=witness['path'], license_paths=[l['path'] for l in source['licenses']],
                      pages=counts, file_count=len(source['files']), commit_count=len(commits), git_fetches=git.fetches,
-                     **_usage(before, stats(local=True)), retrieval='GitHub GraphQL and fixed Git objects')
+                     **_usage(before, stats(local=True)), retrieval=retrieval)
+        if codeload_bytes is not None:
+            proof['codeload_compressed_bytes'] = codeload_bytes
+        if reconstruct_state == 'used':
+            proof['git_reconstruct'] = True
+        elif reconstruct_state == 'fallback':
+            proof['git_reconstruct_fallback'] = True
+            proof['git_reconstruct_reason'] = reconstruct_reason
         if checked_at is not None:
-            proof.update(retrieval='GitHub inventory and fixed Git objects',
+            proof.update(retrieval=retrieval if repo.get('_inventory_mode') == 'ls-remote'
+                         else 'GitHub inventory and fixed Git objects',
                          repository_id=repo['id'], inventory_checked_at=checked_at)
         if row.get('_prefetch_failed'):
             proof['prefetch_failed'] = True
         if row.get('_detail_fallback'):
             proof['graphql_fallback'] = True
         if kind == 'pr':
+            proof['repository_id'] = repo['id']
             proof.update({key: source[key] for key in ('merged_at', 'created_at', 'closed_at', 'merge_sha')})
         else:
             proof['first_date_basis'] = source['first_date_basis']

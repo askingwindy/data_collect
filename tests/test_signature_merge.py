@@ -108,6 +108,34 @@ class IndexTests(unittest.TestCase):
 @unittest.skipUnless(os.getenv('DATACOLLECT_MYSQL_TESTS') == '1' and
                      os.getenv('DATACOLLECT_DB_NAME') == 'datacollect_engine_test', 'Isolated MySQL only')
 class MergeTests(unittest.TestCase):
+    def test_invalid_signature_needs_rebuild_merge_and_explicit_review(self):
+        from datacollect.text_review import resolve_text, text_issues
+
+        number = self.native('fixture/damaged', 1)
+        self.db.execute('UPDATE data_text_signature SET sig_blob=%s WHERE text_id=%s', (b'bad', number))
+        self.assertEqual(self.merge()['malformed'], [number])
+        issue, = text_issues(self.db, number)[0]
+        self.assertEqual(issue['check_name'], 'invalid_signature')
+
+        def resolve():
+            return resolve_text(self.db, number, 'independent', 'fixture', 'verified', review_id=issue['review_id'])
+
+        with self.assertRaisesRegex(ValueError, 'Rebuild and merge'):
+            resolve()
+        dedup.rebuild_index(self.db, workers=1)
+        with self.assertRaisesRegex(ValueError, 'Rebuild and merge'):
+            resolve()
+        self.native('fixture/damaged', None)
+        self.assertEqual(self.merge()['queued_cpu'], 1)
+        self.assertEqual(text_issues(self.db, number)[0], [issue])
+        dedup.hold(self.db, number, None, 'hot_bucket', 'another finding')
+        state, = resolve()['texts']
+        self.assertTrue(state['open_pair'])
+        self.assertEqual(state['content_status'], 'pending_human')
+        self.assertEqual([r['check_name'] for r in text_issues(self.db, number)[0]], ['hot_bucket'])
+        with self.assertRaisesRegex(ValueError, 'unresolved'):
+            resolve()
+
     def test_pending_only_rebuild_leaves_index_empty_and_buffer_unacknowledged(self):
         pending = self.native('fixture/pending', 1)
         self.db.execute('UPDATE data_text_signature SET sig_blob=%s WHERE text_id=%s', (bytes(496), pending))
@@ -262,6 +290,23 @@ class MergeTests(unittest.TestCase):
         self.db.execute("UPDATE data_text SET dedup_state='checked'")
         self.assertEqual(dedup.dispatch(self.db, {(a,b):dict(logic=1)}), 1)
         self.assertEqual(pair_review.verify_one(self.db,'cpu')['status'], 'done')
+
+    def test_cross_line_without_band_hit_in_either_order(self):
+        for i, (first, second) in enumerate([(None, 7), (8, None)]):
+            project = f'example/order{i}'
+            a = self.native(project, first)
+            self.db.execute('UPDATE data_text_signature SET sig_blob=%s WHERE text_id=%s',
+                            (SIGNATURE_TAG + bytes([10+i]) * 112, a))
+            self.merge()
+            b = self.native(project, second)
+            self.db.execute('UPDATE data_text_signature SET sig_blob=%s WHERE text_id=%s',
+                            (SIGNATURE_TAG + bytes([20+i]) * 112, b))
+            self.assertEqual(self.merge()['queued_cpu'], 1)
+            task = self.tasks()[-1]
+            self.assertEqual((task['text_id_a'], task['text_id_b']), (a,b))
+            self.assertTrue(json.loads(task['hit_summary'])['cross_line'])
+            self.assertEqual(self.merge()['batch'], 0)
+            self.assertEqual(len(self.tasks()), i+1)
 
     def test_new_cross_line_pair_uses_sha_priority_and_whole_text(self):
         a, b = self.native('example/demo', 12), self.native('example/demo', None)

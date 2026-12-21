@@ -73,8 +73,26 @@ def project_yield(store, kind):
     if kind not in LINES:
         raise ValueError('Choose pr or repo')
     scope = 'simulation' if store.simulation else 'real'
+    # Aggregate traffic before joining candidate and delivery rows. Retries
+    # contribute their own costs but never multiply the finished population.
     rows = store.query("""
+        WITH traffic AS (
+            SELECT c.source_id, a.outcome, a.requests,
+                   JSON_VALUE(a.boundary_note,'$.graphql_cost' RETURNING UNSIGNED) AS cost,
+                   JSON_VALUE(a.boundary_note,'$.graphql_requests' RETURNING UNSIGNED) AS calls,
+                   JSON_VALUE(a.boundary_note,'$.graphql_unknown' RETURNING UNSIGNED) AS unpriced
+            FROM data_collection_attempt a JOIN data_candidate c USING(item_id)
+            WHERE c.kind=%s AND a.ended_at IS NOT NULL AND (a.requests>0 OR a.outcome='interrupted')
+        ), spent AS (
+            SELECT source_id, SUM(IF(requests>0,COALESCE(cost,0),0)) AS points,
+                   SUM(IF(requests>0,COALESCE(unpriced,0),0)) AS unknown_calls,
+                   SUM(cost IS NULL OR calls IS NULL OR unpriced IS NULL) AS unmetered
+            FROM traffic GROUP BY source_id
+        )
         SELECT r.project, COUNT(*) AS registered,
+               COALESCE(MAX(spent.points),0) AS graphql_cost,
+               COALESCE(MAX(spent.unknown_calls),0) AS graphql_unknown,
+               COALESCE(MAX(spent.unmetered),0) AS unmetered_attempts,
                SUM(c.status NOT IN ('queued','working')) AS finished,
                SUM(c.status='failed') AS failed,
                SUM(c.status='pending_review') AS pending_review,
@@ -89,6 +107,7 @@ def project_yield(store, kind):
                COUNT(b.batch_id) AS internal_verified
         FROM data_source_registry r
         JOIN data_candidate c USING(source_id)
+        LEFT JOIN spent ON spent.source_id=r.source_id
         LEFT JOIN data_text t ON t.text_id=c.text_id
         LEFT JOIN data_selection x ON x.item_id=c.item_id AND x.text_id=c.text_id
         LEFT JOIN data_review q ON q.review_id=x.review_id AND q.item_id=x.item_id AND q.text_id=x.text_id
@@ -101,7 +120,7 @@ def project_yield(store, kind):
         GROUP BY r.source_id,r.project
         ORDER BY internal_verified/NULLIF(finished,0) DESC, reached_min/NULLIF(finished,0) DESC,
                  finished DESC, r.project
-        """, (scope, kind))
+        """, (kind, scope, kind))
     for row in rows:
         for key in ('reached_min', 'internal_verified'):
             row[key + '_pct'] = round(100 * row[key] / row['finished'], 3) if row['finished'] else None

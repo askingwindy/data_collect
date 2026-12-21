@@ -17,6 +17,8 @@ from urllib.request import Request, getproxies, proxy_bypass
 
 import urllib3
 
+from . import github_auth
+
 MAX_ATTEMPTS = 3
 MAX_WAIT = 60
 _next = {}
@@ -44,6 +46,14 @@ def _wait(seconds):
         time.sleep(seconds)
     elif stop.wait(seconds):
         raise InterruptedError('Discovery stopped')
+
+
+def token_pool_active():
+    return bool((os.getenv('DATACOLLECT_GITHUB_TOKENS_FILE') or '').strip())
+
+
+def token_stats():
+    return github_auth.token_stats()
 
 
 def stats(*, local=False):
@@ -178,6 +188,16 @@ def _github_rate_message(response):
 def _remember_limit(url, response):
     """Honor an explicit primary quota even on the last successful response."""
     headers = response.headers
+    tid = getattr(_thread, 'token_id', None)
+    pool_mode = token_pool_active() and bool(tid)
+    if pool_mode and response.status in (200, 403, 429):
+        rem_raw = headers.get('X-RateLimit-Remaining')
+        reset_raw = headers.get('X-RateLimit-Reset') or ''
+        github_auth.update_token_state(
+            tid,
+            remaining=int(rem_raw) if (rem_raw or '').isdecimal() else None,
+            reset_at=float(reset_raw) if reset_raw.isdecimal() else None,
+        )
     delay = server_delay(headers)
     if delay is None and (response.status == 429 or (
             response.status == 403 and urlsplit(url).hostname == 'api.github.com' and _github_rate_message(response))):
@@ -185,14 +205,25 @@ def _remember_limit(url, response):
     if not delay:
         return delay
     resource = _resource(url)
-    if (resource and headers.get('X-RateLimit-Resource') == resource
-            and headers.get('X-RateLimit-Remaining') == '0'
-            and (headers.get('X-RateLimit-Reset') or '').isdecimal()
-            and not headers.get('Retry-After') and response.status in (200, 403, 429)):
-        _host_delay('api.github.com.' + resource, delay, cooldown=True)
+    primary_exhausted = (
+        resource and headers.get('X-RateLimit-Resource') == resource
+        and headers.get('X-RateLimit-Remaining') == '0'
+        and (headers.get('X-RateLimit-Reset') or '').isdecimal()
+        and not headers.get('Retry-After') and response.status in (200, 403, 429)
+    )
+    if primary_exhausted:
+        if pool_mode:
+            github_auth.update_token_state(tid, remaining=0, cooldown_until=time.time() + delay)
+            github_auth.record_usage(tid, throttles=1)
+        else:
+            _host_delay('api.github.com.' + resource, delay, cooldown=True)
     elif response.status in (200, 403, 408, 429, 500, 502, 503, 504):
-        # Unknown limits and explicit Retry-After apply to the whole host.
-        _host_delay(urlsplit(url).hostname, delay, cooldown=True)
+        if pool_mode and response.status in (403, 429) and not headers.get('Retry-After'):
+            github_auth.update_token_state(tid, cooldown_until=time.time() + delay)
+            github_auth.record_usage(tid, throttles=1)
+        else:
+            # Unknown limits and explicit Retry-After apply to the whole host.
+            _host_delay(urlsplit(url).hostname, delay, cooldown=True)
     return delay
 
 
@@ -205,26 +236,49 @@ def record_graphql(limit):
     if not isinstance(limit, dict):
         return
     cost, remaining, reset = limit.get('cost'), limit.get('remaining'), limit.get('resetAt')
+    tid = getattr(_thread, 'token_id', None)
     if type(cost) is int and cost >= 0:
         _count('graphql_cost', cost)
         _count('graphql_priced', 1)
+        if tid:
+            github_auth.record_usage(tid, graphql_cost=cost)
     with _lock:
         _quota.update(cost=cost, remaining=remaining, resetAt=reset)
-    if remaining == 0:
+    reset_ts = None
+    if reset:
         try:
-            wait = math.ceil(datetime.fromisoformat(reset).timestamp() - time.time())
+            reset_ts = datetime.fromisoformat(reset).timestamp()
         except (ValueError, TypeError):
-            wait = MAX_WAIT
+            reset_ts = None
+    if token_pool_active() and tid:
+        cooldown = None
+        if remaining == 0:
+            wait = math.ceil(reset_ts - time.time()) if reset_ts is not None else MAX_WAIT
+            cooldown = time.time() + max(1, wait)
+        github_auth.update_token_state(tid, remaining=remaining if type(remaining) is int else None,
+                                       reset_at=reset_ts, cooldown_until=cooldown)
+        return
+    if remaining == 0:
+        wait = math.ceil(reset_ts - time.time()) if reset_ts is not None else MAX_WAIT
         if wait > 0:
             _host_delay('api.github.com.graphql', wait, cooldown=True)
 
 
 def graphql_throttled(url, headers):
     """GitHub can report throttling in a successful HTTP response."""
+    tid = getattr(_thread, 'token_id', None)
+    pool_mode = token_pool_active() and bool(tid)
     delay = server_delay(headers)
     if delay is None:
         delay = MAX_WAIT
-        _host_delay(urlsplit(url).hostname, delay, cooldown=True)
+        if pool_mode:
+            github_auth.update_token_state(tid, cooldown_until=time.time() + delay)
+            github_auth.record_usage(tid, throttles=1)
+        else:
+            _host_delay(urlsplit(url).hostname, delay, cooldown=True)
+    elif pool_mode and not headers.get('Retry-After'):
+        github_auth.update_token_state(tid, remaining=0, cooldown_until=time.time() + delay)
+        github_auth.record_usage(tid, throttles=1)
     error = HTTPError(url, 429, 'GitHub GraphQL rate limited', headers, None)
     error.close()
     error.retry_after = delay
@@ -233,7 +287,11 @@ def graphql_throttled(url, headers):
 
 def github_wait(resource):
     """Seconds until a GitHub resource is available. No slot consumed."""
-    return max(0, _host_delay('api.github.com'), _host_delay('api.github.com.' + resource))
+    host_wait = max(0, _host_delay('api.github.com'))
+    if token_pool_active() and resource == 'graphql':
+        _, _, token_wait = github_auth.select_token(resolve=False)
+        return max(host_wait, token_wait)
+    return max(host_wait, _host_delay('api.github.com.' + resource))
 
 
 def _pace(url):
@@ -302,39 +360,62 @@ class Opener:
             if target.scheme != 'https':
                 raise ValueError('Expected HTTPS source')
             headers = {'User-Agent': 'DataCollect', 'Accept-Encoding': 'identity'}
-            token = os.getenv('DATACOLLECT_GITHUB_TOKEN')
-            if target.netloc == 'api.github.com' and token:
-                if not token.isascii() or not token.isprintable():
-                    raise ValueError('Invalid DATACOLLECT_GITHUB_TOKEN')
-                headers['Authorization'] = 'Bearer ' + token
             if request.data is not None:
                 if url != 'https://api.github.com/graphql':
                     raise ValueError('Unexpected GraphQL endpoint')
                 headers['Content-Type'] = 'application/json'
-            proxy = None if proxy_bypass(target.hostname) else getproxies().get('https')
-            pool = _pool(proxy)
-            _pace(url)
-            _count('requests', 1)
-            if url == 'https://api.github.com/graphql':
-                _count('graphql_requests', 1)
-            raw = pool.request(request.get_method(), url, headers=headers, timeout=timeout, retries=False,
-                               **({'body': request.data} if request.data is not None else {}),
-                               redirect=False, preload_content=False, decode_content=False)
-            response = Response(raw, url)
-            if raw.status == 200:
-                if target.hostname == 'api.github.com':
-                    _remember_limit(url, response)
-                return response
-            with response:
-                if (self.redirect and raw.status in (301, 302, 303, 307, 308)
-                        and raw.headers.get('Location') and hop < 3):
-                    request = self.redirect.redirect_request(
-                        request, raw, raw.status, raw.reason, response.headers, urljoin(url, raw.headers['Location']))
-                    continue
-                error = HTTPError(url, raw.status, raw.reason, response.headers, None)
-                error.close()
-                error.retry_after = _remember_limit(url, response)
-                raise error
+            is_api = target.netloc == 'api.github.com'
+            pool_mode = is_api and token_pool_active()
+            tried = set()
+            while True:
+                _thread.token_id = None
+                if pool_mode:
+                    tid, token, wait = github_auth.select_token(exclude=tried)
+                    if token is None:
+                        raise HostDeferred(url, max(wait, 1))
+                    _thread.token_id = tid
+                    headers['Authorization'] = 'Bearer ' + token
+                    tried.add(tid)
+                elif is_api:
+                    token = os.getenv('DATACOLLECT_GITHUB_TOKEN')
+                    if token:
+                        if not token.isascii() or not token.isprintable():
+                            raise ValueError('Invalid DATACOLLECT_GITHUB_TOKEN')
+                        _thread.token_id = 'default'
+                        headers['Authorization'] = 'Bearer ' + token
+                proxy = None if proxy_bypass(target.hostname) else getproxies().get('https')
+                pool = _pool(proxy)
+                _pace(url)
+                _count('requests', 1)
+                if getattr(_thread, 'token_id', None):
+                    github_auth.record_usage(_thread.token_id, requests=1)
+                if url == 'https://api.github.com/graphql':
+                    _count('graphql_requests', 1)
+                raw = pool.request(request.get_method(), url, headers=headers, timeout=timeout, retries=False,
+                                   **({'body': request.data} if request.data is not None else {}),
+                                   redirect=False, preload_content=False, decode_content=False)
+                response = Response(raw, url)
+                if raw.status == 200:
+                    if target.hostname == 'api.github.com':
+                        _remember_limit(url, response)
+                    return response
+                with response:
+                    if (self.redirect and raw.status in (301, 302, 303, 307, 308)
+                            and raw.headers.get('Location') and hop < 3):
+                        request = self.redirect.redirect_request(
+                            request, raw, raw.status, raw.reason, response.headers, urljoin(url, raw.headers['Location']))
+                        break
+                    error = HTTPError(url, raw.status, raw.reason, response.headers, None)
+                    error.close()
+                    error.retry_after = _remember_limit(url, response)
+                    # Rotate only on token-level throttle/exhaustion, never on 401/permission 403.
+                    if (pool_mode and raw.status in (403, 429) and error.retry_after is not None
+                            and not response.headers.get('Retry-After')):
+                        next_tid, _, _ = github_auth.select_token(exclude=tried, resolve=False)
+                        if next_tid is not None:
+                            github_auth.record_usage(_thread.token_id, switches=1)
+                            continue
+                    raise error
 
 
 def get_stream(url, consume):

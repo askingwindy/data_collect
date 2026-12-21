@@ -74,7 +74,8 @@ class LocalFixes(unittest.TestCase):
         self.assertFalse(_dual_license({'files': []}, grants))
         self.assertFalse(_dual_license(data, dict(grants, **{'LICENSE-MIT': 'MIT'})))
         self.assertFalse(_conflicting_terms('# SPDX-License-Identifier: MIT OR Apache-2.0\n', 'Apache-2.0 OR MIT'))
-        self.assertTrue(_conflicting_terms('# SPDX-License-Identifier: GPL-3.0 OR MIT\n', 'Apache-2.0 OR MIT'))
+        self.assertFalse(_conflicting_terms('# SPDX-License-Identifier: GPL-3.0 OR MIT\n', 'Apache-2.0 OR MIT'))
+        self.assertTrue(_conflicting_terms('# SPDX-License-Identifier: GPL-3.0 AND MIT\n', 'Apache-2.0 OR MIT'))
         cargo = '[package]\nname="sample"\nlicense="MIT OR Apache-2.0"\n'
         options = dict(rights=MIT, witness='LICENSE-MIT',
                        extra_licenses=[dict(path='LICENSE-APACHE', text=apache)])

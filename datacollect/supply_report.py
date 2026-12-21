@@ -12,9 +12,10 @@ METRICS = """
 discovered target registered attempted attempts deferred_attempts retries failed_attempts requests bytes_in
 rights_requests rights_bytes_in rights_cache_hits network_requests network_bytes retry_requests retry_bytes
 complete complete_bytes counted below_32000 over_limit platform_truncated qualified no_count failed_no_count
+platform_limit single_file_omitted record_too_big process_budget missing_root_license
 screen_passed exact_excess unique_texts pending_merge checked pending_human pending_dedup
 pending_quality pending_rights source_holds quality_passed quality_rejected selected
-assigned internal_verified correction_required ready_for_quality machine_selected independent_selected machine_deferred
+assigned internal_verified correction_required ready_for_quality machine_selected independent_selected machine_deferred machine_rejected
 """.split()
 
 
@@ -63,11 +64,25 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
     if row['raw_location'] and row['rights_location']:
         stats['complete'] += 1
         stats['complete_bytes'] += row['expected_bytes']
-    for reason in ('over_limit', 'platform_truncated'):
-        if note.get(reason) is True:
-            stats[reason] += 1
-            stats['counted' if count is not None else 'no_count'] += 1
-            return reason
+    omitted_parts = (note.get('assembly') or {}).get('omitted_parts') or []
+    if any(isinstance(part, dict) and part.get('why') == 'oversize' for part in omitted_parts):
+        stats['single_file_omitted'] += 1
+    limit_kind = note.get('limit_kind')
+    if limit_kind in ('platform_limit', 'record_too_big', 'process_budget'):
+        stats[limit_kind] += 1
+    elif note.get('process_budget_exceeded') is True:
+        stats['process_budget'] += 1
+    if note.get('missing_root_license') is True:
+        stats['missing_root_license'] += 1
+    if (note.get('over_limit') is True or limit_kind in ('platform_limit', 'record_too_big')
+            or (status == 'rejected' and 'record_too_big' in (row.get('reason') or ''))):
+        stats['over_limit'] += 1
+        stats['counted' if count is not None else 'no_count'] += 1
+        return 'over_limit'
+    if note.get('platform_truncated') is True:
+        stats['platform_truncated'] += 1
+        stats['counted' if count is not None else 'no_count'] += 1
+        return 'platform_truncated'
     if count is None:
         stats['no_count'] += 1
         stats['failed_no_count'] += status == 'failed'
@@ -97,6 +112,7 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
     if selected:
         stats['machine_selected' if row['_quality_method'] == 'machine_quality' else 'independent_selected'] += 1
     stats['machine_deferred'] += int(row.get('_machine_deferred', False))
+    stats['machine_rejected'] += int(row.get('_machine_rejected', False))
     if assignment and assignment['batch_id']:
         stats['assigned'] += 1
         stats['internal_verified'] += bool(assignment['verified'])
@@ -268,6 +284,9 @@ def _reconcile(store, directory=None):
                 row['_quality_method'] = quality_method
                 row['_machine_deferred'] = quality is None and any(
                     h['check_name'] == 'machine_screen' and h['result'] == 'needs_review'
+                    and h['text_id'] == number for h in reviews)
+                row['_machine_rejected'] = quality is None and any(
+                    h['check_name'] == 'machine_screen' and h['result'] == 'rejected'
                     and h['text_id'] == number for h in reviews)
                 if assignments[item]['selected'] and (not q or assignments[item]['selected'] != q['review_id']):
                     row['_blocked'] = True

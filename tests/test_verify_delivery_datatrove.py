@@ -179,7 +179,7 @@ class IndependentAuditTests(unittest.TestCase):
             a, b, out = [Path(tmp)/name for name in ('a','b','out')]
             for folder in (a,b):
                 folder.mkdir()
-                (folder/'part-1.jsonl').touch()
+                (folder / ('part-1.jsonl' if folder == a else '原生代码长文_00002.jsonl')).touch()
             report = dict(residual=dict(extra_rate=.01), invalid=True)
             with patch('scripts.verify_delivery_datatrove.verify', return_value=report) as verify:
                 code = main([str(a),str(out),'--also',str(a),'--also',str(b)])

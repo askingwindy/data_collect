@@ -1,13 +1,18 @@
 """Shared per-path and per-text decisions for GitHub trees and PR diffs."""
 import re
 from pathlib import PurePosixPath
+from urllib.parse import parse_qsl, quote
 
+from . import reference
 from .generated import generated_header
-from .text import EMAIL, context_scan, unexplained_replacement
+from .text import EMAIL, context_scan, find_pii_candidates, unexplained_replacement
 
 
 PR_FILE_LIMIT = 500_000
-DOCUMENTS = {'Markdown', 'reStructuredText', 'AsciiDoc', 'TeX', 'Text', 'HTML', 'IPYNB', 'Org'}
+DOCUMENTS = {'Markdown', 'reStructuredText', 'AsciiDoc', 'TeX', 'Text', 'HTML', 'Jupyter Notebook', 'Org'}
+CONFIG_FORMATS = {'JSON', 'JSON Lines', 'YAML', 'TOML', 'INI', 'XML', 'XSLT', 'CSV', 'TSV',
+                  'Dockerfile', 'CMake', 'Makefile', 'Go Module', 'Autoconf', 'M4', 'Gradle',
+                  'Linker Script', 'Terraform', 'Kconfig', 'Gettext'}
 _EXTENSIONS = {
     'Python': 'py pyi pyx', 'Go': 'go', 'Java': 'java', 'Rust': 'rs', 'Scala': 'scala',
     'C': 'c h', 'C++': 'cc cpp cxx hh hpp hxx inl', 'C#': 'cs', 'Objective-C': 'm mm',
@@ -29,6 +34,15 @@ _NAMES = {'dockerfile': 'Dockerfile', 'makefile': 'Makefile', 'gnumakefile': 'Ma
 LANGUAGES = set(_EXTENSIONS) | set(_NAMES.values()) | DOCUMENTS
 
 
+def language_category(language):
+    """Separate programming languages from document and config/data formats."""
+    if language in DOCUMENTS:
+        return 'document'
+    if language in CONFIG_FORMATS:
+        return 'config'
+    return 'programming'
+
+
 def language_for(path):
     name = PurePosixPath(path).name
     if name.endswith('.C'):
@@ -47,17 +61,20 @@ _LOCKS = {'go.sum', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml'
           'packages.lock.json', 'composer.lock', 'bun.lockb', 'gradle.lockfile', 'mix.lock'}
 _GENERATED_NAME = re.compile(r'(?:\.min\.(?:[cm]?js|css)|\.bundle\.js|\.map|_pb2(?:_grpc)?\.py|'
                              r'\.pb\.(?:go|cc|h)|\.g\.cs|\.generated\.\w+|\.designer\.cs)$')
-_LOCALE = re.compile(r'(?:^|/)(?:locales?|i18n|l10n|translations?|po|lang|localization)/|'
-                     r'\.(?:po|pot|mo|xlf|xliff|strings)$|'
-                     r'(?:^|[./_-])(?:zh(?:[-_](?:hans|hant|cn|tw))?|ja|ko|ru|de|es|fr|it|pt(?:-br)?)'
-                     r'(?:/|\.(?:mdx?|rst|txt|json|ya?ml|html)$)', re.I)
+_LOCALE = re.compile(r'(?:^|/)(?:locales?|i18n|translations?|langs?)/', re.I)
 
 
 def translation(path):
-    return bool(_LOCALE.search(path))
+    # A localized manual or an i18n implementation is not a translation catalog.
+    lower = path.lower()
+    return (lower.endswith(('.po', '.pot', '.mo', '.xliff', '.xlf', '.strings', '.arb', '.ftl'))
+            or (lower.endswith(('.json', '.yaml', '.yml', '.ini', '.csv', '.properties', '.resjson'))
+                and bool(_LOCALE.search(lower))))
 
 
-def path_reason(path):
+def path_reason(path, *, pr=False):
+    if pr and translation(path):
+        return 'translation_data'
     lower = path.lower()
     *folders, name = lower.split('/')
     suffix = name.rpartition('.')[2] if '.' in name else ''
@@ -116,6 +133,11 @@ def content_reason(path, text, *, patch=False):
 
 
 def normalize(text):
+    # Strip the same invisible characters as the final cleaner before it can
+    # join a split login after mention masking. Keep diff and mail whitespace.
+    if not text.isascii() and (gate := reference.checks()):
+        for char in gate.C._EXOTIC_DROP:
+            text = text.replace(char, '')
     return text.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
 
 
@@ -193,8 +215,90 @@ _ORGANIZATION = re.compile(r'(?i)\b(?:org|organization|organisation|team|package
 _LITERAL = re.compile(r'(?i)<(pre|script|style|code)\b[^>]*>|^\s*#\+begin_(src|example)\b|^\\begin\{(verbatim|lstlisting)\}')
 _ASSIGNEE = re.compile(r'(\b(?:TODO|FIXME|NOTE)\()([\w-]+)(?=\))')
 _ATTRIBUTION = re.compile(
-    r"""(\b(?:by|author)\s+|(?:\bbranch|分支)\s*[:：]\s*`?)([\w-]+)(?=[ /·,:'"`]|$)""", re.I)
+    r"""(\b(?:by|author)\s+|(?:\bbranch|分支)\s*[:：]\s*`?)([\w-]+)(?!\s*[:：])(?=[ /·,:'"`]|$)""", re.I)
 _SIGNER = re.compile(r'([a-z-]+-by|Author|Committer):[ \t]+([^<>\n]+?)\s*<([^<>\s]+)>', re.I)
+_COPYRIGHT_LINE = re.compile(r'(?i)\bcopyright\b|版权所有|SPDX-FileCopyrightText')
+_NAME_ANCHOR = re.compile(
+    r'(?P<prefix>(?:^|[ \t#*/*<!-]+)(?:'
+    r'(?:@?author|authored[ \t]+by|written[ \t]+by|created[ \t]+by|maintainer|reviewed[ \t]+by|'
+    r'committed[ \t]+by|signed-off-by|co-authored-by|acked-by|reported-by|tested-by|'
+    r'suggested-by|helped-by|committer)[ \t]*[:：][ \t]*|'
+    r'(?:作者|编写者?|维护者|评审人?|提交者?|审核人?|贡献者?|撰写者?)[ \t]*[:：][ \t]*|'
+    r'(?:thanks[ \t]+to|thank[ \t]+you[ \t]+to|ask|contact|ping)[ \t]+|'
+    r'(?:感谢|请联系|咨询|请教)[ \t]*))'
+    r'(?P<name>[A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+){1,2}|[\u4e00-\u9fff]{2,4})'
+    r'(?=(?:[ \t]*(?:<|[(（,，。.;；!！:/]|$|\b(?:for|about|in|on|to|and|or)\b)))',
+    re.I,
+)
+_EN_NAME_STOPWORDS = frozenset("""
+example project fixture contributor contributors author authors maintainer maintainers team group
+community foundation company corp inc ltd llc gmbh google microsoft amazon meta apple facebook
+linux gnu apache mozilla rust python golang docker kubernetes django flask react vue angular
+recording rules task user system service client server library framework module package
+dijkstra euler gauss fourier huffman newton bayes turing shannon knuth boyer moore levenshtein
+karatsuba bellman ford kruskal prim floyd warshall markov bernoulli laplace poisson
+johnny anonymous anon unknown none null todo fixme note http https github gitlab
+""".split())
+_CN_NAME_STOPWORDS = frozenset("""
+示例 测试 官方 团队 社区 项目 组织 集团 公司 有限 匿名 未知 默认 系统 服务 维护 贡献 作者 人员 用户 读者
+""".split())
+
+
+def _is_person_name(name, prefix=''):
+    if re.fullmatch(r'ANON_USER_[1-9]\d*', name) or re.fullmatch(r'x+(?: +x+)*', name, re.I):
+        return False
+    # Never replace an organization or technical noun phrase.
+    if re.search(r'(?i)\b(?:inc|ltd|llc|corp|gmbh|foundation|project|contributors|team|group|org|organization|'
+                 r'software|systems|labs|studio|technologies|network|protocol|rules|engine|service|server|client)\b|'
+                 r'公司|有限|团队|社区|基金会|项目组|官方|系统|服务|工具|框架|协议|模块', name):
+        return False
+    if re.fullmatch(r'[\u4e00-\u9fff]{2,4}', name):
+        return name not in _CN_NAME_STOPWORDS and not any(w in name for w in ('公司', '团队', '社区', '项目', '系统', '测试'))
+    parts = name.split()
+    if not (2 <= len(parts) <= 3):
+        return False
+    # Ordinary English personal names in strong anchors use Title Case words.
+    if not all(p[0].isupper() and p[1:].islower() for p in parts):
+        return False
+    if any(p.lower() in _EN_NAME_STOPWORDS for p in parts):
+        return False
+    return True
+
+
+def _plain_signer_match(line):
+    # Match bare trailer lines like "Signed-off-by: John Smith" or "Author: 张三" without <email>.
+    m = re.match(r'^([ \t]*(?:[A-Za-z-]+-by|Author|Committer|作者|维护者|提交者)[ \t]*[:：][ \t]*)'
+                 r'([A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+){1,2}|[\u4e00-\u9fff]{2,4})[ \t]*$', line)
+    if m and _is_person_name(m[2], m[1]):
+        return m
+    return None
+
+
+def find_residual_author_names(value, *, code_language=None):
+    """Detect strong-anchor plain Chinese/English author names left outside copyright lines."""
+    if not isinstance(value, str) or not value:
+        return []
+    hits = []
+    scan_text = value
+    if code_language and code_language not in DOCUMENTS:
+        _, regions, _ = context_scan(value, code_language)
+        scan_text = '\n'.join(value[r['start_offset']:r['end_offset']] for r in regions if r['kind'] == 'comment')
+    in_fence = False
+    for line in scan_text.split('\n'):
+        stripped = line.strip()
+        if re.match(r'^(`{3,}|~{3,})', stripped):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped or _COPYRIGHT_LINE.search(line):
+            continue
+        for m in _NAME_ANCHOR.finditer(line):
+            name = m.group('name')
+            # Skip inline lowercase words like "ask for help"
+            if re.fullmatch(r'[A-Za-z ]+', name) and not all(w[0].isupper() and w[1:].islower() for w in name.split()):
+                continue
+            if _is_person_name(name, m.group('prefix')):
+                hits.append(name)
+    return hits
 _NOREPLY = re.compile(r'(?:[0-9]+\+)?([\w-]+(?:\[bot\])?)@users\.noreply\.github\.com', re.I)
 _PROFILE = r'https?://(?:www\.)?github\.com/([\w-]+)/?(?:[?#][^\s"\'<>)]*)?'
 _LINK = re.compile(r'\[([^\[\]]+)\]\(' + _PROFILE + r'\)|'
@@ -226,6 +330,77 @@ _MAKE_LOOP = re.compile(r'\t@for\s+[a-zA-Z_]\w*\s+in\s+\$\([\w.-]+\);\s*do\s*\\?
 _INLINE = re.compile(r'</?[a-z][\w:-]*(?:\s+[^>]*)?/?>|https?://[^\s<>]+', re.I)
 _LOGIN = re.compile(r'''((?<![\w?&])(?:github_)?login["']?\s*[:=]\s*["']?)@?([\w-]+)(?![\w.@/-])(?:(\s*/\s*name:\s*)[^<>(\n]+(?<!\s))?''', re.I)
 _LABEL = re.compile(r'(?<=>)@?[\w-]+(?=</a>)|(?<=\[)@?[\w-]+(?:,\s*@?[\w-]+)*(?=\](?!\())', re.I)
+_DOC_DIRECTIVE = re.compile(r'@[\w-]+\{.*\}')
+# Standalone Markdown components and blocks are distinct. Keep scanning the
+# body of a block for contributor mentions and match its terminator per side.
+_DOC_VALUE = r'"[^@"{}\n]+"'
+_DOC_OPEN = re.compile(
+    rf'@(?:note\{{type="(?:note|info|caution|warning|tip|danger)"(?: title={_DOC_VALUE})?\}}'
+    r'|tabs\{sync-key="[\w-]+"\}|cards\{cols="[1-9]"\}'
+    rf'|details\{{title={_DOC_VALUE}\}}|terminal\{{frame={_DOC_VALUE} prompt={_DOC_VALUE}\}}'
+    rf'|container\{{display={_DOC_VALUE} columns={_DOC_VALUE} gap={_DOC_VALUE}\}})')
+_DOC_SINGLE = re.compile(
+    rf'@(?:linkcard\{{title={_DOC_VALUE} href={_DOC_VALUE} description={_DOC_VALUE}\}}'
+    rf'|video\{{src={_DOC_VALUE} poster={_DOC_VALUE} title={_DOC_VALUE} width={_DOC_VALUE} height={_DOC_VALUE}\}}'
+    rf'|image\{{(?:src={_DOC_VALUE}|light={_DOC_VALUE} dark={_DOC_VALUE}) alt={_DOC_VALUE}(?: [a-z-]+)*\}}'
+    r'|table\{(?:[a-z-]+ )*align=\["(?:left|center|right)"(?:, "(?:left|center|right)")*\]\})')
+_SHARE = re.compile(r'(?<!!)\[(?:X|Twitter|Tweet|Share on (?:Twitter|X))\]\('
+                    r'(?P<url>https://twitter\.com/intent/tweet\?[^\s<>"\[\]]+)\)')
+_SHARE_TARGET = re.compile(r'https://(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/?|'
+                           r'github\.com/[\w.-]+/[\w.-]+/pull/[1-9]\d*(?:#discussion_r\d+)?)')
+
+
+def share_links(line):
+    """Markdown share destinations, with offsets relative to this line."""
+    return _SHARE.finditer(line)
+
+
+def _share(url, mentions=None):
+    """Only a complete, single-encoded share with identified participants is safe to rewrite."""
+    base, _, query = url.partition('?')
+    if (base != 'https://twitter.com/intent/tweet' or '#' in query
+            or re.search(r'%(?![a-fA-F0-9]{2})', query)):
+        return None
+    try:
+        pairs = parse_qsl(query, strict_parsing=True, errors='strict', max_num_fields=3)
+    except ValueError:
+        return None
+    fields = dict(pairs)
+    if (len(fields) != len(pairs) or fields.keys() not in ({'text', 'url'}, {'text', 'url', 'related'})
+            or not _SHARE_TARGET.fullmatch(fields['url'])):
+        return None
+    message = fields['text']
+    handles = _HANDLE.findall(message)
+    if (not handles or message.count('@') != len(handles)
+            or re.search(r'%[a-fA-F0-9]{2}|://|[\x00-\x1f]', message) or find_pii_candidates(message)):
+        return None
+    if mentions is None:
+        if ('related' in fields and fields['related'] not in handles):
+            return None
+        return url if all(re.fullmatch(r'ANON_USER_[1-9]\d*', name) for name in handles) else None
+    accounts = {name.lower() for name in handles}
+    if not accounts <= mentions.participants or ('related' in fields and fields['related'].lower() not in accounts):
+        return None
+    fields['text'] = _HANDLE.sub(lambda m: '@' + mentions.author(m[1]), message)
+    if 'related' in fields:
+        fields['related'] = mentions.author(fields['related'])
+    return base + '?' + '&'.join(raw if key == 'url' else key + '=' + quote(fields[key], safe='')
+                                 for (key, _), raw in zip(pairs, query.split('&')))
+
+
+def anonymous_share(url):
+    return _share(url) is not None
+
+
+_NAME_HINT = re.compile(
+    r'(?i)(?:@?author|authored\s+by|written\s+by|created\s+by|maintainer|reviewed\s+by|'
+    r'committed\s+by|signed-off-by|co-authored-by|acked-by|reported-by|tested-by|'
+    r'suggested-by|helped-by|committer|thanks\s+to|thank\s+you\s+to|\bask\b|\bcontact\b|\bping\b|'
+    r'作者|编写|维护者|评审|提交者|审核|贡献者|撰写|感谢|联系|咨询|请教)')
+
+
+def _has_name_anchor(text):
+    return bool(_NAME_HINT.search(text))
 
 
 class Mentions:
@@ -238,10 +413,38 @@ class Mentions:
 
     def author(self, login):
         if login:
-            return self.users.setdefault(login.lower(), f'ANON_USER_{len(self.users)+1}')
+            key = login.strip().lower()
+            if key not in self.users:
+                next_id = len(set(self.users.values())) + 1
+                self.users[key] = f'ANON_USER_{next_id}'
+            return self.users[key]
+
+    def _alias_name(self, display_name, alias):
+        key = display_name.strip().lower()
+        if key and _is_person_name(display_name.strip()):
+            self.users.setdefault(key, alias)
+
+    def _mask_author_names(self, line):
+        if _COPYRIGHT_LINE.search(line) or not _NAME_HINT.search(line):
+            return line
+        plain_signer = _plain_signer_match(line)
+        if plain_signer:
+            by = self.author(plain_signer[2])
+            return line[:plain_signer.start(2)] + by + line[plain_signer.end(2):]
+
+        def replace(match):
+            name = match.group('name')
+            if re.fullmatch(r'[A-Za-z ]+', name) and not all(w[0].isupper() and w[1:].islower() for w in name.split()):
+                return match.group(0)
+            if not _is_person_name(name, match.group('prefix')):
+                return match.group(0)
+            return match.group('prefix') + self.author(name)
+
+        return _NAME_ANCHOR.sub(replace, line)
 
     def _prose(self, line, participants=None, language=None):
-        if '@' not in line and 'github.com/' not in line.lower() and participants is None:
+        if ('@' not in line and 'github.com/' not in line.lower() and participants is None
+                and not _NAME_HINT.search(line)):
             return line
 
         def profile(m):
@@ -294,9 +497,26 @@ class Mentions:
             if signer and EMAIL.fullmatch(signer[3]):
                 github = _NOREPLY.fullmatch(signer[3])
                 by = self.author(github[1] if github else signer[3])
+                self._alias_name(signer[2], by)
+                return line[:signer.start(2)] + by + line[signer.end(2):]
+        elif not _COPYRIGHT_LINE.search(line):
+            signer = _SIGNER.fullmatch(line.rstrip())
+            if signer and EMAIL.fullmatch(signer[3]):
+                github = _NOREPLY.fullmatch(signer[3])
+                by = self.author(github[1] if github else signer[3])
+                self._alias_name(signer[2], by)
                 return line[:signer.start(2)] + by + line[signer.end(2):]
 
+        def share(m):
+            dest = _share(m['url'], self)
+            if dest is None:
+                self.review_required = True
+                return m[0]
+            return m[0].replace(m['url'], dest)
+
         def prose(segment):
+            if participants is not None and '/intent/tweet?' in segment:
+                segment = _SHARE.sub(share, segment)
             if 'github.com/' in segment.lower():
                 segment = _LINK.sub(profile, segment)
             if participants is not None:
@@ -316,7 +536,11 @@ class Mentions:
             chunks.append(prose(line[pos:part.start()]))
             token = part[0]
             if token.startswith('`') and (handle := _HANDLE.fullmatch(token.strip('`'))):
-                if _ADDRESS.search(line[:part.start()]) or _PERSON_ROLE.match(line[part.end():]):
+                if (_ADDRESS.search(line[:part.start()]) or _PERSON_ROLE.match(line[part.end():])
+                        or (participants is not None and handle[1].lower() in participants
+                            and not re.match(r'(?i)\s+(?:annotation|decorator)\b', line[part.end():])
+                            and not re.search(r'(?i)\b(?:example|annotation|decorator|syntax)\s*:?\s*$',
+                                              line[:part.start()]))):
                     token = token.replace(handle[0], '@' + self.author(handle[1]))
                 elif (handle[1].isidentifier() and handle[1].lower() not in self.participants
                       and _SYNTAX_ACTION.search(line[:part.start()])
@@ -331,7 +555,7 @@ class Mentions:
             chunks.append(token)
             pos = part.end()
         chunks.append(prose(line[pos:]))
-        return ''.join(chunks)
+        return self._mask_author_names(''.join(chunks))
 
     def _comment(self, text):
         if self.participants:
@@ -340,7 +564,7 @@ class Mentions:
 
     def code(self, text, language):
         if not (('@' in text and _HANDLE.search(text)) or 'github.com/' in text.lower()
-                or (self.participants and _ASSIGNEE.search(text))):
+                or (self.participants and _ASSIGNEE.search(text)) or _has_name_anchor(text)):
             return text
         _, regions, _ = context_scan(text, language)
         chunks, pos = [], 0
@@ -351,7 +575,7 @@ class Mentions:
                 pos = end
         return ''.join(chunks) + text[pos:]
 
-    def _line(self, line, block, participants=None, language=None):
+    def _line(self, line, block, participants=None, language=None, directives=None):
         if block:
             if block.startswith(('`', '~')):
                 closed = line.strip().startswith(block) and not line.strip().strip(block[0])
@@ -374,10 +598,24 @@ class Mentions:
             end = (f'</{tag}>' if tag else f'#+end_{org}' if org else '\\end{' + tex + '}').lower()
             if end not in line.lower():
                 return self._prose(line[:literal.start()]) + line[literal.start():], end
+        if language == 'Markdown' and '@' in line:
+            token = line.strip()
+            if _DOC_OPEN.fullmatch(token):
+                directives.append(token)
+            elif _DOC_SINGLE.fullmatch(token):
+                return line, ''
+            elif token == '@end' and directives:
+                directives.pop()
+            elif token == '@end' or _DOC_DIRECTIVE.fullmatch(token):
+                # Preserve unrecognized syntax for review, including isolated diff fragments.
+                self.review_required = True
+            else:
+                return self._prose(line, participants, language), ''
+            return line, ''
         return self._prose(line, participants, language), ''
 
     def document(self, text, *, language=None, participants=None):
-        if '@' not in text and participants is None and 'github.com/' not in text.lower():
+        if '@' not in text and participants is None and 'github.com/' not in text.lower() and not _has_name_anchor(text):
             return text
         # Some projects store reStructuredText as .txt. A tilde underline
         # matching a section title is not an unclosed Markdown code fence.
@@ -385,21 +623,24 @@ class Mentions:
                 and any(len(title) == len(rule) and any(c.isalpha() for c in title)
                         for title, rule in re.findall(r'(?m)^(\S[^\n]*)\n(~{5,})$', text))):
             language = 'reStructuredText'
-        lines, block = text.split('\n'), ''
+        lines, block, directives = text.split('\n'), '', []
         for i, line in enumerate(lines):
-            lines[i], block = self._line(line, block, participants, language)
-        if block and _HANDLE.search(text):
+            lines[i], block = self._line(line, block, participants, language, directives)
+        if directives or (block and _HANDLE.search(text)):
             self.review_required = True
         return '\n'.join(lines)
 
     def patch(self, path, diff):
-        if '@' not in diff.replace('@@', '') and 'github.com/' not in diff.lower() and not _ASSIGNEE.search(diff):
+        if ('@' not in diff.replace('@@', '') and 'github.com/' not in diff.lower()
+                and not _ASSIGNEE.search(diff) and not _has_name_anchor(diff)):
             return diff
         language = language_for(path)
         lines, blocks = diff.split('\n'), {'-':'', '+':''}
+        directives = {'-':[], '+':[]}
         for i, value in enumerate(lines):
             if value.startswith('@@'):
                 blocks = {'-':'', '+':''}
+                directives = {'-':[], '+':[]}
                 continue
             if not value or value[0] not in '+- ' or value.startswith(('+++ ', '--- ')):
                 continue
@@ -409,7 +650,8 @@ class Mentions:
                 sides = ('-', '+') if prefix == ' ' else (prefix,)
                 values = []
                 for side in sides:
-                    masked, blocks[side] = self._line(line, blocks[side], language=language)
+                    masked, blocks[side] = self._line(line, blocks[side], language=language,
+                                                     directives=directives[side])
                     values.append(masked)
                 if len(set(values)) > 1:
                     self.review_required = True

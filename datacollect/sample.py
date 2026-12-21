@@ -5,7 +5,7 @@ import json
 import re
 from urllib.parse import quote
 
-from . import assembly
+from . import assembly, reference
 from .pipeline import limit_reason
 from .text import find_pii_candidates
 
@@ -186,7 +186,10 @@ def validate_sample(obj, formal=False, *, check_privacy=True, check_limits=True)
     _require(isinstance(meta, dict) and tuple(meta) == META_FIELDS, 'metadata keys or order')
     for field, allowed in (('domain', assembly.DOMAINS), ('primary_language', assembly.LANGUAGES),
                            ('type', assembly.TYPES)):
-        _require(_string(meta[field]) and meta[field] in allowed, field)
+        valid = _string(meta[field]) and meta[field] in allowed
+        if not valid and field == 'primary_language' and (gate := reference.checks()):
+            valid = _string(meta[field]) and gate.LANGS.is_known(meta[field])
+        _require(valid, field)
     _require(_string(meta['source']) and _positive(meta['token_count']) and meta['token_count'] >= 32000,
              'source or token count')
     _require(meta['public_date'] is None or _date(meta['public_date']), 'public date')

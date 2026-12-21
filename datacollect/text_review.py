@@ -66,17 +66,17 @@ def resolve_text(store, text_id, decision, reviewer, basis, *, review_id=None, t
     if review_id is not None:
         pending, _ = text_issues(store, text_id)
         finding = next((r for r in pending if r['review_id'] == review_id), None)
-        if not finding or finding['check_name'] not in ('hot_bucket', 'pair_model', 'pair_alignment'):
+        if not finding or finding['check_name'] not in ('hot_bucket', 'invalid_signature', 'pair_model', 'pair_alignment'):
             raise ValueError('No matching unresolved manual review')
         a, b = finding['text_id'], finding['related_text_id']
-        if finding['check_name'] != 'hot_bucket':
+        if finding['check_name'] in ('pair_model', 'pair_alignment'):
             tasks = store.query("SELECT * FROM data_pair_review_task WHERE text_id_a=%s AND text_id_b=%s "
                                 "AND status='done' AND result_review_id=%s", (a, b, review_id))
             if not tasks:
                 raise ValueError('Review not bound to the original completed pair')
             task = tasks[0]
         elif b is not None:
-            raise ValueError('Invalid hot bucket review')
+            raise ValueError('Invalid single-text review')
     else:
         tasks = store.query("SELECT * FROM data_pair_review_task WHERE task_id=%s AND status='queued' "
                             "AND evidence_key IS NOT NULL", (task_id,))
@@ -86,11 +86,14 @@ def resolve_text(store, text_id, decision, reviewer, basis, *, review_id=None, t
         a, b = task['text_id_a'], task['text_id_b']
     numbers = [a, b] if b else [a]
     # Read immutable objects outside the transaction, then recheck their bindings under row locks.
-    sql = ('SELECT text_id,text_sha256,text_location,content_status FROM data_text '
+    sql = ('SELECT text_id,text_sha256,text_location,content_status,dedup_state FROM data_text '
            'WHERE text_id IN %s ORDER BY text_id')
     texts = store.query(sql, (numbers,))
     if [r['text_id'] for r in texts] != numbers:
         raise ValueError('Missing text')
+    if (finding and finding['check_name'] == 'invalid_signature' and decision == 'independent'
+            and texts[0]['dedup_state'] != 'checked'):
+        raise ValueError('Rebuild and merge the invalid signature before clearing its hold')
     digests = [r['text_sha256'] for r in texts]
     for row in texts:
         digest = row['text_sha256']

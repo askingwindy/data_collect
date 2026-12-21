@@ -34,8 +34,12 @@ def history(path, kind, scopes):
                 if (row['kind'] != kind or row['scope'] not in ('real', 'simulation') or len(scopes) > 1
                         or project in result or not 0 <= verified <= reached <= finished <= registered):
                     raise ValueError(f'Inconsistent {kind} yield report at {project}')
+                cost, unknown, unmetered = (int(row.get(k) or 0) for k in
+                                            ('graphql_cost', 'graphql_unknown', 'unmetered_attempts'))
+                if min(cost, unknown, unmetered) < 0:
+                    raise ValueError(f'Negative traffic count at {project}')
                 if registered:
-                    result[project] = finished, reached, verified
+                    result[project] = finished, reached, verified, cost, unknown, unmetered
     return result
 
 
@@ -107,12 +111,18 @@ def prioritize(args):
 
     def rank(project):
         # Only PRs have repeatable same-line output. One Repo already registered is never a new Repo.
-        finished, reached, verified = pr.get(project, (0, 0, 0))
+        finished, reached, verified, cost, unknown, unmetered = pr.get(project, (0,) * 6)
         owner, name = project.split('/')
         # A package declaration is only a sorting hint. Always inspect the
         # actual repository licence, notices and applicable subdirectories.
         simple = licenses.get(project) in ('MIT', 'BSD-3-Clause')
-        return (-verified / (finished or 1), -reached / (finished or 1), project not in catalog, not simple,
+        # One request per batch is a planning floor, not a measured cost.
+        # Rank confirmed output first and defer a full zero-yield batch behind
+        # untried projects. Unknown charges do not count as free successes.
+        weight = max(1, finished, args.batch_size * (cost + unknown))
+        return (-verified / weight, not verified and finished >= args.batch_size,
+                bool(unknown or unmetered), -verified / (finished or 1),
+                -reached / (finished or 1), project not in catalog, not simple,
                 owner == name or bool(ASSETS.search(project)),
                 -len(pulls.get(project, ())), -finished if reached else 0, project)
 
@@ -138,14 +148,16 @@ def prioritize(args):
     for kind, inventory in [('repo', pool - taken - excluded), ('pr', (set(pulls) | set(pr)) - excluded)]:
         rows = []
         for name, basis in pick(inventory, args.projects):
-            finished, reached, verified = pr.get(name, (None, None, None))
+            finished, reached, verified, cost, unknown, unmetered = pr.get(name, (None,) * 6)
             rows.append(dict(project=name, basis=basis, catalog_match=int(name in catalog),
                              catalog_license=licenses.get(name, ''),
                              archive_prs=len(pulls.get(name, ())),
-                             pr_finished=finished, pr_reached_min=reached, pr_internal_verified=verified))
+                             pr_finished=finished, pr_reached_min=reached, pr_internal_verified=verified,
+                             pr_graphql_cost=cost, pr_graphql_unknown=unknown, pr_unmetered_attempts=unmetered))
         write_csv(output / f'{kind}-projects.csv',
                   ['project', 'basis', 'catalog_match', 'catalog_license', 'archive_prs',
-                   'pr_finished', 'pr_reached_min', 'pr_internal_verified'], rows)
+                   'pr_finished', 'pr_reached_min', 'pr_internal_verified', 'pr_graphql_cost',
+                   'pr_graphql_unknown', 'pr_unmetered_attempts'], rows)
         report[kind + '_inventory'] = dict(available=len(inventory), selected=len(rows),
                                             unseen=sum(row['project'] not in seen for row in rows),
                                             basis=Counter(row['basis'] for row in rows))

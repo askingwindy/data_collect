@@ -2,21 +2,149 @@
 from collections import defaultdict
 from contextlib import contextmanager
 import fcntl
+import gzip
+import io
 import os
 import re
 import subprocess
+import tarfile
 import tempfile
 import time
 from hashlib import sha1
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
+from urllib.request import Request
 
+from . import reference
 from .github_native import SHA, project_name
+from .http_client import Opener
 from .source_filter import PR_FILE_LIMIT, path_reason
 from .resources import check_bytes
 
 
 LICENSE = re.compile(r'(?:licen[cs]es?|copying|copyright|notice)(?:[-._].*)?$', re.I)
+
+
+class MissingRootLicense(ValueError):
+    """Fixed Git commit lacks a root license file (incomplete evidence, not confirmed unauthorized)."""
+
+
+class ReconstructionMismatch(ValueError):
+    """Local Git history cannot uniquely match platform PR commit/file counts."""
+
+
+def resolve_default_head(project, *, timeout=30):
+    """Zero-GraphQL default branch HEAD resolution using git ls-remote --symref."""
+    name = project_name(project)
+    cmd = ['git', 'ls-remote', '--symref', f'https://github.com/{name}.git', 'HEAD']
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, timeout=timeout,
+            env=dict(os.environ, GIT_TERMINAL_PROMPT='0', LC_ALL='C'),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f'git ls-remote timed out for {name}') from exc
+    if proc.returncode != 0:
+        raise ConnectionError(f'git ls-remote failed for {name}: {proc.stderr.decode(errors="replace")[:200]}')
+    branch, sha = None, None
+    for line in proc.stdout.decode('utf-8', errors='replace').splitlines():
+        if line.startswith('ref: '):
+            target = line[5:].split('\t', 1)[0].strip()
+            if target.startswith('refs/heads/'):
+                branch = target[len('refs/heads/'):]
+        elif '\tHEAD' in line:
+            candidate = line.split('\t', 1)[0].strip()
+            if SHA.fullmatch(candidate):
+                sha = candidate
+    if not sha:
+        raise ValueError(f'Empty or headless repository: {name}')
+    return dict(project=name, default_branch=branch, sha=sha)
+
+
+def fetch_codeload_repo(work, project, sha, *, max_compressed_bytes=128 * 1024 * 1024,
+                        max_extracted_bytes=512 * 1024 * 1024, opener=None):
+    """Zero-GraphQL streaming codeload tar.gz reader with hard size, prefix, and path filtering."""
+    name = project_name(project)
+    if not SHA.fullmatch(sha or ''):
+        raise ValueError('Invalid commit SHA for codeload fetch')
+    url = f'https://codeload.github.com/{name}/tar.gz/{sha}'
+    gate = reference.checks()
+    files, licenses, roots = [], [], set()
+    extracted = 0
+    buf = bytearray()
+    with (opener or Opener(None)).open(Request(url), timeout=120) as response:
+        while chunk := response.read(65536):
+            if len(buf) + len(chunk) > max_compressed_bytes:
+                raise ValueError(f'over_limit: codeload archive exceeds {max_compressed_bytes} bytes')
+            buf.extend(chunk)
+    compressed = bytes(buf)
+    del buf
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(compressed), mode='rb') as gz, \
+                tarfile.open(fileobj=gz, mode='r|') as tar:
+            for member in tar:
+                parts = member.name.split('/', 1)
+                if not parts[0] or any(seg in ('..', '') for seg in member.name.split('/')):
+                    raise ValueError('Invalid path inside codeload archive')
+                roots.add(parts[0])
+                if len(roots) > 1:
+                    raise ValueError('Multiple root directories inside codeload archive')
+                if len(parts) < 2 or not parts[1]:
+                    continue
+                path = parts[1]
+                if member.isdir():
+                    continue
+                is_license = member.isreg() and bool(LICENSE.fullmatch(path.rsplit('/', 1)[-1]))
+                if member.issym() or member.islnk():
+                    files.append(dict(path=path, size=member.size, mode='120000', why='symlink',
+                                      blob=sha1(f'blob 0\0'.encode()).hexdigest()))
+                    continue
+                if not member.isreg():
+                    files.append(dict(path=path, size=0, mode='160000', why='submodule',
+                                      blob=sha1(f'blob 0\0'.encode()).hexdigest()))
+                    continue
+                if member.size < 0:
+                    raise ValueError('Negative tar member size')
+                why = None if is_license else (path_reason(path, pr=False) or (gate and gate.file_reject(path)))
+                if why:
+                    # Do not decompress skipped binary/asset blobs into memory.
+                    files.append(dict(path=path, size=member.size, mode='100644', why=why,
+                                      blob=sha1(f'blob {member.size}\0'.encode()).hexdigest()))
+                    continue
+                extracted += member.size
+                if extracted > max_extracted_bytes:
+                    raise ValueError(f'over_limit: extracted repo exceeds {max_extracted_bytes} bytes')
+                stream = tar.extractfile(member)
+                raw = stream.read() if stream is not None else b''
+                if len(raw) != member.size:
+                    raise ValueError('Truncated tar member inside codeload archive')
+                check_bytes(extracted)
+                oid = sha1(f'blob {len(raw)}\0'.encode() + raw).hexdigest()
+                record = dict(path=path, blob=oid, mode='100755' if member.mode & 0o111 else '100644', size=len(raw))
+                if b'\0' in raw:
+                    record['why'] = 'binary'
+                else:
+                    try:
+                        record['text'] = raw.decode('utf-8')
+                    except UnicodeDecodeError:
+                        record['why'] = 'encoding'
+                files.append(record)
+                if is_license:
+                    licenses.append(record)
+            # Drain gzip stream to verify CRC/trailer integrity.
+            while gz.read(65536):
+                pass
+    except (gzip.BadGzipFile, EOFError, tarfile.TarError, OSError) as exc:
+        raise ValueError(f'Incomplete or corrupted codeload archive: {type(exc).__name__}') from exc
+    if not roots:
+        raise ValueError('Empty codeload archive')
+    licenses.sort(key=lambda e: ('/' in e['path'], not e['path'].lower().startswith(('license', 'licence', 'copying')),
+                                 e['path'].lower() != 'license', e['path']))
+    if (not licenses or '/' in licenses[0]['path'] or not licenses[0].get('text', '').strip()
+            or not licenses[0]['path'].lower().startswith(('license', 'licence', 'copying'))):
+        raise MissingRootLicense('Missing root license at fixed Git commit')
+    return dict(files=files, licenses=licenses, first_date_basis='unverified: codeload archive',
+                compressed_bytes=len(compressed), extracted_bytes=extracted)
 
 
 class _MissingPullRef(ConnectionError):
@@ -209,7 +337,9 @@ class GitObjects:
             path = name.decode()
             change = dict(path=path, status={'A': 'added', 'D': 'removed'}.get(status, 'modified'),
                           before=old, after=new)
-            why = path_reason(path)
+            why = path_reason(path, pr=True)
+            if not why and not LICENSE.fullmatch(path.rsplit('/', 1)[-1]) and (gate := reference.checks()):
+                why = gate.file_reject(path)
             if '160000' in (old_mode, mode):
                 why = 'submodule'
             else:
@@ -356,6 +486,58 @@ class GitObjects:
             restored[path] = dict(mode=mode, blob=blob)
         return dict(head=head, base=base, changes=changes, restored=restored)
 
+    def reconstruct_pr(self, base_oid, head_oid, merge_oid, expected_commits, expected_files):
+        """Reconstruct PR commit list and net changed files from local Git with strict count verification."""
+        if not SHA.fullmatch(base_oid or '') or not SHA.fullmatch(head_oid or ''):
+            raise ReconstructionMismatch('Missing baseRefOid or headRefOid')
+        if type(expected_commits) is not int or expected_commits < 1 or expected_commits > 250:
+            raise ReconstructionMismatch('Unexpected PR commit count')
+        if type(expected_files) is not int or expected_files < 0 or expected_files > 3000:
+            raise ReconstructionMismatch('Unexpected PR changed file count')
+        depth = min(expected_commits + 4, 260)
+        with self._locked_cache():
+            need = [base_oid, head_oid] + ([merge_oid] if merge_oid and SHA.fullmatch(merge_oid) else [])
+            known = self.git('cat-file', '--batch-check', data=('\n'.join(need) + '\n').encode())
+            missing = [oid for oid, line in zip(need, known.decode().splitlines(), strict=True)
+                       if ' commit ' not in line]
+            if missing:
+                self.fetches += 1
+                refs = [f'{oid}:refs/cache/{oid}' for oid in missing]
+                self.git('fetch', '--no-tags', '--no-auto-gc', f'--depth={depth}', self.remote, *refs)
+        try:
+            rev_raw = self.git('rev-list', '--reverse', '--topo-order', f'{base_oid}..{head_oid}')
+        except ValueError as exc:
+            raise ReconstructionMismatch(str(exc)) from exc
+        shas = [line.decode() for line in rev_raw.splitlines() if line]
+        if len(shas) != expected_commits or not shas or shas[-1] != head_oid:
+            raise ReconstructionMismatch(
+                f'Commit chain mismatch: git={len(shas)} expected={expected_commits}')
+        commits = []
+        for raw in self._contents(shas, 'commit'):
+            header, _, body = raw.partition(b'\n\n')
+            oid = sha1(f'commit {len(raw)}\0'.encode() + raw).hexdigest()
+            message = body.decode('utf-8', errors='replace')
+            commits.append(dict(oid=oid, message=message))
+        try:
+            diff_raw = self.git('diff', '--name-status', '-z', '--no-renames',
+                                '--ignore-submodules=none', f'{base_oid}...{head_oid}')
+        except ValueError as exc:
+            raise ReconstructionMismatch(str(exc)) from exc
+        fields = [f.decode('utf-8', errors='replace') for f in diff_raw.split(b'\0') if f]
+        if len(fields) % 2:
+            raise ReconstructionMismatch('Malformed git diff --name-status output')
+        mapping = {'A': 'ADDED', 'D': 'DELETED', 'M': 'MODIFIED', 'T': 'MODIFIED', 'C': 'MODIFIED'}
+        files = []
+        for code, path in zip(fields[::2], fields[1::2]):
+            change_type = mapping.get(code[:1])
+            if not change_type:
+                raise ReconstructionMismatch(f'Unsupported diff status: {code}')
+            files.append(dict(path=path, changeType=change_type))
+        if len(files) != expected_files:
+            raise ReconstructionMismatch(
+                f'Changed file count mismatch: git={len(files)} expected={expected_files}')
+        return commits, files
+
     def read(self, source, commits, changed):
         head = source['sha']
         self.ensure([head] + [c['oid'] for c in commits])
@@ -407,6 +589,7 @@ class GitObjects:
             targets = ancestors = None
             patch_bytes = 0
 
+        gate = reference.checks()
         files, licenses, load = {}, [], []
         for entry in self.tree_entries(head, ancestors):
             if not entry:
@@ -428,7 +611,7 @@ class GitObjects:
                 record.update(why='submodule', size=0)
             elif mode == '120000':
                 record['why'] = 'symlink'
-            elif not is_license and (why := path_reason(path)):
+            elif not is_license and (why := path_reason(path, pr=targets is not None) or (gate and gate.file_reject(path))):
                 record['why'] = why
             if kind == 'blob':
                 load.append(record)
@@ -456,5 +639,5 @@ class GitObjects:
                                      e['path'].lower() != 'license', e['path']))
         if (not licenses or '/' in licenses[0]['path'] or not licenses[0].get('text', '').strip()
                 or not licenses[0]['path'].lower().startswith(('license', 'licence', 'copying'))):
-            raise ValueError('Missing root license at fixed Git commit')
+            raise MissingRootLicense('Missing root license at fixed Git commit')
         source.update(files=list(files.values()), licenses=licenses)

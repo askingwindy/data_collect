@@ -123,13 +123,86 @@ def formula_rows(path):
         yield lead
 
 
+def ecosystem_rows(path, source_name):
+    """Parse offline JSON/NDJSON indexes from crates.io, PyPI, Go module index, or npm."""
+    raw = Path(path).read_text(encoding='utf-8')
+    items = []
+    stripped = raw.lstrip()
+    if stripped.startswith('['):
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            items = parsed
+    else:
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            items.append(json.loads(line))
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        urls = []
+        if source_name == 'go':
+            mod = item.get('Path') or item.get('path') or ''
+            if isinstance(mod, str) and mod.startswith('github.com/'):
+                parts = mod.split('/')
+                if len(parts) >= 3:
+                    urls.append(f'https://github.com/{parts[1]}/{parts[2]}')
+        else:
+            for key in ('repository', 'homepage', 'home_page'):
+                val = item.get(key)
+                if isinstance(val, str):
+                    urls.append(val)
+                elif isinstance(val, dict) and isinstance(val.get('url'), str):
+                    urls.append(val['url'])
+            proj_urls = item.get('project_urls')
+            if isinstance(proj_urls, dict):
+                urls.extend(v for v in proj_urls.values() if isinstance(v, str))
+        desc = ' '.join(str(item.get(k) or '') for k in ('description', 'summary', 'desc')).strip()
+        if PROHIBITED.search(desc) or EXCLUDED_FORMULA.search(desc):
+            continue
+        matched = None
+        for url in urls:
+            cleaned = re.sub(r'^(?:git\+https?://|git://|ssh://git@)', 'https://', url.strip())
+            if cleaned.startswith('https://github.com:'):
+                cleaned = 'https://github.com/' + cleaned.split(':', 2)[-1]
+            m = ROOT.fullmatch(cleaned) or ARCHIVE.fullmatch(cleaned)
+            if m:
+                matched = re.sub(r'\.git$', '', m[1], flags=re.I)
+                break
+        if not matched or excluded_project(project_key(matched)):
+            continue
+        domain = next((d for d, words in FORMULA_DOMAINS.items()
+                       if desc and re.search(r'\b(?:' + words + r')\b', desc, re.I)), 'Software Engineering')
+        lead = dict(project=matched, domain=domain, catalog_source=source_name)
+        lic = item.get('license')
+        if isinstance(lic, str) and lic.strip():
+            lead['spdx'] = lic.strip()
+        yield lead
+
+
+def _guess_catalog_kind(path):
+    name = path.name.lower()
+    for eco in ('crates', 'pypi', 'npm', 'go'):
+        if eco in name:
+            return eco
+    if path.suffix.casefold() in ('.jsonl', '.ndjson'):
+        return 'ecosystem'
+    if path.suffix.casefold() == '.json':
+        return 'homebrew'
+    return 'debian'
+
+
 def load_catalogs(paths):
     """Merge in input order. Keep one upstream identity across catalogues and aliases."""
     leads, errors = {}, []
     for path in dict.fromkeys(map(Path, paths)):
         try:
-            if path.suffix.casefold() == '.json':
+            kind = _guess_catalog_kind(path)
+            if kind == 'homebrew':
                 rows = formula_rows(path)
+            elif kind in ('crates', 'pypi', 'npm', 'go', 'ecosystem'):
+                rows = ecosystem_rows(path, kind)
             else:
                 rows = (dict(project=p, domain=d, catalog_source='debian') for p, d in catalog_rows(path, set()))
             for row in rows:

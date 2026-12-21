@@ -197,16 +197,17 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
 
 <main class="wrap">
 <header id="summary">
-  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-21">2026 年 12 月 21 日更新三项 P0 与新仓实跑</time></div>
-  <p id="acceptance"><a href="../request/03_文本-原生代码长文_技术规范书.pdf#page=8">交付目标</a>　至少 <b>1,600 万条</b>完整原生长文，每条 <b>≥ 32,000 Token</b>。全局文本重复率 <b>≤ 2%</b>，不得有大规模高度相似内容。</p>
+  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-21">2026 年 12 月 21 日 · P0-P1 修复与阶段二升级</time></div>
+  <p id="acceptance"><a href="../request/03_文本-原生代码长文_技术规范书.pdf#page=8">交付目标</a>　至少 <b>1,600 万条</b>完整原生长文，每条 <b>≥ 32K Token</b>（两线按 32,000 实算）。全局文本重复率 <b>≤ 2%</b>，不得有大规模高度相似内容。</p>
+  <p><a href="系统分析与设计.md#需求分析">需求分析 ↗</a>　冲突以 PDF 为准。每批单一编程语言占比 <b>≤80%</b>，暂按全批条数算。两线无配额，来源和领域须避免过度集中。<a href="#requirements">查看历史样本影响 ↓</a></p>
   <div class="milestones" aria-label="本机两线验证进度">
     <a href="#two-lines"><b>01　真实取件 ↘</b><strong>816 份原件 · 358 份达长</strong><span>817 件登记 · 1 件缺根许可</span></a>
     <a href="#machine-selection"><b>02　本轮机审入选 ↘</b><strong>新仓回读 20 条</strong><span>另有 4 条来自旧账纠正</span></a>
     <a href="#verification"><b>03　累计内部回读 ↘</b><strong>121 条 PR · 1 个整仓</strong><span>七批 18 片 · 12,355,279 Token</span></a>
   </div>
   <p>本机 dev 本轮已结束，19:43 确认保持停采。累计 122 条机审内部回读，236 条候选待核、458 条筛退。独立人工质审、人工抽检、正式入选、对外提交和采购验收均为 0。<a href="项目进度.md#三项-p0-与新仓实跑">查看分组与证据 ↗</a></p>
-  <p><a href="#capacity">40 天、5 台各 8 核试算 ↓</a>　若承担全量，每天须净入包 40 万条。五机尚未联测。</p>
-  <p>停采期间已完成本机修复，417 项隔离回归通过，未新增或改写原库存和分片。许可、全量额度、生产联调与真人审核仍有未闭项。<a href="#local-fixes">查看 15 项核查与修复边界 ↓</a></p>
+  <p><a href="#division">Codex 选仓与六机分工 ↓</a>　同一 VPC 内计划部署 1 台中央服务器和 5 台采集服务器，尚未联测。<a href="#capacity">按 40 天试算 ↓</a></p>
+  <p>已完成全部 P0-P1 规则修复、阶段二获取升级与单机全链路入口 <code>scripts/single_machine.py</code>（本机开箱即用，多机与 OSS 为可选扩展）。122 件原件回放：默认 52→51，参考 42→46 PR，并修复 GPL-3.0 误报。<a href="项目进度.md#p0-p1-修复阶段二升级与单机入口">查看回放与回归 ↗</a>　<a href="#phase1-stage2">本轮改动 ↓</a></p>
 </header>
 
 <section id="architecture">
@@ -219,19 +220,21 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
     <a href="#core-sequence-diagram">核心时序图 ↓</a>
     <a href="#issues">实测与进度 ↓</a>
   </div>
-  <div class="flow" aria-label="端到端数据流">
+  <h3 id="division">Codex 选仓，程序执行两条产线 <em>六机部署计划</em></h3>
+  <p>本地 Mac 上的 Codex 寻找完整工程和有实质变更记录的仓库，分别交出 <code>repo-projects.csv</code> 与 <code>pr-projects.csv</code>。两份清单以 <code>project</code> 为首列。程序保留原有发现渠道，自行向 GitHub 核实来源、许可和合并状态。推荐理由不写入正文。</p>
+  <div class="flow" aria-label="从仓库推荐到出包和反馈">
     <ol>
-      <li>发现与补队<small>GH Archive 或原站盘点，按仓与 PR 批量登记</small></li>
-      <li>采集与初筛<small>留存材料与许可，组装正文和来源清单</small></li>
-      <li>30 桶拉链归并<small>SSD 有序索引与批量派单</small></li>
-      <li>全文核对<small>同仓异号分开，跨仓跨线查重</small></li>
-      <li>入选与出包<small>核对证据、分片和随附统计</small></li>
+      <li>Mac · Codex<small>推荐 Repo 和 PR 候选仓</small></li>
+      <li>1 号机 · 盘点<small>核验原站，分线登记到 MySQL</small></li>
+      <li>2～6 号机 · 采集<small>按仓取件、清洗与分词，正文存 OSS</small></li>
+      <li>1 号机 · 查重<small>SSD 归并签名，从 OSS 取候选全文比较</small></li>
+      <li>1 号机 · 出包<small>机审、入选、写出分片与回读</small></li>
     </ol>
-    <div id="cluster-sequence"><b>为什么保留签名？</b>　30 桶只找出疑似重合的两份正文。公用许可声明也可能命中。须按仓库身份与正文核对，不能用命中数代替重复率。</div>
+    <div id="cluster-sequence"><b>按仓反馈给 Codex</b>　分线比较达长率、内部回读率、待核原因和取件成本，调整下一轮清单。Mac 离线期间云端可继续处理已登记任务。</div>
   </div>
   <div id="execution-modes" class="modes">
-    <p><b>本机验证</b> <code>dev</code><br>本机 MySQL 存业务记录，文件存于工作目录。Git 对象和原件在 T7，复验前先检查挂载。<a href="运行手册.md">本机准备与复验 ↗</a></p>
-    <p><b>生产计划</b> <code>prod</code><br>共享自建 MySQL 和 OSS，归并机用本地 SSD。先做双机预检，再验证跨机接管、索引恢复与持续吞吐。<a href="系统分析与设计.md">系统设计 ↗</a></p>
+    <p><b>本机验证</b> <code>dev</code><br>本机 MySQL 存业务记录，文件存于工作目录。Git 对象和原件在 T7，复验前先检查挂载。Mac 通过文件与生产侧交接。<a href="运行手册.md#codex-清单交接">清单格式与操作 ↗</a></p>
+    <p><b>生产计划</b> <code>prod</code><br>共享自建 MySQL 和同地域 OSS。1 号机独占全局索引，全文比较积压时可由采集机分担。先做双机预检，再验证接管、恢复和持续吞吐。<a href="系统分析与设计.md#仓库发现与六机分工">六机分工 ↗</a></p>
   </div>
 </section>
 
@@ -239,13 +242,18 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
   <h2><span>02</span>核心技术方案</h2>
   <div class="tech-grid">
     <article class="tech-card"><h3><b>T1</b>整仓如何界定</h3><p>同仓只计一次，固定一个 Git 提交。源码、测试、技术文档与构建配置按完整路径的 UTF-8 字节排序，逐项对应目录、原文与链接。记录省略项和覆盖率，缺关键上下文时整条退出。</p></article>
-    <article class="tech-card"><h3><b>T2</b>PR 如何取全</h3><p>以仓库全名和编号唯一定位。依次保留标题、已关闭的关联 Issue 与评论、变更说明、讨论、逐轮提交与补丁、评审和最终变更文件。无法定位的评审只进讨论一次。删除文件只保留补丁。</p></article>
+    <article class="tech-card"><h3><b>T2</b>PR 如何取全</h3><p>以仓库全名和编号唯一定位。依次保留标题、已关闭的关联 Issue 与评论、变更说明、讨论、逐轮提交与补丁、评审和最终变更文件。无法定位的评审只进讨论一次。保留意见时不带回已过滤的片段。删除文件只保留合规补丁。</p></article>
     <article class="tech-card"><h3><b>T3</b>哪些小改动值得继续取件</h3><p>先查变更行数、文件、提交、讨论及关联 Issue，再按固定提交批查文件大小。改动少也可能引用很长的文件。证据不全或仅删除时保留详情取件，对预判短件按 1% 概率稳定抽审。</p></article>
-    <article class="tech-card"><h3><b>T4</b>怎样核查许可与隐私</h3><p>按仓库、路径和实际 Git 对象复用根许可及适用的随附条款。许可改删、未知条款、来源冲突或专有 SDK 转复核。整条统一匿名代称，复查联系人、链接及嵌套元数据。字符串替换保留抽检线索。</p></article>
-    <article class="tech-card"><h3><b>T5</b>全等与近重如何区分</h3><p>最终正文按 SHA-256 查全等。30 桶只用于提名，逐对比较整条连续 5 词片段集合。当前采用 Jaccard ≥ 88% 或包含率 ≥ 70%。同仓异号 PR 免相似比较，不能经共同邻居间接合并。</p></article>
+    <article class="tech-card"><h3><b>T4</b>怎样核查许可与隐私</h3><p>版权行保留姓名并遮盖同行联系方式，普通作者、讨论与提交摘要统一代称，核心层一致拦截密钥。支持中英文禁训与限制性许可拦截、白名单及 AND/OR 判定，并接入 ScanCode 适配（本机未安装时诚实返回待核）。</p></article>
+    <article class="tech-card"><h3><b>T5</b>全等与近重如何区分</h3><p>最终正文按 SHA-256 查全等。归并与外加历史分片比对均补查同仓整仓与 PR，按整条连续 5 词片段集合核对。当前采用 Jaccard ≥ 88% 或包含率 ≥ 70%。同仓异号 PR 分别建档，仍须核查是否出现大规模高度相似的样本。</p></article>
     <article class="tech-card"><h3><b>T6</b>最终检查哪些文件</h3><p>UTF-8 JSONL 每行仅含 id、text、meta。逐行复算正文摘要和 Qwen2.5 Token，核对 12 个有序元数据键、来源清单与批次统计。另核 metadata.csv、质检抽检报告和数据集 README。</p></article>
   </div>
   <p class="note">按脱敏后整条正文计数。剔除禁收内容、乱码、明显生成物、依赖副本、纯翻译 PR 和重复填充。原生连续性、工程深度及授权范围还需独立抽检。</p>
+  <h3 id="requirements">补充要求明确了什么</h3>
+  <p>仓库、组织和领域没有数值上限。许可按白名单核实，多许可按 AND 或 OR 判断。无明确授权或明确禁止模型训练的剔除。抽检比例及整批判退线暂缓，报告和整改保留。<a href="系统分析与设计.md#上轮问题的答复情况">逐项答复 ↗</a></p>
+  <p>七个内部批次共 122 条，Go 占 59 条（48.36%）。若分别交付，两批会超过 80%，分别为 Go 12/13 和 Rust 1/1。另一次隔离预演的 42 条 PR 和 1 条整仓均来自 GitHub，不能据两条产线认定来源多样。<a href="项目进度.md#补充要求与历史样本复算">查看逐批复算 ↗</a></p>
+  <p>保证净量时可设整条上限，超限整条剔除，不截断、不拆分。参考模式的 16 MiB 和两份末态文件均非采购硬指标。仍须核对来源范围、语言分母和全局重复率算法。<a href="需求方确认单.md#排产前优先确认">查看待确认事项 ↗</a></p>
+  <p><b>本轮已落实</b>　已完成禁训及限制性声明拦截、普通姓名与密钥脱敏、关键改动省略检查、PR 单文件改复核线索、双分母 <code>5×n≤4×denom</code> 预检与回读复算、<code>public_date=null</code> 边界、四类上限拆分与同仓异号重合诊断，并新增阶段二与单机入口。<a href="代码修改与量产收敛清单.md#补充要求与实现差异">代码位置与状态 ↗</a></p>
 </section>
 
 <section id="three-layer-flow">
@@ -708,19 +716,19 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
         <!-- 5 Actors -->
         <rect x="20" y="14" width="160" height="48" rx="7" class="actor"/>
-        <text x="100" y="34" class="at">采集进程 Collect</text><text x="100" y="51" class="as">24×7 多进程/多机</text>
+        <text x="100" y="34" class="at">采集进程 Collect</text><text x="100" y="51" class="as">生产计划 · 2～6 号机</text>
 
         <rect x="225" y="14" width="160" height="48" rx="7" class="actor-b"/>
-        <text x="305" y="34" class="at">MySQL 11 表</text><text x="305" y="51" class="as">dev 本机 / prod 共享</text>
+        <text x="305" y="34" class="at">MySQL 11 表</text><text x="305" y="51" class="as">dev 本机 / prod 1 号机</text>
 
         <rect x="430" y="14" width="160" height="48" rx="7" class="actor-s"/>
         <text x="510" y="34" class="at">对象存储 Objects</text><text x="510" y="51" class="as">本地工作根 / OSS</text>
 
         <rect x="635" y="14" width="168" height="48" rx="7" class="actor"/>
-        <text x="719" y="34" class="at">30 桶归并 Dedup</text><text x="719" y="51" class="as">单写入者 · 本地 SSD</text>
+        <text x="719" y="34" class="at">30 桶归并 Dedup</text><text x="719" y="51" class="as">1 号机 SSD · 单写入者</text>
 
         <rect x="848" y="14" width="172" height="48" rx="7" class="actor-b"/>
-        <text x="934" y="34" class="at">复核 / 选样 / 出包</text><text x="934" y="51" class="as">Review · Quality · Export</text>
+        <text x="934" y="34" class="at">复核 / 选样 / 出包</text><text x="934" y="51" class="as">生产计划 · 1 号机</text>
 
         <!-- Lifelines -->
         <line x1="100" y1="62" x2="100" y2="704" class="life"/>
@@ -798,12 +806,13 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
   </figure>
   <h3 id="daily-schedule">从采集到回读</h3>
   <dl>
-    <div><dt>线索与来源</dt><dd>GH Archive 提供仓名和 PR 编号。结合已登记清单、按仓回读率和本地 Debian、Homebrew 上游选仓，每五个盘点位置留一个给未见仓。整仓原站盘点每批最多 20 仓，直接登记后 1 小时内可复用身份和固定提交核验信息。原站盘点登记的 PR 复用计数，在同批内调配首屏数量以减少续页，仍向原站核实合并、讨论和分页。<a href="运行手册.md#按小时发现候选">查看发现与续跑方法 ↗</a></dd></div>
+    <div><dt>候选清单</dt><dd>1 号机按 <code>--projects-file</code> 读入仓名。Repo 固定一个提交，PR 分页盘点已合并编号。两线使用独立的结果清单和续跑游标。仓库推荐不能直接用作取件任务。<a href="GitHub获取架构升级方案.md#codex-选仓与程序采集">如何安排下一轮选仓 ↗</a></dd></div>
+    <div><dt>线索与来源</dt><dd>GH Archive 提供仓名和 PR 编号。结合已登记清单、按仓回读率和本地 Debian、Homebrew 上游选仓，每五个盘点位置留一个给未见仓。整仓原站盘点每批最多 20 仓，直接登记后 1 小时内可复用身份和固定提交核验信息。直接登记的 PR 绑定仓库 ID，详情逐条核验。缺少预估计数也保留身份。首屏复用可用计数，合并事实、讨论和分页仍向原站核实。<a href="运行手册.md#按小时发现候选">查看发现与续跑方法 ↗</a></dd></div>
     <div id="boundary"><dt>采集与清洗</dt><dd>同仓的整仓和 PR 交给同一台机器。同机进程可并行领取不同对象，共用 Git 缓存。每批取一个整仓、一份留存原件或同仓一批 PR，默认 5 个，可设 1 至 20。批量读取 Git 目录与提交头，逐条核对父提交、补丁、末态文件和许可。定稿后记录字节、换行、摘要与分词结果。</dd></div>
-    <div id="merge"><dt>签名归并</dt><dd>一台机器维护 SSD 上 46 个有序文件。可按积量或最长等待时间合批，完成归并和必要备份后清理缓冲。备份不全时可核对已查正文并重建固定名索引，待归并任务仍留在原队列。</dd></div>
-    <div id="pair-flow"><dt>全文核对</dt><dd>对候选对核实摘要、直接重合与来源身份，保留审核依据。未结配对阻止涉及的正文入选，其他独立对象继续处理。</dd></div>
+    <div id="merge"><dt>签名归并</dt><dd>现行代码由一台机器维护 SSD 上 30 个有序桶文件，原 dev 保留 46 桶。可按积量或最长等待时间合批，完成归并和必要备份后清理缓冲。备份不全时可核对已查正文并重建固定名索引，待归并任务仍留在原队列。</dd></div>
+    <div id="pair-flow"><dt>全文核对</dt><dd>公用许可声明也可能命中签名。30 桶仅用于寻找候选，命中数不能代替重复率。逐对核实摘要、直接重合与来源身份，保留审核依据。未结配对阻止入选与复验。已分片机审样本仅待 CPU 比对时保留原分配。坏签名重建并归并后按原审核号处理。</dd></div>
     <div id="quality"><dt>质审与入选</dt><dd>机审按仓分工，核实原件与许可、禁收内容、个人信息及最终正文。核对归并进度、未决疑点和证据完整性后，同文组只选一个合格来源。</dd></div>
-    <div id="delivery-trace"><dt>分片与独立复验</dt><dd>预留位置前及回读时核对原件长度和 SHA-256。逐条核对分片、正式字段、正文、分词和审核依据。对实际分片跨批独立判重，小批量可穷举配对。原件重建另行审计。</dd></div>
+    <div id="delivery-trace"><dt>分片与独立复验</dt><dd>预留位置前及回读时核对原件长度和 SHA-256。逐条核对分片、正式字段、正文、分词和审核依据。对实际分片跨批独立判重，小批量可穷举配对。内部原件重建另行抽审。客户格式复制前逐条重建，发布前再核批次、审核和未结配对。</dd></div>
   </dl>
   <details id="locks">
     <summary>中断后如何接管和纠错</summary>
@@ -869,6 +878,17 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
 <section id="issues">
   <h2><span>05</span>当前进度与实测验证</h2>
+  <h3 id="phase1-stage2">P0-P1 修复、阶段二升级与单机入口 <em>2026-12-21 · 496 项隔离测试通过</em></h3>
+  <p>已完成全部 P0-P1 修复、阶段二获取接线（PAT/App 令牌池、<code>DATACOLLECT_PR_SLIM=1</code> 本地 Git 还原回退、同仓元数据缓存、Repo <code>--zero-api</code> 与 <code>codeload</code>、crates/PyPI/Go/npm 离线索引）与开箱即用单机入口 <code>scripts/single_machine.py</code>。122 件历史原件只读回放：默认 <b>52→51</b>（<code>808</code> 漏 606 KB 核心源码转核），参考 <b>42→46 PR</b>（恢复 5 条单文件 PR，<code>803</code> 实为 21,415 Token 过短），并修复 GPL-3.0 误触发 <code>prohibited_license</code>。原 dev 817 件与七批 122 条、人审/入选/提交/验收均为 0。<a href="项目进度.md#p0-p1-修复阶段二升级与单机入口">查看明细 ↗</a></p>
+  <h3 id="discovery-check">仓库清单交接 <em>2026-12-21 · 仅离线</em></h3>
+  <p>本地历史线索与 Homebrew 上游目录交叉匹配，排除已知仓后得到 49 个候选仓。Repo、PR 各选 5 仓，验证两份清单能进入对应的盘点分支，在联网前停止。未登记、取件或增加产量。每日补仓、每周复盘和每仓先取 5 个优先 PR 都是建议，尚未自动执行。<a href="项目进度.md#codex-选仓与程序采集">查看样本与验证范围 ↗</a></p>
+  <h3 id="static-review">静态审查与原件核对 <em>2026-12-21 · 459 项隔离测试通过</em></h3>
+  <p>43 条既有分卷记录重建后正文和分词均一致，共 5,400,884 Token。此前退出的 10 条中，6 条有效末态文件少于两份，2 条不足 32,000 Token，另有字节预筛和未解析包含指令各 1 条。未新增入包或验收量。</p>
+  <dl>
+    <div><dt>14 对高重合</dt><dd>涉及 11 条同仓异号 PR。完整正文短侧包含率为 71.23% 至 94.47%。只看变更后的文件段，14 对均达阈。只看之前的问题、讨论与补丁，0 对达阈。分段只作诊断，保留原文和人审清单。<a href="项目进度.md#静态审查与原件核对">逐项依据 ↗</a></dd></div>
+    <div><dt>取件与清洗</dt><dd>直接登记与详情核仓库 ID，路径筛选用于大文件优先级。混合 PR 排除翻译数据和对应补丁，保留国际化源码与技术文档。新增嵌套许可冲突与评审引用核查。<a href="GitHub获取架构升级方案.md#盘点与详情的仓库身份">取件范围 ↗</a></dd></div>
+    <div><dt>复验与恢复</dt><dd>只在隔离环境验证历史分片补比、审核处置和客户格式复制。未更换 dev 索引，未请求 GitHub 或调用模型。<a href="运行手册.md#参考包检查与交付预演">操作边界 ↗</a></dd></div>
+  </dl>
   <h3 id="quota-signatures">额度与签名离线改造 <em>2026-12-21 · 421 项隔离回归通过</em></h3>
   <p>提交父项改从固定 Git 对象读取，提交首屏最多 100 项。163 个既有 PR、8 仓、每批 10 条的预演，嵌套展开 827→318；首轮仍为 19 次，未发送请求或测实际扣点。8 个既有 PR 的完整材料与原件一致。平台提交成员、文件清单、合并事实与讨论分页保留，Wails 文件续页成本尚未消除。</p>
   <p>代码移除骨架 16 桶，保留 14 逻辑桶与 16 片段分片，使用上文的 30 桶布局；原 dev 仍为旧 46 桶。454 个历史正文提名 861 对，其中 113 对仅由骨架提名，逐对复核均未达阈；该组索引可少 25.8% 字节，提名可少 13.1%，不是 70%。15 份真实正文的保留载荷逐字节一致，18 对受控达阈样例全部提名。单次签名耗时合计 1.209→0.828 秒；不代表独立召回或量产能力。</p>
@@ -883,6 +903,10 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
     <div><dt>旧账 550 件</dt><dd>412 条筛退中 392 条过短、18 条无可用补丁、2 条仅本地化，均未恢复。原 138 条待核中纠正 4 条项目文档链接误判。其余 69 条脱敏暂缓、35 条需重建、18 条机审存疑、12 条保留人工抽核。</dd></div>
     <div><dt>8 个新仓</dt><dd>取回 168 件、122 件达长、20 条内部回读。102 条待核中 63 条涉及许可或署名，32 条涉及隐私且没有许可疑点，4 条有其他内容疑点，3 条整仓正文已被近重判定淘汰。原件和历史记录保留。</dd></div>
     <div id="machine-selection"><dt>PR 取件与回读</dt><dd>优先组 113/120 达长、18/120 回读，5 条涉及高重合。普通组 4/40 达长、2/40 回读。抽查 3 个 PR 和 5 个整仓无回读。新仓优先回读率 15%，未复现上一轮五仓 60%。</dd></div>
+    <div><dt>参考包复验</dt><dd>2026-12-21 停采期间隔离重放。原 122 件中 42 条 PR 回读，另加 1 条历史整仓。43 条共 5,400,884 Token，通过两套参考包逐条复算。903 对中常规 734 对无达阈，另 169 对同仓异号中有 14 对高重合待核。独立人审和采购验收仍为 0。<a href="项目进度.md#参考包交付复验">检查范围与差异 ↗</a></dd></div>
+    <div><dt>同批离线回放</dt><dd>122 件真实原件两轮重建，20 → 52 条内部回读，原 20 条正文不变。67 件机审待核，3 件跨线近重。按原已知 88 点摊算，4.40 → 1.69 点/条。未恢复采集，dev 累计数未变。<a href="项目进度.md#四项-p0-同批离线回放">查看 52 条回读与待核清单 ↗</a></dd></div>
+    <div><dt>签名质量风险</dt><dd>122 件穷举 7,381 对。46 桶与 30 桶均只找到常规达阈关系 12/50，38 对漏提名均为同仓 PR 与整仓。精简少核 25 对，未增加漏判。本轮已在归并补提同仓跨线，固定样本补查 58 对后提名 50/50。5 个整仓均未进包。回读的 52 条中有 16 条须优先核对同仓相似与字符串替换。<a href="项目进度.md#签名精简的实际影响">查看同文对照 ↗</a></dd></div>
+    <div><dt>停采后逐件复核</dt><dd>新仓达长 122 件，3 个整仓因跨线近重退出，119 件机审，20 条回读。99 条机审待核中有 3 条唯一疑点误报、11 条固定服务分享链接待处理、24 条正文或处理依据明确有问题、61 条仍缺证据。四个 Wails PR 有 1,084 处文档指令开头被误替换。<a href="项目进度.md#新仓达长后逐件复核">查看逐件判断与成本 ↗</a></dd></div>
     <div><dt>新仓已知扣点</dt><dd>盘点 16 点、取件 72 点，每条新仓内部回读至少 4.40 点。首组 71 点产出 8 条，次组 17 点产出 12 条。Wails 取件 51 点，含工作进程因内存压力中断和按原编号恢复。只读详情对照与实跑分开计量。</dd></div>
     <div><dt>取件故障</dt><dd>60 个 PR 遇 TLS 意外断流，链路恢复后按原编号取全。2 个合入上游后还原文件的 PR，经 Git 父链、完整净差异和末态对象核对后保留中间提交，1 件达长，1 件过短。证据不足仍退出。</dd></div>
     <div><dt>原批 PR</dt><dd>5 仓各 100 件。18 件因无可用差异或仅含翻译退出，321 件未达长，161 件达长。修正隐私规则对代码语法的误判后，离线机审拟通过从 112/500 增至 123/500，正文摘要与分词不变。</dd></div>
@@ -896,11 +920,11 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
     <div><dt>机审与出包</dt><dd>同一批 171 份达长正文，机审 135.41 → 53.52 秒，决定和原因逐条一致。另用 500 条模拟夹具出包，耗时 76.23 → 31.81 秒，10 个 JSONL 分片逐字节相同。机审和模拟速度不能直接用作交付产能。</dd></div>
     <div><dt>批量取件与登记</dt><dd>500 个 PR 的首屏连接展开量从 14,000 降至 4,480，本次另取固定 Tokio 100 条详情真网对照，每批 5、10、15、20 条用 20、10、9、10 点，详情相同。本地 Git 读取从 81.25 秒降至 48.86 秒，与 10 个整仓共 510 份取材逐字节一致。隔离库登记 6,184 个对象，会话语句数从 12,641 降至 637。五仓新 PR 已知详情 27 点，另有 10 次未返回点数。当时每条内部回读至少 0.63 点。<a href="项目进度.md#面向千万条的取件与登记优化">查看对照数据 ↗</a></dd></div>
     <div><dt>五仓详情对照</dt><dd>固定 100 个 PR，每批 10 条，调整首屏后从 27 点降至 12 点，续页 17 → 0，详情摘要一致。每批 20 条也用 12 点。借用上轮 43 条内部回读折算约 0.28 点/条，仍高于单账号承担全量时每条成品 0.21 点的预算。该对照没有测量全程成本。<a href="项目进度.md#交付复核与取件优化">查看扣点与选仓试算 ↗</a></dd></div>
-    <div><dt>工程复验</dt><dd>三阶段各有 459、476、316 项隔离测试通过。并发与取件改造后分别为 344、361 项。停采复验 373 项，真网排障后 383 项通过，交付复核与取件优化后 394 项通过。本轮三项 P0 隔离回归 409 项通过。旧单文件流程和原位重洗已移除。新空库实查 11 表、0 外键。<a href="项目进度.md#工程交接">查看实测范围及待验项 ↗</a></dd></div>
+    <div><dt>工程复验</dt><dd>三阶段各有 459、476、316 项隔离测试通过。并发与取件改造后分别为 344、361 项。停采复验 373 项，真网排障后 383 项通过，交付复核与取件优化后 394 项通过。新仓三项 P0 隔离回归 409 项通过，停采后四项 P0 隔离回归 437 项通过，参考包接入后 448 项通过，静态审查修复后 459 项通过。旧单文件流程和原位重洗已移除。新空库实查 11 表、0 外键。<a href="项目进度.md#工程交接">查看实测范围及待验项 ↗</a></dd></div>
   </dl>
   <details id="capacity">
-    <summary>40 天、5 台各 8 核够用吗？调整供给和工期假设</summary>
-    <p>目标 1,600 万条，预留 5 天并按剩余时间的 80% 有效生产，五台合计每秒须净入包 <b>6.61 条</b>。下方参数用于试算，离线机审候选率不能直接作为净入包率。</p>
+    <summary>40 天完成全量需要多大产能？调整采集机、供给和工期假设</summary>
+    <p>若承担 1,600 万条，40 天预留 5 天，剩余时间按 80% 有效生产，整套系统每秒须净入包 <b>6.61 条</b>。默认按 2～6 号机共 5 台、每台 8 核试算采集侧预算。1 号机的数据库、归并、全文比较和出包能力须另测。</p>
     <p class="small">试算分母为整仓和已合并 PR，包含最终未入包的候选。同仓同号只计一次。合格率、平均净条数和日产量仅演示计算。只做 Repo 时，每个有产出的仓填 1。日产量按包含停机及预留日的日历日均值填写。</p>
     <p class="small">点数按同一窗口的发现、取件、续页、失败与重试合计，除以去重候选数。默认 0.20 借用 Tokio 100 条详情的均值。新五仓详情对照为 0.12 点/候选，实际全程成本未知。<a href="运行手册.md#核对取件成本与回读净增">核对取件成本与回读净增 ↗</a></p>
     <p class="small">仅代入本批 PR 入包率，其他参数保持当前值。<button type="button" data-trial-rate="0.8">首轮 4/500 · 0.8%</button> <button type="button" data-trial-rate="3.4">复验 17/500 · 3.4%</button></p>
@@ -912,8 +936,8 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
         <label for="upstream">每个有产出的仓平均净条数（假设）<input id="upstream" type="number" min="1" max="1000000" step="0.01" value="1000"></label>
         <label for="throughput">日均净出包能力（假设）<input id="throughput" type="number" min="1" max="100000000" step="1" value="400000"></label>
         <label for="tokens">每条 Token 下限（两线算例）<input id="tokens" type="number" min="32000" max="10000000" step="1" value="32000"></label>
-        <label for="machines">服务器台数<input id="machines" type="number" min="1" max="10000" step="1" value="5"></label>
-        <label for="cores">每台可用核数<input id="cores" type="number" min="1" max="1024" step="1" value="8"></label>
+        <label for="machines">采集机台数（不含 1 号机）<input id="machines" type="number" min="1" max="10000" step="1" value="5"></label>
+        <label for="cores">每台采集机可用核数<input id="cores" type="number" min="1" max="1024" step="1" value="8"></label>
         <label for="reserve">联调与整改预留（天）<input id="reserve" type="number" min="0" max="9999" step="1" value="5"></label>
         <label for="uptime">剩余时间有效生产比例 %<input id="uptime" type="number" min="0.01" max="100" step="0.01" value="80"></label>
         <label for="candidate-cost">每候选平均点数（假设）<input id="candidate-cost" type="number" min="0" max="10000" step="0.0001" value="0.2"></label>
@@ -922,13 +946,13 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
       <div id="calc-output" class="calc-output" aria-live="polite">
         <p>预计需要能产出合格样本的仓库约 <strong>16,000</strong> 个，需处理整仓或 PR 候选约 <strong>80,000,000</strong> 件。</p>
         <p>日历日均需净出包 <strong>400,000</strong> 条，需处理候选约 <strong>2,000,000</strong> 件。</p>
-        <p>有效生产时段全组每秒需处理 <strong>33.07</strong> 个候选，净入包 <strong>6.61</strong> 条。平均每台每秒净入包 <strong>1.32</strong> 条。</p>
+        <p>有效生产时段全组每秒需处理 <strong>33.07</strong> 个候选，净入包 <strong>6.61</strong> 条。均摊到每台采集机，每秒需贡献 <strong>1.32</strong> 条成品。</p>
         <p>有效生产 <strong>672</strong> 小时，每小时约需 <strong>23,810</strong> 点。每候选预算 <strong>0.0420</strong> 点。单看点数，目标中可覆盖约 <strong>3,360,000</strong> 条。</p>
-        <p>全程每个候选平均最多用 <strong>1.2096</strong> CPU 秒，折合每条成品 <strong>6.0480</strong> CPU 秒。</p>
+        <p>采集侧每个候选平均最多用 <strong>1.2096</strong> CPU 秒，折合每条成品 <strong>6.0480</strong> CPU 秒。</p>
         <p>按假设日均能力需要 <strong>40</strong> 个日历日，目标期内所需能力为假设能力的 <strong>1</strong> 倍。</p>
         <p>最终正文 Token 下限约 <strong>512,000,000,000</strong>。JSONL 字节、原件、索引、复核材料和工作空间需另测。</p>
       </div>
-      <p class="small">CPU 预算按总核数乘有效生产秒数，分别除以全部候选数和成品数。两者都包含失败、复核与回读消耗。API、网络、人工和合格库存需独立核实。增加机器只会改变单机目标和算力预算。</p>
+      <p class="small">CPU 预算按采集机总核数乘有效生产秒数，分别除以全部候选数和成品数。采集失败、重试及分担的复核任务都会消耗这份预算。API、网络、人工和合格库存需独立核实。增加采集机只会改变单机目标和采集侧算力预算。</p>
     </div>
   </details>
   <p class="refs"><a href="项目进度.md">项目进度 ↗</a><a href="需求方确认单.md">需求方确认单 ↗</a><a href="../README.md">工程入口 ↗</a></p>
@@ -955,9 +979,9 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
     function decimal(n,digits){return '<strong>'+(n>0&&n<Math.pow(10,-digits)?n.toExponential(2):n.toFixed(digits))+'</strong>';}
     out.innerHTML='<p>预计需要能产出合格样本的仓库约 '+strong(Math.ceil(target/per))+' 个，需处理整仓或 PR 候选约 '+strong(Math.ceil(target/rate))+' 件。</p>'+
       '<p>日历日均需净出包 '+strong(Math.ceil(target/days))+' 条，需处理候选约 '+strong(Math.ceil(target/rate/days))+' 件。</p>'+
-      '<p>有效生产时段全组每秒需处理 '+decimal(net/rate,2)+' 个候选，净入包 '+decimal(net,2)+' 条。平均每台每秒净入包 '+decimal(net/v[6],2)+' 条。</p>'+
+      '<p>有效生产时段全组每秒需处理 '+decimal(net/rate,2)+' 个候选，净入包 '+decimal(net,2)+' 条。均摊到每台采集机，每秒需贡献 '+decimal(net/v[6],2)+' 条成品。</p>'+
       '<p>有效生产 '+decimal(hours,2)+' 小时，每小时约需 '+strong(Math.ceil(candidates*cost/hours))+' 点。每候选预算 '+decimal(hours*quota/candidates,4)+' 点。单看点数，目标中可覆盖约 '+strong(covered)+' 条。</p>'+
-      '<p>全程每个候选平均最多用 '+decimal(budget*rate,4)+' CPU 秒，折合每条成品 '+decimal(budget,4)+' CPU 秒。</p>'+
+      '<p>采集侧每个候选平均最多用 '+decimal(budget*rate,4)+' CPU 秒，折合每条成品 '+decimal(budget,4)+' CPU 秒。</p>'+
       '<p>按假设日均能力需要 '+strong(Math.ceil(target/capacity))+' 个日历日，目标期内所需能力为假设能力的 <strong>'+new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2}).format(target/days/capacity)+'</strong> 倍。</p>'+
       '<p>最终正文 Token 下限约 '+strong(Math.ceil(target*tokens))+'。JSONL 字节、原件、索引、复核材料和工作空间需另测。</p>';
   }

@@ -62,13 +62,15 @@ class RepositoryTests(unittest.TestCase):
         data.update(major=True, domain='OS Kernel')
         _, note = render(data)
         self.assertEqual((note['primary_language'], note['public_date'], note['type']),
-                         ('Rust', '2018-01-01', '底层系统分析文本'))
+                         ('Rust', None, '底层系统分析文本'))
+        data['public_date_verified'] = True
+        self.assertEqual(render(data)[1]['public_date'], '2018-01-01')
         data.update(domain='Database')
         self.assertEqual(render(data)[1]['type'], '大型框架完整源码长文件')
         data['files'].append(dict(path='notes.ipynb', text='{"a":1}'))
         _, note = render(data)
         self.assertIsNone(note['public_date'])
-        self.assertEqual((note['primary_language'], note['type']), ('Jupyter Notebook', '大型框架完整源码长文件'))
+        self.assertEqual((note['primary_language'], note['type']), ('Jupyter Notebook', '软件工程全生命周期长文档'))
         data['files'][-1]['path'] = 'manual.rst'
         self.assertEqual(render(data)[1]['type'], '软件工程全生命周期长文档')
 
@@ -179,9 +181,27 @@ class PullRequestTests(unittest.TestCase):
         data = material('pr')
         data['files'][0]['path'] = data['commits'][0]['patches'][0]['path'] = 'README.md'
         self.assertEqual(render(data)[1]['type'], '开源项目完整迭代记录')
-        data['files'][0]['path'] = data['commits'][0]['patches'][0]['path'] = 'locale/zh/summary.md'
+        for path in ('locale/zh/summary.md', 'src/i18n/index.ts'):
+            data['files'][0]['path'] = data['commits'][0]['patches'][0]['path'] = path
+            self.assertIn('### ' + path, render(data)[0])
+        data['files'][0]['path'] = data['commits'][0]['patches'][0]['path'] = 'locale/zh/messages.json'
         with self.assertRaisesRegex(ValueError, 'Translation'):
             render(data)
+
+    def test_translation_catalogs_filtered_only_on_pr_line(self):
+        data = material('pr')
+        path = 'translations/fr/messages.json'
+        data['files'].append(dict(path=path, text='CATALOG', blob='b' * 40))
+        data['commits'][0]['patches'].append(dict(path=path, diff='+CATALOG'))
+        data['review_comments'].append(comment('Check fallback', path=path, diff_hunk='+CATALOG'))
+        text, note = render(data)
+        self.assertIn('Check fallback', text)
+        self.assertNotIn('CATALOG', text)
+        self.assertEqual([(p['role'], p['why']) for p in note['assembly']['omitted_parts']],
+                         [('post-file', 'translation_data'), ('patch', 'translation_data')])
+        repo = material('repo')
+        repo['files'].append(data['files'][-1])
+        self.assertIn('CATALOG', render(repo)[0])
 
     def test_no_merge_unverified_head_or_missing_file(self):
         for options in [dict(merged_at=None), dict(merged=False), dict(files=[]), dict(commits=[]),

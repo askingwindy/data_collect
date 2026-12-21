@@ -2,12 +2,75 @@
 import json
 import unittest
 
-from datacollect.source_filter import Mentions
+from datacollect.source_filter import Mentions, anonymous_share, share_links
 from tests.assembly_fixtures import material
 from tests.test_assembly import render
 
 
 class StructuredAnonymization(unittest.TestCase):
+    def test_markdown_directives_survive_post_and_diff_but_mentions_inside_are_masked(self):
+        source = ('@tabs{sync-key="platform"}\n@note{type="info" title="Setup"}\n'
+                  'Ask @author for details.\n@end\n@end\n'
+                  '@linkcard{title="Setup" href="/docs" description="First steps"}\n')
+        data = material('pr', text=source)
+        data['files'][0]['path'] = 'guide.md'
+        data['commits'][0]['patches'][0].update(path='guide.md', diff='@@ -0,0 +1,6 @@\n' +
+                                                ''.join('+' + line for line in source.splitlines(True)))
+        text, note = render(data)
+        self.assertFalse(note['mention_review_required'])
+        for line in source.replace('@author', '@' + note['author']).splitlines():
+            self.assertIn('\n+' + line + '\n', text)
+            self.assertIn('\n' + line + '\n', text)
+        self.assertEqual(note['anonymized_users'], 1)
+        self.assertEqual(text.count('@' + note['author']), 2)
+        for ambiguous in ('@end', '@unknown{title="Example"}', '@note{type="info" title="@somebody"}',
+                          '@note{type="info"}\n~~~\n@end\n~~~'):
+            mentions = Mentions('demo/cache')
+            self.assertEqual(mentions.document(ambiguous, language='Markdown'), ambiguous)
+            self.assertTrue(mentions.review_required)
+        for diff in ('-@note{type="info"}\n+@end', '+@note{type="info"}\n@@ -1 +8 @@\n+@end'):
+            mentions = Mentions('demo/cache')
+            self.assertEqual(mentions.patch('doc.md', diff), diff)
+            self.assertTrue(mentions.review_required)
+        self.assertNotIn('@note', Mentions('demo/cache').document('Contact @note for help.', language='Markdown'))
+
+    def test_share_link_and_inline_participant_reuse_aliases_in_discussion(self):
+        data = material('pr')
+        target = 'https%3A%2F%2Fgithub.com%2Fdemo%2Fcache%2Fpull%2F9%23discussion_r42'
+        share = ('https://twitter.com/intent/tweet?related=Author&text=Try%20(test)%20'
+                 '%40AUTHOR%20and%20%40Reviewer&url=' + target)
+        data['comments'] = [dict(author='reviewer', body='See `@author` here. [X]('
+                                 + share + ')', created_at='2020-01-01')]
+        text, note = render(data)
+        self.assertFalse(note['mention_review_required'])
+        self.assertNotIn('author', text.lower())
+        self.assertIn('See `@ANON_USER_1` here.', text)
+        line, = (line for line in text.splitlines() if '/intent/tweet?' in line)
+        link, = share_links(line)
+        url = line[link.start('url'):link.end('url')]
+        self.assertTrue(anonymous_share(url))
+        self.assertIn('?related=ANON_USER_1&text=Try%20%28test%29%20%40ANON_USER_1%20and%20%40ANON_USER_2', url)
+        self.assertTrue(url.endswith('&url=' + target))
+        self.assertFalse(anonymous_share(share))
+        self.assertEqual(render(data), (text, note))
+
+    def test_ambiguous_share_links_stay_under_review(self):
+        base = 'https://twitter.com/intent/tweet?text=%40author&url=https%3A%2F%2Fdemo.example'
+        for url in (base.replace('author', 'unknown'), base + '&related=someone', base + '&via=someone',
+                    base + '&text=%40another', base.replace('%40', '%2540'), base.replace('%40', 'mail%40'),
+                    base.replace('%40', '%zz%40'), base.replace('%40', 'a%40example.org%20%40'),
+                    base + '%2Fperson', base + '%3Fvia%3Duser', base + '%23author'):
+            mentions = Mentions('demo/cache')
+            mentions.participants = {'author'}
+            original = '[X](' + url + ')'
+            self.assertEqual(mentions.document(original, participants=mentions.participants), original)
+            self.assertTrue(mentions.review_required)
+            self.assertFalse(anonymous_share(url.replace('author', 'ANON_USER_1')))
+        for original in (base, '[Contact](' + base + ')', '[X](' + base.replace('twitter.com', 'fake.test') + ')'):
+            self.assertFalse(list(share_links(original)))
+        original = '[X](' + base + ')'
+        self.assertEqual(Mentions('demo/cache').document(original, language='Markdown'), original)
+
     def test_patch_language_markers_require_matching_syntax_and_do_not_hide_contacts(self):
         for path, body in (
                 ('lang.grammar', '+@skip { whitespace | LineComment }\n+  Type[@name=Label]'),

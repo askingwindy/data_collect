@@ -92,6 +92,38 @@ class GitHubTests(unittest.TestCase):
                          sum(len(r.read.return_value) for r in responses))
         self.assertEqual(git.prefetch.call_args_list[0].args[0], [3, 4, 5, 9])
 
+    def test_pr_inventory_identity_checked_per_alias_and_on_fallback(self):
+        def row(n, identity):
+            return dict(gh.candidate('org/fixture', number=n), source_id=8, _prefetch_ids=None,
+                        boundary_note=json.dumps(dict(repository_id=identity)) if identity else None)
+
+        stale, current, csv, missing, fallback = rows = [
+            row(1, 'old'), row(2, 'new'), row(3, None), row(4, 'old'), row(5, 'new')]
+        shared = repo('new', p1=dict(number=1), p2=dict(number=2), p3=dict(number=3))
+        replaced = repo('other', pullRequest=dict(number=5))
+        store = Mock(work=self.work)
+        store.prefetch_prs.return_value = []
+        git = Mock(root=self.work, fetches=0)
+        git.read.side_effect = lambda source, *_: source.update(licenses=[dict(path='LICENSE', text='fixture')], files=[])
+        detail = dict(sha='a'*40, created_at='2021-01-01', merged_at='2021-01-02', closed_at='2021-01-02',
+                      merge_sha='b'*40)
+        with (patch.object(gh, 'graphql', side_effect=[dict(repository=shared), dict(repository=replaced)]) as api,
+              patch.object(gh, 'pull_material', return_value=(detail, [], [])) as material,
+              patch('datacollect.git_material.GitObjects', return_value=git)):
+            gh.prefetch_details(rows)
+            for item in (stale, missing):
+                with self.assertRaisesRegex(ValueError, 'identity changed'):
+                    gh.collect(store, item)
+            api.assert_called_once()
+            for item in (current, csv):
+                self.assertEqual(gh.collect(store, item)[2]['repository_id'], 'new')
+            with self.assertRaisesRegex(ValueError, 'identity changed'):
+                gh.collect(store, fallback)
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual([call.args[0]['number'] for call in material.call_args_list], [2, 3])
+        self.assertEqual(git.read.call_count, 2)
+        self.assertEqual(git.prefetch.call_args_list[0].args[0], [2, 3, 5])
+
     def test_only_spare_connections_expand_hinted_pages(self):
         def row(number, **hints):
             return dict(gh.candidate('org/fixture', number=number),
@@ -206,6 +238,11 @@ class GitHubTests(unittest.TestCase):
               patch.object(gh, 'graphql', side_effect=[first, gateway, busy, last]) as api):
             self.assertEqual(discover_github.main(args), 0)
         self.assertEqual([c.kwargs['after'] for c in api.call_args_list], [None, 'next', 'next', 'next'])
+        for call in api.call_args_list[2:]:
+            query = call.args[0]
+            self.assertNotIn('changedFiles', query)
+            self.assertNotIn('files(first:', query)
+            self.assertEqual(query.count('{'), query.count('}'))
         self.assertEqual([c.args[0] for c in wait.call_args_list], [1, 5])
         self.assertEqual([r['native_key'] for r in manifest(csv)], ['pull/1', 'pull/2'])
 
@@ -748,6 +785,25 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(state['decisions']['2']['reason'], 'audit')
         self.assertEqual(state['decisions']['2']['head'], 'a'*40)
         self.assertEqual([r['native_key'] for r in manifest(self.work / 'inventory.csv')], ['pull/2'])
+
+    def test_large_file_lists_follow_every_cursor_and_reject_missing_tail(self):
+        # Synthetic pages at the two observed inventory sizes. A replay does not measure quota.
+        for size, extra in ((2109, 21), (537, 5)):
+            paths = [dict(path=f'{i}.py', changeType='MODIFIED') for i in range(size)]
+            chunks = [page(*paths[i:i+100], total=size, cursor=str(i+100) if i+100 < size else None)
+                      for i in range(0, size, 100)]
+            first = dict(id='pr', files=chunks[0])
+            rest = [dict(node=dict(id='pr', files=c)) for c in chunks[1:]]
+            counts = {}
+            with patch.object(gh, 'graphql', side_effect=rest) as api:
+                self.assertEqual(gh.pages(first, 'PullRequest', 'files', 'path changeType', counts), paths)
+            self.assertEqual(counts['files'], extra + 1)
+            self.assertEqual([c.kwargs['after'] for c in api.call_args_list],
+                             [str(i*100) for i in range(1, extra+1)])
+            chunks[-1]['nodes'].pop()
+            with patch.object(gh, 'graphql', side_effect=rest), self.assertRaises(gh.PullLimit) as error:
+                gh.pages(first, 'PullRequest', 'files', 'path changeType', {})
+            self.assertEqual(error.exception.reason, 'platform_truncated')
 
     def test_local_pr_caps_and_terminal_platform_truncation_are_not_retryable(self):
         for count, files, reason in [(251, 2, 'over_limit'), (1, 3001, 'over_limit'),

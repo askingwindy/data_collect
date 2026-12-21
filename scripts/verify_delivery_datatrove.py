@@ -1,4 +1,4 @@
-"""Read part-*.jsonl independently. Write only aggregate evidence and sample IDs.
+"""Read internal or customer JSONL shards independently. Write only aggregate evidence and sample IDs.
 
 python3 -m venv .venv-verify
 .venv-verify/bin/pip install datatrove numpy tokenizers spacy 'xxhash<4'
@@ -200,6 +200,46 @@ def _all_pairs(positions, identities, ids, nominated, top):
                     containment=common/min(sizes[a], sizes[b]), exempt=pair in exempt_hits,
                     nominated=pair in nominated)
 
+    def _pr_overlap_breakdown(hits_set):
+        if not hits_set:
+            return dict(pairs=0, involved=0, by_project={}, scope='Diagnostic only; not merged or rejected automatically.')
+        by_project = defaultdict(list)
+        texts = {}
+        def split_sections(idx):
+            if idx not in texts:
+                p, off = positions[idx]
+                with p.open('rb') as stream:
+                    stream.seek(off)
+                    body = _read_row(stream.readline())['text']
+                marker = '\n\n## 变更后的文件\n'
+                head, sep, tail = body.rpartition(marker)
+                def grams(chunk):
+                    ws = re.findall(r'\w+', chunk)
+                    return {tuple(ws[i:i+5]) for i in range(max(0, len(ws)-4))}
+                texts[idx] = (grams(head) if sep else grams(''), grams(tail) if sep else grams(body))
+            return texts[idx]
+        for a, b in sorted(hits_set):
+            proj = identities[a][0]
+            h_a, t_a = split_sections(a)
+            h_b, t_b = split_sections(b)
+            def cont(x, y):
+                return len(x & y) / min(len(x), len(y)) if min(len(x), len(y)) else 0.0
+            common = shared[a, b]
+            by_project[proj].append(dict(
+                left=ids[a], right=ids[b],
+                left_pr=identities[a][1], right_pr=identities[b][1],
+                containment=common / min(sizes[a], sizes[b]),
+                jaccard=common / (sizes[a] + sizes[b] - common),
+                earlier_sections_containment=round(cont(h_a, h_b), 4),
+                post_file_section_containment=round(cont(t_a, t_b), 4),
+            ))
+        return dict(
+            pairs=len(hits_set),
+            involved=len({i for pair in hits_set for i in pair}),
+            by_project={k: v for k, v in sorted(by_project.items())},
+            scope='Diagnostic only; groups same-repo distinct-PR pairs exceeding threshold by section.',
+        )
+
     details = sorted(map(diagnostic, hits | exempt_hits),
                      key=lambda d: (-d['containment'], -d['jaccard'], d['left'], d['right']))
     return hits, dict(possible_pairs=total, compared_pairs=total-exempt_count, exempt_pairs=exempt_count,
@@ -207,6 +247,7 @@ def _all_pairs(positions, identities, ids, nominated, top):
                       missed_ids=[[ids[a], ids[b]] for a, b in sorted(missed)[:top]],
                       exempt_threshold_hits=len(exempt_hits),
                       exempt_involved=len({i for pair in exempt_hits for i in pair}),
+                      same_project_pr_overlap=_pr_overlap_breakdown(exempt_hits),
                       threshold_pairs=details[:top], omitted_pairs=max(0, len(details)-top),
                       exempt_ids=[[ids[a], ids[b]] for a, b in sorted(exempt_hits)[:top]],
                       without_exemption=summary(hits | exempt_hits, ids, top))
@@ -441,13 +482,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     requested = [args.directory, *args.also]
     directories = list(dict.fromkeys(path.resolve() for path in requested))
-    shards = [sorted(path.glob('part-*.jsonl')) for path in directories]
+    shards = [sorted(p for p in path.glob('*.jsonl') if p.name.startswith(('part-', '原生代码长文_')))
+              for path in directories]
     if not all(shards):
-        parser.error('Each input must contain part-*.jsonl')
+        parser.error('Each input must contain part-*.jsonl or 原生代码长文_*.jsonl')
     parts = list(dict.fromkeys(part.resolve() for group in shards for part in group))
     params = dict(n_grams=args.n_grams, num_buckets=args.num_buckets, hashes_per_bucket=args.hashes_per_bucket)
     if not parts or min(params.values()) < 1 or args.top_n < 0 or not 0 <= args.max_dup_rate <= 1:
-        parser.error('Expected part-*.jsonl, positive MinHash dimensions, top-n >= 0 and rate in [0,1]')
+        parser.error('Expected delivery shards, positive MinHash dimensions, top-n >= 0 and rate in [0,1]')
     if any(args.output.resolve().is_relative_to(path) for path in directories):
         parser.error('Keep reports outside the shard directory')
     args.output.mkdir(parents=True, exist_ok=True)

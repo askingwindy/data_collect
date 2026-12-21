@@ -89,6 +89,38 @@ def append_manifest(path, rows, seen):
     return len(seen) - initial
 
 
+def discover_repos_zero_api(pending, args, store, labels, state, seen, totals, errors):
+    """Zero-GraphQL repo discovery via git ls-remote --symref."""
+    from datacollect.git_material import resolve_default_head
+    progress, cursors = state['progress'], state['cursors']
+    for name in pending:
+        cursors[name] = ''
+        try:
+            info = resolve_default_head(name)
+            checked_at = time.time()
+            row = candidate(info['project'], sha=info['sha'])
+            row['domain'] = labels.get(name)
+            row['_repo_inventory'] = dict(
+                mode='ls-remote', project=info['project'], sha=info['sha'],
+                default_branch=info['default_branch'], checked_at=checked_at,
+            )
+            saved = register_page(store, [row], errors)
+            complete = bool(saved)
+            totals['repo'] += len(saved)
+            totals['registered'] += len(saved) if store else 0
+            totals['manifest_new'] += append_manifest(args.manifest, [row], seen)
+            totals['pages'] += 1
+            progress[name] = dict(project=info['project'], repo_id=None, sha=info['sha'],
+                                  mode='ls-remote', total=0, distinct=0, complete=complete)
+            cursors[name] = None if complete else ''
+            print(json.dumps(dict(project=name, page_rows=1, next_cursor=cursors[name], total=0,
+                                  distinct=0, complete=complete, decisions={}, mode='ls-remote')), flush=True)
+        except Exception as exc:
+            errors.append(dict(project=name, error=str(exc)[:500], cursor=None))
+        save(args.state, state)
+    return []
+
+
 def discover_repos(pending, args, store, labels, state, seen, totals, errors, deferred):
     """One metadata request, registration transaction and checkpoint per repository page."""
     progress, cursors = state['progress'], state['cursors']
@@ -163,6 +195,7 @@ def main(argv=None):
     parser.add_argument('--manifest', type=Path, help='Append discovery rows to this CSV')
     parser.add_argument('--register', action='store_true', help='Publish pages directly to the configured MySQL queue')
     parser.add_argument('--refresh', action='store_true', help='Restart inventory for previously completed repositories')
+    parser.add_argument('--zero-api', action='store_true', help='Use git ls-remote --symref for --line repo (0 GraphQL cost)')
     parser.add_argument('--state', type=Path, help='Resume unfinished PR pages using this local cursor file')
     args = parser.parse_args(argv)
     if not (args.register or args.manifest):
@@ -192,6 +225,10 @@ def main(argv=None):
         if args.line == 'repo':
             parser.error('--prioritize needs PR inventory')
         scope['prioritize'] = True
+    if args.zero_api:
+        if args.line != 'repo' or args.search or args.search_ranges:
+            parser.error('--zero-api requires --line repo without GitHub search')
+        scope['zero_api'] = True
     if state.setdefault('scope', scope) != scope:
         parser.error('Discovery cursor belongs to another output scope')
     cursors = state.setdefault('cursors', {})
@@ -239,15 +276,19 @@ def main(argv=None):
             seen.update((row['project'], row['native_key']) for row in manifest(args.manifest))
     totals = dict(repo=0, pr=0, registered=0, manifest_new=0, pages=0, likely_short=0, audit=0, over_limit=0)
     pending = [name for name in unique if args.refresh or cursors.get(name) is not None
-               or not (progress.get(name, {}).get('repo_id') and progress[name].get('complete'))]
-    if args.register and pending and not deferred:
+               or not (progress.get(name, {}).get('complete')
+                       and (progress[name].get('repo_id') or progress[name].get('mode') == 'ls-remote'))]
+    if args.register and pending and not deferred and not args.zero_api:
         try:
             check_graphql()
         except HostDeferred as exc:
             deferred.update(retry_after=exc.retry_after)
     with closing(Store()) if args.register and pending and not deferred else nullcontext() as store:
         if args.line == 'repo' and not deferred:
-            pending = discover_repos(pending, args, store, labels, state, seen, totals, errors, deferred)
+            if args.zero_api:
+                pending = discover_repos_zero_api(pending, args, store, labels, state, seen, totals, errors)
+            else:
+                pending = discover_repos(pending, args, store, labels, state, seen, totals, errors, deferred)
         for index, name in enumerate(pending):
             if deferred:
                 break
@@ -335,6 +376,7 @@ def main(argv=None):
                             if row['kind'] == 'repo' and page.get('repository'):
                                 row['_repo_inventory'] = dict(repository=page['repository'], checked_at=checked_at)
                             elif row['kind'] == 'pr':
+                                row['_repository_id'] = page['repo_id']
                                 counts = page.get('pull_counts', {}).get(int(row['native_key'][5:]))
                                 if counts:
                                     row['_pull_counts'] = counts

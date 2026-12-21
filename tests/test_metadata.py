@@ -74,6 +74,8 @@ class MetadataTests(unittest.TestCase):
                          ('omitted_parts', [dict(role='patch', why='phone: 13800138000')])]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 obj = fixture('pr')
+                if bad == '2019-01-01':
+                    obj['meta']['public_date'] = '2020-01-01'
                 obj['meta']['assembly'][key] = bad
                 validate_sample(obj)
 

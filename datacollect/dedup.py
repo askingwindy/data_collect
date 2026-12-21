@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 from .objects import text_key
 from .pair_review import transaction
-from .signature_index import BASE, BUCKETS, finish_renames, stage, publish, sync_dir, valid_blob
+from .signature_index import BASE, BUCKETS, active, finish_renames, stage, publish, sync_dir, valid_blob
 from .text_review import parse_text_issues
 from .signatures import exempt_group, signature
 
@@ -195,6 +195,32 @@ def _record_hot(store, by_text):
     return added
 
 
+def cross_line_pairs(store, rows, bits, pairs):
+    """A small PR can be contained in a much larger repo with no shared bands."""
+    fresh = {n for n, _ in rows}
+    incoming = {'repo': defaultdict(set), 'pr': defaultdict(set)}
+    numbers = sorted(n for n in fresh if active(bits, n))
+    for i in range(0, len(numbers), 1000):
+        for row in store.query("SELECT source_id,kind,text_id FROM data_candidate "
+                               "WHERE text_id IN %s AND kind IN ('repo','pr')", (numbers[i:i+1000],)):
+            incoming[row['kind']][row['source_id']].add(row['text_id'])
+    for kind, other in (('repo', 'pr'), ('pr', 'repo')):
+        groups = incoming[kind]
+        sources = sorted(groups)
+        for i in range(0, len(sources), 500):
+            peers = store.query("SELECT c.source_id,c.text_id,t.dedup_state FROM data_candidate c "
+                                "JOIN data_text t USING(text_id) WHERE c.source_id IN %s AND c.kind=%s "
+                                "AND t.content_status IN %s", (sources[i:i+500], other, ACTIVE))
+            for peer in peers:
+                b = peer['text_id']
+                if not active(bits, b) or (b not in fresh and peer['dedup_state'] != 'checked'):
+                    continue
+                for a in groups[peer['source_id']]:
+                    if a != b:
+                        pair = min(a, b), max(a, b)
+                        pairs.setdefault(pair, dict(logic=0, skel=0, frag=0))['cross_line'] = True
+
+
 def dispatch(store, pairs):
     """The merge lock serializes producers. Lock texts in the same order as reviewers."""
     ordered = sorted(pairs)
@@ -363,6 +389,8 @@ def merge_pending(store, *, limit=100000, workers=2, after_rename=None, min_pend
         bits = bitmap(store)
         state, pairs, hot = stage(folder, rows, bits, workers,
                                  resolve_groups=lambda groups, fresh: source_groups(store, groups, fresh))
+        cross_line_pairs(store, rows, bits, pairs)
+        state['pairs'] = len(pairs)
         state['malformed'] = malformed
         state['new_hot_holds'] = hold_hot_buckets(store, hot)
         state['queued_cpu'] = dispatch(store, pairs)

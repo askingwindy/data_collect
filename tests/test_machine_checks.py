@@ -150,10 +150,15 @@ class MachineChecks(unittest.TestCase):
             self.hold('license_unconfirmed', rights=rights)
 
     def test_file_specific_conflict_even_at_end(self):
-        for message in ('SPDX-License-Identifier: MIT OR Apache-2.0', 'GPLv3', 'See LICENSES/QL-LICENSE',
+        for message in ('SPDX-License-Identifier: MIT AND Apache-2.0', 'GPLv3', 'See LICENSES/QL-LICENSE',
                         'Keep this notice in all copies.', 'Released under the BSD-style license',
-                        'Licensed under MIT or GPLv3'):
+                        'Licensed under MIT and GPLv3'):
             self.hold('license_conflict', text=CODE + '# ' + message + '\n')
+        for dual, chosen in (('SPDX-License-Identifier: MIT OR Apache-2.0', ['MIT']),
+                             ('Licensed under MIT or GPLv3', ['MIT'])):
+            res = evaluate(text=CODE + '# ' + dual + '\n')
+            self.assertTrue(res['passed'], (dual, res))
+            self.assertEqual(res['metrics'].get('selected_license_options'), chosen)
 
     def test_attribution_and_serial_comma_variants_still_require_complete_terms(self):
         mit = MIT.replace(b'2025 Example Project', b'2017 to present Sample Services Inc. and individual contributors.')
@@ -234,9 +239,12 @@ class MachineChecks(unittest.TestCase):
                       extra_licenses=[dict(path='src/LICENSE', text=filled.replace('Example Author', 'Another Author'))])
             for value in ('Copyright Example Author', 'Copyright 2025', 'Copyright 2025 Restricted Use',
                           'Copyright 2025 Confidential Material', 'Copyright 2025 Extra Fees',
-                          holder + ' <user@example.org>', holder + '. Additional terms apply.',
+                          holder + '. Additional terms apply.',
                           holder + '\nCopyright 2024 Another Holder'):
                 self.hold('license_unconfirmed', rights=root.replace(placeholder, value).encode())
+            for valid_holder in (holder + ' <user@example.org>', 'Copyright 2025 张三'):
+                res = evaluate(rights=root.replace(placeholder, valid_holder).encode(), text=APACHE_HEADER + CODE)
+                self.assertTrue(res['passed'], (valid_holder, res))
             for changed in (filled.replace('Complete fixture terms.', ''), filled.split('Licensed under')[0],
                             filled + 'No redistribution.'):
                 self.hold('license_unconfirmed', rights=changed.encode())

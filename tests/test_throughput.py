@@ -40,7 +40,7 @@ class ThroughputTests(unittest.TestCase):
         counter.count.return_value = 32000
         item = register_material(self.db, counter, 'example/complete', 'print("complete")\n')
         record_quality(self.db, item, 'passed', 'test', 'Isolated test fixture', counter)
-        export_delivery(self.db, 'sample', [item], None, 1, counter)
+        export_delivery(self.db, 'sample', [item], None, 1, counter, enforce_language_share=False)
         for table, field, value, restore in [('output_delivery_part', 'status', 'writing', 'complete'),
                                               ('output_delivery_part', 'row_count', 0, 1),
                                               ('output_delivery_batch', 'scope', 'real', 'simulation')]:
@@ -79,14 +79,14 @@ class ThroughputTests(unittest.TestCase):
         self.assertIsNone(start['total']['net_per_day'])
         with self.assertRaisesRegex(ValueError, 'same database'):
             throughput(self.db, previous=dict(start, scope={}))
-        export_delivery(self.db, 'sample', items, None, 1, counter)
+        export_delivery(self.db, 'sample', items, None, 1, counter, enforce_language_share=False)
         report = json.loads(subprocess.check_output([*cmd, '--since-report', baseline]))
         self.assertEqual(report['total']['attempts'], 0)
         self.assertEqual(report['total']['net_internal_verified'], 2)
         self.assertEqual(report['remaining_to_internal_target'], 16_000_000)
         for kind in ('repo', 'pr'):
             self.assertEqual(report['lines'][kind]['internal_verified'], 1)
-        export_delivery(self.db, 'sample', items, None, 1, counter)
+        export_delivery(self.db, 'sample', items, None, 1, counter, enforce_language_share=False)
         self.assertEqual(throughput(self.db, previous=report)['total']['net_internal_verified'], 0)
         self.db.execute("UPDATE output_delivery_batch SET status='correction_required'")
         after = throughput(self.db, previous=report)
@@ -99,7 +99,7 @@ class ThroughputTests(unittest.TestCase):
         counter.count.return_value = 32000
         item = register_material(self.db, counter, 'example/ready', 'print("ready")\n', kind='pr')
         record_quality(self.db, item, 'passed', 'test', 'Isolated test fixture', counter)
-        export_delivery(self.db, 'sample', [item], None, 1, counter)
+        export_delivery(self.db, 'sample', [item], None, 1, counter, enforce_language_share=False)
         self.db.register(candidate('example/ready', number=7))
         self.db.register(candidate('example/ready', 'a'*40))
         self.db.register(candidate('example/new', number=1))
@@ -146,6 +146,10 @@ class ThroughputTests(unittest.TestCase):
         self.assertEqual((window['failed'], window['deferred'], window['interrupted']), (1, 1, 0))
         self.assertEqual((window['graphql_cost'], window['graphql_requests'], window['graphql_unknown']), (4, 3, 1))
         self.assertEqual(window['unmetered_attempts'], 0)
+        totals, = project_yield(self.db, 'pr')
+        self.assertEqual(totals['registered'], 1)
+        self.assertEqual((totals['graphql_cost'], totals['graphql_unknown'], totals['unmetered_attempts']),
+                         (9, 1, 2))
 
     def test_smaller_attempt_id_committed_after_opening_read_is_not_lost(self):
         repo = self.db.register(candidate('example/first', 'a' * 40))

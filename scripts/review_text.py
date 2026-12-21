@@ -16,7 +16,7 @@ def main():
     parser.add_argument('--show-task', type=int, help='Read one task and its immutable CPU evidence')
     parser.add_argument('--text-id', type=int, help='For reject, the specific body being rejected')
     target = parser.add_mutually_exclusive_group()
-    target.add_argument('--review-id', type=int, help='Unresolved hot bucket or pair finding')
+    target.add_argument('--review-id', type=int, help='Unresolved signature, hot bucket or pair finding')
     target.add_argument('--task-id', type=int, help='Queued human review with CPU evidence')
     parser.add_argument('--decision', choices=['independent', 'reject'])
     parser.add_argument('--reviewer')

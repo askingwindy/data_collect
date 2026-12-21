@@ -12,11 +12,12 @@ from pathlib import Path
 from pymysql import err
 from pymysql.constants import ER
 
+from . import reference
 from .github_native import FIELDS, PullLimit, collect, normalize, license_url, prefetch_details, pr_batch_size
 from .generated import generated_header
 from .http_client import MAX_WAIT, HostDeferred, github_wait, retry_delay
 from .objects import text_key
-from .resources import check_bytes
+from .resources import ResourceLimitError, check_bytes
 from .signatures import signature
 from .store import Store, TaskOwnershipError
 from .text import length_status, same_text
@@ -164,14 +165,17 @@ def fetch(store, row):
     validate_origin(row)
     if not row.get('raw_location') and not row.get('rights_location'):
         return collect(store, row)
-    note = json.loads(row['boundary_note'])
+    from .selection import check_evidence
     check_bytes(row['expected_bytes'])
+    if row['kind'] == 'pr':
+        # Both objects must belong to one published attempt of this exact item.
+        pair = re.fullmatch(rf"raw/{row['item_id']}/([1-9][0-9]*)\.bin", row.get('raw_location') or '')
+        if not pair or row.get('rights_location') != f"rights/{row['item_id']}/{pair[1]}.txt":
+            raise ValueError('Retained PR object pair changed')
     raw = store.objects.read(row['raw_location'])
     rights = store.objects.read(row['rights_location'])
-    if (note['rights_url'] != row['rights_url'] or note['rights_location'] != row['rights_location']
-            or note['url'] != row['url'] or note['rights_bytes'] != len(rights)
-            or note['raw_sha256'] != sha256(raw).hexdigest() or note['rights_sha256'] != sha256(rights).hexdigest()
-            or row['expected_bytes'] != len(raw)):
+    note = check_evidence(row, rights, None)
+    if note['raw_sha256'] != sha256(raw).hexdigest() or row['expected_bytes'] != len(raw):
         raise ValueError('Retained source or rights evidence changed')
     note.update(retrieval='reuse saved full original; no network request',
                 graphql_cost=0, graphql_requests=0, graphql_unknown=0, git_fetches=0)
@@ -239,12 +243,18 @@ def prepare(store, row, text, rights, counter):
                          'pending_review': 'Source and content reviews pending'}[status]
     if status == 'pending_review':
         reject = screen(row, text, rights, check_generated=False)
+        if not reject and (gate := reference.checks()):
+            meta = dict(primary_language=row['primary_language'], token_count=count)
+            issue = gate.post_reject(dict(meta=meta, text=text), min_tok=32000, min_bpt_density=gate.MIN_BPT_DENSITY)
+            if issue:
+                reject = 'Reference quality: ' + issue
         if reject:
             status, reason = 'rejected', reject
     note = dict(stage_metrics=timing, count_s=timing['tokenize_s'])
     plan = None
     if ceiling:
         note['over_limit'] = True
+        note['limit_kind'] = 'record_too_big'
     if status != 'pending_review':
         note['screened_out'] = metrics
     elif match:
@@ -293,14 +303,24 @@ def _process(store, row, counter, fetcher, batch_tail):
             store.check_fetch_owner(row)
         raw, rights, boundary = (fetcher or fetch)(store, row)
     except PullLimit as exc:
-        store.finish(row, 'rejected', str(exc), processing_note=json.dumps({exc.reason: True}))
+        limit_kind = 'platform_truncated' if exc.reason == 'platform_truncated' else 'platform_limit'
+        store.finish(row, 'rejected', str(exc),
+                     processing_note=json.dumps({exc.reason: True, 'limit_kind': limit_kind}))
         return
     if row.get('_repo_label'):
         boundary['repo_label'] = row['_repo_label']
     fetched = time.perf_counter()
     if row.get('expected_bytes') is not None and len(raw) != row['expected_bytes']:
         raise ValueError('Retained original differs from registered length')
-    retain(store, row, raw, rights, boundary)
+    if row['kind'] == 'pr' and not fetcher and row.get('raw_location'):
+        # fetch() verified both immutable inputs. Only this attempt's traffic changes.
+        row['_retained'] = dict(raw_location=row['raw_location'], rights_location=row['rights_location'],
+                                expected_bytes=len(raw), rights_url=row['rights_url'],
+                                boundary_note=json.dumps(boundary, ensure_ascii=False))
+    else:
+        retain(store, row, raw, rights, boundary)
+        if row['kind'] == 'pr':
+            store.retain_pr(row, **row['_retained'])
     row.update(row['_retained'])
     check_bytes(len(raw))
     try:
@@ -314,7 +334,11 @@ def _process(store, row, counter, fetcher, batch_tail):
             row['_retained']['boundary_note'] = row['boundary_note'] = json.dumps(boundary, ensure_ascii=False)
             text, note = build(row, raw)
     except AssemblyRejected as exc:
-        store.finish(row, 'rejected', str(exc), **row['_retained'])
+        message = str(exc)
+        extra_fields = dict(row['_retained'])
+        if 'record_too_big' in message:
+            extra_fields['processing_note'] = json.dumps({'over_limit': True, 'limit_kind': 'record_too_big'})
+        store.finish(row, 'rejected', message, **extra_fields)
         return
     del raw  # Already retained. Release the original before allocating token IDs.
     cleaned = time.perf_counter()
@@ -389,7 +413,14 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
                     if not row.get('_retained') and retry_delay(exc, 1) is not None:
                         superseded = row['item_id'] in download_failed(store, [row], exc)
                     else:
-                        store.finish(row, 'failed', f'{type(exc).__name__}: {str(exc)[:500]}', **row.get('_retained', {}))
+                        extra = dict(row.get('_retained', {}))
+                        if isinstance(exc, ResourceLimitError):
+                            extra['processing_note'] = json.dumps(
+                                {'limit_kind': 'process_budget', 'process_budget_exceeded': True})
+                        elif type(exc).__name__ == 'MissingRootLicense':
+                            extra['processing_note'] = json.dumps(
+                                {'missing_root_license': True})
+                        store.finish(row, 'failed', f'{type(exc).__name__}: {str(exc)[:500]}', **extra)
                 except TaskOwnershipError:
                     superseded = True
             result = store.items([row['item_id']])[0]

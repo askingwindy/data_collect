@@ -49,7 +49,7 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.quality(short)
         with self.assertRaisesRegex(ValueError, 'No qualified'):
-            export_delivery(self.db, self.name, [short, undecided], self.db.work / 'delivery' / self.name, 1, self.counter)
+            export_delivery(self.db, self.name, [short, undecided], self.db.work / 'delivery' / self.name, 1, self.counter, enforce_language_share=False)
         self.assertFalse(self.db.query('SELECT * FROM output_delivery_sample WHERE item_id IN (%s,%s)', (short, undecided)))
 
     def test_threshold_and_failed_record(self):
@@ -99,16 +99,16 @@ class EngineTests(unittest.TestCase):
         folder.mkdir(parents=True)
         (folder / 'README.md').write_text('Existing internal evidence')
         with self.assertRaises(ValueError):
-            export_delivery(self.db, self.name, [item_id], folder, 1, self.counter)
+            export_delivery(self.db, self.name, [item_id], folder, 1, self.counter, enforce_language_share=False)
         with self.assertRaises(ValueError):
-            export_delivery(self.db, self.name, [item_id, 999999999999], self.folder / 'fresh', 1, self.counter)
+            export_delivery(self.db, self.name, [item_id, 999999999999], self.folder / 'fresh', 1, self.counter, enforce_language_share=False)
         self.assertFalse(self.db.query('SELECT * FROM output_delivery_sample WHERE item_id=%s', (item_id,)))
 
     def test_post_assignment_rejection_requires_correction_and_keeps_files(self):
         item_id = self.fixture(1)
         self.quality(item_id)
         folder = self.db.work / 'delivery' / self.name
-        export_delivery(self.db, self.name, [item_id], folder, 1, self.counter)
+        export_delivery(self.db, self.name, [item_id], folder, 1, self.counter, enforce_language_share=False)
         path = folder / 'part-000001.jsonl'
         original = path.read_bytes()
         self.quality(item_id, 'rejected')
@@ -116,7 +116,7 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_delivery(self.db, self.name, self.counter)
         with self.assertRaises(ValueError):
-            export_delivery(self.db, self.name, [item_id], folder, 1, self.counter)
+            export_delivery(self.db, self.name, [item_id], folder, 1, self.counter, enforce_language_share=False)
         self.assertEqual(path.read_bytes(), original)
 
     def test_concurrent_different_repos_with_same_file_content(self):
@@ -144,19 +144,19 @@ class EngineTests(unittest.TestCase):
             if part == 1:
                 raise RuntimeError('Simulated export process stopped after first published part')
         with self.assertRaises(RuntimeError):
-            export_delivery(self.db, self.name, [undecided, *reversed(ids)], directory, 2, self.counter, after_part=stop)
+            export_delivery(self.db, self.name, [undecided, *reversed(ids)], directory, 2, self.counter, after_part=stop, enforce_language_share=False)
         first = directory / 'part-000001.jsonl'
         first_bytes, first_time = first.read_bytes(), first.stat().st_mtime_ns
         (directory / 'part-000002.partial').write_text('unfinished partial')
-        stats = export_delivery(self.db, self.name, [*ids, undecided], directory, 2, self.counter)
+        stats = export_delivery(self.db, self.name, [*ids, undecided], directory, 2, self.counter, enforce_language_share=False)
         self.assertEqual((stats['rows'], stats['parts'], stats['scope']), (3, 2, 'simulation'))
         self.assertEqual(stats['excluded_temporary_files'], ['part-000002.partial'])
         self.assertEqual(first.read_bytes(), first_bytes)
         self.assertEqual(first.stat().st_mtime_ns, first_time)
         self.assertEqual(verify_delivery(self.db, self.name, self.counter), stats)
-        self.assertEqual(export_delivery(self.db, self.name, [*ids, undecided], directory, 2, self.counter), stats)
+        self.assertEqual(export_delivery(self.db, self.name, [*ids, undecided], directory, 2, self.counter, enforce_language_share=False), stats)
         self.quality(undecided)
-        other = export_delivery(self.db, self.name + '-next', [*ids, undecided], self.db.work / 'delivery' / (self.name+'-next'), 2, self.counter)
+        other = export_delivery(self.db, self.name + '-next', [*ids, undecided], self.db.work / 'delivery' / (self.name+'-next'), 2, self.counter, enforce_language_share=False)
         self.assertEqual(other['rows'], 1)
         assigned = self.db.query('SELECT * FROM output_delivery_sample WHERE item_id IN (%s,%s,%s,%s)', [*ids, undecided])
         self.assertEqual(len(assigned), 4)
@@ -167,7 +167,7 @@ class EngineTests(unittest.TestCase):
         for item_id in ids:
             self.quality(item_id)
         directory = self.db.work / 'delivery' / self.name
-        export_delivery(self.db, self.name, ids, directory, 1, self.counter)
+        export_delivery(self.db, self.name, ids, directory, 1, self.counter, enforce_language_share=False)
         first, second = [directory / f'part-{n:06d}.jsonl' for n in (1, 2)]
         original = first.read_bytes()
         for content in (b'', second.read_bytes(), original + original):
@@ -193,8 +193,8 @@ class EngineTests(unittest.TestCase):
         for item in (a, b):
             self.quality(item)
         other = self.name + '-other'
-        export_delivery(self.db, self.name, [a], None, 1, self.counter)
-        export_delivery(self.db, other, [b], None, 1, self.counter)
+        export_delivery(self.db, self.name, [a], None, 1, self.counter, enforce_language_share=False)
+        export_delivery(self.db, other, [b], None, 1, self.counter, enforce_language_share=False)
         path = self.db.work / 'delivery' / self.name / 'part-000001.jsonl'
         original = path.read_bytes()
         try:

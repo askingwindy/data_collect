@@ -34,6 +34,8 @@ def main():
     parser.add_argument('--sampling-records', help='Human sampling CSV. delivery-verify computes a read-only supplement')
     parser.add_argument('--rows-per-part', type=int, default=1000)
     parser.add_argument('--ids-file', help='JSON array of already registered item IDs; limits delivery scope')
+    parser.add_argument('--allow-internal-imbalance', action='store_true',
+                        help='delivery only: permit internal trial batches exceeding the 80%% programming language cap')
     args = parser.parse_args()
     if args.command in ('retry', 'recover') and (
             args.item is None or args.item < 1 or not (args.reason or '').strip()):
@@ -45,6 +47,8 @@ def main():
         parser.error('Use recover for a stopped worker. Only recover accepts --attempt. retry takes no --worker.')
     if args.sampling_records and args.command not in ('delivery', 'delivery-verify'):
         parser.error('--sampling-records requires delivery or delivery-verify')
+    if args.allow_internal_imbalance and args.command != 'delivery':
+        parser.error('--allow-internal-imbalance requires delivery')
     if args.continuous and (args.command != 'run' or args.manifest):
         parser.error('--continuous consumes the registered queue only. Register a manifest separately')
     if args.max_batches is not None and (args.command != 'run' or args.manifest or args.continuous or args.max_batches < 1):
@@ -107,7 +111,8 @@ def main():
                 else:
                     ids = [store.lookup(row) for row in manifest(args.manifest)]
                 result = export_delivery(store, args.batch, ids, args.directory, args.rows_per_part, counter,
-                                         sampling_records=args.sampling_records)
+                                         sampling_records=args.sampling_records,
+                                         enforce_language_share=not args.allow_internal_imbalance)
             print(json.dumps(result, ensure_ascii=False))
             return
         if args.command in ('retry', 'recover'):

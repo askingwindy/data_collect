@@ -1,6 +1,7 @@
 """Independent rule-based screening and internal selection. No model or human attestation."""
 from collections import Counter, defaultdict
 from hashlib import sha256
+from itertools import chain
 import json
 from pathlib import Path
 
@@ -17,11 +18,13 @@ class History:
     def __init__(self, roots):
         self.exact = set()
         self.identities = set()
+        self.by_project_kind = defaultdict(list)
         self.by_bucket = [defaultdict(list) for _ in BUCKETS]
         self.counts = []
         for root in roots:
             count = 0
-            for path in sorted(Path(root).glob('part-*.jsonl')):
+            for path in sorted(p for p in Path(root).glob('*.jsonl')
+                               if p.name.startswith(('part-', '原生代码长文_'))):
                 with path.open('rb') as stream:
                     while True:
                         offset = stream.tell()
@@ -37,6 +40,7 @@ class History:
                         self.identities.add((project, key))
                         source = dict(project=project, kind='pr' if pr else 'repo', native_key=key)
                         record = (path, offset, obj['id'], source)
+                        self.by_project_kind[project, source['kind']].append(record)
                         for bucket, value in self.keys(obj['text'], meta['primary_language']):
                             bucket[value].append(record)
                         count += 1
@@ -57,19 +61,23 @@ class History:
             return ['native_identity']
         if not self.counts:
             return []
+        # As in the live merge, a PR can be contained in a repo without a shared band.
+        other_kind = 'repo' if row['kind'] == 'pr' else 'pr'
+        cross_line = self.by_project_kind.get((row['project'].lower(), other_kind), ())
+        hits = (record for bucket, value in self.keys(text, row['primary_language'])
+                for record in bucket.get(value, ()))
         seen = set()
-        for bucket, value in self.keys(text, row['primary_language']):
-            for path, offset, digest, source in bucket.get(value, ()):
-                if digest in seen or same_project_pr(row, source):
-                    continue
-                seen.add(digest)
-                with path.open('rb') as stream:
-                    stream.seek(offset)
-                    other = decode(stream.readline().decode('utf-8'))
-                if sha256(other['text'].encode()).hexdigest() != digest:
-                    raise ValueError('Historical comparison source has changed')
-                if overlap(text, other['text'])['duplicate']:
-                    return [digest]
+        for path, offset, digest, source in chain(cross_line, hits):
+            if digest in seen or same_project_pr(row, source):
+                continue
+            seen.add(digest)
+            with path.open('rb') as stream:
+                stream.seek(offset)
+                other = decode(stream.readline().decode('utf-8'))
+            if sha256(other['text'].encode()).hexdigest() != digest:
+                raise ValueError('Historical comparison source has changed')
+            if overlap(text, other['text'])['duplicate']:
+                return [digest]
         return []
 
 
@@ -109,13 +117,20 @@ def suspend_blocked(store):
             if not store.query('SELECT * FROM data_selection WHERE text_id=%s AND review_id=%s FOR UPDATE',
                                (tid, selected['review_id'])):
                 continue
-            if text['content_status'] == 'selected' and text['dedup_state'] == 'checked' and not open_pair(store, tid):
+            if text['content_status'] == 'selected' and text['dedup_state'] == 'checked':
                 try:
                     selection.require_resolved(store, selected, True)
                 except selection.QualityHoldError:
                     pass
                 else:
-                    continue
+                    # Open CPU work already blocks delivery verification. Preserve the
+                    # original assignment until a finding actually requires correction.
+                    if not store.query(
+                        "SELECT 1 FROM data_pair_review_task WHERE (text_id_a=%s OR text_id_b=%s) "
+                        "AND status<>'done' AND (status NOT IN ('queued_cpu','running_cpu','verified') "
+                        "OR NOT EXISTS (SELECT 1 FROM output_delivery_sample WHERE text_id=%s AND item_id=%s)) LIMIT 1",
+                        (tid, tid, tid, selected['item_id'])):
+                        continue
             selection.suspend_selection(store, selected)
             removed += 1
     return removed
@@ -171,10 +186,12 @@ def review_one(store, item, history, counter, *, apply=False, recheck=False):
     if not apply:
         return result
     if not proof['passed']:
+        outcome = 'rejected' if proof.get('disposition') == 'reject' else 'needs_review'
         with transaction(store):
             store.query('SELECT item_id FROM data_candidate WHERE item_id=%s FOR UPDATE', (item,))
             _source_unchanged(store, source, recheck)
-            result['review_id'] = store.event(item, 'machine_screen', 'needs_review',
+            result['status'] = 'rejected' if outcome == 'rejected' else 'needs_review'
+            result['review_id'] = store.event(item, 'machine_screen', outcome,
                                               json.dumps(proof, ensure_ascii=False))
         return result
     outcome = selection.record_quality(

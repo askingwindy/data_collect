@@ -321,7 +321,8 @@ def checked_source(store, row, decision, *, review_cutoff=0, verify_original=Fal
     elif note['url'].lower() != f"https://github.com/{row['project']}/{row['native_key']}".lower():
         raise ValueError('PR identity changed')
     elif (('merged_at' in boundary and _day(boundary['merged_at']) != note['assembly'].get('merged_date'))
-          or ('created_at' in boundary and _day(boundary['created_at']) != note['public_date'])):
+          or ('created_at' in boundary and note['public_date'] is not None
+              and _day(boundary['created_at']) != note['public_date'])):
         raise ValueError('PR dates differ from retained source evidence')
     data = store.objects.read(row['text_location'])
     if (row['text_location'] != text_key(row['text_sha256']) or len(data) != row['text_bytes']

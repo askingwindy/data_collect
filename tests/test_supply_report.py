@@ -74,7 +74,7 @@ class SupplyTests(unittest.TestCase):
         self.db.execute("UPDATE data_text SET dedup_state='checked'")
         for item in (accepted, pull):
             self.quality(item)
-        export_delivery(self.db, 'files', [accepted, pull], None, 1, self.counter)
+        export_delivery(self.db, 'files', [accepted, pull], None, 1, self.counter, enforce_language_share=False)
         stats = verify_delivery(self.db, 'files', self.counter)
         self.assertEqual(stats['file_counts']['repo'], dict(documents=1, tests=1, ddl=1, other=1))
         self.assertEqual(stats['file_counts']['pr'], dict(documents=0, tests=0, ddl=0, other=1))
@@ -190,9 +190,34 @@ class SupplyTests(unittest.TestCase):
         self.assertEqual(run(True, [item])['counts'], {'blocked': 1})
         self.db.execute("UPDATE data_pair_review_task SET status='done'")
         self.assertEqual(run(True, [item])['counts'], {'selected': 1})
-        export_delivery(self.db, 'machine', [item], self.folder/'delivery'/'machine', 10, self.counter)
+        export_delivery(self.db, 'machine', [item], self.folder/'delivery'/'machine', 10, self.counter, enforce_language_share=False)
         verify_delivery(self.db, 'machine', self.counter)
         self.assertEqual(supply_report(self.db)['total']['internal_verified'], 1)
+
+    @patch('datacollect.machine_checks.assess')
+    def test_assigned_machine_selection_waits_for_cpu_but_suspends_for_human_pair(self, assess):
+        from datacollect.delivery import batch_row, export_delivery, verify_delivery
+        assess.side_effect = lambda *args: dict(passed=True, reasons=[])
+        item, a = self.add('assigned')
+        history = machine_review.History([])
+        machine_review.run_batch(self.db, history, self.counter, Event(), apply=True)
+        export_delivery(self.db, 'published', [item], None, 1, self.counter, enforce_language_share=False)
+        original = self.db.query('SELECT * FROM data_selection')
+        pr = register_material(self.db, self.counter, 'fixture/assigned', 'print(1)\n', kind='pr')
+        b = self.db.items([pr])[0]['text_id']
+        dedup.dispatch(self.db, {(a, b): dict(cross_line=True)})
+        run = machine_review.run_batch(self.db, history, self.counter, Event(), apply=True)
+        self.assertEqual(run['suspended'], 0)
+        self.assertEqual(self.db.query('SELECT * FROM data_selection'), original)
+        with self.assertRaisesRegex(ValueError, 'Open pair'):
+            verify_delivery(self.db, 'published', self.counter)
+        self.assertEqual(pair_review.verify_one(self.db, 'cpu')['decision'], 'independent')
+        self.assertEqual(verify_delivery(self.db, 'published', self.counter)['rows'], 1)
+
+        _, c = self.add('overlap')
+        self.pair(a, c)
+        self.assertEqual(machine_review.suspend_blocked(self.db), 1)
+        self.assertEqual(batch_row(self.db, 'published')['status'], 'correction_required')
 
     @patch('datacollect.machine_checks.assess')
     def test_machine_screen_defers_history_and_respects_rejection(self, assess):

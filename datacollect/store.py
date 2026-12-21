@@ -255,8 +255,10 @@ class Store:
                         note = None
                         if kind == b'repo' and row.get('_repo_inventory'):
                             note = json.dumps({'inventory': row['_repo_inventory']})
-                        elif kind == b'pr' and row.get('_pull_counts'):
-                            note = json.dumps({'pull_counts': row['_pull_counts']})
+                        elif kind == b'pr':
+                            evidence = {k: row['_' + k] for k in ('repository_id', 'pull_counts') if row.get('_' + k)}
+                            if evidence:
+                                note = json.dumps(evidence)
                         values.append((source, kind, row['native_key'].encode(), row['url'], row.get('rights_url'),
                                        row.get('domain'), row.get('primary_language'), row.get('type'),
                                        row.get('expected_bytes'), digest, note))
@@ -510,6 +512,21 @@ class Store:
             self.execute('UPDATE data_collection_attempt SET requests=%s,bytes_in=%s,'
                          'boundary_note=COALESCE(%s,boundary_note) WHERE attempt_id=%s',
                          (requests, bytes_in, json.dumps(usage) if usage else None, row['attempt_id']))
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+
+    def retain_pr(self, row, *, raw_location, rights_location, expected_bytes, rights_url, boundary_note):
+        """Bind both uploads before assembly. Keep the lease, traffic and text state intact."""
+        self.conn.begin()
+        try:
+            self.require_owner(row)
+            self.execute('UPDATE data_candidate SET raw_location=%s,rights_location=%s,expected_bytes=%s,'
+                         'rights_url=%s,boundary_note=%s WHERE item_id=%s',
+                         (raw_location, rights_location, expected_bytes, rights_url, boundary_note, row['item_id']))
+            self.execute('UPDATE data_collection_attempt SET raw_key=%s,rights_key=%s,boundary_note=%s '
+                         'WHERE attempt_id=%s', (raw_location, rights_location, boundary_note, row['attempt_id']))
             self.conn.commit()
         except BaseException:
             self.conn.rollback()

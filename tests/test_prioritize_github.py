@@ -91,6 +91,24 @@ class PrioritizeTests(unittest.TestCase):
             self.invoke('mixed')
         self.assertFalse(self.out.exists())
 
+    def test_expensive_pages_and_a_full_batch_without_output_rank_later(self):
+        self.history('repo', [])
+        (self.root / 'pr.csv').write_text(
+            'project,kind,scope,registered,finished,reached_min,internal_verified,'
+            'graphql_cost,graphql_unknown,unmetered_attempts\n'
+            'org/long,pr,simulation,20,20,20,0,50,0,3\n'
+            'org/economical,pr,simulation,20,20,10,8,2,0,0\n'
+            'org/pages,pr,simulation,20,20,19,12,18,1,0\n')
+        write_csv(self.root / 'a.pr.csv', FIELDS, [candidate('org/' + name, number=21)
+                  for name in ('long', 'economical', 'pages', 'new')])
+        self.invoke('plan', '--projects', '4', '--batch-size', '10')
+        rows = list(csv.DictReader(io.StringIO((self.out / 'pr-projects.csv').read_text())))
+        self.assertEqual([row['project'] for row in rows],
+                         ['org/economical', 'org/pages', 'org/new', 'org/long'])
+        self.assertEqual([row['pr_graphql_cost'] for row in rows], ['2', '18', '', '50'])
+        self.assertEqual(rows[-1]['pr_unmetered_attempts'], '3')
+        self.assertEqual(len(manifest(self.out / 'pr-manifest.csv')), 4)
+
     def test_catalog_license_hint_does_not_exclude_unknown_terms(self):
         self.history('pr', [])
         self.history('repo', [])

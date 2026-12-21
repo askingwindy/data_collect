@@ -39,7 +39,8 @@ def main():
             output = io.StringIO(newline='')
             writer = csv.DictWriter(output, ['project', 'kind', 'scope', 'registered', 'finished', 'failed',
                                              'pending_review', 'reached_min', 'reached_min_pct', 'machine_selected',
-                                             'internal_verified', 'internal_verified_pct'], lineterminator='\n')
+                                             'internal_verified', 'internal_verified_pct', 'graphql_cost',
+                                             'graphql_unknown', 'unmetered_attempts'], lineterminator='\n')
             writer.writeheader()
             writer.writerows(project_yield(store, args.project_yield))
         elif args.throughput:

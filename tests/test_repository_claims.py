@@ -88,18 +88,26 @@ class RepositoryClaimTests(unittest.TestCase):
         pulls = [dict(number=n, mergedAt='2026-01-01', headRefOid='a'*40, commits=dict(totalCount=n),
                       reviewThreads=dict(totalCount=n-1), closingIssuesReferences=dict(totalCount=n-1))
                  for n in (1, 2)]
+        # A 502 fallback can return an identity without any connection hints.
+        pulls.append(dict(number=3, mergedAt='2026-01-01', headRefOid='a'*40))
         repo = dict(nameWithOwner='Org/One', id='r1', isPrivate=False, isFork=False, isMirror=False,
                     defaultBranchRef=dict(target=dict(oid='a'*40)), description='source',
-                    pullRequests=dict(nodes=pulls, totalCount=2, pageInfo=dict(hasNextPage=False, endCursor=None)))
+                    pullRequests=dict(nodes=pulls, totalCount=3, pageInfo=dict(hasNextPage=False, endCursor=None)))
         args = ['--project', 'org/one', '--register', '--line', 'pr', '--manifest', str(path)]
         with (patch.object(gh, 'graphql', return_value=dict(repository=repo)),
               patch.object(discover_github, 'github_wait', return_value=0), patch('builtins.print')):
             self.assertEqual(discover_github.main(args), 0)
-        self.assertEqual(manifest(path), [candidate('org/one', number=n) for n in (1, 2)])
+        self.assertEqual(manifest(path), [candidate('org/one', number=n) for n in (1, 2, 3)])
         rows = self.a.claim_batch(None, 'worker', pr_limit=10)
-        with patch.object(gh, 'graphql', return_value=dict(repository=dict(repo, p1=pulls[0], p2=pulls[1]))) as api:
+        notes = [json.loads(r['boundary_note']) for r in rows]
+        self.assertEqual([note['repository_id'] for note in notes], ['r1'] * 3)
+        self.assertNotIn('pull_counts', notes[2])
+        details = dict(repo, p1=pulls[0], p2=pulls[1], p3=pulls[2])
+        with patch.object(gh, 'graphql', return_value=dict(repository=details)) as api:
             gh.prefetch_details(rows)
-        first, second = api.call_args.args[0].split('p2:pullRequest')
+        first, rest = api.call_args.args[0].split('p2:pullRequest')
+        second, third = rest.split('p3:pullRequest')
+        self.assertIn('commits(first:100)', third)
         self.assertIn('commits(first:1)', first)
         self.assertIn('reviewThreads(first:1)', first)
         self.assertNotIn('timelineItems', first)

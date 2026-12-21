@@ -32,6 +32,25 @@ class FixtureCounter:
 
 
 class DeliveryFileTests(unittest.TestCase):
+    def test_history_checks_same_project_cross_line_even_without_signature_hits(self):
+        from datacollect.machine_review import History
+        from tests.assembly_fixtures import material
+        from tests.release_fixtures import local_row
+
+        body = ''.join(f'value_{i} = process_{i}(source_{i})\n' for i in range(100))
+        repo, pr = [local_row(self.folder, kind, material(kind, text=body)) for kind in ('repo', 'pr')]
+        for old, new, name in [(repo, pr, 'part-000001.jsonl'), (pr, repo, '原生代码长文_00001.jsonl')]:
+            folder = self.folder / old['kind']
+            folder.mkdir()
+            sample = delivery.formal_sample(old, Path(old['text_location']).read_text())
+            (folder / name).write_text(json.dumps(sample) + '\n')
+            history = History([folder])
+            text = Path(new['text_location']).read_text()
+            with patch.object(history, 'keys', return_value=()):
+                self.assertEqual(history.matches(new, text), [sample['id']])
+                self.assertEqual(history.matches(new, 'different content'), [])
+                self.assertEqual(history.matches(dict(new, project='other/project'), text), [])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -141,11 +160,11 @@ class DeliveryReviewTests(unittest.TestCase):
     def batch_name(self, suffix):
         return f'{self.tag}-{suffix}'
 
-    def export(self, item_id, suffix='delivery', directory=None, ids=None):
+    def export(self, item_id, suffix='delivery', directory=None, ids=None, *, enforce_language_share=False):
         return export_delivery(self.store, self.batch_name(suffix),
                                [item_id] if ids is None else ids,
                                directory or self.directory / 'delivery' / self.batch_name(suffix),
-                               1, self.counter)
+                               1, self.counter, enforce_language_share=enforce_language_share)
 
     def assignments(self, item_id):
         return self.store.query('SELECT * FROM output_delivery_sample WHERE item_id=%s', (item_id,))
@@ -225,6 +244,22 @@ class DeliveryReviewTests(unittest.TestCase):
             self.assertEqual(scan.call_count, 1)
             self.assertEqual(verify_delivery(self.store, self.batch_name('delivery'), self.counter)['rows'], 1)
             self.assertEqual(scan.call_count, 2)
+
+    def test_staged_copy_rebuilds_before_writing_and_does_not_modify_original_batch(self):
+        import io
+        from datacollect import selection
+        item = self.fixture()
+        self.export(item)
+        name = self.batch_name('delivery')
+        original = self.assignments(item)
+        with patch.object(selection, 'build', wraps=selection.build) as build_call:
+            verify_delivery(self.store, name, self.counter, output_part=lambda _: io.StringIO())
+            self.assertEqual(build_call.call_count, 1)
+        with patch.object(selection, 'build', return_value=('changed under current rules', {})):
+            with self.assertRaisesRegex(ValueError, 'cleaned original'):
+                verify_delivery(self.store, name, self.counter, output_part=lambda _: io.StringIO())
+        self.assertEqual(self.assignments(item), original)
+        self.assertEqual(verify_delivery(self.store, name, self.counter)['rows'], 1)
 
     def test_forged_extra_report_detail_is_detected(self):
         item_id = self.fixture()
@@ -382,14 +417,23 @@ class DeliveryReviewTests(unittest.TestCase):
     def test_pr_dates_bound_to_retained_timestamps_before_selection_and_export(self):
         item = register_material(self.store, self.counter, self.project, 'print(1)\n', kind='pr')
         row, = self.store.items([item])
+        # Unverified PR public_date defaults to None while raw created_at/merged_at remain verified.
+        self.assertIsNone(row['public_date'])
         boundary = dict(json.loads(row['boundary_note']), created_at='2020-01-01T00:00:00Z',
                         merged_at='2020-01-01T20:00:00-05:00')
-        for field in ('created_at', 'merged_at'):
-            self.store.execute('UPDATE data_candidate SET boundary_note=%s WHERE item_id=%s',
-                               (json.dumps(dict(boundary, **{field: '2021-01-02'})), item))
-            with self.assertRaisesRegex(ValueError, 'PR dates'):
-                self.quality(item, 'passed')
-        self.store.execute('UPDATE data_candidate SET boundary_note=%s WHERE item_id=%s', (json.dumps(boundary), item))
+        self.store.execute('UPDATE data_candidate SET boundary_note=%s WHERE item_id=%s',
+                           (json.dumps(dict(boundary, merged_at='2021-01-02')), item))
+        with self.assertRaisesRegex(ValueError, 'PR dates'):
+            self.quality(item, 'passed')
+        # When public_date is populated, it must still agree with created_at.
+        self.store.execute("UPDATE data_candidate SET boundary_note=%s,public_date='2020-01-01',"
+                           "processing_note=JSON_SET(processing_note,'$.public_date','2020-01-01') WHERE item_id=%s",
+                           (json.dumps(dict(boundary, created_at='2021-01-02')), item))
+        with self.assertRaisesRegex(ValueError, 'PR dates'):
+            self.quality(item, 'passed')
+        self.store.execute("UPDATE data_candidate SET boundary_note=%s,public_date=NULL,"
+                           "processing_note=JSON_SET(processing_note,'$.public_date',NULL) WHERE item_id=%s",
+                           (json.dumps(boundary), item))
         self.quality(item, 'passed')
         note = json.loads(row['processing_note'])
         note['assembly']['merged_date'] = '2021-01-02'
@@ -455,7 +499,8 @@ class DeliveryReviewTests(unittest.TestCase):
             writer.writerows([dict(record, batch='elsewhere'), dict(record, id='0'*64),
                               dict(record, id=pr['text_sha256'].hex(), generated_chars=99999),
                               record, record, targeted])
-        stats = export_delivery(self.store, name, items, None, 1, self.counter, sampling_records=path)
+        stats = export_delivery(self.store, name, items, None, 1, self.counter,
+                                sampling_records=path, enforce_language_share=False)
         self.assertEqual(set(stats['sampling_errors'].values()), {'invalid_batch_or_hash', 'not_in_batch',
                                                                   'count_exceeds_body', 'duplicate_sample'})
         length = len(self.store.objects.read(repo['text_location']).decode())
@@ -623,7 +668,8 @@ class DeliveryReviewTests(unittest.TestCase):
         with patch.object(selection, 'build', wraps=selection.build) as clean_call, patch.object(
                 self.counter, 'count', wraps=self.counter.count) as count, patch.object(
                 self.store.objects, 'read', wraps=self.store.objects.read) as reads:
-            self.assertEqual(export_delivery(self.store, name, ids, None, 16, self.counter)['rows'], 16)
+            self.assertEqual(export_delivery(self.store, name, ids, None, 16, self.counter,
+                                             enforce_language_share=False)['rows'], 16)
             self.assertEqual(count.call_count, 16)
             self.assertEqual(sum(call.args[0] in originals for call in reads.call_args_list), 32)
             with patch.object(self.store, 'query', wraps=self.store.query) as query:

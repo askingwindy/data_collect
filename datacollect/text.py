@@ -2,6 +2,8 @@
 import re
 import bisect
 import io
+import os
+from pathlib import Path
 import tokenize
 from collections import Counter
 
@@ -10,6 +12,10 @@ from tokenizers import Tokenizer
 
 class CounterTokens:
     def __init__(self, path):
+        if os.getenv('DATACOLLECT_REFERENCE_PACK'):
+            configured = Path(os.getenv('QWEN_TOKENIZER', ''))
+            if not configured.is_file() or not configured.samefile(path):
+                raise ValueError('Use the same local QWEN_TOKENIZER for checks and token counts')
         self.tokenizer = Tokenizer.from_file(str(path))
         self.tokenizer.no_truncation()
         self.tokenizer.no_padding()
@@ -224,6 +230,97 @@ def _artifact_path(value, match):
     return False
 
 
+_MASKED_EMAIL = re.compile(r'x+(?:[._+-]x+)*@x+(?:[.-]x+)*\.x{2,}')
+_CN_PHONE = re.compile(r'(?<![0-9A-Za-z_])1[3-9]\d{9}(?![0-9A-Za-z_])')
+_LOCAL_PHONE = re.compile(r'(?<![\w.])(?:\(\d{3}\)\s?|\d{3}[-.])\d{3}[-.]\d{4}(?![\w])')
+_INTL_PHONE = re.compile(r'(?<![\w+])\+\d{1,3}[\s.\-]?(?:\(\d{1,4}\)[\s.\-]?)?\d{2,4}(?:[\s.\-]?\d{2,4}){1,3}(?!\w)')
+_DIGSEQ = re.compile(r'(?<![0-9A-Za-z_.])\d{13,19}(?![0-9A-Za-z_])')
+_CN_ID = re.compile(r'(?<![\dA-Za-z])\d{17}[\dXx](?![\dA-Za-z])')
+_CARD_IIN = re.compile(r'^(?:4|5[1-5]|2[2-7]|3[47]|6011|65|62|35)')
+_PII_CONTEXT = re.compile(
+    r'(?i)(?:\b(?:card|visa|master[-_ ]?card|amex|american express|discover|unionpay|jcb|'
+    r'credit|debit|pan|ccnum|cc_num|phone|mobile|tel|telephone|contact|whatsapp)\b|'
+    r'账号|卡号|银行卡|信用卡|储蓄卡|手机|电话|联系方式|号码)')
+_CN_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+_CN_ID_CHECK = '10X98765432'
+_SECRET_PATTERNS = (
+    ('-----BEGIN', re.compile(
+        r'-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----'
+        r'[^A-Za-z0-9+/=]{0,8}[A-Za-z0-9+/=]{40,}'
+        r'(?:(?:\s|\\n)+[A-Za-z0-9+/=]{4,})*'
+        r'(?:(?:\s|\\n)*-----END [A-Z ]{0,40}PRIVATE KEY-----)?')),
+    ('AKIA', re.compile(r'\bAKIA[0-9A-Z]{16}\b')),
+    ('ASIA', re.compile(r'\bASIA[0-9A-Z]{16}\b')),
+    (re.compile(r'gh[pousr]_'), re.compile(r'\bgh[pousr]_[A-Za-z0-9]{36,255}\b')),
+    ('github_pat_', re.compile(r'\bgithub_pat_[A-Za-z0-9_]{22,255}\b')),
+    ('xox', re.compile(r'\bxox[baprs]-[A-Za-z0-9-]{10,}\b')),
+    ('hooks.slack.com', re.compile(r'https://hooks\.slack\.com/services/[A-Za-z0-9/+]{20,}')),
+    ('sk-', re.compile(r'\bsk-[A-Za-z0-9]{20,}\b')),
+    ('AIza', re.compile(r'\bAIza[0-9A-Za-z_\-]{35}\b')),
+    (re.compile(r'(?i:secret|token|key|password|pwd)'), re.compile(
+        r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+        r'(?=\s*(?:#|//)?\s*(?i:secret|token|key|password|pwd))')),
+)
+
+
+def _is_placeholder_phone(raw):
+    digits = re.sub(r'\D', '', raw)
+    if len(set(digits)) <= 1:
+        return True
+    if len(digits) >= 7 and (digits in '01234567890123456789' or digits in '98765432109876543210'):
+        return True
+    groups = [g for g in re.split(r'\D+', raw) if g]
+    if len(groups) >= 2 and all(len(set(g)) == 1 for g in groups):
+        return True
+    if re.match(r'^\+?0[01]\D', raw):
+        return True
+    return bool(re.search(r'(?:^|\D)555[-.\s]?\d{4}(?!\d)', raw))
+
+
+def _has_pii_context(text, start, end):
+    # Limit context to the current clause so adjacent JSON/dict keys like {"phone": ..., "constant": ...}
+    # do not bleed PII context into unrelated numeric fields.
+    left = text[max(0, start - 60):start]
+    right = text[end:end + 60]
+    for sep in (',', ';', '\n', '{', '}'):
+        if sep in left:
+            left = left.rsplit(sep, 1)[1]
+        if sep in right:
+            right = right.split(sep, 1)[0]
+    return bool(_PII_CONTEXT.search(left + ' ' + right))
+
+
+def _is_degenerate_digits(digits):
+    if len(set(digits)) <= 1:
+        return True
+    nums = [int(c) for c in digits]
+    diffs = {nums[i + 1] - nums[i] for i in range(len(nums) - 1)}
+    return diffs <= {1} or diffs <= {-1}
+
+
+def _luhn(digits):
+    total = 0
+    for i, ch in enumerate(digits[::-1]):
+        n = int(ch)
+        if i % 2:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+    return total % 10 == 0
+
+
+def _valid_cn_id(value):
+    if not re.fullmatch(r'[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]', value):
+        return False
+    check = sum(int(ch) * w for ch, w in zip(value[:17], _CN_ID_WEIGHTS)) % 11
+    return value[17].upper() == _CN_ID_CHECK[check]
+
+
+def _secret_guard(guard, value):
+    return (guard in value) if isinstance(guard, str) else bool(guard.search(value))
+
+
 def _pii_spans(value):
     decoded, original = _decoded_view(value)
     found = []
@@ -235,7 +332,7 @@ def _pii_spans(value):
             # Recognizable original addresses take precedence over decoded suffixes.
             # Consume connected @ components so one pass cannot leave another address.
             for raw_match in (EMAIL.finditer(value) if '@' in value else ()):
-                if _artifact_path(value, raw_match):
+                if _artifact_path(value, raw_match) or _MASKED_EMAIL.fullmatch(raw_match.group()):
                     continue
                 left, right = raw_match.span()
                 while right < len(value) and value[right] == '@':
@@ -251,7 +348,7 @@ def _pii_spans(value):
         if active is None:
             continue
         for match in active.finditer(decoded):
-            if pattern is EMAIL and _artifact_path(decoded, match):
+            if pattern is EMAIL and (_artifact_path(decoded, match) or _MASKED_EMAIL.fullmatch(match.group())):
                 continue
             if 'value' in match.groupdict():
                 a, b = match.span('value')
@@ -284,6 +381,39 @@ def _pii_spans(value):
                 continue
             encoded = '%' in value[left:right]
             found.append((left, right, category, identity, encoded))
+    # Core sensitive credential and unlabelled PII coverage shared by default and reference modes.
+    for guard, rx in _SECRET_PATTERNS:
+        if not _secret_guard(guard, decoded):
+            continue
+        for match in rx.finditer(decoded):
+            a, b = match.span()
+            left, right = _original_offset(a, original), _original_offset(b, original)
+            if not any(left < y and right > x for x, y, *_ in found):
+                found.append((left, right, 'secret', match.group(), '%' in value[left:right]))
+    if any(ch.isdigit() for ch in decoded):
+        for rx in (_CN_PHONE, _INTL_PHONE, _LOCAL_PHONE):
+            for match in rx.finditer(decoded):
+                raw = match.group()
+                if not _has_pii_context(decoded, match.start(), match.end()) or _is_placeholder_phone(raw):
+                    continue
+                left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
+                if not any(left < y and right > x for x, y, *_ in found):
+                    found.append((left, right, 'phone', raw, '%' in value[left:right]))
+        for match in _DIGSEQ.finditer(decoded):
+            raw = match.group()
+            if (not _CARD_IIN.match(raw) or _is_degenerate_digits(raw) or not _luhn(raw)
+                    or not _has_pii_context(decoded, match.start(), match.end())):
+                continue
+            left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
+            if not any(left < y and right > x for x, y, *_ in found):
+                found.append((left, right, 'bank_card', raw, '%' in value[left:right]))
+        for match in _CN_ID.finditer(decoded):
+            raw = match.group()
+            if not _valid_cn_id(raw):
+                continue
+            left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
+            if not any(left < y and right > x for x, y, *_ in found):
+                found.append((left, right, 'cn_id', raw, '%' in value[left:right]))
     return found
 
 
@@ -304,12 +434,13 @@ def clean(raw, language=None):
     return anonymize(text, language)
 
 
-def anonymize(text, language=None, *, aliases=None, plain_prose=False):
+def anonymize(text, language=None, *, aliases=None, plain_prose=False, equal_length=False):
     """Mask already-normalized text. A caller may share the alias map across one sample."""
     replacements = {} if aliases is None else aliases
     events = []
     counts = Counter(category for category, _ in replacements)
     matches = _pii_spans(text)
+    social_values = {m.span('value') for m in SOCIAL_LITERAL.finditer(text)} if equal_length and matches else set()
     masked, regions, error = context_scan(text, language) if matches and not plain_prose else ('', [], None)
     starts = offsets(text)
     supported = language in {'Python', 'C', 'C++', 'Java', 'JavaScript', 'TypeScript', 'Go', 'Rust', 'Scala', 'C#', 'Diff', 'JSON'}
@@ -338,10 +469,18 @@ def anonymize(text, language=None, *, aliases=None, plain_prose=False):
         semantic = semantic or context == 'string'
         events.append(dict(line=line_at(starts, a), end_line=line_at(starts, b - 1), category=category,
                            context=context, percent_encoded=encoded))
-        replacement = replacements[key]
-        if context == 'code' and category == 'labelled_identifier' and identity.isdecimal():
+        # A string of x's is itself a valid social login. Keep the explicit
+        # alias so the final privacy scan can still flag any unmasked login.
+        social = category == 'labelled_identifier' and (encoded or (a, b) in social_values)
+        if equal_length and category == 'secret':
+            replacement = re.sub(r'[A-Za-z0-9+/=]', 'x', text[a:b])
+        elif equal_length and not social:
+            replacement = 'x' * (b - a)
+        else:
+            replacement = replacements[key]
+        if context == 'code' and category in ('labelled_identifier', 'phone', 'bank_card', 'cn_id') and identity.isdecimal():
             # Unquoted numeric fields must remain numbers in JSON and source code.
-            replacement = replacement.rsplit('_', 1)[1]
+            replacement = replacements[key].rsplit('_', 1)[1]
         pieces.extend((text[previous:a], replacement))
         previous = b
     pieces.append(text[previous:])

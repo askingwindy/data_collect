@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 import re
 from urllib.parse import quote
 
+from . import reference
 from .source_filter import (DOCUMENTS, LANGUAGES, PR_FILE_LIMIT, Mentions, clean_prose, content_reason,
                             language_for, normalize, path_reason, translation)
 from .text import anonymize, find_pii_candidates, unexplained_replacement
@@ -48,6 +49,29 @@ class MissingPRFile(ValueError):
     """A non-deleted patch is absent from the platform's net change list."""
 
 
+def _manifest_hints(data):
+    """Extract lightweight description/keywords from root build manifests when GraphQL metadata is absent."""
+    hints = []
+    for f in data.get('files') or ():
+        path = f.get('path') or ''
+        body = (f.get('text') or '')[:8192]
+        if '/' in path or not body:
+            continue
+        if path == 'Cargo.toml' or path == 'pyproject.toml':
+            for m in re.finditer(r'(?m)^\s*(?:description|keywords)\s*=\s*(.+)$', body):
+                hints.append(m.group(1))
+        elif path == 'package.json':
+            try:
+                pkg = json.loads(body)
+                if isinstance(pkg, dict):
+                    hints.append(str(pkg.get('description') or ''))
+                    if isinstance(pkg.get('keywords'), list):
+                        hints.append(' '.join(str(x) for x in pkg['keywords']))
+            except ValueError:
+                pass
+    return ' '.join(hints)
+
+
 def _domain(data, row):
     for value in (row.get('domain'), data.get('domain')):
         if value in DOMAINS:
@@ -62,12 +86,15 @@ def _domain(data, row):
         if inherited in DOMAINS:
             return inherited
         readme = (data.get('repository_readme') or {}).get('excerpt', '')
+        manifests = ''
     else:
         readme = next((f['text'][:4096] for f in data['files'] if f.get('text')
                        and '/' not in f['path'] and PurePosixPath(f['path']).stem.lower() == 'readme'), '')
-    for hints in (data['project'], (data.get('description') or '') + ' ' + ' '.join(data.get('topics') or []), readme):
+        manifests = _manifest_hints(data)
+    for hints in (data['project'], (data.get('description') or '') + ' ' + ' '.join(data.get('topics') or []),
+                  manifests, readme):
         for name, pattern in _DOMAIN_RULES.items():
-            if re.search(r'\b(?:' + pattern + r')\b', hints.lower().replace('-', ' ').replace('_', ' ')):
+            if hints and re.search(r'\b(?:' + pattern + r')\b', hints.lower().replace('-', ' ').replace('_', ' ')):
                 return name
     return 'General Library'
 
@@ -122,6 +149,7 @@ def _prose_part(text, original=None):
 
 
 def _anonymize_parts(lines, aliases):
+    gate = reference.checks()
     chunks, events, document_spans = [], [], []
     offset, position, note = 0, 0, None
     for line in lines:
@@ -129,7 +157,18 @@ def _anonymize_parts(lines, aliases):
         if not part.text:
             continue
         language = 'Diff' if part.fence == 'diff' else part.language
-        value, note = anonymize(part.text, language, aliases=aliases, plain_prose=part.prose)
+        original = part.text
+        if gate:
+            original = gate.C.neutralize_ctrl(gate.C.clean(original).rstrip('\n'))
+        value, note = anonymize(original, language, aliases=aliases, plain_prose=part.prose,
+                                equal_length=bool(gate))
+        if gate:
+            masked = reference.mask(value, gate)
+            if masked != value:
+                # Additional matches (e.g. a key in a fixture) require context review.
+                events.append(dict(line=offset + 1, end_line=offset + 1 + value.count('\n'),
+                                   category='reference_mask', context='uncertain', percent_encoded=False))
+                value = masked
         start = offset + (part.fence is not None)
         for event in note['anonymization_events']:
             events.append(dict(event, line=event['line'] + start, end_line=event['end_line'] + start))
@@ -175,6 +214,7 @@ def _source(data, row):
 
 def _files(data):
     """Filter before rendering, keeping the source byte denominator independent of cleanup."""
+    gate = reference.checks()
     pr = data['kind'] == 'pr'
     included, skipped, sizes, languages, stats, digests = {}, {}, {}, Counter(), Counter(), set()
     for f in sorted(data['files'], key=lambda item: item['path'].encode()):
@@ -191,13 +231,15 @@ def _files(data):
                 or (n is None and not f.get('why'))):
             raise ValueError('Missing file or inconsistent original length')
         language = language_for(path)
-        reason = path_reason(path) or f.get('why')
+        reason = path_reason(path, pr=pr) or f.get('why')
+        if gate and not reason:
+            reason = gate.file_reject(path) or gate.file_reject(path, gate.C.clean(raw))
         if pr and size > PR_FILE_LIMIT:
             reason = 'oversize'
         if not reason:
             body = normalize(raw)
             reason = content_reason(path, body)
-            if language in DOCUMENTS - {'HTML', 'IPYNB'}:
+            if language in DOCUMENTS - {'HTML', 'Jupyter Notebook'}:
                 body = clean_prose(body, language=language)
             if not body.strip():
                 reason = 'empty'
@@ -225,6 +267,9 @@ def _files(data):
             stats['tests'] += 1
         else:
             stats['other'] += 1
+    if gate and included:
+        language, _ = gate.LANGS.dominant([f for _, f in included.values()])
+        return included, skipped, sizes, language, dict(stats)
     language = max(languages, key=lambda name: (languages[name], name), default='Text')
     return included, skipped, sizes, language, dict(stats)
 
@@ -272,8 +317,10 @@ def _repo(data, url, files, skipped, sizes, mentions):
         if len(skipped) > 2000:
             assembly['omitted_listed'] = 2000
     dates = [_day(f.get('first_date')) for _, f in files.values()]
+    earliest = min(dates) if all(dates) else None
+    public_date = earliest if data.get('public_date_verified') is True else None
     return lines, dict(source=f'GitHub: {project} ({sha[:12]}) 仓库级序列', url=url, assembly=assembly,
-                       public_date=min(dates) if all(dates) else None, author=owner + ' Contributors')
+                       public_date=public_date, author=owner + ' Contributors')
 
 
 def change_kind(status, diff):
@@ -341,11 +388,13 @@ def _rounds(data, files, skipped, omissions, restore):
             if patch.get('merge_parent_sync'):
                 if path in final or not _OID.fullmatch(patch['merge_parent_sync']) or patch.get('diff'):
                     raise ValueError('Invalid imported merge path evidence')
-                filtered.add((sha, path))
+                filtered.add(path)
                 continue
             paths.add(path)
             diff = normalize(patch.get('diff') or '')
-            why = skipped.get(path) or path_reason(path) or patch.get('why')
+            why = skipped.get(path) or path_reason(path, pr=True) or patch.get('why')
+            if not why and (gate := reference.checks()):
+                why = gate.file_reject(path)
             if (patch.get('size') or 0) > PR_FILE_LIMIT:
                 why = 'oversize'
             if not why:
@@ -354,7 +403,7 @@ def _rounds(data, files, skipped, omissions, restore):
                 why = content_reason(path, payload, patch=True)
             if why:
                 omissions.append(dict(role='patch', path=path, why=why))
-                filtered.add((sha, path))
+                filtered.add(path)
                 continue
             if not diff.strip() or '\ndiff --git ' in diff:
                 raise ValueError('Missing or combined file diff')
@@ -379,16 +428,60 @@ def _rounds(data, files, skipped, omissions, restore):
         if item and (removed != (item.get('status') == 'removed') or (
                 not removed and patch.get('after') and patch['after'] != item.get('blob'))):
             raise ValueError('Patch and HEAD inventory disagree')
+    if paths and all(translation(p) for p in paths):
+        raise AssemblyRejected('Translation-only PR')
     if paths and not any(rounds.values()):
         raise AssemblyRejected('No eligible PR file diffs')
     if not any(rounds.values()) or not set(final).issubset(paths):
         raise ValueError('Missing key PR change context')
-    if all(translation(p) for p in paths):
-        raise AssemblyRejected('Translation-only PR')
     return rounds, dict(changes), filtered
 
 
-def _pr(data, url, files, skipped, mentions, restore):
+def review_hunk_allowed(path, skipped, filtered, *, matched):
+    """For a path with filtered rounds, quote only a known retained patch."""
+    if path in skipped or (path in filtered and not matched) or path_reason(path, pr=True):
+        return False
+    gate = reference.checks()
+    return not (gate and gate.file_reject(path))
+
+
+_BENIGN_OMISSION = frozenset({
+    'asset', 'binary', 'lock', 'dependency', 'distribution', 'generated', 'translation_data',
+    'minified', 'repetition', 'empty', 'duplicate', 'symlink', 'submodule',
+})
+
+
+def _check_omitted_context(data, files, skipped, sizes, omitted, rounds):
+    """Distinguish benign asset/deletion omissions from omitted core source/patch context."""
+    title_lower = (data.get('title') or '').lower()
+    body_lower = (data.get('body') or '').lower()
+    omitted_patches = {entry['path'] for entry in omitted if entry.get('role') == 'patch' and 'path' in entry}
+    key_candidates = []
+    confirmed = []
+    non_benign_total = sum(
+        sizes.get(path, 0) for path in sizes
+        if skipped.get(path) not in _BENIGN_OMISSION and not path_reason(path, pr=True)
+    )
+    retained_patches = any(rounds.values())
+    for path, why in skipped.items():
+        if why in _BENIGN_OMISSION or why != 'oversize' or path_reason(path, pr=True):
+            continue
+        if path not in omitted_patches:
+            continue
+        base = PurePosixPath(path).name.lower()
+        in_title = (path.lower() in title_lower) or (len(base) >= 4 and bool(re.search(r'(?<![\w.-])' + re.escape(base) + r'(?![\w.-])', title_lower)))
+        in_body = path.lower() in body_lower
+        share = sizes.get(path, 0) / non_benign_total if non_benign_total else 0
+        if in_title or (not files and not retained_patches):
+            confirmed.append(path)
+        elif in_body or share >= 0.5:
+            key_candidates.append(dict(path=path, why=why, size=sizes.get(path, 0), byte_share=round(share, 4)))
+    if confirmed:
+        raise AssemblyRejected('Missing key PR context: ' + ', '.join(sorted(confirmed)))
+    return key_candidates
+
+
+def _pr(data, url, files, skipped, sizes, mentions, restore):
     number, project = data['number'], data['project']
     key = f'pull/{number}'
     if (not data.get('merged_at') or data.get('merged') is False
@@ -399,6 +492,7 @@ def _pr(data, url, files, skipped, mentions, restore):
         raise ValueError('Missing critical PR context')
     omitted.extend(dict(role='post-file', path=p, why=why) for p, why in skipped.items())
     rounds, changes, filtered = _rounds(data, files, skipped, omitted, restore)
+    key_omissions = _check_omitted_context(data, files, skipped, sizes, omitted, rounds)
     # A reviewer may appear in a bot's summary before their own review. Do not
     # preallocate aliases here: keep numbering in the original rendering order.
     participants = mentions.participants = {item['author'].lower() for group in (
@@ -428,8 +522,8 @@ def _pr(data, url, files, skipped, mentions, restore):
             if 'path' in c:
                 path = _path(c['path'])
                 lines.append(f'（针对 {path}）')
-                if c.get('diff_hunk') and path not in skipped and not path_reason(path) and (
-                        (c['oid'], path) not in filtered):
+                if c.get('diff_hunk') and review_hunk_allowed(
+                        path, skipped, filtered, matched=path in rounds.get(c['oid'], ())):
                     lines.append(_AnonymizationPart(mentions.patch(path, normalize(c['diff_hunk'])), fence='diff'))
             lines.append(_prose_part(body, c['body']))
 
@@ -502,7 +596,8 @@ def _pr(data, url, files, skipped, mentions, restore):
         assembly['description'] += f'省略 {len(omitted)} 项，原因逐项列于 omitted_parts。'
     return lines, dict(retained_patches=[[sha, path] for sha, paths in rounds.items() for path in paths],
                        source=f'GitHub PR: {project}#{number}', url=url, author=pr_author, assembly=assembly,
-                       public_date=_day(data.get('created_at')))
+                       public_date=_day(data.get('created_at')) if data.get('public_date_verified') is True else None,
+                       _key_omissions=key_omissions)
 
 
 def _build(row, data):
@@ -512,20 +607,41 @@ def _build(row, data):
     if data['kind'] == 'repo':
         lines, fields = _repo(data, url, files, skipped, sizes, mentions)
         fields['retained_patches'] = []
+        key_omissions = []
     else:
-        lines, fields = _pr(data, url, files, skipped, mentions, restore)
+        lines, fields = _pr(data, url, files, skipped, sizes, mentions, restore)
+        key_omissions = fields.pop('_key_omissions', [])
     domain = _domain(data, row)
     fields.update(domain=domain, type=_type(data, domain, language), primary_language=language,
                   is_truncated=bool(fields['assembly'].get('omitted_parts')), file_stats=stats)
 
     text, note = _anonymize_parts(lines, aliases)
+    gate = reference.checks()
     for part in fields['assembly']['parts']:
         if part.get('desc'):
-            part['desc'] = anonymize(part['desc'], aliases=aliases)[0]
+            desc = mentions.document(part['desc'], participants=mentions.participants)
+            part['desc'] = anonymize(desc, aliases=aliases, plain_prose=True, equal_length=bool(gate))[0]
+    if gate:
+        fields = gate.C._map_str(gate.C.neutralize_all(fields), lambda value: reference.mask(value, gate))
+        part_sizes = [len(body.encode()) for body, _ in files.values()]
+        issue = reference.record_issue(gate, text, fields, part_sizes, len(text.encode()))
+        if issue:
+            raise AssemblyRejected('Reference quality: ' + issue)
+        if data['kind'] == 'pr' and (shape := gate.observe_shape(text, part_sizes)):
+            note['observed_file_shape'] = shape
+        note['cleaning_status'] = reference.measured(fields, text, deduplicated=False)
+        if not note['cleaning_status']['format_normalized'] or not note['cleaning_status']['denoised']:
+            raise AssemblyRejected('Reference noise or format')
     if find_pii_candidates(text) or find_pii_candidates(json.dumps(fields, ensure_ascii=False)):
         raise ValueError('Residual personal information in text or metadata')
     note.update(fields, denoising='Per-file filtering and mail/web cleanup outside source blocks',
-                anonymized_users=len(mentions.users), mention_review_required=mentions.review_required)
+                anonymized_users=len(set(mentions.users.values())), mention_review_required=mentions.review_required or any(
+                    event['category'] == 'reference_mask' for event in note['anonymization_events']))
+    if key_omissions:
+        note['context_review_required'] = True
+        note['omitted_key_candidates'] = key_omissions
+    if data['kind'] == 'pr' and len(files) < 2:
+        note['single_or_zero_post_file_review'] = True
     return text, note
 
 

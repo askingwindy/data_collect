@@ -5,14 +5,58 @@ import json
 import os
 import tempfile
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from pathlib import Path
 
 from .objects import checked
-from . import sampling
+from . import sampling, reference
 from .sample import FILE_CATEGORIES, decode, file_counts, sample, validate_sample
+from .source_filter import language_category
 from .pair_review import open_pair
-from .selection import binding, checked_source, check_reviews, parse_review_state, require_resolved
+from .selection import binding, checked_source, check_reviews, parse_review_state, rebuild, require_resolved
 from .text_review import parse_text_issues
+
+
+def language_share_report(counts):
+    """Exact integer dual-denominator 80% check for programming languages only (5 * n <= 4 * denom)."""
+    total = sum(counts.values())
+    programming, documents, configs = {}, {}, {}
+    for lang, count in sorted(counts.items()):
+        if not count:
+            continue
+        cat = language_category(lang)
+        (documents if cat == 'document' else configs if cat == 'config' else programming)[lang] = count
+    prog_total = sum(programming.values())
+    all_violations = {
+        lang: dict(count=count, denom=total, share=count / total)
+        for lang, count in programming.items() if total and 5 * count > 4 * total
+    }
+    prog_violations = {
+        lang: dict(count=count, denom=prog_total, share=count / prog_total)
+        for lang, count in programming.items() if prog_total and 5 * count > 4 * prog_total
+    }
+    return dict(
+        total_rows=total,
+        programming_rows=prog_total,
+        document_rows=sum(documents.values()),
+        config_rows=sum(configs.values()),
+        programming=programming,
+        documents=documents,
+        configs=configs,
+        all_denom_violations=all_violations,
+        programming_denom_violations=prog_violations,
+        all_denom_passed=not all_violations,
+        programming_denom_passed=not prog_violations,
+        passed=not all_violations and not prog_violations,
+    )
+
+
+def _format_share_violations(report):
+    parts = []
+    for label, key in (('all_rows', 'all_denom_violations'), ('programming_only', 'programming_denom_violations')):
+        for lang, detail in sorted(report[key].items()):
+            parts.append(f"{label}:{lang}={detail['count']}/{detail['denom']} ({detail['share']:.2%})")
+    return ', '.join(parts)
 
 
 def batch_row(store, name):
@@ -35,7 +79,10 @@ def mappings(store, batch_id, part_no=None):
 
 def formal_sample(row, text):
     obj = sample(row, text)
-    obj['meta']['cleaning_status'] = dict(deduplicated=True, denoised=True, format_normalized=True)
+    if reference.checks():
+        obj['meta']['cleaning_status'] = reference.measured(obj['meta'], text, deduplicated=True)
+    else:
+        obj['meta']['cleaning_status'] = dict(deduplicated=True, denoised=True, format_normalized=True)
     return obj
 
 
@@ -91,11 +138,45 @@ def unassigned_failure(store, item_id, stage, error):
                             'reason': 'Unassigned object failed current delivery validation'}, ensure_ascii=False))
 
 
-def reserve(store, batch, ids, counter):
-    """Resume planning in item order. Each assignment commits with a unique item and position."""
+def reserve(store, batch, ids, counter, *, enforce_language_share=True):
+    """Resume planning in item order. Pre-check language balance before locking any new sample."""
     batch_id = batch['batch_id']
     # Calls for this batch are serialized. Count once on resume, not for every assignment.
     number = store.query('SELECT COUNT(*) AS n FROM output_delivery_sample WHERE batch_id=%s', (batch_id,))[0]['n']
+    # Fast read-only pre-check of language balance across currently eligible candidates
+    # before locking or inserting any new rows into output_delivery_sample.
+    if enforce_language_share:
+        lang_counts = Counter()
+        if number:
+            for existing_row in store.query(
+                    'SELECT c.primary_language FROM output_delivery_sample s '
+                    'JOIN data_candidate c USING(item_id) WHERE s.batch_id=%s', (batch_id,)):
+                lang_counts[existing_row['primary_language']] += 1
+        seen_texts = {r['text_id'] for r in store.query(
+            'SELECT text_id FROM output_delivery_sample WHERE batch_id=%s', (batch_id,))}
+        for row in store.iter_items(ids):
+            if store.query('SELECT item_id FROM output_delivery_sample WHERE item_id=%s', (row['item_id'],)):
+                continue
+            if not store.query('SELECT * FROM data_selection WHERE item_id=%s', (row['item_id'],)):
+                continue
+            if row['text_id'] in seen_texts or store.query(
+                    'SELECT item_id FROM output_delivery_sample WHERE text_id=%s', (row['text_id'],)):
+                continue
+            try:
+                decision = require_resolved(store, row, True)
+                if row['status'] != 'selected' or row['content_status'] != 'selected':
+                    continue
+                source = checked_source(store, row, decision, verify_original=True)
+                validate_sample(formal_sample(row, source.text), formal=True)
+            except (ValueError, OSError):
+                continue
+            seen_texts.add(row['text_id'])
+            lang_counts[row['primary_language']] += 1
+        if lang_counts:
+            share = language_share_report(lang_counts)
+            if not share['passed']:
+                raise ValueError('Delivery batch exceeds single programming language 80% limit: '
+                                 + _format_share_violations(share))
     for row in store.iter_items(ids):
         if store.query('SELECT item_id FROM output_delivery_sample WHERE item_id=%s', (row['item_id'],)):
             continue
@@ -159,7 +240,7 @@ def reserve(store, batch, ids, counter):
         raise ValueError('Quality decision changed during assignment; correction required')
 
 
-def scan(store, batch, counter, part_totals=None, *, extra=None):
+def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=None):
     """Validate each physical JSONL row and count its tokens exactly once."""
     parts = store.query('SELECT * FROM output_delivery_part WHERE batch_id=%s ORDER BY part_no', (batch['batch_id'],))
     audit = sampling.Sampling.from_ledger(store, batch)
@@ -187,9 +268,12 @@ def scan(store, batch, counter, part_totals=None, *, extra=None):
         key = directory + '/' + part_name(part['part_no'])
         planned = mappings(store, batch['batch_id'], part['part_no'])
         scanned.extend(planned)
-        qualified = qualified_rows(store, planned, verify_original=True)
+        # A customer-format copy must pass current assembly rules. rebuild() also
+        # verifies original length and digest, so read each original only once.
+        qualified = qualified_rows(store, planned, verify_original=output_part is None)
         count, tokens = 0, 0
-        with store.objects.local(key) as path, path.open(encoding='utf-8', newline='') as stream:
+        target = output_part(index) if output_part else nullcontext()
+        with store.objects.local(key) as path, path.open(encoding='utf-8', newline='') as stream, target as copy:
             file_bytes = path.stat().st_size
             for line_no, line in enumerate(stream, 1):
                 if line_no > len(planned):
@@ -208,11 +292,18 @@ def scan(store, batch, counter, part_totals=None, *, extra=None):
                 actual = counter.count(text)
                 if actual < 32000 or actual != row['token_count']:
                     raise ValueError('Final exported token count differs or is short')
+                if copy is not None:
+                    rebuild(store, row, text=text)
+                    gate = reference.checks()
+                    if gate and (issue := gate.post_reject(obj, min_tok=32000, min_bpt_density=gate.MIN_BPT_DENSITY)):
+                        raise ValueError('Reference quality: ' + issue)
                 # Each registered text_id and data_text.text_sha256 is unique across all batches.
                 stats['file_counts'][row['kind']].update(row['_file_counts'])
                 audit.bind(obj, row['item_id'])
                 if extra is not None:
                     extra.bind(obj, row['item_id'])
+                if copy is not None:
+                    copy.write(line)
                 count += 1
                 tokens += actual
                 stats['min_tokens'] = actual if stats['min_tokens'] is None else min(stats['min_tokens'], actual)
@@ -242,6 +333,7 @@ def scan(store, batch, counter, part_totals=None, *, extra=None):
     stats['mean_tokens'] = stats['total_tokens'] / stats['rows']
     stats['parts'] = len(parts)
     stats['exact_duplicate_rate'] = 0
+    stats['language_share'] = language_share_report(dimensions['language'])
     stats['sampling'] = audit.summary()
     if audit.errors:
         raise ValueError('Recorded sampling evidence could not be verified')
@@ -284,6 +376,15 @@ def metadata(stats, dimensions, method=DIGEST_CHECK):
         for category, count in sorted(counts.items()):
             writer.writerow([dimension, category, 'count', count, 'items', 'Decoded final JSONL'])
             writer.writerow([dimension, category, 'share', count / stats['rows'], 'ratio', 'Decoded final JSONL'])
+    share = stats.get('language_share') or language_share_report(dimensions.get('language', {}))
+    for bucket_key in ('programming', 'documents', 'configs'):
+        bucket = share[bucket_key]
+        for category, count in sorted(bucket.items()):
+            writer.writerow(['language_group', bucket_key, category, count, 'items', 'Separated programming vs document/config formats'])
+    writer.writerow(['language_share_check', 'all_rows', 'passed', str(share['all_denom_passed']).lower(), 'bool',
+                     '5 * lang_count <= 4 * total_rows for programming languages'])
+    writer.writerow(['language_share_check', 'programming_only', 'passed', str(share['programming_denom_passed']).lower(), 'bool',
+                     '5 * lang_count <= 4 * programming_rows for programming languages'])
     for kind, counts in stats['file_counts'].items():
         for category, count in counts.items():
             writer.writerow(['file_category', category, kind, count, 'file_occurrences',
@@ -394,7 +495,7 @@ def verify_documents(store, batch, stats, dimensions):
         raise ValueError('Report differs from assigned objects, positions or reviews')
 
 
-def verify_delivery(store, name, counter, check_documents=True, *, sampling_records=None):
+def verify_delivery(store, name, counter, check_documents=True, *, sampling_records=None, output_part=None):
     batch = batch_row(store, name)
     if batch['status'] == 'correction_required':
         raise ValueError('Batch has an outstanding quality correction')
@@ -404,7 +505,7 @@ def verify_delivery(store, name, counter, check_documents=True, *, sampling_reco
             or batch['scope'] != ('simulation' if store.simulation else 'real')):
         raise ValueError('Batch directory or scope differs from the requested environment')
     extra = sampling.Sampling.read(batch, sampling_records) if sampling_records else None
-    stats, dimensions = scan(store, batch, counter, extra=extra)
+    stats, dimensions = scan(store, batch, counter, extra=extra, output_part=output_part)
     if check_documents:
         verify_documents(store, batch, stats, dimensions)
     if batch_row(store, name)['status'] != 'internal_verified':
@@ -412,7 +513,8 @@ def verify_delivery(store, name, counter, check_documents=True, *, sampling_reco
     return stats
 
 
-def export_delivery(store, name, ids, directory, rows_per_part, counter, after_part=None, *, sampling_records=None):
+def export_delivery(store, name, ids, directory, rows_per_part, counter, after_part=None, *,
+                    sampling_records=None, enforce_language_share=True):
     ids = sorted(set(ids))
     if '/' in name:
         raise ValueError('Batch name cannot contain a path')
@@ -454,7 +556,7 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
             return verify_delivery(store, name, counter, sampling_records=sampling_records)
         extra = sampling.Sampling.read(batch, sampling_records) if sampling_records else None
         if batch['status'] == 'planning':
-            reserve(store, batch, ids, counter)
+            reserve(store, batch, ids, counter, enforce_language_share=enforce_language_share)
         parts = store.query('SELECT * FROM output_delivery_part WHERE batch_id=%s ORDER BY part_no', (batch['batch_id'],))
         for part in parts:
             key = directory_key + '/' + part_name(part['part_no'])
@@ -474,6 +576,9 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
                 after_part(part['part_no'])
         part_totals = []
         stats, dimensions = scan(store, batch, counter, part_totals, extra=extra)
+        if enforce_language_share and not stats['language_share']['passed']:
+            raise ValueError('Delivery batch exceeds single programming language 80% limit after scan: '
+                             + _format_share_violations(stats['language_share']))
         documents(store, batch, stats, dimensions)
         # scan() has already re-read the actual JSONL and committed bodies.
         # Recheck generated companion files without cleaning the whole batch again.

@@ -149,7 +149,8 @@ class SelectionHoldTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_hold(self.store, item, old, 'reviewer', 'Outside this body')
         self.quality(item)
-        self.assertEqual(export_delivery(self.store, self.folder.name, [item], None, 1, self.counter)['rows'], 1)
+        self.assertEqual(export_delivery(self.store, self.folder.name, [item], None, 1, self.counter,
+                                         enforce_language_share=False)['rows'], 1)
         manual = observe(reviewer='reviewer', basis='Privacy concern about original')
         with self.assertRaises(QualityHoldError):
             verify_delivery(self.store, self.folder.name, self.counter)

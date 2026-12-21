@@ -1,10 +1,11 @@
 """No network: exercise the real search cursor, dry ranges, page fan-in and stop boundaries."""
 import fcntl
 import json
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import patch, Mock
 from urllib.parse import parse_qs, urlsplit
@@ -114,4 +115,34 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(cli.main(), 0)
         events = [json.loads(line) for line in (self.root/'events.jsonl').read_text().splitlines()]
         self.assertEqual([e['status'] for e in events], ['stocked', 'stopped'])
+        self.api.assert_not_called()
+
+    def test_unbounded_requires_continuous_and_rejects_water_stop(self):
+        argv = ['supply_feeder.py', '--output', str(self.root), '--unbounded']
+        with patch.object(cli, 'run') as run, redirect_stderr(StringIO()):
+            for flags in ([], ['--once'], ['--continuous', '--stop-at-water']):
+                with self.subTest(flags=flags), patch.object(cli.sys, 'argv', argv + flags):
+                    with self.assertRaises(SystemExit) as error:
+                        cli.main()
+                    self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+
+    def test_unbounded_cli_reads_queue_past_water_and_obeys_stop(self):
+        seeds = self.root / 'seeds.csv'
+        seeds.write_text('project,domain,commit\n')
+        argv = ['supply_feeder.py', '--output', str(self.root), '--continuous', '--unbounded',
+                '--seeds', str(seeds), '--no-search']
+        store = Mock()
+        store.query.side_effect = lambda sql: [dict(n=5011)] if sql.startswith('SELECT COUNT(*)') else []
+        stop = Event()
+        with patch.object(cli.sys, 'argv', argv), patch.object(cli, 'Store', return_value=store), \
+                patch.object(cli, 'stop_on_signal', return_value=nullcontext(stop)), \
+                patch.object(cli, 'log_event', side_effect=lambda *args: stop.set()) as log:
+            self.assertEqual(cli.main(), 0)
+        event, last = [call.args[2] for call in log.call_args_list]
+        self.assertEqual((event['status'], event['queued_after'], last['status']), ('empty', 5011, 'stopped'))
+        self.assertTrue(event['unbounded'])
+        self.assertIsNone(event['low_water'])
+        self.assertIsNone(event['refill_water'])
+        self.assertEqual(event['wait_seconds'], 60)
         self.api.assert_not_called()

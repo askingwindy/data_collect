@@ -1,8 +1,10 @@
 """Keep the existing queue supplied using pinned inventories and newly discovered public projects."""
 import argparse
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
 import fcntl
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -39,6 +41,9 @@ class Catalogs:
 
 def next_wait(event, interval):
     """Wake on completed scans, or periodically recheck slots released by consumers."""
+    if event.get('unbounded'):
+        deferred = event.get('deferred_by_reason', {})
+        return min(interval, 5) if deferred.get('raw_turn') or deferred.get('batch_limit') else interval
     if event.get('deferred_files') and event.get('queued_after', 0) < event.get('refill_water', 0):
         return min(interval, 5)
     if (event['status'] in ('registered', 'empty') and event.get('completed_projects')
@@ -59,8 +64,9 @@ def read_queue(store, event, history, reserve_minutes):
     net = history[0][1] - queued + sum(row[2] for row in history[1:])
     # Start with the observed full-queue pace and adapt once we have one minute of samples.
     per_minute = max(0, net * 60 / seconds) if seconds >= 60 else 54
+    reserve = max(1, round(reserve_minutes * per_minute))
     event.update(queued_after=queued, estimated_claims_per_minute=round(per_minute, 1),
-                 refill_water=min(event['low_water'], max(1, round(reserve_minutes * per_minute))))
+                 refill_water=None if event['low_water'] is None else min(event['low_water'], reserve))
 
 
 def log_event(directory, start, result):
@@ -88,6 +94,8 @@ def main():
     parser.add_argument('--max-raw-per-project', type=int, default=12, help='Per-project raw registrations per turn')
     parser.add_argument('--scan-workers', type=int, choices=(1, 2, 3, 4), default=1,
                         help='Concurrent tree scans per feeder. Archive cooldown fallback runs serially.')
+    parser.add_argument('--scan-processes', action='store_true',
+                        help='Run --scan-workers as child processes of one continuous feeder')
     parser.add_argument('--reserve-minutes', type=float, default=3,
                         help='Fast polling threshold in minutes of estimated ready work')
     parser.add_argument('--min-bytes', type=int, default=100000)
@@ -95,12 +103,20 @@ def main():
                         help='Maximum poll seconds. A completed scan wakes the coordinator immediately.')
     parser.add_argument('--stop-at-water', action='store_true',
                         help='With --continuous, finish once the ready queue reaches --low-water')
+    parser.add_argument('--unbounded', action='store_true',
+                        help='Continuously replenish without queue or per-project stock ceilings. Keep per-turn fairness.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--once', action='store_true', help='Check and register at most one batch (default)')
     mode.add_argument('--continuous', action='store_true')
     args = parser.parse_args()
     if args.stop_at_water and not args.continuous:
         parser.error('--stop-at-water requires --continuous')
+    if args.unbounded and (not args.continuous or args.stop_at_water):
+        parser.error('--unbounded requires --continuous and conflicts with --stop-at-water')
+    if args.scan_processes and not args.continuous:
+        parser.error('--scan-processes requires --continuous')
+    if args.scan_processes and not os.getenv('DATACOLLECT_HTTP_PACE_DIR'):
+        parser.error('--scan-processes requires a shared DATACOLLECT_HTTP_PACE_DIR')
     if min(args.low_water, args.batch_size, args.project_limit, args.min_bytes, args.interval, args.reserve_minutes,
            args.max_per_project, args.max_raw_per_project) <= 0:
         parser.error('Limits and interval must be positive')
@@ -118,7 +134,7 @@ def run(args):
     history = []
     catalogs = Catalogs(args.catalog)
     with stop_on_signal() as stop:
-        scans = RollingScans(args.scan_workers, stop) if args.continuous else None
+        scans = RollingScans(args.scan_workers, stop, processes=args.scan_processes) if args.continuous else None
         try:
             while not stop.is_set():
                 start = time.time()
@@ -129,11 +145,21 @@ def run(args):
                                       low_water=args.low_water, batch_size=args.batch_size, project_limit=args.project_limit,
                                       min_bytes=args.min_bytes, continuous=args.continuous, stop=stop,
                                       catalog=catalogs.read(), scan_workers=args.scan_workers, max_per_project=args.max_per_project,
-                                      max_raw_per_project=args.max_raw_per_project, scans=scans)
+                                      max_raw_per_project=args.max_raw_per_project, scans=scans, unbounded=args.unbounded)
                         if catalogs.errors:
                             result['errors'].extend(catalogs.errors)
                         if args.continuous and result['status'] != 'stopped':
                             read_queue(store, result, history, args.reserve_minutes)
+                except BrokenProcessPool as exc:
+                    # Discard failed futures, keep the same durable cursor and published inventories.
+                    result = scans.close(broken=True)
+                    scans = None
+                    result.update(status='error', error=type(exc).__name__, reason=str(exc)[:500])
+                    log_event(args.output, start, result)
+                    if stop.wait(args.interval):
+                        break
+                    scans = RollingScans(args.scan_workers, stop, processes=True)
+                    continue
                 except Exception as exc:
                     result = dict(status='error', error=type(exc).__name__, reason=str(exc)[:500])
                 if scans:

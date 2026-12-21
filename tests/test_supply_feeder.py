@@ -179,6 +179,42 @@ class FeederTests(unittest.TestCase):
         self.api.assert_not_called()
         self.assertEqual(self.queue.rows,[])
 
+    def test_unbounded_keeps_raw_turns_and_discovers_past_full_stock(self):
+        self.api.return_value = tree(('weight.dat', 190*1024**2), *[(f'f{i}.py', 151000) for i in range(133)])
+        self.assertEqual(self.cycle(batch_size=128, max_raw_per_project=128)['registered'], 128)
+        for row in self.queue.rows:
+            row['status'] = 'queued'
+        self.queue.pending = 5011
+        self.assertEqual(self.cycle(low_water=5000)['status'], 'stocked')
+
+        self.seeds.write_text(f'project,domain,commit\nOrg/New,Software,{REF}\n')
+        self.api.return_value = tree(('other.py', 151000))
+        stop = Event()
+        scans = feeder.RollingScans(1, stop)
+        self.addCleanup(scans.close)
+
+        def turn(batch_size):
+            return self.cycle(continuous=True, stop=stop, scans=scans, unbounded=True, low_water=5000,
+                              batch_size=batch_size, max_raw_per_project=2)
+
+        first = turn(3)
+        self.assertTrue(first['unbounded'])
+        self.assertIsNone(first['low_water'])
+        self.assertEqual(first['project_limits'], {'total': None, 'raw': 2})
+        self.assertEqual(first['project_counts'], {'org/demo': 2})
+        self.assertEqual(first['deferred_by_reason'], {'raw_turn': 3})
+        self.assertEqual(next_wait(first, 15), 5)
+        self.assertEqual(first['submitted'], ['Org/New'])
+        scans.jobs['org/new'].result(3)
+        self.assertEqual(turn(2)['project_counts'], {'org/new': 1, 'org/demo': 1})
+        small_batch = turn(1)
+        self.assertEqual(small_batch['deferred_by_reason'], {'batch_limit': 1})
+        self.assertEqual(next_wait(small_batch, 15), 5)
+        self.assertEqual(turn(3)['registered'], 1)
+        self.assertEqual(turn(3)['registered'], 0)
+        self.assertEqual(len({feeder.identity(row) for row in self.queue.rows}), 134)
+        self.assertEqual(self.api.call_count, 2)
+
     def test_last_ready_stock_does_not_launch_another_scan(self):
         self.api.return_value = tree(('a.py', 150000), ('b.py', 160000))
         self.cycle(batch_size=1)

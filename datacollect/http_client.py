@@ -22,9 +22,10 @@ _totals = dict(requests=0, bytes_in=0)
 _thread = threading.local()
 
 
-def discovery_worker(stop):
-    """Only directory threads stop early. Claimed collection jobs finish as usual."""
+def discovery_worker(stop, counters=None):
+    """Only discovery workers stop early. Claimed collection jobs finish as usual."""
     _thread.discovery_stop = stop
+    _thread.discovery_counters = counters
 
 
 def _check_stop():
@@ -52,6 +53,10 @@ def _count(field, amount):
     setattr(_thread, field, getattr(_thread, field, 0) + amount)
     with _lock:
         _totals[field] += amount
+    counters = getattr(_thread, 'discovery_counters', None)
+    if counters is not None:
+        with counters.get_lock():
+            counters[0 if field == 'requests' else 1] += amount
 
 
 def server_delay(headers):

@@ -1,10 +1,14 @@
 """Low-water refill for the existing native collection queue. No separate business ledger."""
 import csv
 import json
+import multiprocessing
+import os
 import re
+import signal
 import time
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import nullcontext
 from pathlib import Path
 from threading import Event, Lock
@@ -102,7 +106,8 @@ def schedule(targets, rates, outstanding, batch_size, max_per_project, max_raw_p
         scope = (row['project'], obj['commit'], obj.get('tree_source'), obj.get('blob_bytes'),
                  bool(obj.get('archive_unavailable')))
         bucket = groups.setdefault(key, [])
-        if len(bucket) < max_per_project - outstanding[key] and scopes.setdefault(key, scope) == scope:
+        if ((max_per_project is None or len(bucket) < max_per_project - outstanding[key])
+                and scopes.setdefault(key, scope) == scope):
             bucket.append((row, obj))
 
     def capacity(key, bucket):
@@ -133,7 +138,7 @@ def schedule(targets, rates, outstanding, batch_size, max_per_project, max_raw_p
         totals = Counter(identity(row)[1] for row, _ in targets)
         causes = Counter()
         for key, total in totals.items():
-            stock = min(total, max(0, max_per_project - outstanding[key]))
+            stock = total if max_per_project is None else min(total, max(0, max_per_project - outstanding[key]))
             causes['stock_limit'] += total - stock
             causes['other_scope'] += stock - len(groups[key])
             causes['archive_inflight' if not available[key] else 'raw_turn'] += len(groups[key]) - available[key]
@@ -439,12 +444,25 @@ def _requires_tree_api(project):
 
 
 _archive_scan = Lock()
+_process_stop = None
+
+
+def _start_scanner(stop, archive_lock, counters):
+    # The coordinator handles terminal interrupts and signals the pool at shutdown.
+    global _archive_scan, _process_stop
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    _archive_scan, _process_stop = archive_lock, stop
+    http_client.discovery_worker(stop, counters)
 
 
 def _inspect(output, row, tree_source, stop):
+    if stop is None:
+        stop = _process_stop
     if stop and stop.is_set():
         return None
     errors, timing = [], dict(project=row['project'], tree_source=None)
+    if _process_stop is not None:
+        timing['pid'] = os.getpid()
     started, before = time.monotonic(), http_client.stats(local=True)
     try:
         folder = scan(output, row, 'api' if _requires_tree_api(row) else tree_source, errors,
@@ -473,10 +491,25 @@ def _record_scan(event, result):
 class RollingScans:
     """Keep bounded directory reads alive across polls. Only the caller touches MySQL and search.json."""
 
-    def __init__(self, workers, stop):
+    def __init__(self, workers, stop, *, processes=False):
         self.stop = stop
-        self.pool = ThreadPoolExecutor(max_workers=workers, initializer=http_client.discovery_worker,
-                                       initargs=(stop,))
+        self.processes = processes
+        if processes:
+            if not os.getenv('DATACOLLECT_HTTP_PACE_DIR'):
+                raise ValueError('Process scans require a shared DATACOLLECT_HTTP_PACE_DIR')
+            # Spawn without inheriting MySQL sockets or the coordinator's writer lock.
+            ctx = multiprocessing.get_context('spawn')
+            self.child_stop = ctx.Event()
+            self.counters = ctx.Array('Q', 2)
+            self.pool = ProcessPoolExecutor(max_workers=workers, mp_context=ctx, initializer=_start_scanner,
+                                            initargs=(self.child_stop, ctx.Lock(), self.counters))
+            # Keep search errors (HTTP headers and retries) local to the cursor owner.
+            self.search_pool = ThreadPoolExecutor(max_workers=1, initializer=http_client.discovery_worker,
+                                                  initargs=(stop,))
+        else:
+            self.pool = ThreadPoolExecutor(max_workers=workers, initializer=http_client.discovery_worker,
+                                           initargs=(stop,))
+            self.search_pool = self.pool
         self.jobs = {}
         self.lane = 0
         self.search = None
@@ -484,15 +517,15 @@ class RollingScans:
         self.wake = Event()
         self.before = http_client.stats()
 
-    def _submit(self, fn, *args):
-        future = self.pool.submit(fn, *args)
+    def _submit(self, fn, *args, pool=None):
+        future = (pool or self.pool).submit(fn, *args)
         future.add_done_callback(lambda _: self.wake.set())
         return future
 
     def page(self, request):
         if self.search is None:
             self.search_request = request
-            self.search = self._submit(search_page, request)
+            self.search = self._submit(search_page, request, pool=self.search_pool)
         if self.search.done():
             future, self.search = self.search, None
             return future.result()
@@ -503,20 +536,32 @@ class RollingScans:
             name = row['project'].casefold()
             if self.stop.is_set() or name in self.jobs:
                 continue
-            self.jobs[name] = self._submit(_inspect, output, row, tree_source, self.stop)
+            self.jobs[name] = self._submit(_inspect, output, row, tree_source, None if self.processes else self.stop)
             event['submitted'].append(row['project'])
 
-    def collect(self, event):
+    def collect(self, event, *, closing=False):
         self.wake.clear()
         for name, future in list(self.jobs.items()):
             if future.done():
-                del self.jobs[name]
                 if not future.cancelled():
-                    _record_scan(event, future.result())
+                    try:
+                        _record_scan(event, future.result())
+                    except BrokenProcessPool:
+                        if not closing:
+                            raise
+                        event['errors'].append(dict(source=name, reason='Scan process exited unexpectedly'))
+                    except Exception as exc:
+                        event['errors'].append(dict(source=name, reason=f'{type(exc).__name__}: {exc}'[:300]))
+                del self.jobs[name]
 
     def measure(self, event):
         # Include transfers while the coordinator slept or the ready queue was full.
         now = http_client.stats()
+        if self.processes:
+            requests, received = self.counters[:]
+            now['requests'] += requests
+            now['bytes_in'] += received
+            event['scan_mode'] = 'process'
         event['network'] = {k: v - self.before[k] for k, v in now.items()}
         self.before = now
         event['scanning'] = sorted(self.jobs)
@@ -530,11 +575,19 @@ class RollingScans:
                 break
             self.wake.wait(min(.25, left))
 
-    def close(self):
+    def close(self, *, broken=False):
+        if self.processes:
+            # A forcibly killed worker can leave shared synchronization primitives locked.
+            if not broken:
+                self.child_stop.set()
+            self.search_pool.shutdown(wait=True, cancel_futures=True)
         self.pool.shutdown(wait=True, cancel_futures=True)
         event = dict(status='stopped', scanned=[], registered=0, errors=[])
-        self.collect(event)
-        self.measure(event)
+        self.collect(event, closing=True)
+        if broken:
+            event['network_incomplete'] = True
+        else:
+            self.measure(event)
         return event
 
 
@@ -550,14 +603,17 @@ def register_batch(store, directory):
 
 def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, tree_source='auto',
          low_water=100, batch_size=100, project_limit=4, min_bytes=100000, continuous=False, stop=None,
-         catalog=(), scan_workers=1, max_per_project=128, max_raw_per_project=12, scans=None):
+         catalog=(), scan_workers=1, max_per_project=128, max_raw_per_project=12, scans=None,
+         unbounded=False):
     """Inspect the live queue, then make at most one finite registration batch."""
     if min(low_water, batch_size, project_limit, min_bytes, scan_workers, max_per_project, max_raw_per_project) < 1:
         raise ValueError('Positive feed limits required')
+    if unbounded:
+        low_water = max_per_project = None
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     queued = store.query("SELECT COUNT(*) AS n FROM data_candidate WHERE status='queued' AND next_run_at<=NOW(6)")[0]['n']
-    event = dict(queued=queued, low_water=low_water, registered=0, errors=[], scanned=[])
+    event = dict(queued=queued, low_water=low_water, unbounded=unbounded, registered=0, errors=[], scanned=[])
     if scans:
         scans.collect(event)
     if stop and stop.is_set():
@@ -567,7 +623,7 @@ def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, 
     if prior and (prior[-1] / 'discovery.json').is_file():
         if not json.loads((prior[-1] / 'discovery.json').read_bytes())['registered']:
             return dict(event, status='resumed', **register_batch(store, prior[-1]))
-    if queued >= low_water:
+    if low_water is not None and queued >= low_water:
         return dict(event, status='stocked')
     domain_rates, language_counts = {}, Counter()
     outstanding, oversized, archives = Counter(), set(), set()
@@ -632,7 +688,7 @@ def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, 
     chosen = choose()
     # A ready batch that covers the shortage needs no new requests. Recheck MySQL
     # after registration, since another worker may drain it or a row may fail.
-    need_more = len(chosen) < batch_size and (not scans or queued + len(chosen) < low_water)
+    need_more = len(chosen) < batch_size and (not scans or low_water is None or queued + len(chosen) < low_water)
     if room > 0 and need_more and not (stop and stop.is_set()):
         event['discovery'] = dict(tree_wait_seconds=round(http_client.github_wait('core'), 1))
         projects = retry[:1]

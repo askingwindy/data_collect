@@ -51,7 +51,15 @@ class GitObjects:
         with self._locked_cache():
             if head and b' commit ' in self.git('cat-file', '--batch-check', data=(head + '\n').encode()):
                 return 0
-            refs = [f'+refs/pull/{n}/head:refs/cache/pull/{n}' for n in numbers]
+            # Another worker may have warmed an overlapping set while we waited.
+            # Refresh the current ref if its expected head is still absent.
+            names = [f'refs/cache/pull/{n}' for n in numbers]
+            cached = self.git('cat-file', '--batch-check', data=('\n'.join(names) + '\n').encode())
+            refs = [f'+refs/pull/{n}/head:{name}'
+                    for n, name, line in zip(numbers, names, cached.splitlines(), strict=True)
+                    if b' commit ' not in line or (head and n == numbers[0])]
+            if not refs:
+                return 0
             self.fetches += 1
             self.git('fetch', '--no-tags', '--no-auto-gc', '--depth=6', self.remote, *refs)
             return 1

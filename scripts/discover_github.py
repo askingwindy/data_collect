@@ -14,7 +14,7 @@ if not __package__:
 
 from datacollect.assembly import DOMAINS
 from datacollect.github_native import FIELDS, candidate, inventory, project_name, search
-from datacollect.http_client import stats
+from datacollect.http_client import MAX_WAIT, HostDeferred, github_wait, stats
 from datacollect.pipeline import manifest
 from datacollect.search_plan import RANGES
 from datacollect.store import Store
@@ -42,6 +42,14 @@ def save(path, state):
         temp = path.with_name(f'.{path.name}.{os.getpid()}')
         temp.write_text(json.dumps(state), encoding='utf-8')
         temp.replace(path)
+
+
+def check_graphql():
+    # Short pacing intervals are handled by the HTTP client. A long cooldown
+    # applies to all remaining searches and projects, without advancing them.
+    delay = github_wait('graphql')
+    if delay > MAX_WAIT:
+        raise HostDeferred('https://api.github.com/graphql', delay)
 
 
 def register_page(store, rows, errors):
@@ -121,16 +129,21 @@ def main(argv=None):
     names.extend(r['project'] for r in catalog)
     if args.search_ranges:
         args.search.extend(q for q, _ in RANGES)
-    for q in args.search:
+    deferred = {}
+    for index, q in enumerate(args.search):
         cursor = None
         try:
             for _ in range(args.search_pages):
+                check_graphql()
                 found, cursor, count = search(q, cursor)
                 names.extend(found)
                 print(json.dumps(dict(query=q, repository_count=count, page_projects=len(found),
                                       search_limit=1000)), flush=True)
                 if cursor is None:
                     break
+        except HostDeferred as exc:
+            deferred.update(retry_after=exc.retry_after, pending_searches=len(args.search) - index)
+            break
         except Exception as exc:
             errors.append(dict(query=q, error=str(exc)))
     unique = {}
@@ -145,14 +158,21 @@ def main(argv=None):
         if args.manifest.exists() and args.manifest.stat().st_size:
             seen.update((row['project'], row['native_key']) for row in manifest(args.manifest))
     totals = dict(repo=0, pr=0, registered=0, manifest_new=0, pages=0, likely_short=0, audit=0, over_limit=0)
-    with closing(Store()) if args.register else nullcontext() as store:
-        for name in unique:
+    pending = [name for name in unique if args.refresh or cursors.get(name) is not None
+               or not (progress.get(name, {}).get('repo_id') and progress[name].get('complete'))]
+    if args.register and pending and not deferred:
+        try:
+            check_graphql()
+        except HostDeferred as exc:
+            deferred.update(retry_after=exc.retry_after)
+    with closing(Store()) if args.register and pending and not deferred else nullcontext() as store:
+        for index, name in enumerate(pending):
+            if deferred:
+                break
             # Resume only if the count evidence is bound to a GitHub repository.
             checkpoint = progress.get(name, {})
             if not checkpoint.get('repo_id'):
                 checkpoint = {}
-            if cursors.get(name) is None and checkpoint.get('complete') and not args.refresh:
-                continue
             cursor = cursors.get(name) if checkpoint and not checkpoint.get('complete') else None
             cursor = cursor or None
             # Only a continuation cursor carries coverage from preceding pages.
@@ -167,6 +187,7 @@ def main(argv=None):
             try:
                 pages = 0
                 while True:
+                    check_graphql()
                     page = {}
                     before = len(errors)
                     rows, following = inventory(name, cursor, args.line, errors=errors, page_info=page,
@@ -293,6 +314,12 @@ def main(argv=None):
                                           complete=complete, decisions=decisions)), flush=True)
                     if not cursor or pages == args.pages:
                         break
+            except HostDeferred as exc:
+                # Another worker can exhaust the quota after our initial check,
+                # including between the inventory page and its blob-size query.
+                deferred.update(retry_after=exc.retry_after)
+                pending = pending[index:]
+                break
             except Exception as exc:
                 if not cursor and (not checkpoint or checkpoint.get('complete')):
                     cursors[name] = ''
@@ -304,8 +331,12 @@ def main(argv=None):
                         progress.pop(name, None)
                     save(args.state, state)
                 errors.append(dict(project=name, error=str(exc)[:500], cursor=cursor))
-    print(json.dumps(dict(discovered=totals, errors=errors, traffic=stats()), ensure_ascii=False))
-    return int(bool(errors))
+    report = dict(discovered=totals, errors=errors, traffic=stats())
+    if deferred:
+        report['deferred'] = dict(deferred, resource='graphql', pending_projects=len(pending),
+                                  first_project=pending[0] if pending else None)
+    print(json.dumps(report, ensure_ascii=False))
+    return int(bool(errors or deferred))
 
 
 if __name__ == '__main__':

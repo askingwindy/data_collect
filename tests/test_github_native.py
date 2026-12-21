@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from datacollect.assembly import build
-from datacollect import github_native as gh
+from datacollect import github_native as gh, http_client
 from datacollect.git_material import GitObjects
 from datacollect.pipeline import manifest, process
 from datacollect.store import runtime_work, WORK
@@ -33,6 +33,81 @@ def comment(key, **kwargs):
 
 
 class GitHubTests(unittest.TestCase):
+    def test_batch_reads_each_alias_once_and_only_retries_partial_alias(self):
+        rows = [dict(gh.candidate('org/fixture', number=n), item_id=n, source_id=8, _prefetch_ids=None)
+                for n in (3, 4, 5)]
+        sha = 'a' * 40
+        pr = dict(id='target', number=3, title='Change', body='Description', author=None,
+                  state='MERGED', merged=True, createdAt='2021-01-01', closedAt='2021-01-02', mergedAt='2021-01-02',
+                  headRefOid=sha, changedFiles=1, comments=page(), reviews=page(), reviewThreads=page(),
+                  closingIssuesReferences=page(), commits=page(dict(commit=dict(oid=sha))),
+                  files=page(dict(path='a.py', changeType='MODIFIED')))
+        broken = dict(pr, id='broken', number=4, title='partial')
+        replies = [
+            dict(data=dict(rateLimit=dict(cost=2), repository=repo(p3=pr, p4=broken, p5=dict(pr, id='last', number=5))),
+                 errors=[dict(path=['repository', 'p4', 'body'], message='missing')]),
+            dict(data=dict(rateLimit=dict(cost=1), repository=repo(pullRequest=dict(pr, id='fixed', number=4))))]
+        responses = []
+        for reply in replies:
+            raw = Mock(status=200, headers={})
+            raw.read.return_value = json.dumps(reply).encode()
+            responses.append(raw)
+        store = Mock(work=self.work)
+        store.prefetch_prs.return_value = [dict(native_key='pull/9')]
+        git = Mock(root=self.work, fetches=0)
+        git.read.side_effect = lambda source, *_: source.update(licenses=[dict(path='LICENSE', text='fixture')], files=[])
+        with (patch.dict(os.environ, DATACOLLECT_GITHUB_TOKEN='fixture'),
+              patch.object(http_client, '_pool') as pool, patch.object(http_client, '_pace'),
+              patch.object(http_client, 'proxy_bypass', return_value=True),
+              patch('datacollect.git_material.GitObjects', return_value=git)):
+            pool.return_value.request.side_effect = responses
+            gh.prefetch_details(rows)
+            results = [gh.collect(store, row) for row in rows]
+            queries = [json.loads(c.kwargs['body'])['query'] for c in pool.return_value.request.call_args_list]
+        self.assertEqual([q.count('pullRequest(number:') for q in queries], [3, 1])
+        self.assertIn('pullRequest(number:4)', queries[1])
+        self.assertIn('commits(first:12)', queries[0])
+        self.assertIn('reviewThreads(first:8)', queries[0])
+        self.assertEqual([json.loads(raw)['pr_id'] for raw, _, _ in results], ['target', 'fixed', 'last'])
+        self.assertEqual([proof['graphql_cost'] for _, _, proof in results], [2, 1, 0])
+        self.assertEqual([proof.get('graphql_fallback') for _, _, proof in results], [None, True, None])
+        self.assertEqual([c.args[1] for c in store.record_traffic.call_args_list], [1, 1, 0])
+        self.assertEqual(sum(c.args[2] for c in store.record_traffic.call_args_list),
+                         sum(len(r.read.return_value) for r in responses))
+        self.assertEqual(git.prefetch.call_args_list[0].args[0], [3, 4, 5, 9])
+
+    def test_batch_throttling_never_fans_out_even_with_partial_data(self):
+        rows = [gh.candidate('org/fixture', number=n) for n in (3, 4)]
+        store = Mock(work=self.work)
+        with (patch.dict(os.environ, DATACOLLECT_GITHUB_TOKEN='fixture', DATACOLLECT_HTTP_PACE_DIR=''),
+              patch.object(http_client, '_next', {}), patch.object(gh, 'Opener') as opener):
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.headers = {}
+            response.read.return_value = json.dumps(dict(data=dict(repository=repo(p3=dict(number=3))),
+                errors=[dict(path=['repository', 'p4'], type='RATE_LIMITED')])).encode()
+            gh.prefetch_details(rows)
+            for row in rows:
+                with self.assertRaises(HTTPError) as caught:
+                    gh.collect(store, row)
+                self.assertEqual(caught.exception.code, 429)
+            self.assertGreater(http_client.github_wait('graphql'), 0)
+            opener.return_value.open.assert_called_once()
+
+    def test_nested_pages_verify_parent_identity_count_and_entries(self):
+        first = dict(id='thread', comments=page(comment('one'), cursor='after', total=2))
+        for parent, key, total, error in [('other', 'two', 2, 'identity'), ('thread', 'one', 2, 'Duplicate'),
+                                           ('thread', 'two', 3, 'changed'), ('thread', 'two', 2, None)]:
+            result = dict(node=dict(id=parent, comments=page(comment(key), total=total)))
+            with self.subTest(result=result), patch.object(gh, 'graphql', return_value=result) as api:
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        gh.pages(first, 'PullRequestReviewThread', 'comments', gh.COMMENT, {})
+                else:
+                    entries = gh.pages(first, 'PullRequestReviewThread', 'comments', gh.COMMENT, {})
+                    self.assertEqual([c['id'] for c in entries], ['one', 'two'])
+                    self.assertEqual(api.call_args.kwargs, dict(id='thread', after='after'))
+                    self.assertIn('comments(first:100,after:$after)', api.call_args.args[0])
+
     def test_file_replacement_requires_two_opposite_events_and_net_count(self):
         added = dict(path='icon.png', changeType='ADDED')
         deleted = dict(added, changeType='DELETED')
@@ -49,6 +124,76 @@ class GitHubTests(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch('builtins.print'))
+        self.enterContext(patch.dict(os.environ, DATACOLLECT_HTTP_PACE_DIR=str(self.work / 'pace'),
+                                     DATACOLLECT_GRAPHQL_INTERVAL='0'))
+
+    def test_inventory_preserves_real_403_but_defers_all_unattempted_projects(self):
+        state = self.work / 'state.json'
+        csv = self.work / 'manifest.csv'
+        args = ['--project', 'org/attempted', '--project', 'org/waiting', '--project', 'org/last',
+                '--line', 'both', '--manifest', str(csv), '--state', str(state)]
+        with (patch.dict(os.environ, DATACOLLECT_GITHUB_TOKEN='fixture'),
+              patch.object(http_client, '_pool') as pool, patch.object(http_client, 'proxy_bypass', return_value=True),
+              patch('builtins.print') as output):
+            pool.return_value.request.return_value = Mock(status=403, reason='Forbidden', headers={'Retry-After': '600'})
+            self.assertEqual(discover_github.main(args), 1)
+            report = json.loads(output.call_args.args[0])
+            self.assertEqual(report['errors'], [dict(project='org/attempted', error='HTTP Error 403: Forbidden',
+                                                     cursor=None)])
+            self.assertEqual(report['deferred']['pending_projects'], 2)
+            self.assertEqual(report['deferred']['first_project'], 'org/waiting')
+            self.assertEqual(json.loads(state.read_text())['cursors'], {'org/attempted': ''})
+            before = state.read_bytes()
+            self.assertEqual(discover_github.main(args), 1)
+            report = json.loads(output.call_args.args[0])
+            self.assertEqual(report['errors'], [])
+            self.assertEqual(report['deferred']['pending_projects'], 3)
+            self.assertEqual(before, state.read_bytes())
+            self.assertFalse(csv.exists())
+            pool.return_value.request.assert_called_once()
+
+    def test_deferred_inventory_keeps_current_cursor_and_completed_refresh_evidence(self):
+        state = self.work / 'state.json'
+        csv = self.work / 'manifest.csv'
+        args = ['--project', 'org/fixture', '--project', 'org/last', '--line', 'both',
+                '--manifest', str(csv), '--state', str(state)]
+        pr = dict(number=1, mergedAt='2021-01-01', headRefOid='a'*40)
+        first = dict(repository=repo(pullRequests=page(pr, total=2, cursor='next')))
+        paused = http_client.HostDeferred('https://api.github.com/graphql', 600)
+        with patch.object(gh, 'graphql', side_effect=[first, paused]) as api, patch('builtins.print') as output:
+            self.assertEqual(discover_github.main(args), 1)
+            self.assertEqual(api.call_count, 2)
+            self.assertEqual(json.loads(state.read_text())['cursors'], {'org/fixture': 'next'})
+            self.assertEqual([r['kind'] for r in manifest(csv)], ['repo', 'pr'])
+            report = json.loads(output.call_args.args[0])
+            self.assertEqual(report['errors'], [])
+            self.assertEqual(report['deferred']['pending_projects'], 2)
+        last = dict(repository=repo(pullRequests=page(dict(pr, number=2), total=2)))
+        with patch.object(gh, 'graphql', side_effect=[last, paused]) as api:
+            self.assertEqual(discover_github.main(args), 1)
+            self.assertEqual(api.call_args_list[0].kwargs['after'], 'next')
+            self.assertTrue(json.loads(state.read_text())['progress']['org/fixture']['complete'])
+            before = state.read_bytes()
+        with patch.object(gh, 'graphql', side_effect=paused):
+            self.assertEqual(discover_github.main(args + ['--refresh']), 1)
+            self.assertEqual(state.read_bytes(), before)
+
+    def test_shared_cooldown_skips_search_queries_and_registration_without_writes(self):
+        state = self.work / 'state.json'
+        args = ['--project', 'org/fixture', '--search', 'one', '--search', 'two',
+                '--register', '--state', str(state)]
+        with (patch.object(discover_github, 'github_wait', return_value=120),
+              patch.object(discover_github, 'Store') as db, patch.object(gh, 'graphql') as api,
+              patch('builtins.print') as output):
+            self.assertEqual(discover_github.main(args), 1)
+            db.assert_not_called()
+            api.assert_not_called()
+            output.assert_called_once()
+            report = json.loads(output.call_args.args[0])
+            self.assertEqual(report['errors'], [])
+            self.assertEqual(report['deferred']['pending_searches'], 2)
+            self.assertEqual(report['deferred']['pending_projects'], 1)
+            self.assertFalse(state.exists())
 
     def test_inventory_skips_unverified_pr_resumes_and_keeps_completed_cursor(self):
         valid = dict(number=1, headRefOid='f' * 40, mergedAt='2021-01-02')
@@ -204,7 +349,7 @@ class GitHubTests(unittest.TestCase):
         store = Mock()
         store.claim_batch.return_value = [row]
         store.items.return_value = [dict(status='rejected', token_count=None)]
-        store.query.return_value = [dict(native_key='pull/6')]
+        store.prefetch_prs.return_value = [dict(native_key='pull/6')]
         git = Mock(root=self.work)
         git.prefetch.side_effect = ConnectionError('missing PR ref')
 
@@ -214,7 +359,7 @@ class GitHubTests(unittest.TestCase):
         with patch('datacollect.pipeline.process', side_effect=process_current):
             run(store, [1, 2], 'worker', None, once=True)
         store.claim_batch.assert_called_once()
-        self.assertEqual(store.query.call_args.args[1], (8, 1, 2))
+        store.prefetch_prs.assert_called_once_with(row, [1, 2], limit=99)
         git.prefetch.assert_called_once_with([5, 6], head='a'*40)
         self.assertTrue(row['_prefetch_failed'])
         store.finish.assert_not_called()
@@ -387,6 +532,7 @@ class GitHubTests(unittest.TestCase):
         warm = GitObjects(self.work / 'batch', project)
         warm.remote = local.as_uri()
         self.assertEqual(warm.prefetch([4, 5]), 1)
+        self.assertEqual(warm.prefetch([5, 4]), 0)
         self.assertEqual(warm.prefetch([4, 5], head=sha), 0)
         warm.ensure([sha, parent])
         self.assertEqual(warm.fetches, 1)
@@ -407,7 +553,7 @@ class GitHubTests(unittest.TestCase):
                                for p in ('old.py', 'src/a b.py', 'icon.png', 'src/COPYING', 'README.md')],
                              dict(path='icon.png', changeType='DELETED')))
         store = Mock(work=self.work)
-        api = [dict(repository=repo(pullRequest=pr)), dict(node=dict(comments=page(comment('four'), total=2))),
+        api = [dict(repository=repo(pullRequest=pr)), dict(node=dict(id='target', comments=page(comment('four'), total=2))),
                dict(repository=repo())]
         with patch.object(gh, 'graphql', side_effect=api), patch('datacollect.git_material.GitObjects', return_value=cache):
             row = dict(gh.candidate(project, number=4), attempt_id=2)

@@ -62,8 +62,8 @@ class MySQLTests(unittest.TestCase):
         self.store.retry(item_id, 'Retry same fixture')
         row = self.store.claim([item_id], 'test-stopped')
         with self.assertRaises(ValueError):
-            self.store.retry(item_id, 'Wrong owner', 'different-worker')
-        self.store.retry(item_id, 'Confirmed test-stopped ended', 'test-stopped')
+            self.store.retry(item_id, 'Wrong owner', 'different-worker', attempt=row['attempt_id'])
+        self.store.retry(item_id, 'Confirmed test-stopped ended', 'test-stopped', attempt=row['attempt_id'])
         row = self.store.claim([item_id], 'test-final')
         self.store.finish(row, 'rejected', 'Test fixture completed; not delivery')
         attempts = self.store.query('SELECT outcome,reason FROM data_collection_attempt WHERE item_id=%s ORDER BY attempt_id', (item_id,))

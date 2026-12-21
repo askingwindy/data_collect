@@ -11,9 +11,9 @@ from pathlib import Path
 from pymysql import err
 from pymysql.constants import ER
 
-from .github_native import FIELDS, PullLimit, collect, normalize, license_url
+from .github_native import FIELDS, PR_BATCH, PullLimit, collect, normalize, license_url, prefetch_details
 from .generated import generated_header
-from .http_client import MAX_WAIT, HostDeferred, retry_delay
+from .http_client import MAX_WAIT, HostDeferred, github_wait, retry_delay
 from .objects import text_key
 from .signatures import signature
 from .store import Store, TaskOwnershipError
@@ -112,7 +112,7 @@ def write_once(path, data):
 
 
 @contextmanager
-def heartbeat(row):
+def heartbeat(*rows):
     """Keep long git transfers and tokenization leased without sharing a DB connection."""
     done = Event()
 
@@ -120,7 +120,7 @@ def heartbeat(row):
         while not done.wait(90):
             try:
                 with closing(Store()) as other:
-                    other.renew([row])
+                    other.renew(rows)
             except err.MySQLError:
                 # A transient reconnect can recover. Final publication always rechecks ownership.
                 continue
@@ -244,12 +244,12 @@ def retain(store, row, raw, rights, boundary):
                             rights_url=url, boundary_note=json.dumps(boundary, ensure_ascii=False))
 
 
-def process(store, row, counter, fetcher=None):
-    with heartbeat(row):
-        _process(store, row, counter, fetcher)
+def process(store, row, counter, fetcher=None, *, pending=(), prime=False):
+    with heartbeat(row, *pending):
+        _process(store, row, counter, fetcher, pending if prime else ())
 
 
-def _process(store, row, counter, fetcher):
+def _process(store, row, counter, fetcher, batch_tail):
     from .assembly import AssemblyRejected, DOMAINS, build
     start = time.perf_counter()
     if (row['kind'] == 'pr' and not row.get('raw_location') and row.get('source_id')
@@ -258,6 +258,11 @@ def _process(store, row, counter, fetcher):
         if label and label['domain'] in DOMAINS:
             row['_repo_label'] = label
     try:
+        if batch_tail:
+            prefetch_details((row, *batch_tail))
+            # The shared request may have outlived the lease. Do not start
+            # per-PR pagination, Git or fallback reads for an old attempt.
+            store.check_fetch_owner(row)
         raw, rights, boundary = (fetcher or fetch)(store, row)
     except PullLimit as exc:
         store.finish(row, 'rejected', str(exc), processing_note=json.dumps({exc.reason: True}))
@@ -309,12 +314,16 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
     results = []
     stop = stop or Event()
     while not stop.is_set():
-        rows = store.claim_batch(ids, worker, bundle=fetcher is None)
+        cooldown = 0 if fetcher else github_wait('graphql')
+        rows = store.claim_batch(ids, worker, bundle=fetcher is None, local_only=cooldown > 0,
+                                 pr_limit=1 if cooldown or fetcher else PR_BATCH)
         if not rows:
             delay = store.queued_delay(ids) if ids and not once else None
+            if cooldown and (not ids or once or delay is not None):
+                delay = cooldown
             if delay is None or not 0 < delay <= MAX_WAIT:
                 break
-            stop.wait(delay)
+            stop.wait(min(2, delay) if cooldown else delay)
             continue
         for index, row in enumerate(rows):
             superseded = False
@@ -323,7 +332,13 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
                     process(store, row, counter, fetcher)
                 else:
                     row['_prefetch_ids'] = ids
-                    process(store, row, counter)
+                    if len(rows) > 1:
+                        # Earlier rows may have taken longer than a lease. An
+                        # individual takeover need not invalidate its siblings.
+                        store.check_fetch_owner(row)
+                        process(store, row, counter, pending=rows[index + 1:], prime=index == 0)
+                    else:
+                        process(store, row, counter)
             except TaskOwnershipError:
                 superseded = True
             except KeyboardInterrupt:

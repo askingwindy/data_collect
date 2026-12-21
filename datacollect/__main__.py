@@ -20,6 +20,8 @@ def main():
     parser.add_argument('--tokenizer', default=str(WORK / 'models/qwen2.5.json'))
     parser.add_argument('--directory', help='Preview directory, or a separate directory for a delivery batch')
     parser.add_argument('--worker')
+    parser.add_argument('--attempt', type=int, help='recover only: exact data_collection_attempt.attempt_id '
+                        'of the stopped worker on this node, not the attempt count')
     parser.add_argument('--continuous', action='store_true', help='Poll registered tasks until stopped')
     parser.add_argument('--max-batches', type=int, help='Run up to N registered queue claims, stopping when idle')
     parser.add_argument('--item', type=int)
@@ -32,6 +34,14 @@ def main():
     parser.add_argument('--rows-per-part', type=int, default=1000)
     parser.add_argument('--ids-file', help='JSON array of already registered item IDs; limits delivery scope')
     args = parser.parse_args()
+    if args.command in ('retry', 'recover') and (
+            args.item is None or args.item < 1 or not (args.reason or '').strip()):
+        parser.error('retry/recover requires a positive --item and a nonempty --reason')
+    if args.command == 'recover':
+        if not (args.worker or '').strip() or args.attempt is None or args.attempt < 1:
+            parser.error('recover requires the stopped local --worker and its exact --attempt (attempt_id)')
+    elif args.attempt is not None or (args.command == 'retry' and args.worker is not None):
+        parser.error('Use recover for a stopped worker. Only recover accepts --attempt. retry takes no --worker.')
     if args.sampling_records and args.command not in ('delivery', 'delivery-verify'):
         parser.error('--sampling-records requires delivery or delivery-verify')
     if args.continuous and (args.command != 'run' or args.manifest):
@@ -100,9 +110,13 @@ def main():
             print(json.dumps(result, ensure_ascii=False))
             return
         if args.command in ('retry', 'recover'):
-            if args.item is None or not args.reason or (args.command == 'recover' and not args.worker):
-                parser.error('retry/recover requires --item and --reason; recover also requires stopped --worker')
-            store.retry(args.item, args.reason, args.worker if args.command == 'recover' else None)
+            try:
+                if args.command == 'recover':
+                    store.retry(args.item, args.reason, args.worker, attempt=args.attempt)
+                else:
+                    store.retry(args.item, args.reason)
+            except ValueError as error:
+                parser.error(str(error))
             print(json.dumps({'item_id': args.item, 'status': 'queued'}))
             return
         if args.command == 'run' and not args.manifest:

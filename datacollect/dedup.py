@@ -1,15 +1,19 @@
 """Single index writer, independent of the collection queue and whole-text comparisons."""
 from collections import defaultdict
 from contextlib import contextmanager
-from hashlib import file_digest
+from hashlib import file_digest, sha256
+from itertools import islice
 import json
 import os
 import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from .objects import text_key
 from .pair_review import transaction
 from .signature_index import BASE, BUCKETS, finish_renames, stage, publish, sync_dir, valid_blob
 from .text_review import parse_text_issues
-from .signatures import exempt_group
+from .signatures import exempt_group, signature
 
 ACTIVE = ('pending_review', 'pending_dedup', 'pending_human', 'eligible', 'selected')
 
@@ -48,9 +52,10 @@ def bitmap(store, page=10000):
 
 
 def pending(store, limit, page=1000):
-    rows, malformed, last = [], [], 0
+    rows, malformed, last, oldest = [], [], 0, 0
     while len(rows) < limit:
-        batch = store.query("SELECT s.text_id,s.sig_blob FROM data_text_signature s JOIN data_text t USING(text_id) "
+        batch = store.query("SELECT s.text_id,s.sig_blob,TIMESTAMPDIFF(SECOND,s.created_at,NOW(6)) AS age "
+                            "FROM data_text_signature s JOIN data_text t USING(text_id) "
                             "WHERE s.text_id>%s AND t.dedup_state='pending' ORDER BY s.text_id LIMIT %s",
                             (last, min(limit-len(rows), page)))
         if not batch:
@@ -59,10 +64,11 @@ def pending(store, limit, page=1000):
             last = item['text_id']
             if valid_blob(item['sig_blob']):
                 rows.append((last, item['sig_blob']))
+                oldest = max(oldest, item['age'])
             else:
                 malformed.append(last)
                 hold(store, last, None, 'invalid_signature', 'Invalid compact signature length')
-    return rows, malformed
+    return rows, malformed, oldest
 
 
 def _hot_key(reason):
@@ -228,8 +234,70 @@ def restore(store, folder):
     sync_dir(folder)
 
 
-def merge_pending(store, *, limit=100000, workers=2, after_rename=None):
+def _checked_signatures(store):
+    last = 0
+    while True:
+        texts = store.query("SELECT text_id,text_sha256,text_location,text_bytes,line_breaks FROM data_text "
+                            "WHERE text_id>%s AND dedup_state='checked' ORDER BY text_id LIMIT 1000", (last,))
+        if not texts:
+            return
+        ids = [text['text_id'] for text in texts]
+        languages = defaultdict(set)
+        for row in store.query('SELECT text_id,primary_language FROM data_candidate WHERE text_id IN %s', (ids,)):
+            if row['primary_language']:
+                languages[row['text_id']].add(row['primary_language'])
+        # A reprocessed item keeps its language and original processing receipt.
+        # Inactive IDs remain in the postings. The regular bitmap controls eligibility.
+        detached = sorted(set(ids) - languages.keys())
+        if detached:
+            for row in store.query("SELECT r.text_id,c.primary_language FROM data_review r "
+                                   "JOIN data_candidate c USING(item_id) WHERE r.text_id IN %s "
+                                   "AND r.check_name IN ('processing','reprocess')", (detached,)):
+                if row['primary_language']:
+                    languages[row['text_id']].add(row['primary_language'])
+        for text in texts:
+            last, digest = text['text_id'], text['text_sha256']
+            if len(languages[last]) != 1:
+                raise ValueError(f'Missing or ambiguous signature language for text {last}')
+            if text['text_location'] != text_key(digest):
+                raise ValueError(f'Incorrect location for text {last}')
+            raw = store.objects.read(text['text_location'])
+            if (len(raw) != text['text_bytes'] or raw.count(b'\n') != text['line_breaks']
+                    or sha256(raw).digest() != digest):
+                raise ValueError(f'Invalid body for text {last}')
+            yield last, signature(raw.decode('utf-8'), languages[last].pop())
+
+
+def rebuild_index(store, *, limit=100000, workers=2):
+    """Reconstruct only acknowledged postings. Never dispatch pairs or drain the pending buffer."""
     if min(limit, workers) < 1:
+        raise ValueError('Invalid rebuild limits')
+    folder = store.work / BASE
+    with writer(store):
+        folder.mkdir(parents=True, exist_ok=True)
+        finish_renames(folder)
+        with TemporaryDirectory(dir=folder.parent) as tmp:
+            scratch = Path(tmp)
+            total = 0
+            rows = _checked_signatures(store)
+            while batch := list(islice(rows, limit)):
+                # An empty bitmap suppresses new review work while preserving every posting.
+                state, _, _ = stage(scratch, batch, b'', workers)
+                total += len(batch)
+                state['rebuilt'] = total
+                publish(scratch, state)
+            if not total:
+                raise ValueError('No checked texts to rebuild')
+            store.objects.backup_index(scratch, state['checksums'])
+            for name in BUCKETS:
+                os.replace(scratch / name, (folder / name).with_suffix('.tmp'))
+            publish(folder, state)
+            return dict(rebuilt=total, postings=state['postings'], disk_bytes=state['disk_bytes'],
+                        oss_backup=store.objects.bucket is not None)
+
+
+def merge_pending(store, *, limit=100000, workers=2, after_rename=None, min_pending=1, max_wait=0):
+    if not 1 <= min_pending <= limit or workers < 1 or max_wait < 0 or (min_pending > 1 and not max_wait):
         raise ValueError('Invalid merge limits')
     with writer(store):
         folder = store.work / BASE
@@ -240,9 +308,11 @@ def merge_pending(store, *, limit=100000, workers=2, after_rename=None):
                 if store.mode != 'prod':
                     raise ValueError('Local index missing for already checked texts')
                 restore(store, folder)
-        rows, malformed = pending(store, limit)
+        rows, malformed, oldest = pending(store, limit)
         if not rows:
             return dict(batch=0, malformed=malformed)
+        if len(rows) < min_pending and oldest < max_wait:
+            return dict(batch=0, waiting=len(rows), oldest_seconds=oldest, malformed=malformed)
         bits = bitmap(store)
         state, pairs, hot = stage(folder, rows, bits, workers)
         state['malformed'] = malformed

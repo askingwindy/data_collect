@@ -151,6 +151,8 @@ def _remember_limit(url, response):
     """Honor an explicit primary quota even on the last successful response."""
     headers = response.headers
     delay = server_delay(headers)
+    if response.status == 429 and delay is None:
+        delay = MAX_WAIT
     if not delay:
         return delay
     resource = _resource(url)
@@ -178,7 +180,7 @@ def record_graphql(limit):
         _count('graphql_cost', cost)
     with _lock:
         _quota.update(cost=cost, remaining=remaining, resetAt=reset)
-    if remaining == 0 and reset:
+    if remaining == 0:
         try:
             wait = math.ceil(datetime.fromisoformat(reset).timestamp() - time.time())
         except (ValueError, TypeError):
@@ -200,7 +202,7 @@ def graphql_throttled(url, headers):
 
 
 def github_wait(resource):
-    """Seconds until the feeder may request a tree or a search page. No slot consumed."""
+    """Seconds until a GitHub resource is available. No slot consumed."""
     return max(0, _host_delay('api.github.com'), _host_delay('api.github.com.' + resource))
 
 

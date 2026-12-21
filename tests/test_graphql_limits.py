@@ -11,6 +11,15 @@ from datacollect import github_native, http_client
 
 
 class GraphQLLimits(unittest.TestCase):
+    def test_headerless_429_and_body_zero_without_reset_pause_new_claims(self):
+        with patch.dict(os.environ, DATACOLLECT_HTTP_PACE_DIR=''), patch.object(http_client, '_next', {}) as slots:
+            http_client._remember_limit('https://api.github.com/graphql', SimpleNamespace(headers={}, status=429))
+            self.assertGreater(http_client.github_wait('graphql'), 0)
+            slots.clear()
+            http_client.record_graphql(dict(remaining=0))
+            self.assertGreater(http_client.github_wait('graphql'), 0)
+            self.assertEqual(http_client.github_wait('core'), 0)
+
     def test_primary_limit_only_pauses_graphql(self):
         headers = Message()
         headers['X-RateLimit-Resource'] = 'graphql'

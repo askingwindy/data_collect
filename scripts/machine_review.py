@@ -22,6 +22,8 @@ def main():
     parser.add_argument('--apply', action='store_true', help='Record machine-only decisions and select eligible texts')
     parser.add_argument('--limit', type=int, default=100)
     parser.add_argument('--interval', type=float, default=30)
+    parser.add_argument('--shards', type=int, default=1, help='Number of workers scanning disjoint repositories')
+    parser.add_argument('--shard', type=int, help='Unique zero-based worker index (source_id modulo --shards)')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--items', type=Path, help='One pass over a JSON list of item IDs')
     mode.add_argument('--continuous', action='store_true')
@@ -29,6 +31,9 @@ def main():
     args = parser.parse_args()
     if args.interval <= 0 or args.limit <= 0 or (args.recheck and not args.items):
         parser.error('Positive interval and limit required. Use --recheck with --items only.')
+    if (args.shards != 1 or args.shard is not None) and (
+            args.items or args.shard is None or not 0 <= args.shard < args.shards):
+        parser.error('Use --shards N --shard I for queue scans only, with 0 <= I < N.')
     ids = None
     if args.items:
         ids = json.loads(args.items.read_bytes())
@@ -42,7 +47,8 @@ def main():
             try:
                 with closing(Store()) as store:
                     result = run_batch(store, history, counter, stop, apply=args.apply,
-                                       items=ids, limit=args.limit, recheck=args.recheck)
+                                       items=ids, limit=args.limit, recheck=args.recheck,
+                                       shards=args.shards, shard=args.shard or 0)
             except Exception as exc:
                 if not args.continuous:
                     raise
@@ -50,7 +56,11 @@ def main():
             print(json.dumps(dict(result, applied=args.apply, at=time.time()), ensure_ascii=False), flush=True)
             if not args.continuous:
                 return int(bool(result['counts'].get('error')))
-            stop.wait(args.interval)
+            # Preview leaves every row in the queue. Never spin on a full
+            # preview, a failed batch, or a queue blocked by unresolved pairs.
+            if not (args.apply and len(result.get('items', ())) == args.limit
+                    and any(row.get('review_id') for row in result['items'])):
+                stop.wait(args.interval)
 
 
 if __name__ == '__main__':

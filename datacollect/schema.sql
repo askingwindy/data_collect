@@ -2,6 +2,8 @@ CREATE TABLE IF NOT EXISTS data_source_registry (
  source_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
  channel VARBINARY(64) NOT NULL,
  project VARBINARY(512) NOT NULL,
+ owner_node VARBINARY(255),
+ owner_until DATETIME(6),
  UNIQUE KEY origin (channel, project)
 ) ENGINE=InnoDB;
 
@@ -36,6 +38,7 @@ CREATE TABLE IF NOT EXISTS data_candidate (
  updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
  UNIQUE KEY native_object (source_id, kind, native_key_sha256),
  KEY queue (status, item_id),
+ KEY source_queue (source_id, status, item_id),
  KEY ready (status, next_run_at),
  KEY by_text (text_id),
  KEY expired (status, lease_until)

@@ -55,7 +55,7 @@ def license_url(project, sha, path):
     return f'https://github.com/{project}/blob/{sha}/{quote(path)}'
 
 
-def graphql(query, **variables):
+def graphql(query, *, partial_aliases=(), **variables):
     if not os.getenv('DATACOLLECT_GITHUB_TOKEN'):
         raise ValueError('GitHub GraphQL requires DATACOLLECT_GITHUB_TOKEN')
     query = query.replace('{', '{rateLimit{cost remaining resetAt} ', 1)
@@ -67,17 +67,27 @@ def graphql(query, **variables):
         if headers.get('Content-Range') or int(headers.get('Content-Length', len(data))) != len(data):
             raise IncompleteRead(b'')
     reply = json.loads(data)
-    record_graphql((reply.get('data') or {}).get('rateLimit'))
+    result = reply.get('data') or {}
+    limit = result.get('rateLimit')
+    record_graphql(limit)
     if reply.get('errors'):
         errors = reply['errors']
         if (headers.get('X-RateLimit-Remaining') == '0' or headers.get('Retry-After')
+                or (limit or {}).get('remaining') == 0
                 or any(e.get('type') == 'RATE_LIMITED' or
-                       'secondary rate limit' in str(e.get('message', '')).lower() for e in errors)):
+                       'rate limit' in str(e.get('message', '')).lower() for e in errors)):
             raise graphql_throttled(request.full_url, headers)
-        raise ValueError('GitHub GraphQL partial response: ' + str(errors[0].get('message'))[:300])
-    if not reply.get('data'):
+        # Trust siblings only if every error is scoped to a known PR. Discard
+        # the entire affected alias, even when GitHub returned partial fields.
+        for error in errors:
+            path = error.get('path') or []
+            if (len(path) < 2 or path[0] != 'repository' or path[1] not in partial_aliases
+                    or not isinstance(result.get('repository'), dict)):
+                raise ValueError('GitHub GraphQL partial response: ' + str(error.get('message'))[:300])
+            result['repository'].pop(path[1], None)
+    if not result:
         raise ValueError('GitHub GraphQL returned no data')
-    return reply['data']
+    return result
 
 
 PAGE = 'totalCount pageInfo{hasNextPage endCursor}'
@@ -269,25 +279,88 @@ CONNECTIONS = {
 CLOSE = '... on ClosedEvent{id createdAt closer{... on PullRequest{id} ... on Commit{oid}}}'
 
 
-def connection(field, body, after=False):
-    args = 'first:100' + (',after:$after' if after else '')
+def connection(field, body, after=False, *, first=100):
+    args = f'first:{first}' + (',after:$after' if after else '')
     if field == 'timelineItems':
         args += ',itemTypes:[CLOSED_EVENT]'
     return f'{field}({args}){{{PAGE} nodes{{{body}}}}}'
 
 
+PR_BATCH = 5
+# These connections contain child connections per commit, thread and issue.
+# Keep the common case in one query. Continuations below still use pages of 100.
+FIRST = {'commits': 12, 'reviewThreads': 8, 'closingIssuesReferences': 1}
+ISSUE_DISCUSSION = ' ' + connection('timelineItems', CLOSE, first=4) + ' ' + connection('comments', COMMENT, first=32)
+PULL_FIELDS = '''{ id number title body author{login} createdAt closedAt
+    state merged mergedAt mergeCommit{oid} headRefOid changedFiles ''' + ' '.join(
+        connection(k, v + (ISSUE_DISCUSSION if k == 'closingIssuesReferences' else ''), first=FIRST.get(k, 100))
+        for k, v in CONNECTIONS.items()) + '}'
+
+
+def _repository(project, numbers):
+    owner, name = project.split('/')
+    aliases = [f'p{n}' for n in numbers] if len(numbers) > 1 else []
+    fields = [REPO]
+    for i, number in enumerate(numbers):
+        prefix = aliases[i] + ':' if aliases else ''
+        fields.append(f'{prefix}pullRequest(number:{number})' + PULL_FIELDS)
+    query = 'query($o:String!, $n:String!){repository(owner:$o,name:$n){' + ' '.join(fields) + '}}'
+    repo = graphql(query, o=owner, n=name, partial_aliases=aliases)['repository']
+    if public_project(repo) != project:
+        raise ValueError('Repository changed canonical name')
+    return repo
+
+
+def prefetch_details(rows):
+    """Prime only this worker's leased PRs. Attribute shared traffic once to the first row."""
+    if len(rows) < 2:
+        return
+    project = rows[0]['project']
+    numbers = []
+    for row in rows:
+        try:
+            if (normalize(row)['kind'] != 'pr' or row['project'] != project
+                    or row.get('raw_location') or row.get('rights_location')):
+                return
+        except (ValueError, TypeError):
+            return  # Leave malformed rows to individual source validation.
+        numbers.append(int(row['native_key'][5:]))
+    if len(numbers) > PR_BATCH or len(set(numbers)) != len(numbers):
+        return
+    before = stats(local=True)
+    try:
+        repo = _repository(project, numbers)
+    except Exception as exc:
+        # A transport error, unscoped error or throttle must not fan out into N retries.
+        for row in rows:
+            row['_detail_error'] = exc
+    else:
+        for row, number in zip(rows, numbers):
+            row['_batch_numbers'] = numbers
+            pr = repo.get(f'p{number}')
+            if isinstance(pr, dict) and type(pr.get('number')) is int and pr['number'] == number:
+                row['_detail'] = (repo, pr)
+            else:
+                row['_detail_fallback'] = True
+    finally:
+        rows[0]['_traffic'] = {k: v - before[k] for k, v in stats(local=True).items()}
+
+
 def pages(node, typename, field, body, counts):
     current = node.get(field)
-    cursor, total, result, seen = None, None, [], set()
+    cursor, total, result, seen, cursors = None, None, [], set(), set()
     while True:
         if current is None:
-            query = ('query($id:ID!, $after:String){node(id:$id){... on ' + typename + '{'
+            query = ('query($id:ID!, $after:String){node(id:$id){id ... on ' + typename + '{'
                      + connection(field, body, True) + '}}}')
-            current = graphql(query, id=node['id'], after=cursor)['node'][field]
+            following = graphql(query, id=node['id'], after=cursor)['node']
+            if not following or following.get('id') != node['id']:
+                raise ValueError(f'Mismatched GitHub {field} page identity')
+            current = following[field]
         counts[field] = counts.get(field, 0) + 1
         if total is None:
             total = current['totalCount']
-        if current['totalCount'] != total:
+        if type(current['totalCount']) is not int or total < 0 or current['totalCount'] != total:
             raise ValueError(f'GitHub {field} changed during collection')
         for item in current['nodes']:
             if not item:
@@ -305,6 +378,9 @@ def pages(node, typename, field, body, counts):
             if len(result) != total:
                 raise ValueError(f'Incomplete {field}: {len(result)} of {total}')
             return result
+        if cursor in cursors or len(result) >= total:
+            raise ValueError(f'Inconsistent GitHub {field} pagination')
+        cursors.add(cursor)
         current = None
 
 
@@ -376,18 +452,15 @@ def pull_material(pr, counts):
 
 
 def _prefetch(store, row, git, number, head):
-    # Peek at nearby queued PRs within the same run. Only the current row is leased.
+    # The current batch is leased. Nearby unclaimed PRs are hints only.
     if '_prefetch_ids' not in row or not row.get('source_id'):
         return
     if (git.root / 'HEAD').exists() and b' commit ' in git.git(
             'cat-file', '--batch-check', data=(head + '\n').encode()):
         return
-    ids = row['_prefetch_ids']
-    scope = ' AND item_id IN (' + ','.join(['%s'] * len(ids)) + ')' if ids else ''
-    nearby = store.query("SELECT native_key FROM data_candidate WHERE source_id=%s AND kind='pr' "
-                         "AND status='queued' AND next_run_at<=NOW(6) AND raw_location IS NULL"
-                         + scope + ' ORDER BY item_id LIMIT 99', (row['source_id'], *(ids or ())))
-    numbers = [number] + [int(r['native_key'][5:]) for r in nearby if re.fullmatch(r'pull/[1-9]\d*', r['native_key'])]
+    numbers = [number] + [n for n in row.get('_batch_numbers', ()) if n != number]
+    nearby = store.prefetch_prs(row, row['_prefetch_ids'], limit=100 - len(numbers))
+    numbers.extend(int(r['native_key'][5:]) for r in nearby if re.fullmatch(r'pull/[1-9]\d*', r['native_key']))
     if len(numbers) > 1:
         try:
             git.prefetch(numbers, head=head)
@@ -400,27 +473,27 @@ def collect(store, row):
     from .assembly import DOMAINS
     from .git_material import GitObjects
     project, kind = row['project'], row['kind']
-    owner, name = project.split('/')
-    query = REPO
     if kind == 'pr':
         number = int(row['native_key'].split('/')[1])
-        query += f' pullRequest(number:{number})' + '''{ id number title body author{login} createdAt closedAt
-            state merged mergedAt mergeCommit{oid} headRefOid changedFiles ''' + ' '.join(
-                connection(k, v) for k, v in CONNECTIONS.items()) + '}'
     before = stats(local=True)
+    for field, amount in row.pop('_traffic', {}).items():
+        before[field] -= amount
     counts = {}
     git = GitObjects(store.work, project)
     try:
-        repo = graphql('query($o:String!, $n:String!){repository(owner:$o,name:$n){' + query + '}}',
-                       o=owner, n=name)['repository']
-        if public_project(repo) != project:
-            raise ValueError('Repository changed canonical name')
+        if '_detail_error' in row:
+            raise row.pop('_detail_error')
+        if '_detail' in row:
+            repo, pr = row.pop('_detail')
+        else:
+            repo = _repository(project, [number] if kind == 'pr' else [])
+            pr = repo.get('pullRequest')
         source = dict(kind=kind, project=project, description=repo['description'],
                       topics=[n['topic']['name'] for n in repo['repositoryTopics']['nodes']])
         if kind == 'pr':
-            detail, commits, files = pull_material(repo['pullRequest'], counts)
-            if detail['number'] != number:
+            if not pr or type(pr.get('number')) is not int or pr['number'] != number:
                 raise ValueError('Unexpected pull request identity')
+            detail, commits, files = pull_material(pr, counts)
             source.update(detail)
             _prefetch(store, row, git, number, detail['sha'])
         else:
@@ -440,6 +513,8 @@ def collect(store, row):
                      retrieval='GitHub GraphQL and fixed Git objects')
         if row.get('_prefetch_failed'):
             proof['prefetch_failed'] = True
+        if row.get('_detail_fallback'):
+            proof['graphql_fallback'] = True
         if kind == 'pr':
             proof.update({key: source[key] for key in ('merged_at', 'created_at', 'closed_at', 'merge_sha')})
         else:
@@ -447,6 +522,5 @@ def collect(store, row):
         return raw, rights, proof
     finally:
         after = stats(local=True)
-        store.execute('UPDATE data_collection_attempt SET requests=%s, bytes_in=%s WHERE attempt_id=%s',
-                      (after['requests'] - before['requests'] + git.fetches,
-                       after['bytes_in'] - before['bytes_in'], row['attempt_id']))
+        store.record_traffic(row, after['requests'] - before['requests'] + git.fetches,
+                             after['bytes_in'] - before['bytes_in'])

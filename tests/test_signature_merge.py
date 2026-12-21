@@ -316,6 +316,79 @@ merge_pending(Store(), workers=1, after_rename=kill)
         self.assertEqual(self.merge()['queued_cpu'], 2)
         self.assertEqual(len(self.tasks()), 3)
 
+    def test_merge_waits_for_valid_count_or_oldest_age_and_one_pass_still_drains(self):
+        self.add('malformed', b'x')
+        self.db.execute('UPDATE data_text_signature SET created_at=NOW(6)-INTERVAL 1 HOUR')
+        self.add('a')
+        options = dict(min_pending=2, max_wait=600)
+        waiting = self.merge(**options)
+        self.assertEqual((waiting['batch'], waiting['waiting'], waiting['malformed']), (0, 1, [1]))
+        self.assertFalse((self.folder / 'state.json').exists())
+        self.add('b')
+        self.assertEqual(self.merge(**options)['batch'], 2)
+        self.add('c')
+        self.db.execute('UPDATE data_text_signature SET created_at=NOW(6)-INTERVAL 10 MINUTE')
+        self.assertEqual(self.merge(**options)['batch'], 1)
+        self.add('d')
+        self.assertEqual(self.merge()['batch'], 1)
+        self.assertEqual(self.db.query('SELECT text_id FROM data_text_signature'), [dict(text_id=1)])
+
+    def test_partial_oss_overwrite_then_empty_disk_rebuild_preserves_pending_and_history(self):
+        old = self.native('fixture/a', 1)
+        self.native('fixture/b', 2)
+        self.merge()
+        prior = {name: (self.folder/name).read_bytes() for name in (*BUCKETS, 'state.json')}
+        self.db.execute("UPDATE data_text SET content_status='inactive' WHERE text_id=%s", (old,))
+        self.db.execute('UPDATE data_candidate SET text_id=NULL WHERE text_id=%s', (old,))
+        pending = self.native('fixture/c', 3)
+        root = self.db.work
+        bucket = Mock()
+        remote = {f'corpus/{BASE}/{name}': raw for name, raw in prior.items()}
+        def put(key, path):
+            remote[key] = Path(path).read_bytes()
+        def interrupt(key, path):
+            if key.endswith(BUCKETS[2]):
+                raise OSError('interrupted upload')
+            put(key, path)
+        bucket.put_object_from_file.side_effect = interrupt
+        bucket.get_object_to_file.side_effect = lambda key, path: Path(path).write_bytes(remote[key])
+        bucket.get_object.side_effect = lambda key: io.BytesIO(
+            remote[key] if key in remote else (root / key.removeprefix('corpus/')).read_bytes())
+        self.db.objects = Objects(root, bucket, 'corpus')
+        with self.assertRaisesRegex(OSError, 'interrupted upload'):
+            self.merge()
+        before = self.tasks()
+        self.db.work = root / 'empty'
+        self.db.mode = 'prod'
+        with self.assertRaisesRegex(ValueError, 'Incomplete backup'):
+            self.merge()
+        with self.assertRaisesRegex(OSError, 'interrupted upload'):
+            dedup.rebuild_index(self.db, workers=1, limit=1)
+        self.assertFalse((self.db.work / BASE / 'state.json').exists())
+        bucket.put_object_from_file.side_effect = put
+        result = dedup.rebuild_index(self.db, workers=1, limit=1)
+        self.assertEqual((result['rebuilt'], result['oss_backup']), (2, True))
+        self.assertEqual(before, self.tasks())
+        self.assertEqual(self.db.query('SELECT text_id FROM data_text_signature'), [dict(text_id=pending)])
+        for name in BUCKETS:
+            self.assertEqual((self.db.work / BASE / name).read_bytes(), prior[name])
+            self.assertEqual(remote[f'corpus/{BASE}/{name}'], prior[name])
+        self.db.work = root / 'second-empty'
+        self.assertEqual(self.merge()['batch'], 1)
+        self.assertEqual(before, self.tasks())
+        self.assertFalse(self.db.query('SELECT * FROM data_text_signature'))
+        self.assertEqual(self.statuses()[0], 'inactive')
+
+    def test_rebuild_detects_invalid_bodies_before_publishing_any_replacement(self):
+        self.native('fixture/a', 1)
+        self.native('fixture/b', 2)
+        self.merge()
+        before = {name: (self.folder/name).read_bytes() for name in (*BUCKETS, 'state.json')}
+        self.db.execute("UPDATE data_text SET line_breaks=line_breaks+1 WHERE text_id=2")
+        with self.assertRaisesRegex(ValueError, 'Invalid body for text 2'):
+            dedup.rebuild_index(self.db, workers=1, limit=1)
+        self.assertEqual(before, {name: (self.folder/name).read_bytes() for name in before})
+
     def test_hot_holds_malformed_and_independent_rows(self):
         rng = random.Random(9)
         self.add('broken', b'x')

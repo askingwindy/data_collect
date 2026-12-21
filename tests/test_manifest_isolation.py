@@ -33,6 +33,25 @@ class ManifestIsolationTests(unittest.TestCase):
         with self.path.open('w', encoding='utf-8', newline='') as stream:
             csv.writer(stream).writerows([FIELDS, native('a.py'), *rows, native('c.py')])
 
+    def test_recovery_identifies_exact_attempt_and_retry_takes_no_worker(self):
+        def command(cmd, *extra):
+            argv = ['datacollect', cmd, '--item', '7', '--reason', 'fixture', *extra]
+            with (patch('sys.argv', argv), patch('datacollect.__main__.Store', return_value=self.store),
+                  patch('sys.stderr', io.StringIO()), redirect_stdout(io.StringIO())):
+                main()
+
+        for args in [('recover', '--worker', 'A'), ('recover', '--attempt', '13'),
+                     ('recover', '--worker', 'A', '--attempt', '0'),
+                     ('retry', '--worker', 'A'), ('retry', '--attempt', '13')]:
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                command(*args)
+        self.store.retry.assert_not_called()
+        command('recover', '--worker', 'A', '--attempt', '13')
+        self.store.retry.assert_called_once_with(7, 'fixture', 'A', attempt=13)
+        self.store.retry.reset_mock()
+        command('retry')
+        self.store.retry.assert_called_once_with(7, 'fixture')
+
     def invoke(self, command):
         output = io.StringIO()
         argv = ['datacollect', command, '--manifest', str(self.path)]

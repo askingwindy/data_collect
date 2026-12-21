@@ -155,7 +155,7 @@ class ReviewTests(unittest.TestCase):
                                 kind='code', native_key='stale.py', url='test', rights_url='test',
                                 domain='Test', primary_language='Python', type='fixture', expected_bytes=1))
         old = db.claim([item], 'same-worker')
-        db.retry(item, 'Worker stopped', 'same-worker')
+        db.retry(item, 'Worker stopped', 'same-worker', attempt=old['attempt_id'])
         current = db.claim([item], 'same-worker')
         with self.assertRaises(ValueError):
             db.finish(old, 'failed', 'late write')

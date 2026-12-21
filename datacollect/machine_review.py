@@ -73,8 +73,11 @@ class History:
         return []
 
 
-def candidates(store, limit):
+def candidates(store, limit, *, shards=1, shard=0):
     """Skip open relations and processed rows before reading any large object."""
+    if not 0 <= shard < shards:
+        raise ValueError('Expected a shard index in [0, shards)')
+    partition = 'AND MOD(c.source_id,%s)=%s ' if shards > 1 else ''
     return [r['item_id'] for r in store.query(
         "SELECT c.item_id FROM data_candidate c JOIN data_text t USING(text_id) "
         "WHERE c.kind IN ('repo','pr') AND c.status='pending_review' AND t.content_status='pending_review' AND t.dedup_state='checked' "
@@ -83,7 +86,7 @@ def candidates(store, limit):
         "AND NOT EXISTS (SELECT 1 FROM data_pair_review_task p WHERE p.text_id_b=t.text_id AND p.status<>'done') "
         "AND NOT EXISTS (SELECT 1 FROM data_review r WHERE r.item_id=c.item_id AND r.text_id=c.text_id "
         "AND r.check_name IN ('independent_quality','machine_screen','human_quality','human_license')) "
-        "ORDER BY c.item_id LIMIT %s", (limit,))]
+        f"{partition}ORDER BY c.item_id LIMIT %s", (shards, shard, limit) if partition else (limit,))]
 
 
 def suspend_blocked(store):
@@ -145,6 +148,14 @@ def review_one(store, item, history, counter, *, apply=False, recheck=False):
     if len(raw) != source['expected_bytes'] or sha256(raw).hexdigest() != replay.boundary['raw_sha256']:
         raise selection.QualityHoldError('Original material changed')
     proof = assess(source, replay.text, replay.rights, replay.note, raw)
+    stale = False
+    if recheck:
+        # A prior screen may predate changes in cleaning or assembly.
+        try:
+            selection.rebuild(store, source, body=raw, text=replay.text)
+            stale = counter.count(replay.text) != source['token_count']
+        except ValueError:
+            stale = True
     del raw
     hits = history.matches(source, replay.text)
     if hits:
@@ -154,6 +165,9 @@ def review_one(store, item, history, counter, *, apply=False, recheck=False):
                  passed=proof['passed'] is True and not proof['reasons'])
     result = dict(item_id=item, text_id=source['text_id'], reasons=proof['reasons'],
                   status='would_select' if proof['passed'] else 'needs_review')
+    if stale:
+        return dict(result, status='blocked', screen=result['status'], screen_reasons=result['reasons'],
+                    reasons=['rebuild_required'])
     if not apply:
         return result
     if not proof['passed']:
@@ -170,9 +184,13 @@ def review_one(store, item, history, counter, *, apply=False, recheck=False):
     return dict(result, **outcome, status='selected' if outcome['selected_item_id'] == item else 'reviewed')
 
 
-def run_batch(store, history, counter, stop, *, apply=False, items=None, limit=100, recheck=False):
-    removed = suspend_blocked(store) if apply else 0
-    ids = candidates(store, limit) if items is None else items
+def run_batch(store, history, counter, stop, *, apply=False, items=None, limit=100, recheck=False,
+              shards=1, shard=0):
+    if (recheck and items is None) or (items is not None and (shard or shards != 1)) or not 0 <= shard < shards:
+        raise ValueError('Rechecks require explicit items. Only queue scans can use shards.')
+    # Explicit rechecks must not suspend selections in unrelated historical batches.
+    removed = suspend_blocked(store) if apply and not recheck else 0
+    ids = candidates(store, limit, shards=shards, shard=shard) if items is None else items
     rows = []
     for item in ids:
         if stop.is_set():
@@ -186,7 +204,7 @@ def run_batch(store, history, counter, stop, *, apply=False, items=None, limit=1
                 current = store.items([item])
                 if current and current[0]['status'] == 'pending_review' and not open_pair(store, current[0]['text_id']):
                     result['reasons'] = ['unresolved_or_missing_evidence']
-                    store.event(item, 'machine_screen', 'needs_review', json.dumps(result))
+                    result['review_id'] = store.event(item, 'machine_screen', 'needs_review', json.dumps(result))
         except Exception as exc:
             result = dict(item_id=item, status='error', error=type(exc).__name__)
         rows.append(result)

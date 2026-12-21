@@ -221,6 +221,93 @@ class SupplyTests(unittest.TestCase):
         self.assertEqual(self.db.query('SELECT item_id FROM data_selection'), [{'item_id': good}])
         self.assertFalse(machine_review.candidates(self.db, 3))
 
+    @patch('datacollect.machine_checks.assess')
+    def test_explicit_recheck_requires_reconstruction_but_queue_skips_rebuild(self, assess):
+        from datacollect import selection
+        assess.side_effect = lambda *args: dict(passed=True, reasons=[])
+        stale, changed, held, clean, fresh = (self.add(name)[0] for name in ('stale', 'changed', 'held', 'clean', 'fresh'))
+        ids = [stale, changed, held, clean]
+        for item in ids:
+            self.db.event(item, 'machine_screen', 'needs_review', 'prior screen')
+        self.db.event(held, 'human_quality', 'hold', 'prior human hold')
+        self.db.execute("UPDATE data_candidate SET processing_note=JSON_REMOVE(processing_note,'$.anonymization_events') "
+                        "WHERE item_id=%s", (stale,))
+        original_build = selection.build
+
+        def changed_cleaning(row, body):
+            text, note = original_build(row, body)
+            return (text + 'changed' if row['item_id'] == changed else text), note
+
+        history = machine_review.History([])
+        with patch.object(selection, 'build', side_effect=changed_cleaning):
+            for apply in (False, True):
+                batch = machine_review.run_batch(self.db, history, self.counter, Event(), items=ids,
+                                                 recheck=True, apply=apply)
+                self.assertEqual([r['status'] for r in batch['items']],
+                                 ['blocked'] * 3 + ['selected' if apply else 'would_select'])
+                for row in batch['items'][:2]:
+                    self.assertEqual(row['reasons'], ['rebuild_required'])
+                    self.assertEqual(row['screen'], 'would_select')
+        self.assertEqual(self.db.query('SELECT item_id FROM data_selection'), [dict(item_id=clean)])
+        self.assertEqual(len(self.db.query("SELECT review_id FROM data_review WHERE check_name='machine_screen'")), 4)
+        with patch.object(selection, 'rebuild', side_effect=AssertionError('No reconstruction on ordinary scans')):
+            self.assertEqual(machine_review.candidates(self.db, 10), [fresh])
+            self.assertEqual(machine_review.run_batch(self.db, history, self.counter, Event())['counts'],
+                             dict(would_select=1))
+
+    def test_machine_queue_partitions_repositories_before_limiting(self):
+        from tokenizers import Tokenizer, models
+
+        first, _ = self.add('one')
+        second, _ = self.add('two')
+        third = register_material(self.db, self.counter, 'fixture/one', 'value=3\n', kind='pr')
+        groups = [machine_review.candidates(self.db, 10, shards=2, shard=i) for i in range(2)]
+        self.assertCountEqual(groups, [[first, third], [second]])
+        for i, group in enumerate(groups):
+            self.assertEqual(machine_review.candidates(self.db, 1, shards=2, shard=i), group[:1])
+        with self.assertRaises(ValueError):
+            machine_review.candidates(self.db, 1, shards=2, shard=2)
+        tokenizer = self.folder / 'fixture.json'
+        Tokenizer(models.WordLevel({'UNK': 0}, unk_token='UNK')).save(str(tokenizer))
+
+        def run_worker(index):
+            cmd = [sys.executable, 'scripts/machine_review.py', '--apply', '--tokenizer', str(tokenizer),
+                   '--shards', '2', '--shard', str(index)]
+            report = json.loads(subprocess.check_output(cmd, cwd=Path(__file__).resolve().parents[1]))
+            return [r['item_id'] for r in report['items']]
+
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(list(pool.map(run_worker, range(2))), groups)
+        records = self.db.query("SELECT item_id FROM data_review WHERE check_name IN ('machine_quality','machine_screen')")
+        self.assertCountEqual([r['item_id'] for r in records], [first, second, third])
+
+    @patch('datacollect.machine_checks.assess')
+    def test_reconcile_replay_uses_read_only_ledger_and_keeps_review_columns_blank(self, assess):
+        from scripts.audit_candidates import reconcile
+        assess.side_effect = lambda *args: dict(passed=True, reasons=[])
+        ids = [self.add(name)[0] for name in ('clean', 'held', 'missing')]
+        hold = self.db.event(ids[1], 'human_quality', 'hold', 'manual')
+        records, expected = [], []
+        for row in self.db.items(ids):
+            item = row['item_id']
+            records.append(dict(原账编号=item, 试验编号=item, 仓库=row['project'], 原生键=row['native_key'],
+                                分层=1, 定向样本='1', 待核正文=row['text_location'], 原件=row['raw_location'],
+                                许可原件=row['rights_location'], 现Token=32000, 人工复核人='', 人工结论='', 依据=''))
+            expected.append(dict(item_id=item, dev_id=item, status='would_select', digest=row['text_sha256'].hex()))
+        expected[-1]['digest'] = '0' * 64
+        manifest, reference = self.folder/'items.csv', self.folder/'report.json'
+        with manifest.open('w', encoding='utf-8-sig', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=records[0])
+            writer.writeheader()
+            writer.writerows(records)
+        reference.write_text(json.dumps(dict(items=expected)))
+        self.db.execute('START TRANSACTION READ ONLY')
+        report, priority, draw = reconcile(self.db, manifest, reference, self.counter, 2, 123)
+        self.assertEqual(report['summary']['outcomes'], dict(matched_would_select=1, matched_held=1, unverified=1))
+        self.assertEqual(report['items'][1]['unresolved_reviews'], [hold])
+        self.assertTrue(all(not row[k] for row in priority + draw for k in ('人工复核人', '人工结论', '依据')))
+        self.assertFalse(self.db.query('SELECT * FROM data_selection'))
+
     def test_all_registered_counts_native_identities_and_cross_batch_pairs_once(self):
         first, a = self.add('first')
         alias, alias_body = self.add('alias')

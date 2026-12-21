@@ -274,25 +274,27 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
                                     └─ 0..* output_delivery_sample  UK(batch_id, part_no, line_no)</pre>
   </figure>
 
-  <div class="db-title" id="target-schema"><h3 id="db-keys">11 表完整字段字典 <span class="tag">11 张表 · 106 个字段 · 0 外键</span></h3><button type="button" hidden id="toggle-dictionary" aria-controls="dictionary">展开全部字段</button></div>
+  <div class="db-title" id="target-schema"><h3 id="db-keys">11 表完整字段字典 <span class="tag">11 张表 · 108 个字段 · 0 外键</span></h3><button type="button" hidden id="toggle-dictionary" aria-controls="dictionary">展开全部字段</button></div>
   <p class="note"><b>PK</b> 主键　<b>UK</b> 唯一约束　<b>IDX</b> 普通索引　<b>CHK</b> 检查约束。点击任一表名展开字段。</p>
   <div id="dictionary">
     <div class="dictionary-labels" aria-hidden="true"><span>领域与表名</span><span>主键、唯一键与索引</span><span>读写规则</span></div>
 
     <details class="entity" id="db-data_source_registry" data-table="data_source_registry">
-      <summary><span class="identity"><strong>来源登记</strong><code>data_source_registry</code><small>一个渠道下的一个项目 · 3 字段</small></span>
+      <summary><span class="identity"><strong>来源登记</strong><code>data_source_registry</code><small>一个渠道下的一个项目 · 5 字段</small></span>
       <span class="keys"><span><b>PK</b> <code>(source_id)</code></span><span class="uk"><b>UK</b> <code>origin(channel, project)</code></span></span>
-      <span class="rule">首次登记创建，同渠道同项目复用 <code>source_id</code>，按 UTF-8 原始字节区分大小写。</span></summary>
+      <span class="rule">首次登记创建，同渠道同项目复用 <code>source_id</code>，整仓和 PR 由同一台采集机领取。</span></summary>
       <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
         <div class="col-row"><code>source_id</code><span><code>BIGINT UNSIGNED</code><small>PK · 自增</small></span><span>上游来源编号，供候选表关联。</span></div>
         <div class="col-row"><code>channel</code><span><code>VARBINARY(64)</code><small>NOT NULL</small></span><span>当前为 <code>GitHub</code>，只采集两条产线的项目。</span></div>
         <div class="col-row"><code>project</code><span><code>VARBINARY(512)</code><small>NOT NULL</small></span><span>仓库全名统一转小写，如 <code>kubernetes/kubernetes</code>。</span></div>
+        <div class="col-row"><code>owner_node</code><span><code>VARBINARY(255)</code><small>可空</small></span><span>当前采集机的稳定名称，同机进程共用。首次领取时写入。</span></div>
+        <div class="col-row"><code>owner_until</code><span><code>DATETIME(6)</code><small>可空</small></span><span>按 MySQL 时钟记录仓租约到期时间。仍在处理时续租，过期后再查仓内在途任务。</span></div>
       </div>
     </details>
 
     <details class="entity" id="db-data_candidate" data-table="data_candidate">
       <summary><span class="identity"><strong>候选原件</strong><code>data_candidate</code><small>一份来源原件 · 28 字段</small></span>
-      <span class="keys"><span><b>PK</b> <code>(item_id)</code></span><span class="uk"><b>UK</b> <code>native_object(source_id, kind, native_key_sha256)</code></span><span><b>IDX</b> <code>queue(status, item_id)</code></span><span><b>IDX</b> <code>ready(status, next_run_at)</code></span><span><b>IDX</b> <code>by_text(text_id)</code></span><span><b>IDX</b> <code>expired(status, lease_until)</code></span></span>
+      <span class="keys"><span><b>PK</b> <code>(item_id)</code></span><span class="uk"><b>UK</b> <code>native_object(source_id, kind, native_key_sha256)</code></span><span><b>IDX</b> <code>queue(status, item_id)</code></span><span><b>IDX</b> <code>source_queue(source_id, status, item_id)</code></span><span><b>IDX</b> <code>ready(status, next_run_at)</code></span><span><b>IDX</b> <code>by_text(text_id)</code></span><span><b>IDX</b> <code>expired(status, lease_until)</code></span></span>
       <span class="rule">只管来源级状态、租约、原件/许可对象键与关联 <code>text_id</code>。不存正文计数或假代表。</span></summary>
       <div class="columns"><div class="col-head"><b>字段</b><b>类型与约束</b><b>用途与写入规则</b></div>
         <div class="col-row"><code>item_id</code><span><code>BIGINT UNSIGNED</code><small>PK · 自增</small></span><span>内部编号，重试和选样沿用。交付 id 用最终正文的 SHA-256。</span></div>
@@ -315,7 +317,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
         <div class="col-row"><code>worker</code><span><code>VARCHAR(255)</code><small>可空</small></span><span>当前领取者标识，结案与接管时严格核对。</span></div>
         <div class="col-row"><code>attempts</code><span><code>INT</code><small>默认 0</small></span><span>累计成功领取次数，递增用于防旧尝试覆盖。</span></div>
         <div class="col-row"><code>next_run_at</code><span><code>DATETIME(6)</code><small>默认当前时间 · IDX</small></span><span>候选可领取的最早时刻，按服务端限流和瞬态故障退避。已过期的工作仍可接管。</span></div>
-        <div class="col-row"><code>lease_until</code><span><code>DATETIME(6)</code><small>可空 · IDX</small></span><span>领取租约到期时刻（默认 +10 分钟，下载与批处理期间每 60 秒续租）。</span></div>
+        <div class="col-row"><code>lease_until</code><span><code>DATETIME(6)</code><small>可空 · IDX</small></span><span>领取租约到期时刻（默认 +10 分钟，下载与批处理期间每 90 秒续租）。</span></div>
         <div class="col-row"><code>reason</code><span><code>TEXT</code><small>可空</small></span><span>当前状态或失败/淘汰简因。</span></div>
         <div class="col-row"><code>raw_location</code><span><code>TEXT</code><small>可空</small></span><span>当前有效原件相对键 <code>raw/&lt;item&gt;/&lt;attempt&gt;.bin</code>。</span></div>
         <div class="col-row"><code>rights_location</code><span><code>TEXT</code><small>可空</small></span><span>当前有效许可材料相对键 <code>rights/&lt;item&gt;/&lt;attempt&gt;.txt</code>。</span></div>
@@ -731,7 +733,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
         <text x="24" y="95" class="btag">阶段一 · 两线原子采集、Git 对象复用与正文判重（不设停写窗）</text>
 
         <line x1="100" y1="116" x2="303" y2="116" class="msg"/>
-        <text x="112" y="110" class="mt">1. claim_batch: SKIP LOCKED 按仓轮转领取一条任务并写入租约</text>
+        <text x="112" y="110" class="mt">1. 先锁仓再领任务，同仓限一台机器，每批最多 5 个 PR</text>
 
         <line x1="100" y1="146" x2="303" y2="146" class="msg"/>
         <text x="112" y="140" class="mt">2. 固定 Git 提交，取全并组装脱敏 → SHA-256 点查 data_text</text>
@@ -795,15 +797,15 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
   </figure>
   <h3 id="daily-schedule">从采集到回读</h3>
   <dl>
-    <div id="boundary"><dt>采集与清洗</dt><dd>按仓轮转，每次领取一个任务。批量预取同仓 Git 对象，逐条核实提交和父提交。正文定稿后记录字节、换行、摘要与分词结果。</dd></div>
-    <div id="merge"><dt>签名归并</dt><dd>单写入者将新增签名与 SSD 上 46 个有序文件逐桶合并。有效位图排除已拒收的正文，热桶留待核查。完成归并和必要备份后才清理缓冲。</dd></div>
+    <div id="boundary"><dt>采集与清洗</dt><dd>同仓的整仓和 PR 交给同一台机器。同机进程可并行领取不同对象，共用 Git 缓存。每批取一个整仓、一份留存原件或最多 5 个待下载 PR。逐条核对提交和父提交，定稿后记录字节、换行、摘要与分词结果。</dd></div>
+    <div id="merge"><dt>签名归并</dt><dd>一台机器维护 SSD 上 46 个有序文件。可按积量或最长等待时间合批，完成归并和必要备份后清理缓冲。备份不全时可核对已查正文并重建固定名索引，待归并任务仍留在原队列。</dd></div>
     <div id="pair-flow"><dt>全文核对</dt><dd>对候选对核实摘要、直接重合与来源身份，保留审核依据。未结配对阻止涉及的正文入选，其他独立对象继续处理。</dd></div>
-    <div id="quality"><dt>质审与入选</dt><dd>机审核实原件与许可、禁收内容、个人信息及最终正文。核对归并进度、未决疑点和证据完整性后，同文组只选一个合格来源。</dd></div>
+    <div id="quality"><dt>质审与入选</dt><dd>机审按仓分工，核实原件与许可、禁收内容、个人信息及最终正文。核对归并进度、未决疑点和证据完整性后，同文组只选一个合格来源。</dd></div>
     <div id="delivery-trace"><dt>分片与独立复验</dt><dd>逐条预留位置，读取已校验正文写片。当前批次流式回读，另用 DataTrove 比较跨批分片，分报全等、近重、跨线重合与召回限制。原件重建用于离线抽样审计。</dd></div>
   </dl>
   <details id="locks">
     <summary>中断后如何接管和纠错</summary>
-    <p>请求、Git 取件、清洗和分词在事务外进行。结案时核对领取者、租约和尝试号。中断后沿原对象恢复，保留失败记录，迟到写入不得覆盖新结果。已分片对象改判时，标记批次需纠正并保留原分片。</p>
+    <p>领取事务先锁仓再锁任务，网络与清洗在事务外进行。仓与任务租期均为 10 分钟，处理期间每 90 秒续租。仓过期且没有有效在途任务时其他机器可接管。旧尝试不能覆盖新结果。手动恢复按本机、进程及尝试编号核对。已分片对象改判时，标记批次需纠正并保留原分片。</p>
   </details>
   <details id="sha256">
     <summary id="dedup">五层去重与全等判重的四种情景</summary>
@@ -869,11 +871,12 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
   <dl>
     <div><dt>已合并 PR</dt><dd>5 仓各 100 件。18 件因无可用差异或仅含翻译退出，321 件未达长，161 件达长。对照原件的离线机审候选为 112/500。</dd></div>
     <div><dt>整仓</dt><dd>另取 10 仓，全部达长。离线机审候选为 2/10，尚无整仓写入原有分片。</dd></div>
-    <div id="machine-selection"><dt>机审复验</dt><dd>171 份达长正文中有 114 份拟通过。原有 17 份均保留。新增 97 份已分 25 层，人工抽检 0 份。许可随附与匿名化、生成物和工程连续性仍须分层抽查。</dd></div>
+    <div id="machine-selection"><dt>机审复验</dt><dd>171 份达长正文中隔离机审拟通过 114 份，含原有 17 份。新增 97 份中，49 份原账一致且拟通过，4 份暂缓，14 份依据变化，30 份正文变化。定向 37 份与随机 10 份重合 2 份，人工抽检 0 份。</dd></div>
     <div id="verification"><dt>已回读的原包</dt><dd><code>native-field</code> 4 条、<code>native-review</code> 13 条，共 17 条 PR。内部回读只覆盖这两批，客户验收仍为 0。</dd></div>
-    <div><dt>盘点回放</dt><dd>500 个 PR 中保留全部 161 个达长对象，跳过 163/321 个短件。新仓仍需检验漏筛。对同一仓 100 个 PR 做真网冷启动复测，Git 拉取 94 → 2 次，含失败补采的总耗时 336.63 → 173.43 秒，GraphQL 均为 238 点。</dd></div>
+    <div><dt>盘点与取件</dt><dd>原 500 个 PR 回放保留全部 161 个达长对象，跳过 163/321 个短件。新仓盘点暂停在 91 仓、9,039 个 PR，漏筛率待核。同一仓 100 个 PR 三次冷启动对照，Git 拉取 94 → 2 → 2 次，GraphQL 用量 238 → 238 → 20 点，耗时 336.63 → 173.43 → 55.76 秒。</dd></div>
+    <div><dt>同仓并发</dt><dd>本机两个节点标识、四个进程共享一个隔离 MySQL。6 个仓共 66 个真实对象均只领取一次，每仓只落到一个节点。另用合成任务验证杀进程后接管和迟写拒绝。尚未在两台物理机和真实 OSS 上联测。</dd></div>
     <div><dt>机审与出包</dt><dd>同一批 171 份达长正文，机审 135.41 → 53.52 秒，决定和原因逐条一致。另用 500 条模拟夹具出包，耗时 76.23 → 31.81 秒，10 个 JSONL 分片逐字节相同。机审和模拟速度不能直接用作交付产能。</dd></div>
-    <div><dt>工程复验</dt><dd>三阶段各有 459、476、316 项隔离测试通过。旧单文件流程和原位重洗已移除。新空库实查 11 表、0 外键。<a href="项目进度.md#工程交接">查看实测范围及待验项 ↗</a></dd></div>
+    <div><dt>工程复验</dt><dd>三阶段各有 459、476、316 项隔离测试通过。并发改造后 344 项通过。旧单文件流程和原位重洗已移除。新空库实查 11 表、0 外键。<a href="项目进度.md#工程交接">查看实测范围及待验项 ↗</a></dd></div>
   </dl>
   <details id="capacity">
     <summary>40 天、5 台各 8 核够用吗？调整供给和工期假设</summary>

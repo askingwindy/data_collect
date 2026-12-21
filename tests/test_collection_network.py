@@ -25,6 +25,15 @@ def error(code, **headers):
 
 
 class TransportTests(unittest.TestCase):
+    def test_short_graphql_wait_is_interruptible_before_network_claim(self):
+        store, stop = Mock(), threading.Event()
+        store.claim_batch.return_value = []
+        with (patch('datacollect.pipeline.github_wait', return_value=50),
+              patch.object(stop, 'wait', side_effect=lambda seconds: stop.set()) as wait):
+            self.assertEqual(run(store, None, 'worker', None, once=True, stop=stop), [])
+        store.claim_batch.assert_called_once_with(None, 'worker', bundle=True, local_only=True, pr_limit=1)
+        wait.assert_called_once()
+
     def test_retry_classification_and_http_dates(self):
         with patch.object(http.time, 'time', return_value=1000):
             cases = [(error(403), None), (error(404, **{'Retry-After': '5'}), None),
@@ -111,15 +120,96 @@ class RetryTests(unittest.TestCase):
               patch.object(http, '_pool') as pool):
             run(self.db, [item], 'worker', self.counter)
             pool.return_value.request.assert_not_called()
-        self.assertEqual(self.history(item)[0]['requests'], 0)
-        self.assertEqual(self.history(item)[0]['outcome'], 'deferred')
+        self.assertEqual(self.history(item), [])
+        self.assertEqual(self.db.items([item])[0]['attempts'], 0)
         with patch('datacollect.pipeline.collect', side_effect=TimeoutError()) as opened:
             for expected in ('queued', 'queued', 'failed'):
                 self.due(item)
                 run(self.db, [item], 'worker', self.counter, once=True)
                 self.assertEqual(self.db.items([item])[0]['status'], expected)
         self.assertEqual(opened.call_count, 3)
-        self.assertEqual(len(self.history(item)), 4)
+        self.assertEqual(len(self.history(item)), 3)
+
+    def test_cooldown_leaves_network_queue_untouched_but_drains_saved_rows(self):
+        network, saved = [self.register(k) for k in ('network', 'local')]
+        self.db.execute("UPDATE data_candidate SET raw_location='saved',rights_location='rights' "
+                        "WHERE item_id=%s", (saved,))
+        def local(store, row, counter):
+            self.assertEqual(row['item_id'], saved)
+            store.finish(row, 'rejected', 'local processing fixture')
+        with (patch('datacollect.pipeline.github_wait', return_value=600),
+              patch('datacollect.pipeline.process', side_effect=local)):
+            results = run(self.db, [network, saved], 'worker', self.counter)
+        self.assertEqual([r['item_id'] for r in results], [saved])
+        self.assertEqual(self.history(network), [])
+        self.db.finish(self.db.claim([network], 'cleanup'), 'rejected', 'fixture')
+
+    def test_batch_shared_failure_releases_each_lease_once(self):
+        ids = [self.db.register(candidate(self.project, number=n)) for n in range(1, 7)]
+        with (patch('datacollect.pipeline.github_wait', return_value=0),
+              patch('datacollect.github_native.graphql', side_effect=TimeoutError()) as api):
+            result = run(self.db, ids, 'worker', self.counter, once=True)
+        api.assert_called_once()
+        self.assertEqual([x['item_id'] for x in result], ids[:5])
+        self.assertEqual([self.history(i)[0]['outcome'] for i in ids[:5]], ['failed'] * 5)
+        self.assertEqual(self.history(ids[5]), [])
+        for item in ids:
+            self.due(item)
+            self.db.finish(self.db.claim([item], 'cleanup'), 'rejected', 'fixture')
+
+    def test_repo_takeover_stops_stale_batch_before_any_further_fetch(self):
+        with patch.dict(os.environ, DATACOLLECT_NODE_ID='other-' + str(time.time_ns())):
+            other = Store()
+        self.addCleanup(other.close)
+        for during in ('prefetch', 'first'):
+            project = self.project + '-' + during
+            ids = self.db.register_group([candidate(project, number=n) for n in range(1, 6)])
+            fresh = []
+
+            def takeover(row):
+                self.db.execute("UPDATE data_candidate SET lease_until=NOW(6)-INTERVAL 1 SECOND WHERE source_id=%s",
+                                (row['source_id'],))
+                self.db.execute("UPDATE data_source_registry SET owner_until=NOW(6)-INTERVAL 1 SECOND WHERE source_id=%s",
+                                (row['source_id'],))
+                fresh.extend(other.claim_batch(ids, 'worker', pr_limit=5))
+
+            def collect(store, row):
+                if not fresh:
+                    takeover(row)
+                store.record_traffic(row, 1, 1)
+                raise AssertionError('Stale attempt recorded traffic')
+
+            with (self.subTest(during=during), patch('datacollect.pipeline.github_wait', return_value=0),
+                  patch('datacollect.pipeline.prefetch_details') as prime,
+                  patch('datacollect.pipeline.collect', side_effect=collect) as opened):
+                if during == 'prefetch':
+                    prime.side_effect = lambda rows: takeover(rows[0])
+                results = run(self.db, ids, 'worker', self.counter, once=True)
+                self.assertEqual(len(fresh), 5)
+                self.assertEqual([r['status'] for r in results], ['superseded'] * 5)
+                self.assertEqual(opened.call_count, 1 if during == 'first' else 0)
+                for row in fresh:
+                    self.assertEqual(row['attempts'], 2)
+                    self.assertEqual([(a['outcome'], a['requests']) for a in self.history(row['item_id'])],
+                                     [('interrupted', 0), ('working', 0)])
+                    other.finish(row, 'rejected', 'fixture')
+
+    def test_single_attempt_reclaimed_on_same_node_keeps_valid_siblings(self):
+        ids = self.db.register_group([candidate(self.project, number=n) for n in range(1, 4)])
+        fresh = []
+        def collect(store, row):
+            if row['item_id'] == ids[0]:
+                store.execute('UPDATE data_candidate SET lease_until=NOW(6)-INTERVAL 1 SECOND WHERE item_id=%s',
+                              (ids[1],))
+                fresh.append(store.claim([ids[1]], 'worker'))
+            raise ValueError('fixture')
+        with (patch('datacollect.pipeline.github_wait', return_value=0),
+              patch('datacollect.pipeline.prefetch_details'),
+              patch('datacollect.pipeline.collect', side_effect=collect) as opened):
+            results = run(self.db, ids, 'worker', self.counter, once=True)
+        self.assertEqual([c.args[1]['item_id'] for c in opened.call_args_list], [ids[0], ids[2]])
+        self.assertEqual([r['status'] for r in results], ['failed', 'superseded', 'failed'])
+        self.db.finish(fresh[0], 'rejected', 'fixture')
 
     def test_init_rejects_missing_due_column_before_any_ddl(self):
         old_schema = [dict(TABLE_NAME=name, TABLE_TYPE='BASE TABLE', ENGINE='InnoDB', queue_ready=0)

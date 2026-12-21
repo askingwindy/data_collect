@@ -1,7 +1,7 @@
 """InnoDB task store for a single physical environment."""
 import json
 import os
-from collections import deque
+from socket import gethostname
 from datetime import date
 from hashlib import sha256
 import time
@@ -11,7 +11,7 @@ from pathlib import Path
 import pymysql
 
 from .objects import Objects
-from .github_native import normalize
+from .github_native import PR_BATCH, normalize
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / 'work'
@@ -35,6 +35,13 @@ BINARY = {'text_sha256', 'native_key_sha256', 'sha_a', 'sha_b', 'evidence_sha256
 
 class TaskOwnershipError(ValueError):
     """A superseded execution cannot publish files or change current item state."""
+
+
+def node_id():
+    name = os.getenv('DATACOLLECT_NODE_ID', gethostname()).strip()
+    if not name or len(name.encode()) > 255:
+        raise ValueError('DATACOLLECT_NODE_ID must contain 1 to 255 UTF-8 bytes')
+    return name
 
 
 def runtime_work():
@@ -65,7 +72,8 @@ class Store:
             raise ValueError('prod requires shared MySQL over TCP and an explicit local working root')
         self.work = runtime_work()
         self.simulation = self.mode == 'dev'
-        self._source_turns = deque()
+        self.node_id = node_id()
+        self._last_source = 0
         if self.database == 'datacollect_engine_test' and (
                 not self.simulation or not self.work.is_relative_to(WORK / 'engine-test')):
             raise ValueError('Use an isolated local engine test directory')
@@ -109,7 +117,7 @@ class Store:
             cur.execute(sql, args)
             return cur.lastrowid
 
-    def named_tables(self):
+    def named_tables(self, *, initializing=False):
         names = tuple(sorted(TABLES))
         rows = self.query(
             'SELECT TABLE_NAME,TABLE_TYPE,ENGINE, EXISTS(SELECT 1 FROM information_schema.COLUMNS '
@@ -131,14 +139,31 @@ class Store:
             if name == 'data_candidate' and row.get('nullable_fields', 5) != 5:
                 raise ValueError('Candidate table requires nullable source and label fields')
             tables.add(name)
+        if not initializing and tables == TABLES and self._queue_ddl():
+            raise ValueError('Run datacollect init once before starting collection nodes')
         return tables
 
+    def _queue_ddl(self):
+        columns = {r['COLUMN_NAME'] for r in self.query(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
+            "AND TABLE_NAME='data_source_registry'")}
+        missing = [f'ADD COLUMN {name} {kind}' for name, kind in
+                   [('owner_node', 'VARBINARY(255)'), ('owner_until', 'DATETIME(6)')] if name not in columns]
+        statements = ['ALTER TABLE data_source_registry ' + ','.join(missing)] if missing else []
+        if not self.query("SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() "
+                          "AND TABLE_NAME='data_candidate' AND INDEX_NAME='source_queue' LIMIT 1"):
+            statements.append('ALTER TABLE data_candidate ADD KEY source_queue (source_id, status, item_id)')
+        return statements
+
     def init(self):
-        present = self.named_tables()
+        present = self.named_tables(initializing=True)
         if present and present != TABLES:
             raise ValueError('Incomplete DataCollect tables; initialize a fresh database or recover missing tables')
         for statement in Path(__file__).with_name('schema.sql').read_text().split(';'):
             if statement.strip():
+                self.execute(statement)
+        if present:
+            for statement in self._queue_ddl():
                 self.execute(statement)
 
     def set_metadata(self, item_id, *, public_date=None, author=None, vuln_related=None, reviewer, basis):
@@ -263,70 +288,133 @@ class Store:
         rows = self.claim_batch(ids, worker, bundle=False)
         return rows[0] if rows else None
 
-    def queued_delay(self, ids):
+    # A source is common to the pinned repository and all of its PRs.
+    _available = "(owner_node=%s OR owner_until IS NULL OR owner_until<=NOW(6))"
+
+    def queued_delay(self, ids, *, local_only=False):
         if not ids:
             return None
         row = self.query("SELECT TIMESTAMPDIFF(MICROSECOND,NOW(6),MIN(next_run_at)) AS remaining "
-                         "FROM data_candidate WHERE status='queued' AND item_id IN (" +
-                         ','.join(['%s'] * len(ids)) + ')', ids)[0]
+                         "FROM data_candidate JOIN data_source_registry USING(source_id) "
+                         "WHERE status='queued' AND item_id IN %s AND " + self._available +
+                         (" AND raw_location IS NOT NULL AND rights_location IS NOT NULL" if local_only else ''),
+                         (tuple(ids), self.node_id))[0]
         return None if row['remaining'] is None else row['remaining'] / 1_000_000
 
-    def _next_source(self, ready):
-        # Hints only. No ownership or item reservation outside the locking transaction.
-        if not self._source_turns:
-            projects = self.query("SELECT source_id, MIN(item_id) AS first_item FROM data_candidate WHERE "
-                                  + ready + " GROUP BY source_id ORDER BY first_item")
-            self._source_turns.extend(p['source_id'] for p in projects)
-        return self._source_turns.popleft() if self._source_turns else None
+    def _sources(self, conditions, args, rotate):
+        """Page through eligible sources once, wrapping at the last successful claim."""
+        start = self._last_source if rotate else 0
+        if args:
+            available = 'EXISTS (SELECT 1 FROM data_candidate WHERE source_id=s.source_id AND (' + (
+                ' OR '.join(f'({condition})' for condition in conditions)) + ') AND item_id IN %s)'
+        else:
+            # Scalar probes prevent MySQL from materializing the entire queue for EXISTS.
+            available = '(' + ' OR '.join(
+                '(SELECT 1 FROM data_candidate FORCE INDEX (source_queue) WHERE source_id=s.source_id '
+                f'AND {condition} LIMIT 1)' for condition in conditions) + ')'
+        for lower, upper in ((start, None), (0, start)):
+            if upper == 0:
+                break
+            while True:
+                # Hints only. A locking join could lock unrelated repositories during a sort.
+                hints = self.query(
+                    'SELECT s.source_id FROM data_source_registry s WHERE s.source_id>%s AND ' +
+                    ('s.source_id<=%s AND ' if upper else '') + self._available +
+                    ' AND ' + available + ' ORDER BY s.source_id LIMIT 16',
+                    (lower, *((upper,) if upper else ()), self.node_id, *args))
+                for hint in hints:
+                    lower = hint['source_id']
+                    yield lower
+                if len(hints) < 16:
+                    break
 
-    def claim_batch(self, ids, worker, bundle=True):
+    def claim_batch(self, ids, worker, bundle=True, *, local_only=False, pr_limit=1):
         if ids is not None and not ids:
             return []
-        scope = '1' if ids is None else 'item_id IN (' + ','.join(['%s'] * len(ids)) + ')'
-        ids = ids or ()
-        ready = "((status='queued' AND next_run_at<=NOW(6)) OR (status='working' AND lease_until<NOW(6)))"
-        rotate = scope == '1' and bundle
-        while True:
-            source = self._next_source(ready) if rotate else None
-            if rotate and source is None:
-                return []
-            where = 'source_id=%s' if rotate else scope
+        if type(pr_limit) is not int or not 1 <= pr_limit <= PR_BATCH:
+            raise ValueError(f'Expected a PR batch size from 1 to {PR_BATCH}')
+        saved = ' AND raw_location IS NOT NULL AND rights_location IS NOT NULL' if local_only else ''
+        conditions = ("status='working' AND lease_until<=NOW(6)" + saved,
+                      "status='queued' AND next_run_at<=NOW(6)" + saved)
+        args = (tuple(ids),) if ids is not None else ()
+        rotate = ids is None and bundle
+        for source in self._sources(conditions, args, rotate):
             self.conn.begin()
             try:
-                rows = self.query('SELECT item_id,url,status,source_id FROM data_candidate WHERE ' + ready + ' AND ' + where +
-                                  ' ORDER BY item_id LIMIT 1 FOR UPDATE SKIP LOCKED', (source,) if rotate else ids)
+                locked = self.query('SELECT owner_node FROM data_source_registry WHERE source_id=%s AND ' +
+                                    self._available + ' FOR UPDATE SKIP LOCKED', (source, self.node_id))
+                if not locked:
+                    self.conn.rollback()
+                    continue
+                # Before the first claim on a populated database there can be active
+                # items with no node binding. Never take these away from a live worker.
+                if locked[0]['owner_node'] != self.node_id and self.query(
+                        "SELECT 1 FROM data_candidate WHERE source_id=%s AND status='working' "
+                        "AND lease_until>NOW(6) LIMIT 1", (source,)):
+                    self.conn.rollback()
+                    continue
+                # Fix both leading index columns so LIMIT stops at this source's first ready IDs.
+                for condition in conditions:
+                    rows = self.query('SELECT item_id,status,kind,raw_location FROM data_candidate ' +
+                                      ('' if args else 'FORCE INDEX (source_queue) ') +
+                                      'WHERE source_id=%s AND ' + condition + (' AND item_id IN %s' if args else '') +
+                                      ' ORDER BY item_id LIMIT %s FOR UPDATE SKIP LOCKED', (source, *args, pr_limit))
+                    if rows:
+                        break
                 if not rows:
-                    self.conn.commit()
-                    if rotate and self._source_turns:
-                        continue
-                    if rotate:
-                        # All hints were stale or locked. Try the ordinary queue once.
-                        rotate = False
-                        continue
-                    return []
+                    self.conn.rollback()
+                    continue
+                if rows[0]['kind'] != 'pr' or rows[0]['raw_location'] is not None:
+                    rows = rows[:1]
                 attempts = {}
                 for entry in rows:
+                    if attempts and (entry['kind'] != 'pr' or entry['raw_location'] is not None):
+                        continue
                     item = entry['item_id']
                     if entry['status'] == 'working':
                         self.execute("UPDATE data_collection_attempt SET outcome='interrupted',reason='Lease expired',"
-                                 "ended_at=NOW(6) WHERE item_id=%s AND outcome='working'", (item,))
+                                     "ended_at=NOW(6) WHERE item_id=%s AND outcome='working'", (item,))
                     self.execute("UPDATE data_candidate SET status='working',worker=%s,attempts=attempts+1,"
                                  "lease_until=NOW(6)+INTERVAL 10 MINUTE,reason=NULL WHERE item_id=%s", (worker, item))
                     attempts[item] = self.execute('INSERT INTO data_collection_attempt(item_id,worker) VALUES(%s,%s)',
                                                   (item, worker))
+                self._extend_source(source)
                 claimed = self.items(attempts)
                 for row in claimed:
                     row['attempt_id'] = attempts[row['item_id']]
                 self.conn.commit()
+                if rotate:
+                    self._last_source = source
                 return claimed
             except BaseException:
                 self.conn.rollback()
                 raise
+        return []
+
+    def _extend_source(self, source):
+        # Called last under the source lock so no item outlives its node lease.
+        self.execute('UPDATE data_source_registry SET owner_node=%s,'
+                     'owner_until=GREATEST(COALESCE(owner_until,NOW(6)),NOW(6)+INTERVAL 10 MINUTE) '
+                     'WHERE source_id=%s', (self.node_id, source))
 
     def renew(self, rows):
-        self.executemany("UPDATE data_candidate SET lease_until=NOW(6)+INTERVAL 10 MINUTE "
-                         "WHERE item_id=%s AND worker=%s AND attempts=%s AND status='working'",
-                         [(r['item_id'], r['worker'], r['attempts']) for r in rows])
+        self.conn.begin()
+        try:
+            sources = set()
+            for row in rows:
+                try:
+                    self.require_owner(row)
+                except TaskOwnershipError:
+                    continue
+                self.execute('UPDATE data_candidate SET lease_until=NOW(6)+INTERVAL 10 MINUTE WHERE item_id=%s',
+                             (row['item_id'],))
+                sources.add(row['source_id'])
+            for source in sources:
+                self._extend_source(source)
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
 
     def executemany(self, sql, args):
         with self.conn.cursor() as cur:
@@ -338,12 +426,51 @@ class Store:
                             (check, result, reason, related, item_id))
 
     def require_owner(self, row):
+        self.query('SELECT source_id FROM data_source_registry WHERE source_id=%s FOR UPDATE',
+                   (row['source_id'],))
+        self.query('SELECT i.item_id FROM data_candidate i JOIN data_collection_attempt a USING(item_id) '
+                   'WHERE i.item_id=%s AND a.attempt_id=%s FOR UPDATE', (row['item_id'], row['attempt_id']))
+        # NOW() is fixed at statement start, even when FOR UPDATE has to wait.
+        self.check_fetch_owner(row)
+
+    def check_fetch_owner(self, row):
+        """A fresh nonlocking read before I/O. Writes also acquire all three row locks first."""
         current = self.query("SELECT i.status,i.worker,i.attempts,a.outcome,a.worker AS attempt_worker "
-                             "FROM data_candidate i JOIN data_collection_attempt a USING(item_id) WHERE i.item_id=%s AND a.attempt_id=%s FOR UPDATE",
-                             (row['item_id'], row['attempt_id']))
+                             "FROM data_candidate i JOIN data_collection_attempt a USING(item_id) "
+                             "JOIN data_source_registry s USING(source_id) "
+                             "WHERE i.source_id=%s AND i.item_id=%s AND a.attempt_id=%s AND s.owner_node=%s "
+                             "AND i.lease_until>NOW(6) AND s.owner_until>NOW(6)",
+                             (row['source_id'], row['item_id'], row['attempt_id'], self.node_id))
         if not current or current[0] != dict(status='working', worker=row['worker'], attempts=row['attempts'],
                                              outcome='working', attempt_worker=row['worker']):
             raise TaskOwnershipError('Task no longer owned by this attempt')
+
+    def prefetch_prs(self, row, ids, limit=99):
+        """Only peek at queued PRs. Git I/O takes place after releasing the source lock."""
+        self.conn.begin()
+        try:
+            self.require_owner(row)
+            if ids is not None and not ids:
+                return []
+            return self.query(
+                "SELECT native_key FROM data_candidate " + ('' if ids else 'FORCE INDEX (source_queue) ') +
+                "WHERE source_id=%s AND kind='pr' "
+                "AND status='queued' AND next_run_at<=NOW(6) AND raw_location IS NULL " +
+                ('AND item_id IN %s ' if ids else '') + 'ORDER BY item_id LIMIT %s',
+                (row['source_id'], *((tuple(ids),) if ids else ()), limit))
+        finally:
+            self.conn.rollback()
+
+    def record_traffic(self, row, requests, bytes_in):
+        self.conn.begin()
+        try:
+            self.require_owner(row)
+            self.execute('UPDATE data_collection_attempt SET requests=%s,bytes_in=%s WHERE attempt_id=%s',
+                         (requests, bytes_in, row['attempt_id']))
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
 
     def find_text(self, digest):
         rows = self.query('SELECT * FROM data_text WHERE text_sha256=%s', (digest,))
@@ -380,6 +507,7 @@ class Store:
             self.require_owner(row)
             if plan:
                 fields['text_id'] = self.bind_text(plan)
+                self.check_fetch_owner(row)
             assignments = ''.join(f',{key}=%s' for key in fields)
             self.execute('UPDATE data_candidate SET status=%s,reason=%s,lease_until=NULL' + assignments +
                          ' WHERE item_id=%s', (status, reason, *fields.values(), row['item_id']))
@@ -429,16 +557,21 @@ class Store:
             self.conn.rollback()
             raise
 
-    def retry(self, item_id, reason, worker=None):
+    def retry(self, item_id, reason, worker=None, *, attempt=None):
         self.conn.begin()
         try:
-            row = self.query('SELECT * FROM data_candidate WHERE item_id=%s FOR UPDATE', (item_id,))[0]
-            if row['status'] == 'working':
-                if worker != row['worker']:
-                    raise ValueError('Recovery requires the confirmed stopped worker name')
+            if worker is not None or attempt is not None:
+                if not worker or type(attempt) is not int or attempt < 1:
+                    raise ValueError('Recovery requires the stopped worker and its attempt ID')
+                rows = self.query('SELECT item_id,source_id,attempts FROM data_candidate WHERE item_id=%s',
+                                  (item_id,))
+                if not rows:
+                    raise ValueError('Unknown recovery item')
+                self.require_owner(dict(rows[0], worker=worker, attempt_id=attempt))
                 self.execute("UPDATE data_collection_attempt SET outcome='interrupted',reason=%s,ended_at=NOW(6) "
-                             "WHERE item_id=%s AND outcome='working'", (reason, item_id))
-            elif row['status'] not in ('failed', 'interrupted'):
+                             "WHERE attempt_id=%s", (reason, attempt))
+            elif not self.query("SELECT item_id FROM data_candidate WHERE item_id=%s "
+                                "AND status IN ('failed','interrupted') FOR UPDATE", (item_id,)):
                 raise ValueError('Retry only failed/interrupted objects')
             self.event(item_id, 'retry', 'queued', reason)
             self.execute("UPDATE data_candidate SET status='queued',worker=NULL,lease_until=NULL,next_run_at=NOW(6),"

@@ -14,6 +14,10 @@ class SchemaStore(Store):
         self.ddl = []
 
     def query(self, sql, args=()):
+        if sql.startswith('SELECT COLUMN_NAME FROM information_schema.COLUMNS'):
+            return [dict(COLUMN_NAME=column) for column in ('owner_node', 'owner_until')]
+        if 'information_schema.STATISTICS' in sql:
+            return [{'1': 1}]
         if 'information_schema.TABLES' not in sql:
             raise AssertionError(sql)
         return [dict(TABLE_NAME=name, TABLE_TYPE=self.table_type, ENGINE=self.engine)

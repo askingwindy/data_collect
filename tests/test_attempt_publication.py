@@ -158,7 +158,7 @@ class AttemptPublicationTests(unittest.TestCase):
 
         def supersede(db, row):
             if row['item_id'] == self.item:
-                db.retry(self.item, 'Worker gone', worker='initial')
+                db.retry(self.item, 'Worker gone', worker='initial', attempt=row['attempt_id'])
                 current = db.claim([self.item], 'initial')
                 db.finish(current, 'failed', 'new owner')
                 raise ValueError('late worker')

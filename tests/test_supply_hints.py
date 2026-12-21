@@ -94,7 +94,7 @@ class SupplyHints(unittest.TestCase):
         items = [dict(full_name=name) for name in blocked + valid]
         items.append(dict(full_name='Org/cs101', topics=['homework']))
         with patch.object(feeder.http_client, 'get_bytes', return_value=json.dumps(dict(items=items)).encode()):
-            self.assertEqual([r['project'] for r in feeder.search_page(0)], valid)
+            self.assertEqual([r['project'] for r in feeder.search_page(feeder.search_plan.next_request({}, 0)).projects], valid)
         folder = Path(self.enterContext(TemporaryDirectory()))
         cached = [dict(project=name, domain='Storage') for name in blocked + valid]
         (folder/'search.json').write_text(json.dumps(dict(cursor=2, retry_at=0, pending=cached)))

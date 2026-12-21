@@ -80,7 +80,7 @@ class FeederTests(unittest.TestCase):
         self.assertEqual(discovery._auto_transport(dict(stats, blob_bytes=30*mib), 4, mib), 'raw')
         self.assertEqual(discovery._auto_transport(dict(stats, tree_source='archive'), 1, mib), 'archive')
 
-    def test_multiple_raw_repositories_take_turns_and_limits_include_existing_work(self):
+    def test_raw_turns_build_stock_without_requiring_downloads(self):
         self.seeds.write_text('project,domain,commit\n' + ''.join(
             f'Org/{name},Software,{REF}\n' for name in ('A','B','C')))
         self.api.return_value = tree(('weight.dat', 190*1024**2), *[(f'f{i}.py', 151000) for i in range(9)])
@@ -90,11 +90,17 @@ class FeederTests(unittest.TestCase):
         for row in self.queue.rows:
             row.update(status='queued')
         self.queue.rows[0].update(status='working', attempts=1)
-        after = self.cycle(max_raw_per_project=2)
+        again = self.cycle(max_per_project=4, max_raw_per_project=2)
+        self.assertEqual(again['transports'], {'raw': 6})
+        self.assertEqual(again['deferred_by_reason'], {'stock_limit': 15})
+        for row in self.queue.rows[6:]:
+            row['status'] = 'queued'
+        after = self.cycle(max_per_project=4, max_raw_per_project=2)
         self.assertEqual((after['registered'], after['idle_reason']), (0, 'project_capacity'))
         self.queue.rows[0].update(status='rejected')
-        last = self.cycle(max_raw_per_project=2)
+        last = self.cycle(max_per_project=4, max_raw_per_project=2)
         self.assertEqual((last['registered'], self.queue.rows[-1]['project']), (1,'Org/A'))
+        self.assertEqual(len({feeder.identity(row) for row in self.queue.rows}), 13)
         self.assertEqual(self.api.call_count, 3)
 
     def test_mixed_inventory_scopes_cannot_bypass_raw_limit(self):
@@ -105,6 +111,50 @@ class FeederTests(unittest.TestCase):
         picked = feeder.schedule(targets, {}, Counter(), 100, 128, 12)
         self.assertEqual(picked, targets[:1])
         self.assertEqual(feeder.schedule(targets[1:], {}, Counter(), 100, 128, 12), targets[1:13])
+
+    def test_pending_raw_does_not_block_a_different_archive_group(self):
+        from collections import Counter
+        targets = [(dict(channel='GitHub', project='Org/Lib', native_key=str(i), expected_bytes=151000),
+                    dict(band='main', tree_source='api', blob_bytes=1510000, commit=REF))
+                   for i in range(9)]
+        outstanding = Counter({'org/lib': 1})
+        self.assertEqual(feeder.schedule(targets, {}, Counter(), 1, 128, 12), targets[:1])
+        self.assertEqual(feeder.schedule(targets[1:], {}, outstanding, 100, 128, 12), targets[1:])
+        deferred = {}
+        self.assertEqual(feeder.schedule(targets[1:], {}, outstanding, 100, 128, 12,
+                                         archives={discovery._archive_url('Org/Lib', REF)}, deferred=deferred), [])
+        self.assertEqual(deferred, {'archive_inflight': 8})
+
+    def test_bad_project_and_search_files_leave_other_inventories_usable(self):
+        for status in ('truncated', 'duplicate', 'broken'):
+            folder = self.output/'inventory'/'old'/status
+            folder.mkdir(parents=True)
+            (folder/'discovery.json').write_text('{' if status == 'broken' else json.dumps(
+                dict(projects=[dict(project='old/' + status, status=status)])))
+        state = self.output/'search.json'
+        state.write_text('{')
+        self.api.return_value = tree(('a.py', 160000), ('b.py', 160000))
+        first = self.cycle(search=True, batch_size=1)
+        self.assertEqual(first['registered'], 1)
+        self.assertTrue(first['discovery']['search_unavailable'])
+        self.assertEqual(len(first['errors']), 2)
+        second = self.cycle(search=False)
+        self.assertEqual((second['registered'], len(second['errors'])), (1, 1))
+        self.assertEqual(state.read_text(), '{')
+        self.api.assert_called_once()
+
+    def test_bad_inventory_record_does_not_hide_the_next_valid_row(self):
+        self.api.return_value = tree(('a.py', 160000), ('b.py', 160000))
+        self.cycle(batch_size=1)
+        rows = self.output/'inventory/org/demo/eligible.jsonl'
+        valid = rows.read_bytes()
+        bad = json.loads(valid.splitlines()[-1])
+        del bad['band']
+        rows.write_bytes(b'\xff\n' + json.dumps(bad).encode() + b'\n' + valid)
+        event = self.cycle()
+        self.assertEqual([err['line'] for err in event['errors']], [1, 2])
+        self.assertEqual(event['registered'], 1)
+        self.assertEqual(len(self.queue.rows), 2)
 
     def test_capped_inventory_leaves_room_for_discovery_and_keeps_archive_together(self):
         self.api.return_value = tree(*[(f'f{i}.py', 151000) for i in range(9)])
@@ -128,6 +178,21 @@ class FeederTests(unittest.TestCase):
         self.assertEqual(self.cycle(stop=stop)['status'],'stopped')
         self.api.assert_not_called()
         self.assertEqual(self.queue.rows,[])
+
+    def test_last_ready_stock_does_not_launch_another_scan(self):
+        self.api.return_value = tree(('a.py', 150000), ('b.py', 160000))
+        self.cycle(batch_size=1)
+        with self.seeds.open('a') as f:
+            f.write(f'Org/Unneeded,Software,{REF}\n')
+        self.queue.pending = 4999
+        stop = Event()
+        scans = feeder.RollingScans(3, stop)
+        self.addCleanup(scans.close)
+        result = self.cycle(continuous=True, scans=scans, search=True, low_water=5000)
+        self.assertEqual(result['registered'], 1)
+        self.assertFalse(scans.jobs)
+        self.assertIsNone(scans.search)
+        self.api.assert_called_once()
 
     def test_catalog_reads_only_engineering_homepages_not_distributions_or_assets(self):
         def paragraph(name,section='libdevel',size=4000000):
@@ -232,7 +297,7 @@ class FeederTests(unittest.TestCase):
         items=[dict(full_name='Org/SqlMap'),dict(full_name='Org/Foo',topics=['malware']),
                dict(full_name='Org/tutorials'),dict(full_name='Org/Normal',language='C')]
         self.api.return_value=json.dumps(dict(items=items)).encode()
-        self.assertEqual([r['project'] for r in feeder.search_page(0)],['Org/Normal'])
+        self.assertEqual([r['project'] for r in feeder.search_page(feeder.search_plan.next_request({}, 0)).projects],['Org/Normal'])
         self.seeds.write_text(f'project,domain,commit\nOrg/sqlmap,Data,{REF}\nOrg/Good,Data,{REF}\n')
         self.api.return_value=tree(('src/clean.py',179000),('src/malware/sample.py',148000))
         folder=self.root/'old'
@@ -245,6 +310,7 @@ class FeederTests(unittest.TestCase):
 
     def test_rate_limit_uses_seed_and_does_not_repeat_search(self):
         error=HTTPError('https://api.github.com',403,'rate limited',{},None)
+        self.addCleanup(error.close)
         error.retry_after=800
         self.api.side_effect=[error,tree(('a.py',190000))]
         before=feeder.time.time()
@@ -371,7 +437,7 @@ class FeederTests(unittest.TestCase):
         self.api.side_effect = read
         def run():
             return self.cycle(continuous=True, stop=stop, scans=scans, project_limit=2, scan_workers=2,
-                              max_raw_per_project=2)
+                              max_per_project=2, max_raw_per_project=2)
         first = run()
         self.assertTrue(slow_started.wait(3))
         self.assertEqual(first['project_counts'], {'org/demo': 1})
@@ -422,9 +488,9 @@ class FeederTests(unittest.TestCase):
         self.addCleanup(scans.close)
         self.addCleanup(release.set)
         self.api.return_value = tree(('a.py', 154000))
-        def search_page(cursor):
+        def search_page(request):
             self.assertTrue(release.wait(6))
-            return [dict(project='Org/Cached', domain='C')]
+            return feeder.search_plan.Page([dict(project='Org/Cached', domain='C')], False)
         def run():
             return self.cycle(search=True, continuous=True, scans=scans, stop=stop, scan_workers=2)
         with patch.object(feeder, 'search_page', side_effect=search_page) as search:
@@ -439,7 +505,7 @@ class FeederTests(unittest.TestCase):
             self.assertEqual(json.loads(state.read_text())['cursor'], 1)
             scans.jobs['org/cached'].result(3)
             self.assertEqual(run()['registered'], 1)
-            search.assert_called_once_with(0)
+            search.assert_called_once_with(feeder.search_plan.next_request({}, 0))
 
     def test_interrupted_directory_remains_retryable_on_the_same_pin(self):
         stop = Event()

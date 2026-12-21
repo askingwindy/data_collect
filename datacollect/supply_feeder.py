@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Event, Lock
 from urllib.parse import urlencode
 
-from . import http_client
+from . import http_client, search_plan
 from .discovery import HINTS, LANGUAGES, _archive_url, _auto_transport, _manifest_row, _write_report, apply_batch_transport, discover
 from .pipeline import FIELDS, manifest, register_manifest
 
@@ -53,7 +53,7 @@ def inventory(directory, excluded, errors, *, min_bytes=100000, report=None):
     projects = {p['project']: p for p in report['projects'] if p['status'] == 'complete'
                 and not (p.get('origin') in ('search', 'catalog') and NON_ENGINEERING.search(p['project']))}
     rows = directory / 'eligible.jsonl'
-    with (rows if rows.exists() else directory / 'objects.jsonl').open(encoding='utf-8') as stream:
+    with (rows if rows.exists() else directory / 'objects.jsonl').open('rb') as stream:
         for line, raw in enumerate(stream, 1):
             try:
                 obj = json.loads(raw)
@@ -67,6 +67,10 @@ def inventory(directory, excluded, errors, *, min_bytes=100000, report=None):
                 key = identity(dict(obj, channel='GitHub'))
                 if key in excluded:
                     continue
+                if (obj.get('band') not in ('main', 'small', 'large') or type(obj['expected_bytes']) is not int
+                        or not obj.get('primary_language') or not project.get('domain')
+                        or not re.fullmatch('[0-9a-f]{40}', project['commit'])):
+                    raise ValueError('Invalid inventory band, size, language, domain or commit')
                 if PROHIBITED.search(obj['project'] + '/' + obj['native_key']):
                     errors.append(dict(source=obj['project'], line=line, reason='prohibited_source_or_path'))
                     continue
@@ -89,8 +93,9 @@ def rank_key(candidate, yields):
     return (obj['band'] != 'main', -rate, -int(row['expected_bytes']), identity(row))
 
 
-def schedule(targets, rates, outstanding, batch_size, max_per_project, max_raw_per_project):
-    """Take turns by repository. Only one pinned revision per repository enters a round."""
+def schedule(targets, rates, outstanding, batch_size, max_per_project, max_raw_per_project, *,
+             archives=(), deferred=None):
+    """Limit total stock separately from raw registrations in this turn. Rotate by project."""
     groups, scopes = {}, {}
     for row, obj in sorted(targets, key=lambda item: rank_key(item, rates)):
         key = identity(row)[1]
@@ -106,8 +111,11 @@ def schedule(targets, rates, outstanding, batch_size, max_per_project, max_raw_p
         size = sum(int(row['expected_bytes']) for row, _ in bucket)
         if _auto_transport(bucket[0][1], len(bucket), size) == 'archive':
             # Do not rescan the same archive while a previous bundle is still in flight.
-            return 0 if outstanding[key] else len(bucket)
-        return min(len(bucket), max(0, max_raw_per_project - outstanding[key]))
+            url = _archive_url(bucket[0][0]['project'], bucket[0][1]['commit'])
+            return 0 if url in archives else len(bucket)
+        # Consumption is independently round-robin (Store.claim_batch). Pending raw
+        # tasks occupy stock but do not consume the next registration turn.
+        return min(len(bucket), max_raw_per_project)
 
     available = {key: capacity(key, group) for key, group in groups.items()}
     turns = deque(sorted((key for key in groups if available[key]), key=outstanding.__getitem__))
@@ -120,7 +128,18 @@ def schedule(targets, rates, outstanding, batch_size, max_per_project, max_raw_p
             turns.append(key)
     # A short final slice may no longer justify an archive. Recheck the raw cap.
     limits = {key: capacity(key, groups[key][:n]) for key, n in counts.items()}
-    return [groups[key][i] for key, i in chosen if i < limits[key]]
+    selected = [groups[key][i] for key, i in chosen if i < limits[key]]
+    if deferred is not None:
+        totals = Counter(identity(row)[1] for row, _ in targets)
+        causes = Counter()
+        for key, total in totals.items():
+            stock = min(total, max(0, max_per_project - outstanding[key]))
+            causes['stock_limit'] += total - stock
+            causes['other_scope'] += stock - len(groups[key])
+            causes['archive_inflight' if not available[key] else 'raw_turn'] += len(groups[key]) - available[key]
+            causes['batch_limit'] += available[key] - limits.get(key, 0)
+        deferred.update({k: v for k, v in causes.items() if v})
+    return selected
 
 
 def write_targets(directory, targets):
@@ -149,13 +168,15 @@ def write_targets(directory, targets):
     return report
 
 
-def ledger(store, domain_rates=None, language_counts=None, outstanding=None, oversized=None):
+def ledger(store, domain_rates=None, language_counts=None, outstanding=None, oversized=None, archives=None):
     """Count each long exact body once, independent of pair review, screening or selection."""
     keys, credited = set(), set()
     tried, unique, domain_tried, domain_unique = Counter(), Counter(), Counter(), Counter()
     rows = store.query(
         'SELECT c.item_id,s.channel,s.project,c.native_key,c.attempts,c.text_id,c.domain,c.primary_language,'
-        """c.status,t.token_count,CASE WHEN (c.attempts>1 OR (c.attempts=1 AND c.status='queued'))
+        """c.status,t.token_count,CASE WHEN c.status IN ('queued','working')
+           AND c.url LIKE 'https://codeload.github.com/%%' THEN SUBSTRING_INDEX(c.url,'#',1) END AS archive_url,
+           CASE WHEN (c.attempts>1 OR (c.attempts=1 AND c.status='queued'))
            THEN (SELECT SUBSTRING_INDEX(JSON_UNQUOTE(JSON_EXTRACT(a.reason,'$.previous_url')),'#',1)
                  FROM data_review a WHERE a.item_id=c.item_id AND a.check_name='origin_transport'
                    AND a.result='queued' AND JSON_VALID(a.reason)
@@ -169,6 +190,8 @@ def ledger(store, domain_rates=None, language_counts=None, outstanding=None, ove
         keys.add(key)
         if outstanding is not None and row.get('status') in ('queued', 'working'):
             outstanding[key[1]] += 1
+        if archives is not None and row.get('archive_url'):
+            archives.add(row['archive_url'])
         if oversized is not None and row.get('oversized'):
             oversized.add(row['oversized'])
         if not row['attempts']:
@@ -189,10 +212,6 @@ def ledger(store, domain_rates=None, language_counts=None, outstanding=None, ove
     return keys, {p: unique[p] / n for p, n in tried.items()}
 
 
-# Rotate broad engineering topics instead of repeatedly selecting the search front page.
-TOPICS = [('database', 'Storage'), ('compiler', 'Developer Tools'), ('data-processing', 'Data Processing'),
-          ('distributed-systems', 'Distributed Systems'), ('scientific-computing', 'Scientific Computing'),
-          ('image-processing', 'Image Processing'), ('networking', 'Networking'), ('web-framework', 'Web Engineering')]
 NON_ENGINEERING = re.compile(
     r'(?:^|[-_./ ])(?:awesome|cheat[-_ ]?sheets?|tutorials?|bootcamp|interviews?|courses?|exercises?|'
     r'lessons?|learning|books?|roadmaps?|examples?|\d+[-_ ]?days|leetcode|homeworks?|coursework|'
@@ -211,27 +230,70 @@ def license_priority(row):
     return 2 if spdx.startswith(('GPL-', 'LGPL-', 'AGPL-')) else 1
 
 
-def search_page(cursor):
-    topic, domain = TOPICS[cursor % len(TOPICS)]
-    page = (cursor // len(TOPICS)) % 20 + 1
-    query = urlencode(dict(q=f'topic:{topic} is:public archived:false fork:false stars:>=100 size:5000..180000',
-                           sort='stars', order='desc', per_page=50, page=page))
+def search_page(request):
+    query = urlencode(dict(q=f'{request.query} is:public archived:false fork:false', sort='stars', order='desc',
+                           per_page=search_plan.PAGE_SIZE, page=request.page))
     result = json.loads(http_client.get_bytes('https://api.github.com/search/repositories?' + query))
-    return [dict(project=item['full_name'], domain=domain, language=item.get('language') or '',
-                 spdx=(item.get('license') or {}).get('spdx_id') or '') for item in result['items']
-            if isinstance(item, dict) and isinstance(item.get('full_name'), str)
-            and (not item.get('language') or item['language'] in LANGUAGES.values())
-            and not PROHIBITED.search(item['full_name'] + ' ' + ' '.join(item.get('topics') or []))
-            and not NON_ENGINEERING.search(item['full_name'])
-            and not NON_ENGINEERING.search(' '.join(item.get('topics') or []))
-            and not any(item.get(k) for k in ('fork', 'archived', 'private', 'disabled', 'mirror_url'))]
+    if not isinstance(result, dict) or not isinstance(result.get('items'), list) or result.get('incomplete_results'):
+        raise ValueError('Incomplete GitHub search response')
+    projects = []
+    for item in result['items']:
+        if not isinstance(item, dict) or not isinstance(item.get('full_name'), str):
+            continue
+        name = item['full_name']
+        topics = ' '.join(item.get('topics') or [])
+        if (item.get('language') and item['language'] not in LANGUAGES.values()
+                or PROHIBITED.search(name + ' ' + topics) or NON_ENGINEERING.search(name)
+                or NON_ENGINEERING.search(topics)
+                or any(item.get(k) for k in ('fork', 'archived', 'private', 'disabled', 'mirror_url'))):
+            continue
+        projects.append(dict(project=name, domain=request.domain, language=item.get('language') or '',
+                             spdx=(item.get('license') or {}).get('spdx_id') or ''))
+    # Page boundaries use the upstream item count before filtering.
+    more = (len(result['items']) == search_plan.PAGE_SIZE and
+            result.get('total_count', float('inf')) > request.page * search_plan.PAGE_SIZE)
+    return search_plan.Page(projects, more)
+
+
+def _refill_search(state, pool, relevant, errors, scans, diagnostics):
+    now = time.time()
+    request = scans.search_request if scans and scans.search else search_plan.next_request(state, now)
+    if request is None:
+        diagnostics['search_exhausted'] = True
+        return
+    diagnostics.update(search_query=request.query, search_page=request.page)
+    try:
+        page = scans.page(request) if scans else search_page(request)
+        if page is None:
+            return
+        previous = len(pool)
+        for row in page.projects:
+            if relevant(row):
+                current = pool.setdefault(row['project'].casefold(), row)
+                current.update({k: row[k] for k in ('spdx', 'language') if row.get(k)})
+        added = len(pool) - previous
+        search_plan.completed(state, request, page.more, added, time.time())
+        diagnostics.update(search_new=added, search_returned=len(page.projects))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        search_plan.failed(state, request, exc, time.time())
+        errors.append(dict(source='github_search', reason=str(exc)[:300], retry_at=state['retry_at']))
 
 
 def new_projects(output, seeds, excluded, count, search, errors, *, continuous=False, domain_rates=None,
                  diagnostics=None, catalog=(), language_counts=None, scans=None):
     """Persist unscanned search hits and cooldown across polling cycles and restarts."""
     path = output / 'search.json'
-    state = json.loads(path.read_bytes()) if path.exists() else dict(cursor=0, pending=[], retry_at=0)
+    state = dict(cursor=0, pending=[], retry_at=0)
+    if search and path.exists():
+        try:
+            state = json.loads(path.read_bytes())
+            search_plan.validate(state)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            # Preserve the caller's pending search leads for diagnosis. Other inputs can still run.
+            search = False
+            errors.append(dict(source=str(path), reason=str(exc)[:300]))
+            if diagnostics is not None:
+                diagnostics['search_unavailable'] = True
     def unused(row):
         p = row.get('project', '')
         return (isinstance(p, str) and re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9_.-]*/[a-zA-Z0-9_.-]+', p)
@@ -253,26 +315,18 @@ def new_projects(output, seeds, excluded, count, search, errors, *, continuous=F
 
     pool = {r['project'].casefold(): r for r in state['pending'] if relevant(r)} if search else {}
     reserve = max(24, 3 * count) if continuous else count
-    if (search and sum(license_priority(r) < 2 for r in pool.values()) < reserve
-            and time.time() >= state['retry_at']):
-        try:
-            page = scans.page(state['cursor']) if scans else search_page(state['cursor'])
-            if page is not None:
-                for row in page:
-                    if relevant(row):
-                        current = pool.setdefault(row['project'].casefold(), row)
-                        current.update({k: row[k] for k in ('spdx', 'language') if row.get(k)})
-                state['cursor'] += 1
-                state['retry_at'] = time.time() + 10
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            delay = getattr(exc, 'retry_after', None)
-            state['retry_at'] = time.time() + max(60, delay or 0)
-            errors.append(dict(source='github_search', reason=str(exc)[:300], retry_at=state['retry_at']))
     if search:
+        stats = diagnostics if diagnostics is not None else {}
+        if ((scans and scans.search) or
+                (len(pool) < 4 * reserve and sum(license_priority(r) < 2 for r in pool.values()) < reserve
+                 and time.time() >= state['retry_at'])):
+            _refill_search(state, pool, relevant, errors, scans, stats)
         state['pending'] = list(pool.values())
         _write_report(path, state)
-        if diagnostics is not None:
-            diagnostics.update(search_pending=len(pool), search_cursor=state['cursor'], search_retry_at=state['retry_at'])
+        stats.update(search_pending=len(pool), search_cursor=state['cursor'], search_retry_at=state['retry_at'],
+                     search_empty_pages=state.get('empty_pages', 0),
+                     search_ranges=len(search_plan.RANGES),
+                     search_cooling=sum(p.get('retry_at', 0) > time.time() for p in state.get('ranges', {}).values()))
     # Keep source hints even when a repository occurs on more than one list.
     # In-flight search hits must stay in search.json until their directory is published.
     active = {identity(dict(project=p, channel='GitHub', native_key=''))[1] for p in scans.jobs} if scans else set()
@@ -289,7 +343,9 @@ def new_projects(output, seeds, excluded, count, search, errors, *, continuous=F
                 if row.get(field):
                     entry[field] = row[field]
     if diagnostics is not None:
-        diagnostics['catalog_pending'] = sum(r['origin']=='catalog' for r in available.values())
+        sources = Counter(r.get('catalog_source', 'catalog') for r in available.values() if r['origin']=='catalog')
+        diagnostics['catalog_pending'] = sum(sources.values())
+        diagnostics['catalog_sources'] = dict(sources)
         diagnostics['copyleft_last'] = sum(license_priority(r)==2 for r in available.values())
     # Soft quotas spread a round across domains and known languages. Reuse free places.
     selected, domains, languages = [], Counter(), Counter()
@@ -312,7 +368,7 @@ def new_projects(output, seeds, excluded, count, search, errors, *, continuous=F
     return selected
 
 
-def scan(output, project, tree_source, errors, *, stop=None):
+def scan(output, project, tree_source, errors, *, stop=None, timing=None):
     """One upstream per scan. A rate-limited tree can use its own public pinned archive."""
     folder = output / 'inventory' / project['project'].casefold()
     folder.mkdir(parents=True, exist_ok=True)
@@ -330,13 +386,20 @@ def scan(output, project, tree_source, errors, *, stop=None):
     report = None
     for source in sources:
         # API workers may both need archive fallback. Keep archive scans serial.
+        waiting = time.monotonic() if source == 'archive' and timing is not None else None
         with _archive_scan if source == 'archive' else nullcontext():
+            if waiting is not None:
+                timing['archive_wait_s'] = round(time.monotonic() - waiting, 3)
             if stop and stop.is_set():
                 break
+            if timing is not None:
+                timing['tree_source'] = source
             report = discover(seeds, folder, tree_source=source, transport='raw',
                               limits=dict(main=0, small=0, large=0))
         stats = report['projects'][0]
-        for field in ('spdx', 'language', 'origin'):
+        if timing is not None:
+            timing['tree_source'] = stats.get('tree_source', source)
+        for field in ('spdx', 'language', 'origin', 'catalog_source'):
             if project.get(field):
                 stats[field] = project[field]
         if stats['status'] == 'complete':
@@ -381,20 +444,26 @@ _archive_scan = Lock()
 def _inspect(output, row, tree_source, stop):
     if stop and stop.is_set():
         return None
-    errors = []
+    errors, timing = [], dict(project=row['project'], tree_source=None)
+    started, before = time.monotonic(), http_client.stats(local=True)
     try:
-        folder = scan(output, row, 'api' if _requires_tree_api(row) else tree_source, errors, stop=stop)
+        folder = scan(output, row, 'api' if _requires_tree_api(row) else tree_source, errors,
+                      stop=stop, timing=timing)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         errors.append(dict(source=row['project'], reason=str(exc)[:300]))
         folder = None
-    return row, folder, errors
+    # Include pinning, retries and archive fallback, excluding time queued for a thread.
+    timing.update(seconds=round(time.monotonic() - started, 3),
+                  **{k: v - before[k] for k, v in http_client.stats(local=True).items()})
+    return row, folder, errors, timing
 
 
 def _record_scan(event, result):
     if not result:
         return
-    row, folder, errors = result
+    row, folder, errors, timing = result
     event['scanned'].append(row['project'])
+    event.setdefault('scan_timings', []).append(timing)
     event['errors'].extend(errors)
     if folder:
         event['completed_projects'] = event.get('completed_projects', 0) + 1
@@ -411,6 +480,7 @@ class RollingScans:
         self.jobs = {}
         self.lane = 0
         self.search = None
+        self.search_request = None
         self.wake = Event()
         self.before = http_client.stats()
 
@@ -419,9 +489,10 @@ class RollingScans:
         future.add_done_callback(lambda _: self.wake.set())
         return future
 
-    def page(self, cursor):
+    def page(self, request):
         if self.search is None:
-            self.search = self._submit(search_page, cursor)
+            self.search_request = request
+            self.search = self._submit(search_page, request)
         if self.search.done():
             future, self.search = self.search, None
             return future.result()
@@ -491,16 +562,16 @@ def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, 
         scans.collect(event)
     if stop and stop.is_set():
         return dict(event, status='stopped')
-    if queued >= low_water:
-        return dict(event, status='stocked')
     batches = output / 'batches'
     prior = sorted((p for p in batches.glob('*') if p.name.isdecimal()), key=lambda p: int(p.name))
     if prior and (prior[-1] / 'discovery.json').is_file():
         if not json.loads((prior[-1] / 'discovery.json').read_bytes())['registered']:
             return dict(event, status='resumed', **register_batch(store, prior[-1]))
+    if queued >= low_water:
+        return dict(event, status='stocked')
     domain_rates, language_counts = {}, Counter()
-    outstanding, oversized = Counter(), set()
-    keys, rates = ledger(store, domain_rates, language_counts, outstanding, oversized)
+    outstanding, oversized, archives = Counter(), set(), set()
+    keys, rates = ledger(store, domain_rates, language_counts, outstanding, oversized, archives)
     keys.update(history_keys([*history, *inventories]))
     known = {p for channel, p, _ in keys if channel == 'GitHub'}
     targets = []
@@ -525,8 +596,18 @@ def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, 
         if name in active:  # Its files may be between atomic publishes. Read after collect().
             continue
         known.add(identity(dict(project=name, channel='GitHub', native_key=''))[1])
-        saved = json.loads(report.read_bytes())
-        saved_project = saved['projects'][0]
+        try:
+            saved = json.loads(report.read_bytes())
+            saved_project = saved['projects'][0]
+            if not isinstance(saved_project['project'], str):
+                raise ValueError('Invalid inventory project')
+            if saved_project['status'] in ('truncated', 'duplicate'):
+                continue
+            if saved_project['status'] not in ('complete', 'error'):
+                raise ValueError('Invalid inventory status')
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+            event['errors'].append(dict(source=str(report), reason=str(exc)[:300]))
+            continue
         if (PROHIBITED.search(saved_project['project']) or
                 (saved_project.get('origin') in ('search', 'catalog') and NON_ENGINEERING.search(saved_project['project']))):
             event['excluded_projects'] = event.get('excluded_projects', 0) + 1
@@ -542,11 +623,17 @@ def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, 
             add(folder, saved)
 
     def choose():
-        return schedule(targets, rates, outstanding, batch_size, max_per_project, max_raw_per_project)
+        event['deferred_by_reason'] = {}
+        return schedule(targets, rates, outstanding, batch_size, max_per_project, max_raw_per_project,
+                        archives=archives, deferred=event['deferred_by_reason'])
 
     # Submit only into free slots. Never wait for discovery before releasing local stock.
     room = project_limit - len(active)
-    if room > 0 and (len(targets) < batch_size or len(choose()) < batch_size) and not (stop and stop.is_set()):
+    chosen = choose()
+    # A ready batch that covers the shortage needs no new requests. Recheck MySQL
+    # after registration, since another worker may drain it or a row may fail.
+    need_more = len(chosen) < batch_size and (not scans or queued + len(chosen) < low_water)
+    if room > 0 and need_more and not (stop and stop.is_set()):
         event['discovery'] = dict(tree_wait_seconds=round(http_client.github_wait('core'), 1))
         projects = retry[:1]
         if len(projects) < room:
@@ -578,6 +665,8 @@ def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, 
             else:
                 with ThreadPoolExecutor(max_workers=workers) as executor:
                     consume(executor.map(inspect_project, projects))
+            if projects:
+                chosen = choose()
     event['network'] = {k: v - before[k] for k, v in http_client.stats().items()}
     event['available'] = len(targets)
     if stop and stop.is_set():
@@ -587,12 +676,11 @@ def feed(store, output, *, history=(), inventories=(), seeds=None, search=True, 
             event['idle_reason'] = 'scanning'
         elif event['scanned']:
             event['idle_reason'] = 'no_new_files'
-        elif event['discovery'].get('search_retry_at', 0) > time.time():
+        elif event.get('discovery', {}).get('search_retry_at', 0) > time.time():
             event['idle_reason'] = 'search_wait'
         else:
             event['idle_reason'] = 'no_new_projects'
         return dict(event, status='empty')
-    chosen = choose()
     event['project_limits'] = dict(total=max_per_project, raw=max_raw_per_project)
     event['deferred_files'] = len(targets) - len(chosen)
     if not chosen:

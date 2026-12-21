@@ -1,6 +1,8 @@
 """Transport and queue faults. Synthetic responses only, no public network."""
 import io
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import os
@@ -216,12 +218,14 @@ class RetryTests(unittest.TestCase):
         self.assertTrue(row['url'].startswith('https://codeload.github.com/'))
 
     def test_unscoped_claim_rotates_preexisting_sources_without_splitting_archive(self):
-        a = self.register('first.py')
-        b = self.register('second.py')
+        # Replenishing a deep queue must respect the next repository's turn
+        # as well as older files from the same repository.
+        stock = [self.register(f'old-{n}.py') for n in range(14)]
+        original = self.project
         self.project += '-other'
         c = self.register('third.py', archive=True)
         d = self.register('last.py', archive=True)
-        sources = {r['source_id'] for r in self.db.items([a,b,c,d])}
+        sources = {r['source_id'] for r in self.db.items([*stock, c, d])}
         real_query = self.db.query
         def isolated(sql, args=()):
             if sql.startswith('SELECT source_id, MIN(item_id)'):
@@ -229,11 +233,41 @@ class RetryTests(unittest.TestCase):
                 args = tuple(sources)
             return real_query(sql,args)
         with patch.object(self.db, 'query', side_effect=isolated):
-            for expected in ([a], [c,d], [b]):
+            first, = self.db.claim_batch(None, 'round-robin')
+            self.assertEqual(first['item_id'], stock[0])
+            self.project = original
+            newcomer = self.register('new.py')
+            self.db.finish(first, 'rejected', 'fixture')
+            for expected in [[c, d]] + [[item] for item in stock[1:] + [newcomer]]:
                 got = self.db.claim_batch(None, 'round-robin')
                 self.assertEqual([r['item_id'] for r in got], expected)
                 for row in got:
                     self.db.finish(row, 'rejected', 'fixture')
+
+    def test_expired_archive_is_taken_over_whole_by_one_of_two_workers(self):
+        ids = [self.register(f'pack-{n}.py', archive=True) for n in range(16)]
+        original = self.db.claim_batch(ids, 'expired')
+        self.assertEqual([r['item_id'] for r in original], ids)
+        self.db.execute('UPDATE data_candidate SET lease_until=NOW(6)-INTERVAL 1 SECOND '
+                        'WHERE item_id IN %s', (ids,))
+        ready = threading.Barrier(2)
+
+        def resume(worker):
+            with closing(Store()) as db:
+                ready.wait(timeout=5)
+                return db.claim_batch(ids, worker)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            groups = list(pool.map(resume, ('left', 'right')))
+        self.assertEqual(sorted(map(len, groups)), [0, len(ids)])
+        resumed = groups[0] or groups[1]
+        self.assertEqual([row['item_id'] for row in resumed], ids)
+        with self.assertRaises(TaskOwnershipError):
+            self.db.finish(original[0], 'failed', 'stale writer')
+        for row in resumed:
+            self.db.finish(row, 'rejected', 'fixture')
+            self.assertEqual([a['outcome'] for a in self.history(row['item_id'])],
+                             ['interrupted', 'rejected'])
 
     def test_archive_one_request_one_deadline_and_retry_ceiling(self):
         ids = [self.register(key, archive=True) for key in ('one.py', 'two.py')]

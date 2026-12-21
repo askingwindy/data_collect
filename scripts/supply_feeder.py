@@ -1,6 +1,7 @@
 """Keep the existing queue supplied using pinned inventories and newly discovered public projects."""
 import argparse
 from contextlib import closing
+import fcntl
 import json
 from pathlib import Path
 import sys
@@ -11,7 +12,29 @@ if not __package__:
 from datacollect.store import Store
 from datacollect.supply_feeder import RollingScans, feed
 from datacollect.worker import stop_on_signal
-from scripts.catalog_projects import catalog_rows
+from scripts.catalog_projects import load_catalogs
+
+
+class Catalogs:
+    """Refresh local upstream indexes when a file is replaced, without rereading them on every poll."""
+    def __init__(self, paths):
+        self.paths = paths
+        self.signature = None
+        self.rows = []
+        self.errors = []
+
+    def read(self):
+        signature = []
+        for path in self.paths:
+            try:
+                st = path.stat()
+                signature.append((st.st_ino, st.st_size, st.st_mtime_ns))
+            except OSError:
+                signature.append(None)
+        if signature != self.signature:
+            self.rows, self.errors = load_catalogs(self.paths)
+            self.signature = signature
+        return self.rows
 
 
 def next_wait(event, interval):
@@ -55,30 +78,45 @@ def main():
     parser.add_argument('--inventory', type=Path, action='append', default=[], help='Replay unselected GitHub entries only')
     parser.add_argument('--seeds', type=Path, default=Path(__file__).resolve().parents[1]/'examples/feeder_projects.csv')
     parser.add_argument('--no-search', action='store_true', help='Skip GitHub search; use local seed projects')
-    parser.add_argument('--catalog', type=Path, help='Read additional GitHub homepages from a local Debian Sources.xz')
+    parser.add_argument('--catalog', type=Path, action='append', default=[],
+                        help='Local Debian Sources.xz or Homebrew formula.json, repeat for more indexes')
     parser.add_argument('--tree-source', choices=('auto','api','archive'), default='auto')
     parser.add_argument('--low-water', type=int, default=100)
     parser.add_argument('--batch-size', type=int, default=100)
     parser.add_argument('--project-limit', type=int, default=4)
     parser.add_argument('--max-per-project', type=int, default=128, help='Cap outstanding and new files per project')
-    parser.add_argument('--max-raw-per-project', type=int, default=12, help='Lower cap for single-file requests')
-    parser.add_argument('--scan-workers', type=int, choices=(1, 2), default=1,
+    parser.add_argument('--max-raw-per-project', type=int, default=12, help='Per-project raw registrations per turn')
+    parser.add_argument('--scan-workers', type=int, choices=(1, 2, 3, 4), default=1,
                         help='Concurrent tree scans per feeder. Archive cooldown fallback runs serially.')
     parser.add_argument('--reserve-minutes', type=float, default=3,
                         help='Fast polling threshold in minutes of estimated ready work')
     parser.add_argument('--min-bytes', type=int, default=100000)
     parser.add_argument('--interval', type=float, default=60,
                         help='Maximum poll seconds. A completed scan wakes the coordinator immediately.')
+    parser.add_argument('--stop-at-water', action='store_true',
+                        help='With --continuous, finish once the ready queue reaches --low-water')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--once', action='store_true', help='Check and register at most one batch (default)')
     mode.add_argument('--continuous', action='store_true')
     args = parser.parse_args()
+    if args.stop_at_water and not args.continuous:
+        parser.error('--stop-at-water requires --continuous')
     if min(args.low_water, args.batch_size, args.project_limit, args.min_bytes, args.interval, args.reserve_minutes,
            args.max_per_project, args.max_raw_per_project) <= 0:
         parser.error('Limits and interval must be positive')
     args.output.mkdir(parents=True, exist_ok=True)
+    # Protect the cursor and registration manifest even when launching the CLI directly.
+    with (args.output / 'feeder.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error('Another feeder is already using this output directory')
+        return run(args)
+
+
+def run(args):
     history = []
-    catalog = [dict(project=p, domain=d) for p,d in catalog_rows(args.catalog, set())] if args.catalog else []
+    catalogs = Catalogs(args.catalog)
     with stop_on_signal() as stop:
         scans = RollingScans(args.scan_workers, stop) if args.continuous else None
         try:
@@ -90,8 +128,10 @@ def main():
                                       seeds=args.seeds, search=not args.no_search, tree_source=args.tree_source,
                                       low_water=args.low_water, batch_size=args.batch_size, project_limit=args.project_limit,
                                       min_bytes=args.min_bytes, continuous=args.continuous, stop=stop,
-                                      catalog=catalog, scan_workers=args.scan_workers, max_per_project=args.max_per_project,
+                                      catalog=catalogs.read(), scan_workers=args.scan_workers, max_per_project=args.max_per_project,
                                       max_raw_per_project=args.max_raw_per_project, scans=scans)
+                        if catalogs.errors:
+                            result['errors'].extend(catalogs.errors)
                         if args.continuous and result['status'] != 'stopped':
                             read_queue(store, result, history, args.reserve_minutes)
                 except Exception as exc:
@@ -102,6 +142,8 @@ def main():
                 log_event(args.output, start, result)
                 if not scans:
                     return int(result['status'] == 'error' or bool(result.get('register_errors')))
+                if args.stop_at_water and result.get('queued_after', 0) >= args.low_water:
+                    break
                 if result['status'] == 'error':
                     stop.wait(args.interval)
                 else:

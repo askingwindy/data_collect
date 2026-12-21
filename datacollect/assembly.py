@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 import re
 from urllib.parse import quote
 
-from .source_filter import (DOCUMENTS, LANGUAGES, PR_FILE_LIMIT, clean_prose, content_reason,
+from .source_filter import (DOCUMENTS, LANGUAGES, PR_FILE_LIMIT, Mentions, clean_prose, content_reason,
                             language_for, normalize, path_reason, translation)
 from .text import anonymize, find_pii_candidates, unexplained_replacement
 
@@ -38,7 +38,6 @@ _MAJOR = {'torvalds/linux', 'kubernetes/kubernetes', 'pytorch/pytorch', 'tensorf
           'rust-lang/rust', 'golang/go', 'python/cpython', 'llvm/llvm-project', 'apache/kafka'}
 _PROJECT = re.compile(r'[a-zA-Z0-9-]+/[a-zA-Z0-9._-]+')
 _OID = re.compile(r'[a-f0-9]{40}')
-_MENTION = re.compile(r'(?<![\w@/])@([a-zA-Z0-9][a-zA-Z0-9-]{0,38})(?![\w/-])')
 
 
 class AssemblyRejected(ValueError):
@@ -119,8 +118,8 @@ def _prose_part(text, original=None):
 
 
 def _anonymize_parts(lines, aliases):
-    chunks, events = [], []
-    offset, note = 0, None
+    chunks, events, document_spans = [], [], []
+    offset, position, note = 0, 0, None
     for line in lines:
         part = line if isinstance(line, _AnonymizationPart) else _AnonymizationPart(line)
         if not part.text:
@@ -130,12 +129,16 @@ def _anonymize_parts(lines, aliases):
         for event in note['anonymization_events']:
             events.append(dict(event, line=event['line'] + start, end_line=event['end_line'] + start))
         rendered = value if part.fence is None else _fence(value, part.fence)
+        if part.fence is not None and part.language in DOCUMENTS:
+            begin = position + rendered.index('\n') + 1
+            document_spans.append([begin, begin + len(value)])
         chunks.append(rendered)
+        position += len(rendered) + 2
         offset += rendered.count('\n') + 2
     rendered = '\n\n'.join(chunks) + '\n'
     if '\x00' in rendered:
         raise ValueError('Invalid character in prose')
-    note.update(anonymization_events=events, semantic_change_review_required=any(
+    note.update(document_spans=document_spans, anonymization_events=events, semantic_change_review_required=any(
         event['context'] not in ('comment', 'prose') for event in events))
     return rendered, note
 
@@ -221,7 +224,7 @@ def _files(data):
     return included, skipped, sizes, language, dict(stats)
 
 
-def _write_files(lines, files, parts, *, base=None):
+def _write_files(lines, files, parts, mentions, *, base=None):
     for path, (body, f) in files.items():
         if base:
             parts.append(dict(role='file', path=path, url=base + quote(path)))
@@ -231,11 +234,13 @@ def _write_files(lines, files, parts, *, base=None):
             lines.append('### ' + path)
         ext = PurePosixPath(path).suffix[1:]
         language = language_for(path)
+        if language in DOCUMENTS:
+            body = mentions.document(body)
         plain = language in {'Markdown', 'Text'} and _prose_part(body, f['text']).prose
         lines.append(_AnonymizationPart(body, language, ext if re.fullmatch(r'[\w+-]+', ext) else '', plain))
 
 
-def _repo(data, url, files, skipped, sizes):
+def _repo(data, url, files, skipped, sizes, mentions):
     if not files:
         raise AssemblyRejected('No eligible repository files')
     project, sha = data['project'], data['sha']
@@ -245,7 +250,7 @@ def _repo(data, url, files, skipped, sizes):
     assets = sum(sizes[p] for p, why in skipped.items() if why == 'asset')
     directory = repo + '/\n' + '\n'.join('    ' + p for p in files)
     lines = ['# 仓库: ' + project, '## 目录结构（深度优先遍历顺序，即下文各文件的顺序）', _fence(directory)]
-    _write_files(lines, files, parts, base=f'https://github.com/{project}/blob/{sha}/')
+    _write_files(lines, files, parts, mentions, base=f'https://github.com/{project}/blob/{sha}/')
     assembly = dict(method='repo-level', description='按完整相对路径的 UTF-8 字节升序列出目录和文件全文。',
                     order='depth-first', files_included=len(parts), parts=parts,
                     coverage=kept/total, coverage_text=kept/(total-assets), asset_bytes=assets,
@@ -323,11 +328,20 @@ def _rounds(data, files, skipped, omissions):
         for patch in commit['patches']:
             initial.setdefault(patch['path'], patch.get('before'))
             latest[patch['path']] = patch
+    # For a merged branch tip, the last diff against its first parent may be
+    # the entire PR. An earlier change on the second parent can be discarded
+    # by conflict resolution without showing up in that first-parent diff.
+    tip = data['commits'][-1]
+    complete_merge = (len(data['commits']) >= 2 and data.get('merge_sha') == tip['sha']
+                      and tip.get('second_parent') == data['commits'][-2]['sha']
+                      and _OID.fullmatch(tip.get('parent') or '')
+                      and tip['parent'] != tip['second_parent']
+                      and {p['path'] for p in tip['patches']} == set(final))
     for path, patch in latest.items():
         removed = patch.get('status') in ('removed', 'deleted')
         item = final.get(path)
         if not item:
-            if not removed and not patch.get('merge_parent_sync') and not (
+            if not complete_merge and not removed and not patch.get('merge_parent_sync') and not (
                     initial[path] and initial[path] == patch.get('after')):
                 raise ValueError('Missing PR file at HEAD')
         elif removed != (item.get('status') == 'removed') or (
@@ -342,7 +356,7 @@ def _rounds(data, files, skipped, omissions):
     return rounds, dict(changes), filtered
 
 
-def _pr(data, url, files, skipped, users):
+def _pr(data, url, files, skipped, mentions):
     number, project = data['number'], data['project']
     key = f'pull/{number}'
     if (not data.get('merged_at') or data.get('merged') is False
@@ -353,35 +367,41 @@ def _pr(data, url, files, skipped, users):
         raise ValueError('Missing critical PR context')
     omitted.extend(dict(role='post-file', path=p, why=why) for p, why in skipped.items())
     rounds, changes, filtered = _rounds(data, files, skipped, omitted)
+    # A reviewer may appear in a bot's summary before their own review. Do not
+    # preallocate aliases here: keep numbering in the original rendering order.
+    participants = {item['author'].lower() for group in (
+        [data], data['comments'], data['reviews'], data['review_comments'], data['issues'],
+        *(issue['comments'] for issue in data['issues'])) for item in group if item.get('author')}
 
-    def author(login):
-        if not login:
-            return None
-        return users.setdefault(login.lower(), f'ANON_USER_{len(users)+1}')
-
-    def prose(body):
-        result = clean_prose(body, discussion=True,
-                             mention=lambda line: _MENTION.sub(lambda m: '@' + author(m[1]), line))
+    def prose(body, *, discussion=True):
+        result = mentions.document(clean_prose(body, discussion=True),
+                                   participants=participants if discussion else None)
         if unexplained_replacement(result):
             raise ValueError('Invalid encoding in PR text')
         return result
 
-    def comments(entries):
+    def comments(entries, heading=None):
         for c in sorted(entries, key=lambda item: _time(item['created_at'])):
-            body = prose(c['body'])
+            body = clean_prose(c['body'], discussion=True)
             if not body.strip():
                 continue
-            by = author(c.get('author'))
+            by = mentions.author(c.get('author'))
+            body = mentions.document(body, participants=participants)
+            if unexplained_replacement(body):
+                raise ValueError('Invalid encoding in PR comment')
+            if heading:
+                lines.append(heading)
+                heading = None
             lines.append('---\n' + (f'**{by}** ' if by else '') + f"({_day(c['created_at'])}):")
             if 'path' in c:
                 path = _path(c['path'])
                 lines.append(f'（针对 {path}）')
                 if c.get('diff_hunk') and path not in skipped and not path_reason(path) and (
                         (c['oid'], path) not in filtered):
-                    lines.append(_AnonymizationPart(normalize(c['diff_hunk']), fence='diff'))
+                    lines.append(_AnonymizationPart(mentions.patch(path, normalize(c['diff_hunk'])), fence='diff'))
             lines.append(_prose_part(body, c['body']))
 
-    pr_author = author(data.get('author'))
+    pr_author = mentions.author(data.get('author'))
     title = prose(data['title']).strip()
     if not title or '\n' in title:
         raise ValueError('Missing PR title')
@@ -406,7 +426,8 @@ def _pr(data, url, files, skipped, users):
         if issue['comments']:
             part['n'] = len(issue['comments'])
         parts.append(part)
-        lines.extend([_prose_part(f"### Issue #{n} — {prose(issue['title'])}", issue['title']), _prose_part(prose(issue['body']), issue['body'])])
+        lines.extend([_prose_part(f"### Issue #{n} — {prose(issue['title'])}", issue['title']),
+                      _prose_part(prose(issue['body']), issue['body'])])
         comments(issue['comments'])
     lines.extend(['## 变更说明', _prose_part(prose(data['body']), data['body'])])
     parts.append(dict(role='pr-body', path=key, url=url))
@@ -425,43 +446,51 @@ def _pr(data, url, files, skipped, users):
             if field == 'review_comments' and review['path'] not in (retained or {}):
                 retained = False
             grouped[oid if retained else None].append(dict(review, oid=oid))
-    if any(prose(c['body']).strip() for c in grouped[None]):
-        lines.append('## 评审讨论')
-        comments(grouped[None])
+    comments(grouped[None], '## 评审讨论')
     lines.append('## 变更轮次')
     for i, c in enumerate(data['commits'], 1):
         oid = c['sha']
-        message = prose(c['message'])
+        message = prose(c['message'], discussion=False)
         subject, _, rest = message.partition('\n')
-        lines.extend([_prose_part(f'### 第 {i} 轮' + (' — ' + subject if subject else ''), c['message']), _prose_part(rest, c['message'])])
+        lines.append(_prose_part(f'### 第 {i} 轮' + (' — ' + subject if subject else ''), c['message']))
+        trailers = mentions.commit_trailers(c['message'], rest)
+        if trailers:
+            prefix, signatures = trailers
+            # The renderer supplies two line breaks between nonempty parts.
+            if prefix[:-2]:
+                lines.append(_prose_part(prefix[:-2], c['message']))
+                prefix = ''
+            lines.append(_AnonymizationPart(prefix + signatures, prose=True))
+        else:
+            lines.append(_prose_part(rest, c['message']))
         parts.append(dict(role='commit', path=oid, desc=subject or None))
         if rounds[oid]:
-            patches = list(rounds[oid].values())
+            patches = [mentions.patch(path, diff) for path, diff in rounds[oid].items()]
             parts.append(dict(role='patch', path=oid, n=len(patches)))
             lines.append(_AnonymizationPart('\n'.join(diff.rstrip('\n') for diff in patches), fence='diff'))
-        if any(prose(entry['body']).strip() for entry in grouped[oid]):
-            lines.append('#### 本轮评审')
-            comments(grouped[oid])
+        comments(grouped[oid], '#### 本轮评审')
     if files:
         lines.append('## 变更后的文件')
-        _write_files(lines, files, parts)
+        _write_files(lines, files, parts, mentions)
     assembly = dict(method='pull-request', description='按问题、说明、讨论、提交及对应评审、末次变更文件组织。',
                     merged_date=_day(data['merged_at']), parts=parts, change_kinds=changes)
     if omitted:
         assembly.update(omitted_parts=omitted)
         assembly['description'] += f'省略 {len(omitted)} 项，原因逐项列于 omitted_parts。'
-    return lines, dict(source=f'GitHub PR: {project}#{number}', url=url, author=pr_author, assembly=assembly,
+    return lines, dict(retained_patches=[[sha, path] for sha, paths in rounds.items() for path in paths],
+                       source=f'GitHub PR: {project}#{number}', url=url, author=pr_author, assembly=assembly,
                        public_date=_day(data.get('created_at')))
 
 
 def _build(row, data):
     url = _source(data, row)
     files, skipped, sizes, language, stats = _files(data)
-    users, aliases = {}, {}
+    mentions, aliases = Mentions(data['project']), {}
     if data['kind'] == 'repo':
-        lines, fields = _repo(data, url, files, skipped, sizes)
+        lines, fields = _repo(data, url, files, skipped, sizes, mentions)
+        fields['retained_patches'] = []
     else:
-        lines, fields = _pr(data, url, files, skipped, users)
+        lines, fields = _pr(data, url, files, skipped, mentions)
     domain = _domain(data, row)
     fields.update(domain=domain, type=_type(data, domain, language), primary_language=language,
                   is_truncated=bool(fields['assembly'].get('omitted_parts')), file_stats=stats)
@@ -473,7 +502,7 @@ def _build(row, data):
     if find_pii_candidates(text) or find_pii_candidates(json.dumps(fields, ensure_ascii=False)):
         raise ValueError('Residual personal information in text or metadata')
     note.update(fields, denoising='Per-file filtering and mail/web cleanup outside source blocks',
-                anonymized_users=len(users))
+                anonymized_users=len(mentions.users), mention_review_required=mentions.review_required)
     return text, note
 
 

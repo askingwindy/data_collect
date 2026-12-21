@@ -11,6 +11,26 @@ from tests.assembly_fixtures import material, row_for
 
 
 class MergeEvidenceTests(unittest.TestCase):
+    def test_second_parent_change_discarded_only_for_verified_full_merge_diff(self):
+        data = material('pr')
+        data['merge_sha'] = data['sha']
+        last = data['commits'][0]
+        last.update(parent='c' * 40, second_parent='b' * 40)
+        earlier = dict(last['patches'][0], path='discarded.py', before='d' * 40, after='e' * 40)
+        data['commits'].insert(0, dict(sha='b' * 40, message='Earlier work', patches=[earlier]))
+
+        def render():
+            return build(row_for(data), json.dumps(data).encode())
+
+        self.assertIn(['b' * 40, 'discarded.py'], render()[1]['retained_patches'])
+        last['second_parent'] = 'd' * 40
+        with self.assertRaisesRegex(ValueError, 'Missing PR file'):
+            render()
+        last['second_parent'] = 'b' * 40
+        last['patches'].append(dict(earlier))
+        with self.assertRaisesRegex(ValueError, 'Missing PR file'):
+            render()
+
     def test_parent_import_is_not_pr_change_but_conflict_resolution_is(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -54,6 +74,7 @@ class MergeEvidenceTests(unittest.TestCase):
             changed = [dict(path='a.py', changeType='MODIFIED')]
             self.assertEqual(git('diff', '--name-only', upstream, head), 'a.py')
             cache.read(data, commits, changed)
+            self.assertEqual(data['commits'][-1]['second_parent'], upstream)
             merge = {p['path']: p for p in data['commits'][-1]['patches']}
             self.assertEqual(merge['only_main.py']['merge_parent_sync'], upstream)
             self.assertEqual(merge['only_main.py']['diff'], '')

@@ -6,6 +6,116 @@ from tests.test_assembly import render
 
 
 class StructuredAnonymization(unittest.TestCase):
+    def test_approval_owners_and_signing_status_keep_evidence_and_share_aliases(self):
+        data = material('pr')
+        data['author'] = 'sample-signer'
+        proof = 'https://github.com/demo/cache/pull/42#issuecomment-99'
+        owners = '- ~~[src/OWNERS](https://github.com/demo/cache/blob/main/src/OWNERS)~~'
+        message = ('This pull-request has been approved by: '
+                   f'*<a href="{proof}" title="Author self-approved">Sample-Signer</a>*, '
+                   f'*<a href="{proof}" title="Approved">future-reviewer</a>*\n'
+                   f'{owners} [sample-signer,future-reviewer]\n'
+                   'The committers have a signed CLA.<ul><li>:white_check_mark: '
+                   'login: Sample-Signer / name: Private Person (abcdef1)</li></ul>')
+        data['comments'] = [dict(author='robot', body=message, created_at='2020-01-01')]
+        data['reviews'] = [dict(author='future-reviewer', body='Approved.', created_at='2020-01-02',
+                                commit={'oid':data['sha']})]
+        text, note = render(data)
+        for name in ('sample-signer', 'future-reviewer', 'private person'):
+            self.assertNotIn(name, (text + str(note)).lower())
+        self.assertIn(f'<a href="{proof}" title="Author self-approved">ANON_USER_1</a>', text)
+        self.assertIn(f'<a href="{proof}" title="Approved">ANON_USER_3</a>', text)
+        self.assertIn(owners + ' [ANON_USER_1,ANON_USER_3]', text)
+        self.assertIn('**ANON_USER_3**', text)
+        self.assertIn(':white_check_mark: login: ANON_USER_1 / name: ANON_USER_1 (abcdef1)', text)
+        self.assertFalse(note['mention_review_required'])
+        self.assertEqual(render(data), (text, note))
+
+    def test_profile_labels_and_discussion_code_boundaries(self):
+        data = material('pr')
+        data['author'] = 'sample-signer'
+        url = 'https://github.com/sample-signer'
+        data['body'] = (f'[Private Person]({url}) and <a href="{url}">sample-signer</a>.\n'
+                        f'Contact {url}?tab=overview\nOrganization [demo](https://github.com/demo) @demo/team')
+        text, note = render(data)
+        self.assertNotIn('sample-signer', text)
+        self.assertNotIn('Private Person', text)
+        self.assertIn('ANON_USER_1 and ANON_USER_1.\nContact ANON_USER_1', text)
+        self.assertIn('Organization [demo](https://github.com/demo) @demo/team', text)
+        self.assertFalse(note['mention_review_required'])
+        example = f'print("{url}")'
+        data['body'] = f'```python\n{example}\n```'
+        data['commits'][0]['patches'][0]['diff'] += '+' + example + '\n'
+        text, note = render(data)
+        self.assertEqual(text.count(example), 2)
+        self.assertFalse(note['mention_review_required'])
+
+    def test_unknown_bot_fields_and_ambiguous_links_are_held(self):
+        for source in ('This pull-request has been approved by: *<a href="invalid">unknown</a>*',
+                       '- ~~[OWNERS](https://github.com/demo/cache/blob/main/OWNERS)~~ [unknown]',
+                       '<ul><li>login: missing / name: Unverified Person</li></ul>',
+                       '<a href="https://github.com/unknown">Unverified Person</a>'):
+            with self.subTest(source=source):
+                data = material('pr')
+                data['comments'] = [dict(author='robot', body=source, created_at='2020-01-01')]
+                self.assertTrue(render(data)[1]['mention_review_required'])
+
+    def test_commit_trailers_share_aliases_and_keep_roles_and_positions(self):
+        data = material('pr')
+        data['body'] = 'Discuss with @author or write to helper@example.org.'
+        message = ('Fix test\r\n\r\nKeep this explanation.\r\n\r\n'
+                   'Signed-off-by: Example Person <123+author@users.noreply.github.com>\r\n'
+                   'Co-authored-by: Helper Name <helper@example.org>\r\n'
+                   'Reviewed-by: Helper Name <helper@example.org>')
+        data['commits'][0]['message'] = message
+        text, note = render(data)
+        self.assertEqual(data['commits'][0]['message'], message)
+        for private in ('Example Person', 'Helper Name', 'helper@example.org', 'users.noreply.github.com'):
+            self.assertNotIn(private, text + str(note))
+        self.assertIn('Fix test\n\n\nKeep this explanation.\n\n'
+                      'Signed-off-by: ANON_USER_1 <ANON_EMAIL_2>\n'
+                      'Co-authored-by: ANON_USER_2 <ANON_EMAIL_1>\n'
+                      'Reviewed-by: ANON_USER_2 <ANON_EMAIL_1>\n\n', text)
+        self.assertFalse(note['semantic_change_review_required'])
+        self.assertEqual(note['anonymized_users'], 2)
+        self.assertEqual(note['anonymized_unique_values'], {'email': 2})
+        self.assertEqual(len(note['anonymization_events']), 4)
+        for event in note['anonymization_events']:
+            self.assertEqual(event['context'], 'prose')
+            self.assertIn('ANON_EMAIL_', text.splitlines()[event['line'] - 1])
+        data['commits'][0]['message'] += '\r\n'
+        self.assertEqual(render(data), (text, note))
+
+    def test_short_commit_and_other_contexts_remain_separate(self):
+        data = material('pr')
+        signature = 'Signed-off-by: Helper Name <helper@example.org>'
+        data['commits'][0]['message'] = 'Fix test\n\n' + signature
+        text, note = render(data)
+        self.assertIn('Fix test\n\n\nSigned-off-by: ANON_USER_2 <ANON_EMAIL_1>', text)
+        self.assertFalse(note['semantic_change_review_required'])
+        data['commits'][0]['patches'][0]['diff'] += '+' + signature + '\n'
+        _, note = render(data)
+        self.assertTrue(note['semantic_change_review_required'])
+        self.assertEqual([e['context'] for e in note['anonymization_events']], ['prose', 'uncertain'])
+
+    def test_trailer_lookalikes_remain_uncertain(self):
+        signature = 'Signed-off-by: Helper Name <helper@example.org>'
+        for message in (signature, 'Fix test\n' + signature, 'Fix test\n\n    ' + signature,
+                        'Fix test\n\n' + signature + '\nMore content', 'Fix test\n\n' + signature + ' extra',
+                        'Fix test\n\n' + signature + '\nCo-authored-by: invalid',
+                        'Fix test\n\n```text\n\n' + signature, 'Fix test\n\n```text\n\n' + signature + '\n```',
+                        'Copyright notice\n\n' + signature, 'Fix test\n\nSigned-off-by: Copyright <a@example.org>',
+                        'Fix test\n\n' + signature + '\n\n-- \nRemoved footer'):
+            with self.subTest(message=message):
+                data = material('pr')
+                data['commits'][0]['message'] = message
+                _, note = render(data)
+                self.assertTrue(note['semantic_change_review_required'])
+                self.assertEqual(note['anonymized_users'], 1)
+        data = material('pr')
+        data['body'] = 'Fix test\n\n' + signature
+        self.assertTrue(render(data)[1]['semantic_change_review_required'])
+
     def test_repository_uses_each_file_language_and_output_lines(self):
         data = material(text='# contact: author@example.org\nprint(1)\n')
         data['files'].append(dict(path='other.js', text='// Contact author@example.org\n'))
@@ -41,3 +151,114 @@ class StructuredAnonymization(unittest.TestCase):
         _, note = render(data)
         self.assertEqual(note['anonymization_events'][0]['context'], 'uncertain')
         self.assertTrue(note['semantic_change_review_required'])
+
+    def test_document_mentions_masked_and_spans_follow_rendered_text(self):
+        data = material(text='# 多字节联系人 developer@example.org\n')
+        data['files'].extend([
+            dict(path='manual.md', text='For design coordination see @ExampleMaintainer in the review thread.\n'
+                 'Email developer@example.org.\n```py\n@example_decorator\n```\n'),
+            dict(path='reference.rst', text='Discuss this with @examplemaintainer.'),
+        ])
+        text, note = render(data)
+        self.assertNotIn('examplemaintainer', text.lower())
+        self.assertEqual(text.count('@ANON_USER_1'), 2)
+        self.assertEqual(note['anonymized_users'], 1)
+        self.assertFalse(note['mention_review_required'])
+        docs = [text[start:end] for start, end in note['document_spans']]
+        self.assertEqual(docs, [
+            'For design coordination see @ANON_USER_1 in the review thread.\n'
+            'Email ANON_EMAIL_1.\n```py\n@example_decorator\n```\n',
+            'Discuss this with @ANON_USER_1.',
+        ])
+        self.assertEqual(note['retained_patches'], [])
+        self.assertEqual(render(data), (text, note))
+
+    def test_preserve_organization_package_annotation_examples_and_indented_code(self):
+        original = ('The organization @ProjectOrg supports @demo/team and @npm/package.\n'
+                    'See `@myDecorator`, @Override, @param value and @GetMapping("/users").\n'
+                    '    @other_annotation\n'
+                    '~~~java\n@CustomMapping\npublic class Service {}\n~~~\n'
+                    '<code>@keep_inline</code>\n')
+        data = material(text=original)
+        data['files'][0]['path'] = 'README.md'
+        text, note = render(data)
+        self.assertIn(original, text)
+        self.assertEqual(note['anonymized_users'], 0)
+        self.assertFalse(note['mention_review_required'])
+        data = material(text='See @demo for details.\n@MaybeDecorator\n')
+        data['files'][0]['path'] = 'manual.txt'
+        text, note = render(data)
+        self.assertIn('@demo', text)
+        self.assertIn('@MaybeDecorator', text)
+        self.assertTrue(note['mention_review_required'])
+
+    def test_profile_destination_inline_contact_and_parenthesized_role(self):
+        source = ('For design coordination see [@examplemaintainer](https://github.com/ExampleMaintainer) in the review thread.\n'
+                  'For design coordination see `@examplemaintainer` in the review thread.\n'
+                  'To discuss the limit, ping @examplemaintainer(lead reviewer).\n')
+        data = material('pr', text=source)
+        data['author'] = 'examplemaintainer'
+        data['files'][0]['path'] = 'manual.md'
+        data['commits'][0]['patches'][0].update(path='manual.md', diff='@@ -0,0 +1,3 @@\n' +
+                                               ''.join('+' + line for line in source.splitlines(True)))
+        text, note = render(data)
+        self.assertNotIn('examplemaintainer', text.lower())
+        self.assertEqual(text.count('@' + note['author']), 6)
+        self.assertIn('`@ANON_USER_1` in the review thread', text)
+        self.assertIn('ping @ANON_USER_1(lead reviewer)', text)
+        self.assertFalse(note['mention_review_required'])
+
+    def test_ambiguous_inline_and_mismatched_profiles_need_review(self):
+        for source in ('See `@someone`.', 'See `@SomeOne`.', 'Thanks [@someone](https://github.com/another).'):
+            data = material(text=source)
+            data['files'][0]['path'] = 'manual.md'
+            self.assertTrue(render(data)[1]['mention_review_required'])
+        source = ('Organization [@org](https://github.com/org) supports `@org/pkg`.\n'
+                  'Example `@custom`. @GetMapping("/users") and `@Override`.\n'
+                  '```md\nContact [@someone](https://github.com/someone)\n```\n')
+        data = material(text=source)
+        data['files'][0]['path'] = 'manual.md'
+        text, note = render(data)
+        self.assertIn(source, text)
+        self.assertFalse(note['mention_review_required'])
+
+    def test_one_alias_across_pr_body_author_review_patch_and_post_file(self):
+        data = material('pr', text='See @Alice for details.\n')
+        data['author'] = 'alice'
+        data['body'] = 'Please ask @ALICE and @bob.\n'
+        data['commits'][0]['message'] = 'Fix recommended by @Alice'
+        data['files'][0]['path'] = 'README.md'
+        patch = data['commits'][0]['patches'][0]
+        patch.update(path='README.md', diff='@@ -1 +1,4 @@\n-Ask @alice\n+See @Alice for details.\n'
+                     '+```py\n+@preserve\n+```\n')
+        data['review_comments'] = [dict(author='Bob', body='Confirmed with @alice.', created_at='2020-01-02',
+                                        originalCommit={'oid':data['sha']}, path='README.md',
+                                        diff_hunk='@@ -1 +1 @@\n+Ask @alice\n')]
+        text, note = render(data)
+        self.assertNotIn('alice', text.lower())
+        self.assertNotIn('alice', str(note).lower())
+        self.assertNotIn('@bob', text.lower())
+        self.assertEqual(note['author'], 'ANON_USER_1')
+        self.assertIn('**ANON_USER_2**', text)
+        self.assertIn('+@preserve', text)
+        self.assertEqual(text.count('@ANON_USER_1'), 7)
+        self.assertEqual(note['retained_patches'], [[data['sha'], 'README.md']])
+        begin, end = note['document_spans'][0]
+        self.assertEqual(text[begin:end], 'See @ANON_USER_1 for details.\n')
+
+    def test_only_retained_rounds_reported_and_source_decorators_preserved(self):
+        data = material('pr')
+        data['commits'].insert(0, dict(sha='c'*40, message='Setup', patches=[
+            dict(path='a.py', diff='', why='oversize'),
+            dict(path='temporary.py', diff='@@ -0,0 +1,2 @@\n+# Consult @testcontact\n+@example\n',
+                 status='added')]))
+        data['commits'][1]['patches'].append(dict(path='temporary.py', status='removed',
+            diff='@@ -1,2 +0,0 @@\n-# Consult @testcontact\n-@example\n'))
+        text, note = render(data)
+        self.assertEqual(note['retained_patches'], [['c'*40, 'temporary.py'],
+                         [data['sha'], 'a.py'], [data['sha'], 'temporary.py']])
+        self.assertNotIn('@testcontact', text)
+        self.assertIn('+@example', text)
+        self.assertIn('-@example', text)
+        self.assertEqual(note['document_spans'], [])
+        self.assertNotIn('retained_patches', note['assembly'])

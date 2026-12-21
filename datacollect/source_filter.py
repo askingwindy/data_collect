@@ -3,7 +3,7 @@ import re
 from pathlib import PurePosixPath
 
 from .generated import generated_header
-from .text import unexplained_replacement
+from .text import EMAIL, unexplained_replacement
 
 
 PR_FILE_LIMIT = 500_000
@@ -124,7 +124,7 @@ _WEB = re.compile(r'<(?:nav|footer|header)\b[^>]*>.*?</(?:nav|footer|header)>|'
 _WEB_TAG = re.compile(r'</?(?:html|head|body|div|span|p|article|main|section|br|nav|footer|header)\b[^>]*>', re.I)
 
 
-def clean_prose(value, *, discussion=False, mention=None):
+def clean_prose(value, *, discussion=False):
     """Discard mail and web chrome outside code blocks. Keep quoted examples without reply headers."""
     lines = normalize(value or '').split('\n')
     kept, i, fence, reply = [], 0, '', False
@@ -169,13 +169,255 @@ def clean_prose(value, *, discussion=False, mention=None):
             line = _WEB.sub('', line)
             if discussion or re.match(r'^\s*</?(?:html|body|nav|header|footer|div|span|p)\b', line, re.I):
                 line = _WEB_TAG.sub('', line)
-        if mention:
-            # GitHub handles in prose are personal data. Inline code is literal.
-            chunks = re.split(r'(`+[^`]*`+)', line)
-            for pos in range(0, len(chunks), 2):
-                chunks[pos] = mention(chunks[pos])
-            line = ''.join(chunks)
         kept.append(line)
     if template:
         raise ValueError('Incomplete web template')
     return '\n'.join(kept).strip('\n') if discussion else '\n'.join(kept)
+
+
+_HANDLE = re.compile(r'(?<![A-Za-z0-9_.%+@/\\])@([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_/-])')
+_PROFILE = re.compile(r'\[(@[a-z0-9][a-z0-9_-]*)\]\(https?://(?:www\.)?github\.com/([a-z0-9_-]+)/?'
+                      r'(?:[?#][^\s)]*)?\)', re.I)
+_INLINE = re.compile(_PROFILE.pattern + r'|`+[^`\n]+`+|<(?:code|pre|script|style)\b[^>]*>.*?</(?:code|pre|script|style)>'
+                     r'|</?[a-z][\w:-]*(?:\s+[^>]*)?/?>|https?://[^\s<>]+', re.I)
+_ADDRESS = re.compile(r'(?i)\b(?:thanks(?: to)?|ask|contact|ping|cc|consult|reviewed by|discuss(?: this)? with)'
+                      r'\s*[:：,]?\s*$|(?:联系|感谢|咨询|请教)\s*$')
+_PERSON_ROLE = re.compile(r'(?i)\s*(?:in the (?:review thread|discussion)\b|\((?:lead |core )?'
+                          r'(?:reviewer|maintainer|contributor|author|维护者|作者)\))')
+_ANNOTATIONS = set('param params return returns throws throw see deprecated override example type author link '
+                   'todo license flow interface implements test property classmethod staticmethod dataclass '
+                   'abstractmethod nullable notnull suppresswarnings since inheritdoc media import keyframes '
+                   'font-face supports charset'.split())
+_ORGANIZATION = re.compile(r'(?i)\b(?:org|organization|organisation|team|package|scope)\s*[:=]?\s*$|(?:组织|团队)\s*$')
+_LITERAL = re.compile(r'(?i)<(pre|script|style|code)\b[^>]*>|^\s*#\+begin_(src|example)\b|^\\begin\{(verbatim|lstlisting)\}')
+_SIGNER = re.compile(r"(Signed-off-by|Co-authored-by|Reviewed-by|Acked-by|Tested-by|Reported-by|Suggested-by): "
+                     r"([\w][\w .,'’\-]{0,99}) <([^<>\s]+)>", re.I)
+_AMBIGUOUS_SIGNATURE = re.compile(
+    r'(?im)^(?:[ \t]*```|[ \t]*~~~|\+\+\+ |--- |@@ |diff --git |\s*#\+begin_)|'
+    r'<(?:pre|code|script|style)\b|"""|\x27{3}|\\begin\{|©|\b(?:copyright|SPDX|licen[cs]e|'
+    r'all rights reserved|attribution|example|sample|template)\b|版权|示例|样例')
+_NOREPLY = re.compile(r'(?:[0-9]+\+)?([a-z0-9]+(?:-[a-z0-9]+)*)@users\.noreply\.github\.com', re.I)
+_APPROVAL = re.compile(r'^This pull[- ]request has been approved by:\s*', re.I)
+_APPROVER = re.compile(
+    r'(<a href="https://github\.com/[\w.-]+/[\w.-]+/pull/\d+(?:#[\w-]*)?" '
+    r'title="(?:Author self-approved|Approved)">)(@?[\w-]+)</a>', re.I)
+_OWNERS = re.compile(r'\[(?:[^\]]*/)?OWNERS\]\([^)]+\)(?:~~)?\s+\[([^\]]+)\]\s*$')
+_CLA_SIGNER = re.compile(r'(<li>:[\w+-]+: login: )(@?[\w-]+)( / name: )[^<>\n]+?( \([0-9a-f]{7,40}\)</li>)', re.I)
+_PERSONAL_URL = r'https?://(?:www\.)?github\.com/([a-z0-9-]+)/?(?:[?#][^\s"\'<>)]*)?'
+_PERSONAL_LINK = re.compile(
+    r'\[([^\[\]]+)\]\(' + _PERSONAL_URL + r'\)|'
+    r'<a href=["\']' + _PERSONAL_URL + r'["\'][^>]*>([^<>]*)</a>|'
+    + _PERSONAL_URL + r'(?=$|[\s)>,!]|\.(?:\s|$))', re.I)
+
+
+class Mentions:
+    """One alias table per sample, shared by discussion, documents and diff hunks."""
+    def __init__(self, project):
+        self.owner = project.split('/')[0].lower()
+        self.users = {}
+        self.review_required = False
+
+    def author(self, login):
+        if not login:
+            return None
+        return self.users.setdefault(login.lower(), f'ANON_USER_{len(self.users)+1}')
+
+    def commit_trailers(self, original, rest):
+        """Only a complete, unchanged final paragraph of the original commit can qualify."""
+        if '<' not in rest or '@' not in rest:
+            return None
+        head, separator, tail = normalize(original).rstrip('\n').rpartition('\n\n')
+        if (not separator or not head.strip() or not rest.endswith('\n' + tail)
+                or _AMBIGUOUS_SIGNATURE.search(head)):
+            return None
+        signers = []
+        for line in tail.split('\n'):
+            m = _SIGNER.fullmatch(line)
+            if (not m or not any(c.isalpha() for c in m[2]) or not EMAIL.fullmatch(m[3])
+                    or re.search(r'(?i)\b(?:copyright|SPDX|licen[cs]e|all rights reserved)\b|版权', m[2])
+                    or '..' in m[3] or '%' in m[3]):
+                return None
+            signers.append((m[1], m[3]))
+        prefix = rest[:-len(tail)]
+        if prefix != '\n' and not prefix.endswith('\n\n'):
+            return None
+        # Allocate aliases only after validating the entire paragraph. Keep the
+        # email for the shared anonymizer, which records its final line and alias.
+        lines = []
+        for role, email in signers:
+            github = _NOREPLY.fullmatch(email)
+            by = self.author(github[1] if github else email)
+            lines.append(f'{role}: {by} <{email}>')
+        return prefix, '\n'.join(lines)
+
+    def _prose(self, line):
+        def mask(handle, before, after, *, linked=False, inline=False):
+            name = handle[1:].lower()
+            if (re.fullmatch(r'anon_user_[1-9]\d*', name)
+                    or _ORGANIZATION.search(before)
+                    or re.match(r'(?i)\s+(?:organi[sz]ation|team)\b|\s*(?:组织|团队)', after)):
+                return handle
+            addressed = _ADDRESS.search(before) or _PERSON_ROLE.match(after)
+            if not linked and name in _ANNOTATIONS and not (name == 'author' and name in self.users):
+                if addressed:
+                    self.review_required = True
+                return handle
+            if inline and not addressed:
+                if not (re.search(r'(?i)\b(?:example|annotation|decorator|syntax)\s*:?\s*$', before)
+                        or handle.endswith(('Decorator', 'Annotation', 'Mapping'))):
+                    self.review_required = True
+                return handle
+            if not linked and not addressed and (after.startswith('(') or re.match(r'\.\w+\s*\(', after)):
+                return handle
+            if name not in self.users:
+                if name == self.owner and f'@{name}/' in line.lower():
+                    return handle
+                if name == self.owner or (not linked and not before.strip() and not after.strip()):
+                    # Bare account vs. decorator, or personal vs. organizational owner.
+                    self.review_required = True
+                    return handle
+            if re.search(r'(?i)\bcopyright\b|SPDX-FileCopyrightText', line):
+                self.review_required = True
+            return '@' + self.author(name)
+
+        if '@' not in line:
+            return line
+
+        def plain(m):
+            return mask(m[0], m.string[:m.start()], m.string[m.end():])
+
+        chunks, pos = [], 0
+        for part in _INLINE.finditer(line):
+            chunks.append(_HANDLE.sub(plain, line[pos:part.start()]))
+            token = part[0]
+            if part[1]:
+                # Drop the identifying destination too, without inventing a profile URL.
+                if part[1][1:].lower() != part[2].lower():
+                    self.review_required = True
+                else:
+                    label = mask(part[1], line[:part.start()], line[part.end():], linked=True)
+                    if label != part[1]:
+                        token = label
+            elif token.startswith('`') and _HANDLE.fullmatch(handle := token.strip('`')):
+                label = mask(handle, line[:part.start()], line[part.end():], inline=True)
+                token = token.replace(handle, label)
+            chunks.append(token)
+            pos = part.end()
+        chunks.append(_HANDLE.sub(plain, line[pos:]))
+        return ''.join(chunks)
+
+    def _discussion(self, line, participants):
+        """Resolve unprefixed logins only in structured review fields or personal links."""
+        def account(value):
+            login = value.lstrip('@').lower()
+            if login not in participants:
+                self.review_required = True
+                return value
+            return self.author(login)
+
+        approval = _APPROVAL.match(line)
+        owners = _OWNERS.search(line) if 'OWNERS' in line else None
+        cla = 'login:' in line.lower() and ('name:' in line.lower() or 'cla' in line.lower())
+        if '`' in line or _LITERAL.search(line):
+            if approval or owners or cla or _PERSONAL_LINK.search(line):
+                self.review_required = True
+            return line
+        if approval:
+            rest = line[approval.end():]
+            if not re.fullmatch(r'\*?@\*?(?:,\s*\*?@\*?)*', _APPROVER.sub('@', rest)):
+                self.review_required = True
+            line = _APPROVER.sub(lambda m: m[1] + account(m[2]) + '</a>', line)
+        elif owners:
+            users = re.sub(r'[^,\s]+', lambda m: account(m[0]), owners[1])
+            line = line[:owners.start(1)] + users + line[owners.end(1):]
+        elif 'OWNERS]' in line and re.search(r'\)(?:~~)?\s+\[', line):
+            self.review_required = True
+        elif cla:
+            def signer(m):
+                by = account(m[2])
+                return m[1] + by + m[3] + by + m[4]
+
+            line, count = _CLA_SIGNER.subn(signer, line)
+            if not count or count != line.lower().count('<li>') or count != line.lower().count('login:'):
+                self.review_required = True
+
+        def profile(m):
+            label, login = m[1] or m[4], m[2] or m[3] or m[5]
+            if _ORGANIZATION.search(line[:m.start()]):
+                return m[0]
+            if login.lower() not in participants:
+                if not (m[1] and m[1].lower() == '@' + login.lower()):
+                    self.review_required = True
+                return m[0]
+            if label and label.startswith('@') and label[1:].lower() != login.lower():
+                self.review_required = True
+            return ('@' if label and label.startswith('@') else '') + account(login)
+
+        return _PERSONAL_LINK.sub(profile, line) if 'github.com/' in line.lower() else line
+
+    def _line(self, line, block, participants=None):
+        if block:
+            if block.startswith(('`', '~')):
+                closed = line.strip().startswith(block) and not line.strip().strip(block[0])
+            else:
+                end = line.lower().find(block)
+                closed = end >= 0
+                if closed:
+                    pos = end + len(block)
+                    line = line[:pos] + self._prose(line[pos:])
+            return line, '' if closed else block
+        marker = _FENCE.match(line)
+        if marker:
+            return line, marker[1]
+        if line.startswith(('    ', '\t')):
+            return line, ''
+        if participants is not None:
+            line = self._discussion(line, participants)
+        literal = _LITERAL.search(line)
+        if literal:
+            tag, org, tex = literal.groups()
+            end = (f'</{tag}>' if tag else f'#+end_{org}' if org else '\\end{' + tex + '}').lower()
+            if end not in line.lower():
+                return self._prose(line[:literal.start()]) + line[literal.start():], end
+        return self._prose(line), ''
+
+    def document(self, text, *, participants=None):
+        if '@' not in text and participants is None:
+            return text
+        lines, block = text.split('\n'), ''
+        for i, line in enumerate(lines):
+            lines[i], block = self._line(line, block, participants)
+        if block and _HANDLE.search(text):
+            self.review_required = True
+        return '\n'.join(lines)
+
+    def patch(self, path, diff):
+        if '@' not in diff.replace('@@', ''):
+            return diff
+        document = language_for(path) in DOCUMENTS
+        lines, blocks = diff.split('\n'), {'-':'', '+':''}
+        for i, value in enumerate(lines):
+            if value.startswith('@@'):
+                blocks = {'-':'', '+':''}
+                continue
+            if not value or value[0] not in '+- ' or value.startswith(('+++ ', '--- ')):
+                continue
+            prefix, line = value[0], value[1:]
+            if document:
+                # Old and new versions can enter and leave fenced blocks separately.
+                sides = ('-', '+') if prefix == ' ' else (prefix,)
+                values = []
+                for side in sides:
+                    masked, blocks[side] = self._line(line, blocks[side])
+                    values.append(masked)
+                if len(set(values)) > 1:
+                    self.review_required = True
+                else:
+                    lines[i] = prefix + values[0]
+            elif re.match(r'^\s*(?:#|//|/\*|\* |-- |<!--)', line):
+                lines[i] = prefix + self._prose(line)
+            elif _HANDLE.search(line):
+                # An isolated patch may lack the context to classify a source string.
+                if not re.match(r'^\s*@[\w.]+(?:\(.*\))?\s*$', line):
+                    self.review_required = True
+        return '\n'.join(lines)

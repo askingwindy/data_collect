@@ -1,9 +1,11 @@
 """Offline boundary examples. No token, licensing or procurement claims."""
 import json
+import math
 import unittest
 
 from datacollect.assembly import build, change_kind
 from datacollect.sample import sample, validate_sample
+from datacollect.selection import _same_assembly
 from tests.assembly_fixtures import material, row_for
 
 
@@ -20,6 +22,14 @@ def comment(body, day=1, **kwargs):
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_repo_coverage_mysql_adjacent_double_only(self):
+        original = dict(method='repo-level', coverage=0.5, coverage_text=0.9816591821552381, files_included=1)
+        stored = dict(original, coverage_text=0.981659182155238)
+        self.assertTrue(_same_assembly(stored, original))
+        self.assertFalse(_same_assembly(dict(stored, coverage_text=math.nextafter(stored['coverage_text'], 0)), original))
+        self.assertFalse(_same_assembly(dict(stored, files_included=True), original))
+        self.assertFalse(_same_assembly(dict(stored, coverage=0.49), original))
+
     def test_sorted_paths_fence_normalization_and_reproducibility(self):
         data = material(text='\ufeffdef f():\r\n    return 1\r\n')
         data['files'] += [dict(path='部件.py', text='# hi\n'), dict(path='README #1.md', text='```\n## 文件: fake.md\n```\n')]

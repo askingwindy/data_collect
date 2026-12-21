@@ -88,8 +88,8 @@ def public_project(repo):
     return name
 
 
-def inventory(project, cursor=None, line='both', *, errors=None):
-    """One stable page, ordered oldest first so new PRs do not shift existing pages."""
+def inventory(project, cursor=None, line='both', *, errors=None, page_info=None, newest_first=False):
+    """Enumerate one merged-PR page. The caller reconciles distinct numbers across pages."""
     owner, name = project_name(project).split('/')
     query = '''query($o:String!, $n:String!, $after:String) {
       repository(owner:$o,name:$n){''' + REPO + '''
@@ -97,36 +97,56 @@ def inventory(project, cursor=None, line='both', *, errors=None):
           ''' + PAGE + ''' nodes{number mergedAt headRefOid}
         }
       }}'''
+    if newest_first:
+        query = query.replace('direction:ASC', 'direction:DESC')
     if line == 'repo':
         repo = graphql('query($o:String!, $n:String!){repository(owner:$o,name:$n){' + REPO + '}}',
                        o=owner, n=name)['repository']
     else:
         repo = graphql(query, o=owner, n=name, after=cursor)['repository']
     project = public_project(repo)
+    if not isinstance(repo.get('id'), str) or not repo['id'].strip():
+        raise ValueError('Missing GitHub repository identity')
     rows = []
     if line != 'pr' and not cursor:
         rows.append(candidate(project, repo['defaultBranchRef']['target']['oid']))
+    if page_info is not None:
+        page_info.update(project=project, repo_id=repo['id'], total=0)
     if line == 'repo':
         return rows, None
     page = repo['pullRequests']
+    total = page['totalCount']
+    if type(total) is not int or total < 0:
+        raise ValueError('Invalid merged PR totalCount')
+    if page_info is not None:
+        page_info['total'] = total
+    numbers = set()
     for pr in page['nodes']:
-        if (not pr or not pr.get('mergedAt') or not SHA.fullmatch(pr.get('headRefOid') or '')
+        if (not isinstance(pr, dict) or not pr.get('mergedAt') or not SHA.fullmatch(pr.get('headRefOid') or '')
                 or type(pr.get('number')) is not int or pr['number'] < 1):
             if errors is None:
                 raise ValueError('Unverified merged PR in inventory')
-            errors.append(dict(project=project, number=(pr or {}).get('number'), cursor=cursor,
-                               error='Unverified merged PR in inventory'))
+            errors.append(dict(project=project, number=pr.get('number') if isinstance(pr, dict) else None,
+                               cursor=cursor, error='Unverified merged PR in inventory'))
             continue
-        rows.append(candidate(project, number=pr['number']))
-    return rows, next_cursor(page, cursor)
+        if pr['number'] not in numbers:
+            numbers.add(pr['number'])
+            rows.append(candidate(project, number=pr['number']))
+    # The stateful enumerator checks the entire cursor chain, including a
+    # repeated current cursor, after receiving this page's verified rows.
+    following = next_cursor(page, cursor if page_info is None else None)
+    if page_info is None and not cursor and not following and len(numbers) != total:
+        raise ValueError(f'Incomplete merged PR inventory: {len(numbers)} of {total}')
+    return rows, following
 
 
 def next_cursor(page, previous):
     info = page['pageInfo']
-    if not info['hasNextPage']:
+    if info['hasNextPage'] is False:
         return None
     cursor = info['endCursor']
-    if not cursor or cursor == previous or not page['nodes']:
+    if (info['hasNextPage'] is not True or not isinstance(cursor, str) or not cursor
+            or cursor == previous or not page['nodes']):
         raise ValueError('Incomplete GitHub pagination')
     return cursor
 
@@ -181,7 +201,8 @@ def pages(node, typename, field, body, counts):
         for item in current['nodes']:
             if not item:
                 raise ValueError(f'Missing GitHub {field} evidence')
-            identity = item.get('id') or item.get('path') or item['commit']['oid']
+            identity = ((item['path'], item.get('changeType')) if field == 'files'
+                        else item.get('id') or item['commit']['oid'])
             if identity in seen:
                 raise ValueError(f'Duplicate GitHub {field} entry')
             seen.add(identity)
@@ -204,13 +225,31 @@ def discussion(item):
     return entry
 
 
+def changed_paths(entries, expected):
+    """GitHub sometimes lists one type change as both DELETED and ADDED."""
+    files, replacements = {}, []
+    for entry in entries:
+        path = entry['path']
+        if path not in files:
+            files[path] = entry
+        elif {files[path]['changeType'], entry['changeType']} == {'DELETED', 'ADDED'}:
+            files[path] = dict(path=path, changeType='MODIFIED')
+            replacements.append(path)
+        else:
+            raise ValueError('Duplicate GitHub files entry')
+    if len(files) != expected:
+        raise ValueError('Missing PR HEAD commit or changed file evidence')
+    return list(files.values()), replacements
+
+
 def pull_material(pr, counts):
     if not pr['merged'] or not pr['mergedAt'] or pr['state'] != 'MERGED':
         raise ValueError('PR is not verified as merged')
     parts = {k: pages(pr, 'PullRequest', k, v, counts) for k, v in CONNECTIONS.items()}
     commits = [item['commit'] for item in parts['commits']]
-    if not commits or commits[-1]['oid'] != pr['headRefOid'] or len(parts['files']) != pr['changedFiles']:
+    if not commits or commits[-1]['oid'] != pr['headRefOid']:
         raise ValueError('Missing PR HEAD commit or changed file evidence')
+    files, replacements = changed_paths(parts['files'], pr['changedFiles'])
     issues, inline = [], []
     merge = (pr.get('mergeCommit') or {}).get('oid')
     for issue in parts['closingIssuesReferences']:
@@ -236,7 +275,9 @@ def pull_material(pr, counts):
                     merge_sha=merge, author=(pr['author'] or {}).get('login'), issues=issues,
                     comments=list(map(discussion, parts['comments'])), reviews=list(map(discussion, parts['reviews'])),
                     review_comments=inline)
-    return material, commits, parts['files']
+    if replacements:
+        material['replaced_paths'] = replacements
+    return material, commits, files
 
 
 def collect(store, row):

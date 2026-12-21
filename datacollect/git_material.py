@@ -11,7 +11,24 @@ from .github_native import SHA, project_name
 from .source_filter import PR_FILE_LIMIT, path_reason
 
 
-LICENSE = re.compile(r'(?:licen[cs]e|copying|copyright|notice)(?:[-._].*)?$', re.I)
+LICENSE = re.compile(r'(?:licen[cs]es?|copying|copyright|notice)(?:[-._].*)?$', re.I)
+
+
+def patch_ancestors(commits, retained=None):
+    """License directories for each side of a diff, including files absent at HEAD."""
+    directories = {}
+    for commit in commits:
+        sha, parent = commit['sha'], commit.get('parent')
+        for patch in commit['patches']:
+            path = patch['path']
+            if not patch.get('diff') or (retained is not None and (sha, path) not in retained):
+                continue
+            folders = {str(p) for p in PurePosixPath(path).parents}
+            if patch.get('status') not in ('removed', 'deleted'):
+                directories.setdefault(sha, set()).update(folders)
+            if parent and patch.get('status') != 'added':
+                directories.setdefault(parent, set()).update(folders)
+    return directories
 
 
 class GitObjects:
@@ -98,10 +115,21 @@ class GitObjects:
             return []
         entries, content = raw.split(b'\0\0', 1)
         fields = entries.split(b'\0')
-        chunks = re.split(rb'(?m)(?=^diff --git )', content)[1:]
+        chunks = iter(re.split(rb'(?m)(?=^diff --git )', content)[1:])
         changes, blobs = [], set()
-        for meta, name, diff in zip(fields[::2], fields[1::2], chunks, strict=True):
+        for meta, name in zip(fields[::2], fields[1::2], strict=True):
             old_mode, mode, old, new, status = meta.decode().lstrip(':').split()
+            diff = next(chunks, None)
+            if diff is None:
+                raise ValueError('Missing Git file patch')
+            if status == 'T':
+                # One raw type-change record has two patches, a delete and an add.
+                added = next(chunks, b'')
+                if (diff.partition(b'\n')[0] != added.partition(b'\n')[0]
+                        or b'\ndeleted file mode ' + old_mode.encode() + b'\n' not in diff
+                        or b'\nnew file mode ' + mode.encode() + b'\n' not in added):
+                    raise ValueError('Unpaired Git type change')
+                diff += added
             path = name.decode()
             change = dict(path=path, status={'A': 'added', 'D': 'removed'}.get(status, 'modified'),
                           before=old, after=new)
@@ -109,6 +137,8 @@ class GitObjects:
             if '160000' in (old_mode, mode):
                 why = 'submodule'
             else:
+                if '120000' in (old_mode, mode):
+                    why = 'symlink'
                 blobs.update(oid for oid in (old, new) if oid != '0' * 40)
             if b'\nBinary files ' in diff:
                 why = 'binary'
@@ -120,6 +150,8 @@ class GitObjects:
             if why:
                 change.update(why=why, diff='')
             changes.append(change)
+        if next(chunks, None) is not None:
+            raise ValueError('Unexpected extra Git file patch')
         sizes = self.sizes(sorted(blobs))
         for patch in changes:
             patch['size'] = max(sizes.get(patch[k], 0) for k in ('before', 'after'))
@@ -182,6 +214,26 @@ class GitObjects:
                     return dict(sha=commit, path=path, blob=oid, excerpt=readme['text'][:4096])
         return None
 
+    def patch_licenses(self, head, directories, licenses):
+        """Record grants differing from HEAD once per path and blob, bound to their revisions."""
+        known = {(entry['path'], entry['blob']) for entry in licenses}
+        extra = {}
+        for revision, folders in directories.items():
+            if revision == head:
+                continue
+            for entry in self.tree_entries(revision, folders):
+                meta, name = entry.split(b'\t', 1)
+                mode, kind, oid = meta.decode().split()
+                path = name.decode()
+                if (kind != 'blob' or not LICENSE.fullmatch(path.rsplit('/', 1)[-1])
+                        or (path, oid) in known):
+                    continue
+                grant = extra.setdefault((path, oid), dict(path=path, blob=oid, mode=mode, revisions=[]))
+                if mode == '120000':
+                    grant['why'] = 'symlink'
+                grant['revisions'].append(revision)
+        return list(extra.values())
+
     def read(self, source, commits, changed):
         head = source['sha']
         first = [c['parents']['nodes'][0]['oid'] if c['parents']['nodes'] else None for c in commits]
@@ -215,7 +267,12 @@ class GitObjects:
                         if change['path'] not in targets and change['path'].encode() not in different:
                             change.update(merge_parent_sync=other, diff='')
                 source['commits'].append(dict(sha=sha, parent=parent, message=commit['message'], patches=patches))
+                if len(ids) == 2:
+                    source['commits'][-1]['second_parent'] = ids[1]
             ancestors = {str(p) for path in targets for p in PurePosixPath(path).parents}
+            directories = patch_ancestors(source['commits'])
+            for folders in directories.values():
+                ancestors.update(folders)
         else:
             targets = ancestors = None
 
@@ -227,7 +284,7 @@ class GitObjects:
             mode, kind, oid = meta.decode().split()
             path = name.decode()
             selected = targets is None or path in targets
-            is_license = (mode.startswith('100') and LICENSE.fullmatch(path.rsplit('/', 1)[-1])
+            is_license = (kind == 'blob' and LICENSE.fullmatch(path.rsplit('/', 1)[-1])
                           and (ancestors is None or str(PurePosixPath(path).parent) in ancestors))
             if not selected and not is_license:
                 continue
@@ -244,10 +301,14 @@ class GitObjects:
                 record['why'] = why
             if kind == 'blob':
                 load.append(record)
+        if targets is not None:
+            source['patch_licenses'] = self.patch_licenses(head, directories, licenses)
+            load.extend(source['patch_licenses'])
         sizes = self.sizes(sorted({e['blob'] for e in load}))
         for entry in load:
             entry['size'] = sizes[entry['blob']]
-            if targets is not None and entry['size'] > PR_FILE_LIMIT and entry not in licenses:
+            if (targets is not None and entry['size'] > PR_FILE_LIMIT
+                    and entry not in licenses and 'revisions' not in entry):
                 entry['why'] = 'oversize'
         self.blobs([e for e in load if 'why' not in e])
         if targets is not None:

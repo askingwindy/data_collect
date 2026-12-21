@@ -354,6 +354,12 @@ class Store:
         if not plan:
             return None
         if plan.get('text_id'):
+            # The original source may have been recleaned after the digest lookup.
+            # Never attach a new source to a retired body outside the active index.
+            current = self.query('SELECT content_status FROM data_text WHERE text_id=%s FOR SHARE',
+                                 (plan['text_id'],))
+            if not current or current[0]['content_status'] == 'inactive':
+                raise ValueError('Matched text is no longer active after reprocessing')
             return plan['text_id']
         try:
             text_id = self.execute('INSERT INTO data_text(text_sha256,text_bytes,line_breaks,token_count,text_location) '
@@ -364,6 +370,8 @@ class Store:
                 raise
             # Current read sees a concurrent winner even under REPEATABLE READ.
             row = self.query('SELECT * FROM data_text WHERE text_sha256=%s FOR SHARE', (plan['text_sha256'],))[0]
+            if row['content_status'] == 'inactive':
+                raise ValueError('Matched text is no longer active after reprocessing')
             if any(row[k] != plan[k] for k in ('text_bytes','token_count','line_breaks','text_location')):
                 raise ValueError('Concurrent final text metadata differs')
             return row['text_id']

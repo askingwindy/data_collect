@@ -20,8 +20,8 @@ def page(*items, total=None, cursor=None):
                 pageInfo=dict(endCursor=cursor, hasNextPage=bool(cursor)))
 
 
-def repo(**kwargs):
-    return dict(nameWithOwner='Org/Fixture', isPrivate=False, isFork=False, isMirror=False,
+def repo(id='R_fixture', **kwargs):
+    return dict(id=id, nameWithOwner='Org/Fixture', isPrivate=False, isFork=False, isMirror=False,
                 defaultBranchRef={'target': {'oid': 'a' * 40}}, description='Source',
                 repositoryTopics={'nodes': []}, **kwargs)
 
@@ -32,30 +32,170 @@ def comment(key, **kwargs):
 
 
 class GitHubTests(unittest.TestCase):
+    def test_file_replacement_requires_two_opposite_events_and_net_count(self):
+        added = dict(path='icon.png', changeType='ADDED')
+        deleted = dict(added, changeType='DELETED')
+        for pair in ((added, deleted), (deleted, added)):
+            events = gh.pages(dict(files=page(*pair)), 'PullRequest', 'files', 'path changeType', {})
+            self.assertEqual(gh.changed_paths(events, 1), ([dict(added, changeType='MODIFIED')], ['icon.png']))
+            with self.assertRaises(ValueError):
+                gh.changed_paths(events, 2)
+        with self.assertRaises(ValueError):
+            gh.pages(dict(files=page(added, added)), 'PullRequest', 'files', 'path changeType', {})
+        with self.assertRaises(ValueError):
+            gh.changed_paths([added, dict(added, changeType='MODIFIED')], 1)
+
     def setUp(self):
         self.work = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch('builtins.print'))
 
     def test_inventory_skips_unverified_pr_resumes_and_keeps_completed_cursor(self):
         valid = dict(number=1, headRefOid='f' * 40, mergedAt='2021-01-02')
-        first = repo(pullRequests=page(valid, dict(valid, mergedAt=None, number=2), cursor='next'))
-        second = repo(pullRequests=page(dict(valid, number=3)))
+        first = repo(pullRequests=page(valid, dict(valid, mergedAt=None, number=2), total=3, cursor='next'))
+        second = repo(pullRequests=page(dict(valid, number=3), total=3))
+        repaired = repo(pullRequests=page(valid, dict(valid, number=2), dict(valid, number=3)))
         path = self.work / 'manifest.csv'
         seeds = self.work / 'projects.csv'
         seeds.write_text('project,domain\nORG/Fixture,Database\n')
         args = ['--projects-file', str(seeds), '--manifest', str(path),
                 '--state', str(self.work / 'state.json'), '--pages', '1']
-        with patch.object(gh, 'graphql', side_effect=[dict(repository=r) for r in [first, second, first]]) as api:
+        with patch.object(gh, 'graphql', side_effect=[dict(repository=r) for r in [first, second, repaired, first]]) as api:
             self.assertEqual(discover_github.main(args), 1)
-            self.assertEqual(discover_github.main(args), 0)
+            self.assertEqual(discover_github.main(args), 1)
             self.assertEqual(api.call_args.kwargs['after'], 'next')
             self.assertEqual(discover_github.main(args), 0)
-            self.assertEqual(api.call_count, 2)
+            self.assertIsNone(api.call_args.kwargs['after'])
+            self.assertEqual(discover_github.main(args), 0)
+            self.assertEqual(api.call_count, 3)
             self.assertEqual(discover_github.main(args + ['--refresh']), 1)
         rows = manifest(path)
         self.assertTrue(all(r['domain'] == 'Database' for r in rows))
-        self.assertEqual([row['native_key'] for row in rows], ['repo', 'pull/1', 'pull/3'])
+        self.assertEqual([row['native_key'] for row in rows], ['repo', 'pull/1', 'pull/3', 'pull/2'])
         self.assertTrue(all(r['project'] == 'org/fixture' and r['expected_bytes'] is None for r in rows))
+
+    def run_inventory(self, *pages, newest=False, register=False):
+        path = self.work / 'inventory.json'
+        args = ['--project', 'Org/Fixture', '--line', 'pr', '--pages', '1', '--state', str(path),
+                '--manifest', str(self.work / 'inventory.csv')]
+        if newest:
+            args.append('--newest-first')
+        if register:
+            args.append('--register')
+        updates = []
+        with patch.object(gh, 'graphql', side_effect=[dict(repository=repo(pullRequests=p)) for p in pages]) as api:
+            for _ in pages:
+                code = discover_github.main(args)
+                state = json.loads(path.read_text())
+                updates.append((code, state['cursors']['org/fixture'], state['progress']['org/fixture']['distinct']))
+        return updates, api.call_args_list
+
+    def test_terminal_page_short_and_partial_registration_are_retried(self):
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='b'*40)
+        two = dict(one, number=2)
+        three = dict(one, number=3)
+        db = Mock()
+        db.register_group.side_effect = [ValueError('split page'), [102], [103]]
+        db.register.side_effect = [101, ValueError('registration failed')]
+        with patch.object(discover_github, 'Store', return_value=db):
+            updates, calls = self.run_inventory(page(one, two, total=3), page(one, two, total=3),
+                                                page(one, two, three), register=True)
+        self.assertEqual(updates, [(1, '', 1), (1, '', 2), (0, None, 3)])
+        self.assertEqual([[r['native_key'] for r in c.args[0]] for c in db.register_group.call_args_list],
+                         [['pull/1', 'pull/2'], ['pull/2'], ['pull/3']])
+        self.assertEqual(len(manifest(self.work / 'inventory.csv')), 3)
+        self.assertTrue(all('direction:ASC' in c.args[0] for c in calls))
+
+    def test_duplicate_across_pages_cannot_mask_missing_number_and_total_growth(self):
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='b'*40)
+        two, three = dict(one, number=2), dict(one, number=3)
+        updates, calls = self.run_inventory(page(one, total=2, cursor='after-1'), page(one, total=2),
+                                            page(one, total=2, cursor='after-1'), page(two, three, total=3),
+                                            newest=True)
+        self.assertEqual(updates, [(0, 'after-1', 1), (1, '', 1), (0, 'after-1', 1), (0, None, 3)])
+        self.assertEqual([c.kwargs['after'] for c in calls], [None, 'after-1', None, 'after-1'])
+        self.assertTrue(all('direction:DESC' in c.args[0] for c in calls))
+        self.assertEqual(len(manifest(self.work / 'inventory.csv')), 3)
+
+    def test_shrinking_totals_require_a_fresh_pass_even_when_count_matches(self):
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='b'*40)
+        two, three = dict(one, number=2), dict(one, number=3)
+        updates, _ = self.run_inventory(page(one, total=3, cursor='next'), page(two, total=2), page(two, three))
+        self.assertEqual(updates, [(0, 'next', 1), (1, '', 2), (0, None, 2)])
+
+    def test_cross_run_cursor_cycle_reconciles_without_republishing(self):
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='b'*40)
+        two, three = dict(one, number=2), dict(one, number=3)
+        db = Mock()
+        db.register_group.side_effect = [[11], [12], [13]]
+        with patch.object(discover_github, 'Store', return_value=db):
+            updates, calls = self.run_inventory(page(one, total=3, cursor='A'), page(two, total=3, cursor='B'),
+                                                page(three, total=3, cursor='A'), page(one, total=3, cursor='A'),
+                                                page(two, total=3, cursor='A'), page(one, two, three),
+                                                register=True)
+        self.assertEqual(updates, [(0, 'A', 1), (0, 'B', 2), (1, '', 3),
+                                   (0, 'A', 1), (1, '', 2), (0, None, 3)])
+        self.assertEqual([c.kwargs['after'] for c in calls], [None, 'A', 'B', None, 'A', None])
+        self.assertEqual(db.register_group.call_count, 3)
+        self.assertEqual(len(manifest(self.work / 'inventory.csv')), 3)
+
+    def test_changed_repository_id_cannot_mix_pages_under_the_same_name(self):
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='b'*40)
+        first = repo(pullRequests=page(one, total=2, cursor='A'))
+        replaced = repo(id='R_new', pullRequests=page(dict(one, number=99), total=2))
+        second = repo(pullRequests=page(dict(one, number=2), total=2))
+        path = self.work / 'state.json'
+        csv = self.work / 'manifest.csv'
+        args = ['--project', 'org/fixture', '--line', 'pr', '--pages', '1', '--state', str(path),
+                '--manifest', str(csv)]
+        with patch.object(gh, 'graphql', side_effect=[dict(repository=r) for r in
+                          [first, replaced, replaced, second, replaced, replaced]]) as api:
+            self.assertEqual(discover_github.main(args), 0)
+            prior = path.read_bytes()
+            for _ in range(2):
+                self.assertEqual(discover_github.main(args), 1)
+                self.assertEqual(prior, path.read_bytes())
+            self.assertEqual(discover_github.main(args), 0)
+            self.assertEqual(discover_github.main(args + ['--refresh']), 1)
+            self.assertEqual(discover_github.main(args), 1)
+            self.assertEqual([c.kwargs['after'] for c in api.call_args_list], [None, 'A', 'A', 'A', None, None])
+        self.assertEqual([r['native_key'] for r in manifest(csv)], ['pull/1', 'pull/2'])
+
+    def test_registration_scope_distinguishes_socket_host_and_port(self):
+        for mode, socket, host, port, changed in [
+                ('dev', '/tmp/a.sock', '', '3306', {'DATACOLLECT_DB_SOCKET': '/tmp/b.sock'}),
+                ('prod', '', 'db1', '3306', {'DATACOLLECT_DB_HOST': 'db2'}),
+                ('prod', '', 'db1', '3306', {'DATACOLLECT_DB_PORT': '3307'})]:
+            path = self.work / 'state.json'
+            path.unlink(missing_ok=True)
+            args = ['--project', 'org/fixture', '--line', 'repo', '--register', '--state', str(path)]
+            db = Mock()
+            db.register_group.return_value = [11]
+            with patch.dict(os.environ, DATACOLLECT_MODE=mode, DATACOLLECT_DB_NAME='same',
+                            DATACOLLECT_DB_SOCKET=socket, DATACOLLECT_DB_HOST=host, DATACOLLECT_DB_PORT=port), \
+                    patch.object(discover_github, 'Store', return_value=db) as store, \
+                    patch.object(gh, 'graphql', return_value=dict(repository=repo())):
+                self.assertEqual(discover_github.main(args), 0)
+                with patch.dict(os.environ, changed), patch('sys.stderr'), self.assertRaises(SystemExit):
+                    discover_github.main(args)
+                store.assert_called_once()
+
+    def test_conflicting_registration_ids_never_complete_the_page(self):
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='b'*40)
+        both = page(one, dict(one, number=2))
+        db = Mock()
+        db.register_group.side_effect = [[12, 12], [12, 13]]
+        with patch.object(discover_github, 'Store', return_value=db):
+            updates, _ = self.run_inventory(both, both, register=True)
+        self.assertEqual(updates, [(1, '', 0), (0, None, 2)])
+
+    def test_cursor_alone_does_not_verify_completion_or_previous_pages(self):
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='b'*40)
+        state = self.work / 'inventory.json'
+        for cursor in (None, 'previous'):
+            state.write_text(json.dumps(dict(cursors={'org/fixture': cursor})))
+            updates, calls = self.run_inventory(page(one))
+            self.assertEqual(updates, [(0, None, 1)])
+            self.assertIsNone(calls[0].kwargs['after'])
 
     def test_collection_matches_real_git_tree_and_pr_head_without_network(self):
         local = self.work / 'origin'
@@ -69,6 +209,7 @@ class GitHubTests(unittest.TestCase):
         (local / 'LICENSE').write_text('Fixture license')
         (local / 'README.md').write_text('Database engine\n')
         (local / 'old.py').write_text('old = 1\n')
+        (local / 'icon.png').symlink_to('old.py')
         git('add', '.')
         git('commit', '-qm', 'initial')
         parent = git('rev-parse', 'HEAD')
@@ -77,6 +218,7 @@ class GitHubTests(unittest.TestCase):
         (local / 'src').mkdir()
         (local / 'src' / 'a b.py').write_text('new = 2\n')
         (local / 'src' / 'COPYING').write_text('Additional conditions')
+        (local / 'icon.png').unlink()
         (local / 'icon.png').write_bytes(b'\0\1')
         git('add', '-A')
         git('commit', '-qm', 'change')
@@ -98,7 +240,8 @@ class GitHubTests(unittest.TestCase):
                   closingIssuesReferences=page(witness, other),
                   commits=page(dict(commit=dict(oid=sha, parents=dict(nodes=[dict(oid=parent)]), message='change'))),
                   files=page(*[dict(path=p, changeType={'old.py': 'DELETED', 'README.md': 'MODIFIED'}.get(p, 'ADDED'))
-                               for p in ('old.py', 'src/a b.py', 'icon.png', 'src/COPYING', 'README.md')]))
+                               for p in ('old.py', 'src/a b.py', 'icon.png', 'src/COPYING', 'README.md')],
+                             dict(path='icon.png', changeType='DELETED')))
         store = Mock(work=self.work)
         api = [dict(repository=repo(pullRequest=pr)), dict(node=dict(comments=page(comment('four'), total=2))),
                dict(repository=repo())]
@@ -106,6 +249,7 @@ class GitHubTests(unittest.TestCase):
             row = dict(gh.candidate(project, number=4), attempt_id=2)
             raw, rights, proof = gh.collect(store, row)
             self.assertEqual(proof['sha'], sha)
+            self.assertEqual(json.loads(raw)['replaced_paths'], ['icon.png'])
             self.assertEqual(proof['license_paths'], ['LICENSE', 'src/COPYING'])
             self.assertEqual(rights, b'Fixture license')
             self.assertEqual([i['number'] for i in json.loads(raw)['issues']], [9])

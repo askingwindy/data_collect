@@ -7,6 +7,8 @@ from contextlib import closing, nullcontext
 from pathlib import Path
 import sys
 
+from pymysql import err
+
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -41,6 +43,31 @@ def save(path, state):
         temp.replace(path)
 
 
+def register_page(store, rows, errors):
+    """Report only successfully acknowledged identities; failed peers stay eligible to retry."""
+    if not rows or store is None:
+        return rows
+    try:
+        ids = store.register_group(rows)
+    except (ValueError, err.DataError, err.IntegrityError):
+        saved, ids = [], set()
+        for row in rows:
+            try:
+                item = store.register(row)
+                if type(item) is not int or item <= 0 or item in ids:
+                    raise ValueError('Missing or conflicting registration ID')
+                ids.add(item)
+                saved.append(row)
+            except (ValueError, err.DataError, err.IntegrityError) as exc:
+                errors.append(dict(project=row['project'], native_key=row['native_key'], error=str(exc)))
+        return saved
+    if (not isinstance(ids, (tuple, list)) or len(ids) != len(rows)
+            or any(type(item) is not int or item <= 0 for item in ids) or len(set(ids)) != len(rows)):
+        errors.append(dict(project=rows[0]['project'], error='Incomplete or conflicting GitHub registration results'))
+        return []
+    return rows
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--project', action='append', default=[], help='owner/repo, repeatable')
@@ -50,6 +77,7 @@ def main(argv=None):
     parser.add_argument('--search-ranges', action='store_true', help='Use built-in topic/language and size ranges')
     parser.add_argument('--search-pages', type=int, default=1, help='1 to 10 pages per query')
     parser.add_argument('--line', choices=['repo', 'pr', 'both'], default='both')
+    parser.add_argument('--newest-first', action='store_true', help='Order merged PRs by creation time descending')
     parser.add_argument('--pages', type=int, help='Maximum PR pages per project per run')
     parser.add_argument('--manifest', type=Path, help='Append discovery rows to this CSV')
     parser.add_argument('--register', action='store_true', help='Publish pages directly to the configured MySQL queue')
@@ -67,9 +95,18 @@ def main(argv=None):
     state = json.loads(args.state.read_text()) if args.state and args.state.exists() else {}
     scope = dict(line=args.line, manifest=str(args.manifest.resolve()) if args.manifest else None,
                  register=args.register, database=os.getenv('DATACOLLECT_DB_NAME') if args.register else None)
+    if args.register:
+        socket = os.getenv('DATACOLLECT_DB_SOCKET')
+        scope['mode'] = os.getenv('DATACOLLECT_MODE', 'dev')
+        scope['endpoint'] = (dict(socket=socket) if socket else
+                             dict(host=os.getenv('DATACOLLECT_DB_HOST'),
+                                  port=int(os.getenv('DATACOLLECT_DB_PORT', '3306'))))
+    if args.newest_first:
+        scope['newest_first'] = True
     if state.setdefault('scope', scope) != scope:
         parser.error('Discovery cursor belongs to another output scope')
     cursors = state.setdefault('cursors', {})
+    progress = state.setdefault('progress', {})
     labels = {}
     names = list(args.project)
     errors = []
@@ -106,28 +143,63 @@ def main(argv=None):
         args.manifest.parent.mkdir(parents=True, exist_ok=True)
         if args.manifest.exists() and args.manifest.stat().st_size:
             seen.update((row['project'], row['native_key']) for row in manifest(args.manifest))
-    totals = dict(repo=0, pr=0, manifest_new=0, pages=0)
+    totals = dict(repo=0, pr=0, registered=0, manifest_new=0, pages=0)
     with closing(Store()) if args.register else nullcontext() as store:
         for name in unique:
-            if name in cursors and cursors[name] is None and not args.refresh:
+            # Resume only if the count evidence is bound to a GitHub repository.
+            checkpoint = progress.get(name, {})
+            if not checkpoint.get('repo_id'):
+                checkpoint = {}
+            if cursors.get(name) is None and checkpoint.get('complete') and not args.refresh:
                 continue
-            cursor = cursors.get(name)
+            cursor = cursors.get(name) if checkpoint and not checkpoint.get('complete') else None
+            cursor = cursor or None
+            numbers = set(checkpoint.get('numbers', ()))
+            published = set(checkpoint.get('published', ()))
+            repo_saved = checkpoint.get('repo_saved', False)
+            dirty = checkpoint.get('dirty', False)
+            visited = set(checkpoint.get('visited', ()))
             try:
                 pages = 0
                 while True:
-                    rows, following = inventory(name, cursor, args.line, errors=errors)
+                    page = {}
+                    before = len(errors)
+                    rows, following = inventory(name, cursor, args.line, errors=errors, page_info=page,
+                                                newest_first=args.newest_first)
+                    if checkpoint and checkpoint['repo_id'] != page['repo_id']:
+                        # A deleted and re-created owner/name is a different repository.
+                        # Keep the original binding so a retry cannot mix the two.
+                        raise ValueError(f"GitHub repository identity changed from {checkpoint['repo_id']} "
+                                         f"to {page['repo_id']}")
+                    if checkpoint and checkpoint['project'] != page['project']:
+                        # A rename changes the native key. Previous acknowledgements
+                        # must not suppress registration in the new repository.
+                        numbers.clear()
+                        published.clear()
+                        repo_saved = False
+                        if cursor:
+                            cursors[name] = ''
+                            progress.pop(name, None)
+                            save(args.state, state)
+                            raise ValueError('Canonical repository changed during inventory')
+                    if cursor:
+                        visited.add(cursor)
+                    if following and following in visited:
+                        # Keep this page's good rows but reconcile from the beginning.
+                        errors.append(dict(project=name, error='GitHub cursor cycle', cursor=following))
+                        following = None
                     if name in labels:
                         for row in rows:
                             row['domain'] = labels[name]
-                    if store and rows:
-                        try:
-                            store.register_group(rows)
-                        except ValueError:
-                            for row in rows:
-                                try:
-                                    store.register(row)
-                                except ValueError as exc:
-                                    errors.append(dict(project=name, native_key=row['native_key'], error=str(exc)))
+                    current = {int(r['native_key'][5:]) for r in rows if r['kind'] == 'pr'}
+                    # A reconciliation pass must see the numbers again, but a successful
+                    # registration in a preceding pass need not be submitted a second time.
+                    needed = current - numbers - published
+                    pending = [r for r in rows if (not repo_saved if r['kind'] == 'repo' else
+                               int(r['native_key'][5:]) in needed)]
+                    saved = register_page(store, pending, errors)
+                    if store:
+                        totals['registered'] += len(saved)
                     if args.manifest:
                         with args.manifest.open('a', newline='', encoding='utf-8') as stream:
                             writer = csv.DictWriter(stream, FIELDS)
@@ -141,17 +213,63 @@ def main(argv=None):
                                     totals['manifest_new'] += 1
                             stream.flush()
                             os.fsync(stream.fileno())
-                    for row in rows:
+                    for row in saved:
                         totals[row['kind']] += 1
+                        if row['kind'] == 'repo':
+                            repo_saved = True
+                        else:
+                            numbers.add(int(row['native_key'][5:]))
+                    numbers.update(current & published)
+                    dirty |= len(errors) > before
                     pages += 1
                     totals['pages'] += 1
+                    total = page['total']
+                    previous_total = checkpoint.get('total')
+                    if cursor and previous_total is not None and total < previous_total:
+                        # An already counted number may have disappeared. A matching
+                        # count alone cannot prove which IDs remain on this pass.
+                        dirty = True
+                        errors.append(dict(project=name, error='Merged PR total decreased during enumeration',
+                                           previous_total=previous_total, total=total))
+                    # Reconcile against the latest total, not a stale first page. A
+                    # growing list can finish normally if all new numbers were seen.
+                    complete = (not following and not dirty and len(numbers) == total
+                                and (args.line == 'pr' or repo_saved))
+                    checkpoint = dict(project=page['project'], repo_id=page['repo_id'], total=total,
+                                      distinct=len(numbers), complete=complete)
                     cursor = following
+                    if not following and not complete:
+                        errors.append(dict(project=name, error='Incomplete merged PR inventory or registration',
+                                           total=total, distinct=len(numbers), repo_saved=repo_saved))
+                        # Start a fresh enumeration on the next invocation. Repeated
+                        # pages are idempotent and cannot inflate the verified count.
+                        cursor = ''
+                        published.update(numbers)
+                        numbers.clear()
+                        dirty = False
+                    if not complete:
+                        checkpoint.update(numbers=sorted(numbers), repo_saved=repo_saved, dirty=dirty)
+                        if cursor:
+                            checkpoint['visited'] = sorted(visited)
+                        if published:
+                            checkpoint['published'] = sorted(published)
+                    progress[name] = checkpoint
                     cursors[name] = cursor
                     save(args.state, state)
-                    print(json.dumps(dict(project=name, page_rows=len(rows), next_cursor=cursor)), flush=True)
+                    print(json.dumps(dict(project=name, page_rows=len(rows), next_cursor=cursor, total=total,
+                                          previous_total=previous_total, distinct=checkpoint['distinct'],
+                                          complete=complete)), flush=True)
                     if not cursor or pages == args.pages:
                         break
             except Exception as exc:
+                if not cursor and (not checkpoint or checkpoint.get('complete')):
+                    cursors[name] = ''
+                    if checkpoint:
+                        # Failed refresh: retry from page one, retaining the identity.
+                        progress[name] = dict(checkpoint, complete=False)
+                    else:
+                        progress.pop(name, None)
+                    save(args.state, state)
                 errors.append(dict(project=name, error=str(exc)[:500], cursor=cursor))
     print(json.dumps(dict(discovered=totals, errors=errors), ensure_ascii=False))
     return int(bool(errors))

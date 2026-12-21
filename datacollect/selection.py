@@ -1,5 +1,6 @@
 """Independent quality decisions and qualified full-text representative selection."""
 import json
+import math
 from dataclasses import dataclass
 from datetime import date
 from hashlib import sha256
@@ -26,6 +27,23 @@ def semantic_evidence(note):
     return {key: note.get(key) for key in ('semantic_change_review_required', 'anonymization_events')}
 
 
+def automatic_semantic_note(row):
+    """Only the original automatic cleaning observation, never a reviewer finding."""
+    if row['check_name'] != 'semantic_change' or row['result'] != 'hold':
+        return None
+    try:
+        proof = json.loads(row['reason'])
+        if not isinstance(proof, dict) or set(proof) != {'processing_note'}:
+            return None
+        note = proof['processing_note']
+        if (isinstance(note, dict) and note.get('semantic_change_review_required') is True
+                and note.get('anonymization_events')):
+            return note
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
 def review_state(store, item_id):
     rows = store.query('SELECT * FROM data_review WHERE item_id=%s ORDER BY review_id', (item_id,))
     return parse_review_state(rows, item_id)
@@ -36,6 +54,20 @@ def parse_review_state(rows, item_id):
     blockers = {r['review_id']: r for r in rows if blocking_review(r)}
     resolved, cutoff = set(), 0
     for row in rows:
+        if row['check_name'] == 'reprocess' and row['result'] == 'recomputed':
+            # Recleaning supersedes exactly one machine observation of the old
+            # text. Any outstanding new events have their own hold, never a pass.
+            try:
+                target = json.loads(row['reason'])['blocking_review_id']
+                previous = blockers[target]
+                if (type(target) is int and row['review_id'] > target and automatic_semantic_note(previous)
+                        and row['item_id'] == previous['item_id'] == item_id
+                        and (row['text_id'] is None or row['text_id'] != previous['text_id'])):
+                    resolved.add(target)
+                    cutoff = max(cutoff, row['review_id'])
+            except (ValueError, KeyError, TypeError):
+                pass
+            continue
         if row['check_name'] != 'hold_resolution' or row['result'] != 'resolved':
             continue
         try:
@@ -170,6 +202,21 @@ def checked_rights(store, row, decision=None):
     return digest
 
 
+def _same_assembly(saved, rebuilt):
+    # MySQL JSON can return an adjacent double after a round trip. Only
+    # repository coverage ratios are floating point. Keep every count exact.
+    if not isinstance(saved, dict):
+        return False
+    expected = dict(rebuilt)
+    if expected.get('method') == 'repo-level':
+        for key in ('coverage', 'coverage_text'):
+            value = saved.get(key)
+            if (type(value) is float and 0 <= value <= 1
+                    and math.nextafter(expected[key], value) == value):
+                expected[key] = value
+    return json.dumps(saved, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
 def rebuild(store, row, *, body=None, text=None):
     """Recreate the text and all emitted facts using only retained inputs."""
     if row['channel'] != 'GitHub' or row['kind'] not in ('repo', 'pr'):
@@ -213,8 +260,9 @@ def rebuild(store, row, *, body=None, text=None):
         if value != note[name]:
             raise ValueError('Source metadata differs from assembled material: ' + name)
     # MySQL may reorder JSON objects. Arrays and JSON scalar types still matter.
-    if any(k not in saved or json.dumps(v, sort_keys=True) != json.dumps(saved[k], sort_keys=True)
-           for k, v in note.items()):
+    if (not _same_assembly(saved.get('assembly'), note['assembly'])
+            or any(k not in saved or json.dumps(v, sort_keys=True) != json.dumps(saved[k], sort_keys=True)
+                   for k, v in note.items() if k != 'assembly')):
         raise ValueError('Processing evidence differs from reconstructed material')
     return rebuilt, note
 

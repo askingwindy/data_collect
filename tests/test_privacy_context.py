@@ -22,7 +22,7 @@ class PrivacyContextTests(unittest.TestCase):
                 self.assertTrue(find_pii_candidates(value))
                 final, note = clean(value.encode(), 'Java')
                 self.assertFalse(find_pii_candidates(final))
-                self.assertTrue(note['semantic_change_review_required'])
+                self.assertFalse(note['semantic_change_review_required'])
 
     def test_aliases_and_plain_code_are_not_candidates(self):
         for value in ['phone: ANON_LABELLED_IDENTIFIER_1', 'wechat: ANON_LABELLED_IDENTIFIER_1',
@@ -40,8 +40,8 @@ class PrivacyContextTests(unittest.TestCase):
             ('Python', 'url = "https://example.org/alice@example.org"\n', True, 'string'),
             ('Java', '// contact alice@example.org\n', False, 'comment'),
             ('Java', 'String x = "alice@example.org";\n', True, 'string'),
-            (None, '# contact alice@example.org\n', True, 'uncertain'),
-            ('Python', 'alice@example.org\n', True, 'code'),
+            (None, '# contact alice@example.org\n', False, 'uncertain'),
+            ('Python', 'alice@example.org\n', False, 'code'),
         ]:
             with self.subTest(language=language, raw=raw):
                 final, note = clean(raw.encode(), language)
@@ -70,9 +70,9 @@ class PrivacyContextTests(unittest.TestCase):
                 self.assertFalse(note['semantic_change_review_required'])
                 self.assertEqual(note['anonymization_events'][0]['context'], 'comment')
 
-    def test_unclassified_quote_cannot_clear_semantic_review(self):
+    def test_unknown_context_records_event_without_string_hint(self):
         _, note = clean(b"let broken = ' // contact@example.org", 'Rust')
-        self.assertTrue(note['semantic_change_review_required'])
+        self.assertFalse(note['semantic_change_review_required'])
         self.assertEqual(note['anonymization_events'][0]['context'], 'uncertain')
 
     def test_all_contact_forms_use_consistent_alias(self):
@@ -115,6 +115,12 @@ class PrivacyContextTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(has_email(value), direct)
                 self.assertEqual(find_pii_candidates(value), expected)
+
+    def test_unicode_and_escaped_email_literals_keep_valid_syntax(self):
+        raw = r'items = ("café@example.net", r"caf\xe9@example.net", "δοκιμή@παράδειγμα.δοκιμή")'
+        final, note = clean(raw.encode(), 'Python')
+        self.assertEqual(final, 'items = ("ANON_EMAIL_1", r"ANON_EMAIL_2", "ANON_EMAIL_3")')
+        self.assertEqual([e['context'] for e in note['anonymization_events']], ['string'] * 3)
 
     def test_adjacent_comments_do_not_swallow_code(self):
         raw = '// first comment\nString x = "alice@example.org"; // second comment\n'

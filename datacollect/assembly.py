@@ -112,9 +112,9 @@ class _AnonymizationPart:
 
 def _prose_part(text, original=None):
     # HTML or Markdown code may lose its delimiters during prose cleanup.
-    plain = not re.search(r"`|~~~|[<>]|::|(?m:^[ \t]*\||^(?: {4}|\t))",
+    plain = not re.search(r"`|~~~|<(?:code|pre)\b|::|(?m:^[ \t]*\||^(?: {4}|\t))",
                           text if original is None else original)
-    return _AnonymizationPart(text, prose=plain)
+    return _AnonymizationPart(text, 'Markdown', prose=plain)
 
 
 def _anonymize_parts(lines, aliases):
@@ -124,7 +124,8 @@ def _anonymize_parts(lines, aliases):
         part = line if isinstance(line, _AnonymizationPart) else _AnonymizationPart(line)
         if not part.text:
             continue
-        value, note = anonymize(part.text, part.language, aliases=aliases, plain_prose=part.prose)
+        language = 'Diff' if part.fence == 'diff' else part.language
+        value, note = anonymize(part.text, language, aliases=aliases, plain_prose=part.prose)
         start = offset + (part.fence is not None)
         for event in note['anonymization_events']:
             events.append(dict(event, line=event['line'] + start, end_line=event['end_line'] + start))
@@ -139,7 +140,7 @@ def _anonymize_parts(lines, aliases):
     if '\x00' in rendered:
         raise ValueError('Invalid character in prose')
     note.update(document_spans=document_spans, anonymization_events=events, semantic_change_review_required=any(
-        event['context'] not in ('comment', 'prose') for event in events))
+        event['context'] == 'string' for event in events))
     return rendered, note
 
 
@@ -193,7 +194,7 @@ def _files(data):
             body = normalize(raw)
             reason = content_reason(path, body)
             if language in DOCUMENTS - {'HTML', 'IPYNB'}:
-                body = clean_prose(body)
+                body = clean_prose(body, language=language)
             if not body.strip():
                 reason = 'empty'
             if size > 8192:
@@ -234,8 +235,14 @@ def _write_files(lines, files, parts, mentions, *, base=None):
             lines.append('### ' + path)
         ext = PurePosixPath(path).suffix[1:]
         language = language_for(path)
+        if (mentions.participants and PurePosixPath(path).stem.lower() in ('authors', 'contributors')
+                and any(line.strip().lower() in mentions.participants for line in body.splitlines())):
+            # A bare credit can be both a real name and a login. Preserve attribution for review.
+            mentions.review_required = True
         if language in DOCUMENTS:
-            body = mentions.document(body)
+            body = mentions.document(body, language=language)
+        else:
+            body = mentions.code(body, language)
         plain = language in {'Markdown', 'Text'} and _prose_part(body, f['text']).prose
         lines.append(_AnonymizationPart(body, language, ext if re.fullmatch(r'[\w+-]+', ext) else '', plain))
 
@@ -369,13 +376,13 @@ def _pr(data, url, files, skipped, mentions):
     rounds, changes, filtered = _rounds(data, files, skipped, omitted)
     # A reviewer may appear in a bot's summary before their own review. Do not
     # preallocate aliases here: keep numbering in the original rendering order.
-    participants = {item['author'].lower() for group in (
+    participants = mentions.participants = {item['author'].lower() for group in (
         [data], data['comments'], data['reviews'], data['review_comments'], data['issues'],
         *(issue['comments'] for issue in data['issues'])) for item in group if item.get('author')}
 
-    def prose(body, *, discussion=True):
+    def prose(body):
         result = mentions.document(clean_prose(body, discussion=True),
-                                   participants=participants if discussion else None)
+                                   participants=participants)
         if unexplained_replacement(result):
             raise ValueError('Invalid encoding in PR text')
         return result
@@ -450,19 +457,10 @@ def _pr(data, url, files, skipped, mentions):
     lines.append('## 变更轮次')
     for i, c in enumerate(data['commits'], 1):
         oid = c['sha']
-        message = prose(c['message'], discussion=False)
+        message = prose(c['message'])
         subject, _, rest = message.partition('\n')
         lines.append(_prose_part(f'### 第 {i} 轮' + (' — ' + subject if subject else ''), c['message']))
-        trailers = mentions.commit_trailers(c['message'], rest)
-        if trailers:
-            prefix, signatures = trailers
-            # The renderer supplies two line breaks between nonempty parts.
-            if prefix[:-2]:
-                lines.append(_prose_part(prefix[:-2], c['message']))
-                prefix = ''
-            lines.append(_AnonymizationPart(prefix + signatures, prose=True))
-        else:
-            lines.append(_prose_part(rest, c['message']))
+        lines.append(_prose_part(rest, c['message']))
         parts.append(dict(role='commit', path=oid, desc=subject or None))
         if rounds[oid]:
             patches = [mentions.patch(path, diff) for path, diff in rounds[oid].items()]

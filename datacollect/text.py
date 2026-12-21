@@ -24,7 +24,10 @@ def length_status(count):
     return 'pending_review'
 
 
-EMAIL = re.compile(r'(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w-]|\.[A-Za-z0-9])')
+EMAIL = re.compile(
+    r'(?<![\w.+-])(?:[\w.%+-]|\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|U[\da-fA-F]{8}))+(?:\[bot\])?'
+    r'@[\w.-]+\.[^\W\d_]{2,}(?![\w-]|\.\w)'
+)
 # Require contact context. A bare foo_at_bar_dot_baz can be a source identifier.
 CONTACT = re.compile(
     r'(?P<label>(?<!\w)\(|\b(?:contact|e-?mail):[ \t]*)'
@@ -281,7 +284,7 @@ def anonymize(text, language=None, *, aliases=None, plain_prose=False):
     matches = _pii_spans(text)
     masked, regions, error = context_scan(text, language) if matches and not plain_prose else ('', [], None)
     starts = offsets(text)
-    supported = language in {'Python', 'C', 'C++', 'Java', 'JavaScript', 'TypeScript', 'Go', 'Rust', 'Scala', 'C#'}
+    supported = language in {'Python', 'C', 'C++', 'Java', 'JavaScript', 'TypeScript', 'Go', 'Rust', 'Scala', 'C#', 'Diff', 'JSON'}
     pieces, previous, semantic = [], 0, False
     # Preserve the historical category/pattern priority for stable aliases.
     for _, _, category, identity, _ in matches:
@@ -294,6 +297,9 @@ def anonymize(text, language=None, *, aliases=None, plain_prose=False):
         context = next((r['kind'] for r in regions if r['start_offset'] <= a and r['end_offset'] >= b), 'code')
         if plain_prose:
             context = 'prose'
+        elif language in ('Markdown', 'Text', 'reStructuredText'):
+            if context != 'string' or not re.search(r'[=(,:]\s*["\x27]', text[text.rfind('\n', 0, a) + 1:a]):
+                context = 'prose'
         elif error or not supported or (context == 'comment' and re.search(r'https?:$', text[max(0, a - 500):a].split('\n')[-1].split('//')[0])):
             context = 'uncertain'
         # Attribution is not interchangeable with a conversational contact.
@@ -301,10 +307,14 @@ def anonymize(text, language=None, *, aliases=None, plain_prose=False):
         line = text[text.rfind('\n', 0, a) + 1:end if end >= 0 else len(text)]
         if re.search(r'(?i)\bcopyright\b|SPDX-FileCopyrightText', line):
             context = 'uncertain'
-        semantic = semantic or context not in ('comment', 'prose')
+        semantic = semantic or context == 'string'
         events.append(dict(line=line_at(starts, a), end_line=line_at(starts, b - 1), category=category,
                            context=context, percent_encoded=encoded))
-        pieces.extend((text[previous:a], replacements[key]))
+        replacement = replacements[key]
+        if context == 'code' and category == 'labelled_identifier' and identity.isdecimal():
+            # Unquoted numeric fields must remain numbers in JSON and source code.
+            replacement = replacement.rsplit('_', 1)[1]
+        pieces.extend((text[previous:a], replacement))
         previous = b
     pieces.append(text[previous:])
     return ''.join(pieces), {'normalization': 'UTF-8, BOM removed, CRLF/CR to LF; indentation preserved',

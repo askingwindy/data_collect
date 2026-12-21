@@ -85,36 +85,24 @@ class SelectionHoldTests(unittest.TestCase):
         self.quality(item)
         eligible(self.store, self.store.items([item])[0])
 
-    def test_process_semantic_hold_resolve_then_pass_and_new_hold_blocks_again(self):
-        item = self.fixture(raw=b'def f():\n    return "developer@example.org"\n')
-        with self.assertRaises(QualityHoldError): self.quality(item)
-        _, blocks, _ = review_state(self.store, item)
-        semantic = next(r for r in blocks if r['check_name']=='semantic_change')
-        resolve_hold(self.store, item, semantic['review_id'], 'semantic-reviewer', 'Reviewed string meaning and permitted replacement')
+    def test_string_hint_does_not_hold_or_duplicate_evidence(self):
+        item = self.fixture(raw=''.join(f'email_{i} = "person@example.org"\n' for i in range(1300)).encode())
+        reviews, blocks, _ = review_state(self.store, item)
+        self.assertFalse(blocks)
+        self.assertFalse(any(r['check_name'] == 'semantic_change' for r in reviews))
+        note = json.loads(self.store.items([item])[0]['processing_note'])
+        self.assertTrue(note['semantic_change_review_required'])
+        self.assertEqual(len(note['anonymization_events']), 1300)
         self.quality(item)
         eligible(self.store, self.store.items([item])[0])
         self.hold(item, 'hold', 'semantic_change')
         with self.assertRaises(QualityHoldError): self.quality(item)
 
-    def test_large_semantic_hold_preserves_every_anonymization_event(self):
-        item = self.fixture(raw=''.join(f'email_{i} = "person@example.org"\n' for i in range(1300)).encode())
-        _, blocks, _ = review_state(self.store, item)
-        semantic, = [r for r in blocks if r['check_name'] == 'semantic_change']
-        self.assertGreater(len(semantic['reason'].encode('utf-8')), 65535)
-        evidence = json.loads(semantic['reason'])['processing_note']
-        self.assertEqual(len(evidence['anonymization_events']), 1300)
-        note = json.loads(self.store.items([item])[0]['processing_note'])
-        self.assertEqual(evidence['anonymization_events'], note['anonymization_events'])
-        with self.assertRaises(QualityHoldError):
-            self.quality(item)
-        resolve_hold(self.store, item, semantic['review_id'], 'fixture-reviewer', 'Verified all fixture events')
-        self.quality(item)
-        eligible(self.store, self.store.items([item])[0])
-
     def test_semantic_risk_has_an_operable_evidence_resolution_path(self):
         item = self.fixture(raw=b'email = "person@example.org"\n')
         observation = record_semantic_review(self.store, item, 'reviewer', 'Semantic evidence')
         self.assertEqual(record_semantic_review(self.store, item, 'reviewer', 'See same evidence'), observation)
+        with self.assertRaises(QualityHoldError): self.quality(item)
         resolve_hold(self.store, item, observation['review_id'], 'reviewer', 'Meaning checked')
         self.quality(item)
         eligible(self.store, self.store.items([item])[0])

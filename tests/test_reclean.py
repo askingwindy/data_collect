@@ -13,7 +13,6 @@ from datacollect.github_native import candidate
 from datacollect.pipeline import process
 from datacollect.selection import QualityHoldError, eligible, review_state
 from datacollect.signature_index import active
-from datacollect.source_filter import Mentions
 from datacollect.store import Store
 from scripts.reclean import reclean
 from tests.assembly_fixtures import material
@@ -54,10 +53,18 @@ class RecleanTests(unittest.TestCase):
         item = self.db.register(candidate(self.project, number=number))
         raw = json.dumps(data).encode()
         # Reproduce the old mistake without keeping an older renderer in production.
-        with (patch.object(Mentions, 'commit_trailers', return_value=None),
-              patch.object(Mentions, '_discussion', side_effect=lambda line, participants: line)):
+        def historical(row, raw):
+            text, note = build(row, raw)
+            if discussion:
+                return text.replace('Thanks to ANON_USER_1', 'Thanks to https://github.com/author'), note
+            return text.replace('Signed-off-by: ANON_USER_2', 'Signed-off-by: Contributor'), dict(
+                note, semantic_change_review_required=True)
+        with patch('datacollect.assembly.build', side_effect=historical):
             process(self.db, self.db.claim([item], 'fixture'), self.counter,
                     lambda db, row: (raw, b'Fixture terms', dict(sha=data['sha'], license_path='LICENSE')))
+        if not discussion:
+            note = json.loads(self.db.items([item])[0]['processing_note'])
+            self.db.event(item, 'semantic_change', 'hold', json.dumps(dict(processing_note=note)))
         return item
 
     def test_only_pending_or_short_unassigned_objects_can_change(self):

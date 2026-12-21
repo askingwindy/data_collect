@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from datacollect.assembly import build
 from datacollect.git_material import GitObjects
@@ -73,7 +74,10 @@ class MergeEvidenceTests(unittest.TestCase):
             ]
             changed = [dict(path='a.py', changeType='MODIFIED')]
             self.assertEqual(git('diff', '--name-only', upstream, head), 'a.py')
-            cache.read(data, commits, changed)
+            with patch.object(cache, 'tree_entries', wraps=cache.tree_entries) as inventory:
+                cache.read(data, commits, changed)
+            inventory.assert_called_once_with(head, {'.'})
+            self.assertEqual([e['path'] for e in data['licenses']], ['LICENSE'])
             self.assertEqual(data['commits'][-1]['second_parent'], upstream)
             merge = {p['path']: p for p in data['commits'][-1]['patches']}
             self.assertEqual(merge['only_main.py']['merge_parent_sync'], upstream)

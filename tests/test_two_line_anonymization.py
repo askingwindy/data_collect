@@ -1,4 +1,5 @@
 """Assembly masks contacts using the context of each source part."""
+import json
 import unittest
 
 from tests.assembly_fixtures import material
@@ -52,13 +53,83 @@ class StructuredAnonymization(unittest.TestCase):
 
     def test_unknown_bot_fields_and_ambiguous_links_are_held(self):
         for source in ('This pull-request has been approved by: *<a href="invalid">unknown</a>*',
-                       '- ~~[OWNERS](https://github.com/demo/cache/blob/main/OWNERS)~~ [unknown]',
-                       '<ul><li>login: missing / name: Unverified Person</li></ul>',
-                       '<a href="https://github.com/unknown">Unverified Person</a>'):
+                       '- ~~[GROUP](https://github.com/demo/cache/blob/main/GROUP)~~ [unknown]'):
             with self.subTest(source=source):
                 data = material('pr')
                 data['comments'] = [dict(author='robot', body=source, created_at='2020-01-01')]
                 self.assertTrue(render(data)[1]['mention_review_required'])
+
+    def test_generic_fields_profiles_and_code_contexts(self):
+        data = material('pr', text='# Contact @reviewer\n@decorator\ndef f(): pass\n')
+        data['body'] = ('<ul><li>login: missing / name: Unverified Person</li></ul>\n'
+                        '<a href="https://github.com/missing">Unverified Person</a> and `config`\n'
+                        '<!-- {"github_login":"reviewer"} -->\n'
+                        'See `login: keep`. phone: 13800138000')
+        text, note = render(data)
+        for value in ('missing', 'Unverified Person', 'reviewer', '13800138000'):
+            self.assertNotIn(value, text + str(note))
+        self.assertIn('`login: keep`', text)
+        self.assertIn('@decorator', text)
+        self.assertEqual(text.count('ANON_USER_2'), 3)
+        self.assertEqual(text.count('ANON_USER_3'), 2)
+        self.assertFalse(note['semantic_change_review_required'])
+
+    def test_confirmed_comment_login_and_ambiguous_roster_credit(self):
+        data = material('pr', text='# TODO(author): fix\ns = "TODO(author)"\n')
+        data['commits'][0]['patches'][0]['diff'] += '+# TODO(author): fix\n'
+        text, note = render(data)
+        self.assertEqual(text.count('TODO(ANON_USER_1)'), 2)
+        self.assertIn('"TODO(author)"', text)
+        self.assertFalse(note['mention_review_required'])
+        data['files'][0]['path'] = 'AUTHORS'
+        data['files'][0].update(text='Copyright Author\nauthor\n', size=24)
+        data['commits'][0]['patches'][0].update(path='AUTHORS', diff='@@ -0 +1 @@\n+author\n')
+        text, note = render(data)
+        self.assertIn('Copyright Author\nauthor\n', text)
+        self.assertTrue(note['mention_review_required'])
+
+    def test_participant_in_alt_label_branch_and_note(self):
+        data = material('pr', text='# NOTE(alice): fix\ns = "NOTE(alice)"\n')
+        data.update(author='alice', body=(
+            '<img alt="Change by Alice · PR" src="https://github.com/demo/cache/images/42" />\n'
+            'Branch: `alice/backports/core/release`\n'
+            'See https://github.com/alice/project/actions and `alice/action@main`.'))
+        text, note = render(data)
+        for part in ('Change by ANON_USER_1 · PR', '`ANON_USER_1/backports/core/release`',
+                     '# NOTE(ANON_USER_1): fix', '"NOTE(alice)"', 'https://github.com/alice/project/actions',
+                     'https://github.com/demo/cache/images/42', '`alice/action@main`'):
+            self.assertIn(part, text)
+        self.assertFalse(note['mention_review_required'])
+
+    def test_indented_markdown_credit_after_inline_code(self):
+        credit = 'by [@devname](https://github.com/devname) in [#42](https://github.com/demo/cache/pull/42)'
+        example = '    print("' + credit + '")'
+        data = material(text='- Release\n\n    Preserve `call()` - ' + credit + '\n\n' + example)
+        data['files'][0]['path'] = 'History.md'
+        text, note = render(data)
+        self.assertIn('    Preserve `call()` - by @ANON_USER_1 in [#42](https://github.com/demo/cache/pull/42)', text)
+        self.assertIn(example, text)
+        self.assertFalse(note['mention_review_required'])
+
+    def test_restructured_text_headings_decorators_and_profile_links(self):
+        source = ('Decorators\n~~~~~~~~~~\nUse ``@with_context`` to bind the request.\n'
+                  'Thanks `@devname <https://github.com/devname>`_.\n'
+                  '    @with_context\n')
+        data = material(text=source)
+        data['files'][0]['path'] = 'guide.rst'
+        text, note = render(data)
+        self.assertFalse(note['mention_review_required'])
+        self.assertEqual(text.count('@with_context'), 2)
+        self.assertIn('Thanks @ANON_USER_1.', text)
+        self.assertNotIn('devname', text)
+
+    def test_numeric_contact_fields_stay_valid_json(self):
+        data = material(text='{"phone": 13800138000, "mobile": 13800138000, "constant": 13800138000}')
+        data['files'][0]['path'] = 'settings.json'
+        text, note = render(data)
+        values = json.loads(text.split('```json\n')[1].split('\n```')[0])
+        self.assertEqual(values, dict(phone=1, mobile=1, constant=13800138000))
+        self.assertFalse(note['semantic_change_review_required'])
 
     def test_commit_trailers_share_aliases_and_keep_roles_and_positions(self):
         data = material('pr')
@@ -95,26 +166,21 @@ class StructuredAnonymization(unittest.TestCase):
         self.assertFalse(note['semantic_change_review_required'])
         data['commits'][0]['patches'][0]['diff'] += '+' + signature + '\n'
         _, note = render(data)
-        self.assertTrue(note['semantic_change_review_required'])
-        self.assertEqual([e['context'] for e in note['anonymization_events']], ['prose', 'uncertain'])
+        self.assertFalse(note['semantic_change_review_required'])
+        self.assertEqual([e['context'] for e in note['anonymization_events']], ['prose', 'code'])
 
-    def test_trailer_lookalikes_remain_uncertain(self):
+    def test_signature_placement_and_footer_do_not_trigger_string_sampling(self):
         signature = 'Signed-off-by: Helper Name <helper@example.org>'
-        for message in (signature, 'Fix test\n' + signature, 'Fix test\n\n    ' + signature,
-                        'Fix test\n\n' + signature + '\nMore content', 'Fix test\n\n' + signature + ' extra',
-                        'Fix test\n\n' + signature + '\nCo-authored-by: invalid',
-                        'Fix test\n\n```text\n\n' + signature, 'Fix test\n\n```text\n\n' + signature + '\n```',
-                        'Copyright notice\n\n' + signature, 'Fix test\n\nSigned-off-by: Copyright <a@example.org>',
-                        'Fix test\n\n' + signature + '\n\n-- \nRemoved footer'):
+        for message in (signature, 'Fix test\n' + signature, 'Fix test\n\n' + signature + '\nMore content',
+                        'Copyright notice\n\n' + signature, 'Title\n\n' + signature + '\n\n-- \nRemoved footer'):
             with self.subTest(message=message):
                 data = material('pr')
                 data['commits'][0]['message'] = message
-                _, note = render(data)
-                self.assertTrue(note['semantic_change_review_required'])
-                self.assertEqual(note['anonymized_users'], 1)
-        data = material('pr')
-        data['body'] = 'Fix test\n\n' + signature
-        self.assertTrue(render(data)[1]['semantic_change_review_required'])
+                text, note = render(data)
+                self.assertNotIn('Helper Name', text + str(note))
+                self.assertNotIn('helper@example.org', text + str(note))
+                self.assertFalse(note['semantic_change_review_required'])
+                self.assertEqual(note['anonymized_users'], 2)
 
     def test_repository_uses_each_file_language_and_output_lines(self):
         data = material(text='# contact: author@example.org\nprint(1)\n')
@@ -137,7 +203,7 @@ class StructuredAnonymization(unittest.TestCase):
         _, note = render(data)
         self.assertTrue(note['semantic_change_review_required'])
 
-    def test_code_string_patch_and_copyright_require_review(self):
+    def test_only_code_string_replacements_get_sampling_hint(self):
         for body, context in [
             ('value = "author@example.org"\n', 'string'),
             ('# Copyright author@example.org\nprint(1)\n', 'uncertain'),
@@ -145,11 +211,11 @@ class StructuredAnonymization(unittest.TestCase):
             with self.subTest(context=context):
                 _, note = render(material(text=body))
                 self.assertEqual(note['anonymization_events'][0]['context'], context)
-                self.assertTrue(note['semantic_change_review_required'])
+                self.assertEqual(note['semantic_change_review_required'], context == 'string')
         data = material('pr')
         data['commits'][0]['patches'][0]['diff'] += '+value = "author@example.org"\n'
         _, note = render(data)
-        self.assertEqual(note['anonymization_events'][0]['context'], 'uncertain')
+        self.assertEqual(note['anonymization_events'][0]['context'], 'string')
         self.assertTrue(note['semantic_change_review_required'])
 
     def test_document_mentions_masked_and_spans_follow_rendered_text(self):

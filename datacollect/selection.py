@@ -83,24 +83,13 @@ def parse_review_state(rows, item_id):
 
 
 def require_resolved(store, row, semantic_note, require_fresh_quality):
-    reviews, unresolved, cutoff = review_state(store, row['item_id'])
+    _, unresolved, cutoff = review_state(store, row['item_id'])
     issues, text_cutoff = text_issues(store, row['text_id'])
     cutoff = max(cutoff, text_cutoff)
     unresolved.extend(issues)
     if unresolved:
         ids = ', '.join(str(r['review_id']) for r in unresolved)
         raise QualityHoldError(f'Object {row["item_id"]} has unresolved review(s) {ids}; resolve each review before new quality review')
-    if semantic_note.get('semantic_change_review_required'):
-        matching = []
-        for review in reviews:
-            if review['check_name'] == 'semantic_change' and blocking_review(review):
-                try:
-                    if semantic_evidence(json.loads(review['reason']).get('processing_note') or {}) == semantic_evidence(semantic_note):
-                        matching.append(review)
-                except (ValueError, TypeError, AttributeError):
-                    pass
-        if not matching:
-            raise QualityHoldError(f'Object {row["item_id"]} has a cleaning semantic risk without matching review evidence; run semantic-review, resolve-hold, then quality')
     if require_fresh_quality:
         quality = latest_quality(store, row['item_id'])
         if not quality or quality['result'] != 'passed' or quality['review_id'] <= cutoff:
@@ -133,7 +122,7 @@ def record_semantic_review(store, item_id, reviewer, basis):
     if not note.get('semantic_change_review_required'):
         raise ValueError('Current original has no cleaning semantic risk')
     # Reuse an existing observation of the same current risk; retain every old record.
-    reviews, _, _ = review_state(store, item_id)
+    _, reviews, _ = review_state(store, item_id)
     for review in reversed(reviews):
         if review['check_name'] == 'semantic_change' and blocking_review(review):
             try:

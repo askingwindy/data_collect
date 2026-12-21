@@ -1,12 +1,11 @@
 import json
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from datacollect.machine_checks import assess
-from hashlib import sha256
+from hashlib import sha1, sha256
 from datacollect.assembly import build
-from datacollect.git_material import GitObjects, patch_ancestors
+from datacollect.repository_licenses import Grant, GRANTS
 from tests.assembly_fixtures import material, row_for
 
 
@@ -72,16 +71,15 @@ DOC = ("The scheduler assigns each request to a worker.\n"
 
 def evaluate(text=CODE, rights=MIT, key='src/model.py', witness='LICENSE', kind='repo',
              rights_pin=PIN, proof_updates=None, extra_licenses=(), delete_only=False,
-             commits=None, patch_licenses=(), review_comments=(), mutate=None, **updates):
+             commits=None, review_comments=(), mutate=None, **updates):
     data = material(kind, text=text)
-    data['licenses'] = list(extra_licenses)
+    data['licenses'] = [dict(path=witness, text=rights.decode(errors='replace')), *extra_licenses]
     if kind == 'repo':
         data['files'][0]['path'] = key
     if commits:
         data['commits'] = commits
     if review_comments:
         data['review_comments'] = review_comments
-    data['patch_licenses'] = list(patch_licenses)
     if delete_only:
         data['files'] = [dict(path='a.py', status='removed')]
         data['commits'][0]['patches'][0].update(status='removed', diff='@@ -1 +0,0 @@\n' +
@@ -93,6 +91,7 @@ def evaluate(text=CODE, rights=MIT, key='src/model.py', witness='LICENSE', kind=
         cleaned = mutate(cleaned, note)
     terms = f'https://github.com/demo/cache/blob/{rights_pin}/{witness}'
     proof = dict(sha=PIN, license_path=witness, expected_bytes=len(raw), received_bytes=len(raw),
+                 license_paths=[item['path'] for item in data['licenses']],
                  kind=kind, project=row['project'], native_key=row['native_key'], url=row['url'],
                  rights_sha256=sha256(rights).hexdigest(), rights_bytes=len(rights),
                  rights_location='rights/example', rights_url=terms)
@@ -116,14 +115,23 @@ class MachineChecks(unittest.TestCase):
             self.assertEqual(result['reasons'], [])
             self.assertTrue(result['passed'])
             self.assertEqual((result['license_family'], result['license_scope']), ('MIT', 'root'))
-            self.assertTrue(all(result['metrics']['flow_by_third']))
+            self.assertEqual(result['metrics']['retained_files'], 1)
 
-    def test_contributor_rosters_need_attribution_and_privacy_review(self):
-        self.hold('contributor_roster', key='docs/AUTHORS.md', text=DOC)
+    def test_contributor_rosters_preserve_attribution_and_check_actual_contacts(self):
+        def read_back(cleaned, note):
+            self.assertIn('Copyright Example Contributors', cleaned)
+            self.assertNotIn('user@example.org', cleaned)
+            return cleaned
+
+        self.assertTrue(evaluate(key='docs/AUTHORS.md', text='Copyright Example Contributors <user@example.org>\n',
+                                 mutate=read_back)['passed'])
+        for leaked in ('user@example.org', 'https://twitter.com/someone', 'Phone: +1 202-555-0100'):
+            self.hold('privacy_signal', key='CONTRIBUTORS', text=DOC,
+                      mutate=lambda text, note: text.replace('worker.', leaked))
         commit = material('pr')['commits'][0]
         commit['patches'].append(dict(path='AUTHORS', status='removed',
                                       diff='@@ -1 +0,0 @@\n-Fixture Contributor\n'))
-        self.hold('contributor_roster', kind='pr', commits=[commit])
+        self.assertTrue(evaluate(kind='pr', commits=[commit])['passed'])
         self.assertTrue(evaluate(key='models/authors.py')['passed'])
 
     def test_source_commit_path_and_complete_bytes(self):
@@ -220,33 +228,36 @@ class MachineChecks(unittest.TestCase):
         retained['diff'], omitted['diff'] = '@@ -1 +1 @@\n-old\n+new\n', retained['diff']
         self.assertTrue(evaluate(kind='pr', commits=commits)['passed'])
 
-    def test_parent_license_for_deleted_path_and_filtered_grant(self):
-        parent, head = 'b' * 40, PIN
-        commit = material('pr')['commits'][0]
-        commit.update(parent=parent)
-        commit['patches'].extend([
-            dict(path='tools/temp.py', status='removed', diff='@@ -1 +0,0 @@\n-old\n'),
-            dict(path='media/skip.png', status='removed', why='binary', diff='')])
-        scopes = patch_ancestors([commit])
-        self.assertEqual(scopes, {head: {'.'}, parent: {'.', 'tools'}})
-        trees = {parent: b'100644 blob root\tLICENSE\x00040000 tree tools\ttools\x00040000 tree media\tmedia\x00',
-                 'tools': b'100644 blob child\tCOPYING\x00'}
-        cache = GitObjects(Path('.'), 'demo/cache')
-        with patch.object(cache, 'git', side_effect=lambda cmd, opt, oid: trees[oid]):
-            grants = cache.patch_licenses(head, scopes, [dict(path='LICENSE', blob='root')])
-        self.assertEqual(len(grants), 1)
-        self.assertEqual(grants[0]['path'], 'tools/COPYING')
-        self.assertEqual(grants[0]['revisions'], [parent])
-        grants[0]['text'] = 'unverified grant'
-        self.hold('additional_license_review', kind='pr', commits=[commit], patch_licenses=grants)
-        for tree in (b'120000 blob link\tCOPYING\0', b'100644 blob child\tLICENSES\0'):
-            trees['tools'] = tree
-            with patch.object(cache, 'git', side_effect=lambda cmd, opt, oid: trees[oid]):
-                extra = cache.patch_licenses(head, scopes, [])
-            self.assertTrue(any(x['path'].startswith('tools/') for x in extra))
-            self.hold('additional_license_review', kind='pr', commits=[commit], patch_licenses=extra)
-        commit['patches'][1]['why'] = 'generated'
-        self.assertTrue(evaluate(kind='pr', commits=[commit], patch_licenses=grants)['passed'])
+    def test_grant_reuse_depends_on_verified_paths_and_exact_bytes(self):
+        def oid(body):
+            return sha1(f'blob {len(body)}\0'.encode() + body).hexdigest()
+
+        attached = 'Component terms: Licensed under the BSD-3-Clause license'
+        notice = dict(path='NOTICE', text=attached, blob=oid(attached.encode()))
+        grant = Grant('b' * 40, 'MIT', 'LICENSE', {'LICENSE': oid(MIT), 'NOTICE': notice['blob']})
+        with patch.dict(GRANTS, {'demo/cache': grant}):
+            params = dict(kind='pr', extra_licenses=[notice])
+            result = evaluate(**params)
+            self.assertTrue(result['passed'], result)
+            self.assertEqual(result['license_reference'], grant.commit)
+            self.assertEqual(result['license_attachments'], ['LICENSE', 'NOTICE'])
+            self.hold('additional_license_review', **params, rights=MIT.replace(b'2025', b'2026'))
+            self.hold('additional_license_review', **params, witness='COPYING')
+            self.hold('additional_license_review', kind='pr')
+            self.hold('additional_license_review', extra_licenses=[dict(notice, text=attached + ' No sales')])
+            self.hold('additional_license_review', extra_licenses=[notice, dict(path='LICENSE.new', text='Other')])
+            self.hold('license_conflict', **params, text=CODE + '# SPDX-License-Identifier: GPL-3.0-only\n')
+            self.hold('restricted_or_prohibited', **params, text=CODE * 8 + '# Proprietary SDK\n')
+        self.hold('additional_license_review', **params)
+
+    def test_changed_or_deleted_grants_even_when_filtered_or_reverted(self):
+        for path in ('LICENSE', 'NOTICE', 'tools/COPYING', 'src/LICENSE.sdk', 'vendor/tool/LICENSE'):
+            commit = material('pr')['commits'][0]
+            commit['patches'].append(dict(path=path, status='removed', why='binary', diff=''))
+            self.hold('additional_license_review', kind='pr', commits=[commit])
+        self.hold('license_conflict', kind='pr', delete_only=True,
+                  text='# SPDX-License-Identifier: Proprietary\n' + CODE)
+        self.hold('restricted_or_prohibited', kind='pr', delete_only=True, text=CODE + '# internal use only\n')
 
     def test_review_hunk_rights_and_unmatched_origin(self):
         review = dict(body='Review requested', author='test', path='ghost.py', created_at='2020-01-01',
@@ -254,9 +265,17 @@ class MachineChecks(unittest.TestCase):
                       diff_hunk='@@ -4 +5 @@\n+# SPDX-License-Identifier: GPL-3.0-only\n')
         self.hold('license_conflict', kind='pr', review_comments=[review])
         review['diff_hunk'] = '@@ -4 +5 @@\n+print(1)\n'
-        self.hold('source_or_license_boundary', kind='pr', review_comments=[review])
-        review['path'] = 'a.py'
-        self.hold('source_or_license_boundary', kind='pr', review_comments=[review])
+        def check_discussion(text, note):
+            self.assertEqual(text.count('Review requested'), 1)
+            self.assertIn('Review requested', text.split('## 评审讨论')[1].split('## 变更轮次')[0])
+            self.assertIn(dict(role='review-comment', path='pull/42/review-comments', n=1), note['assembly']['parts'])
+            return text
+
+        for path in ('ghost.py', 'a.py'):
+            review['path'] = path
+            result = evaluate(kind='pr', review_comments=[review], mutate=check_discussion)
+            self.assertTrue(result['passed'], result)
+            self.assertEqual(result['metrics']['discussion_hunks'], 1)
         review['originalCommit'] = {'oid': PIN}
         self.assertTrue(evaluate(kind='pr', review_comments=[review])['passed'])
         review['diff_hunk'] = '@@ -4 +5 @@\n # SPDX-License-Identifier: GPL-3.0-only\n+print(1)\n'
@@ -274,13 +293,19 @@ class MachineChecks(unittest.TestCase):
         self.assertTrue(evaluate(kind='pr', commits=commits, review_comments=[review])['passed'])
 
     def test_privacy_signals_and_evidence_are_redacted(self):
-        for text in ('# Thanks @sample_contact\n', '# @sample_contact\n', '# sample_contact at example.com\n'):
-            result = self.hold('privacy_signal', text=text + CODE)
+        for text in ('# Thanks @sample_contact\n', '# sample_contact at example.com\n', '# @sample_contact\n',
+                     '# Author: <https://someone.example.org>\n', '# Contact: https://gitlab.com/someone\n',
+                     '// https://www.linkedin.com/in/username\n'):
+            result = self.hold('privacy_signal', mutate=lambda value, note: text + value)
             self.assertNotIn('sample_contact', json.dumps(result))
         self.hold('privacy_signal', author='user@example.org')
-        self.hold('anonymization_review', text='# Copyright user@example.org\n' + CODE)
+        self.assertTrue(evaluate(text='# Copyright user@example.org\n' + CODE)['passed'])
         self.assertTrue(evaluate(text='# Contact user@example.org\n' + CODE)['passed'])
-        self.hold('anonymization_review', text=CODE + 'value = "user@example.org"\n')
+        def old_marker(cleaned, note):
+            note['semantic_change_review_required'] = True
+            return cleaned
+
+        self.assertTrue(evaluate(text=CODE + 'value = "user@example.org"\n', mutate=old_marker)['passed'])
         self.assertTrue(evaluate(text='# @param values\n' + CODE + 'value = 1234567890123456\n')['passed'])
 
     def test_retain_tests_and_check_third_party_or_prohibited_content(self):
@@ -312,17 +337,18 @@ class MachineChecks(unittest.TestCase):
         profile = 'https://github.com/exampleperson'
         for line in ('Originally written by [Example Person]({})', '## Credits\n* [Example]({})',
                      '最初由 [示例]({}) 编写', '## 致谢\n* [示例]({})', '版权所有 (c) [示例]({})'):
-            result = self.hold('privacy_signal', key='README.md', text=DOC + line.format(profile))
+            result = self.hold('privacy_signal', key='README.md', text=DOC + line.format('X' * len(profile)),
+                               mutate=lambda text, note: text.replace('X' * len(profile), profile))
             self.assertNotIn('exampleperson', json.dumps(result))
         rights = MIT.replace(b'Example Project', f'Example Person ({profile})'.encode())
-        self.hold('privacy_signal', rights=rights)
+        self.assertNotIn('privacy_signal', evaluate(rights=rights)['reasons'])
         self.assertTrue(evaluate(key='README.md', text=DOC + 'Thanks to [Org](https://github.com/org/repo)\n'
                                  'See https://github.com/example for projects.\n')['passed'])
 
     def test_document_and_deletion_evidence(self):
         self.assertTrue(evaluate(key='manual.md', text=DOC)['passed'])
         self.assertTrue(evaluate(kind='pr', delete_only=True)['passed'])
-        self.hold('insufficient_logic_or_repetition', key='manual.md', text='Repeated filler.\n' * 20)
+        self.hold('repeated_padding', key='manual.md', text='Repeated filler.\n' * 20)
 
     def test_document_residual_mentions_and_code_examples(self):
         safe = DOC + 'See organization @demo and @demo/team. Example `@example`.\n```java\n@Override\n```\n'
@@ -364,6 +390,11 @@ class MachineChecks(unittest.TestCase):
 
     def test_measured_length_content_distribution_and_integrity(self):
         self.hold('below_token_floor', token_count=31999)
-        self.hold('uncertain_code_structure', text=CODE + 'broken = (')
-        for body in (CODE * 10, 'data = "if x: call(x)"\n' * 200, CODE + '# if f(x)\n' * 200 + CODE):
-            self.hold('insufficient_logic_or_repetition', text=body)
+        self.assertTrue(evaluate(key='config.yaml', text='pattern: "[{"\n')['passed'])
+        self.assertTrue(evaluate(key='types.go', text='package sample\ntype F struct { Name string }\n')['passed'])
+        for body in (CODE * 10, 'data = "if x: call(x)"\n' * 200, '  \n' + CODE * 10 + '  \n',
+                     '# Small heading\n' + '# repeated words\n' * 200):
+            self.hold('repeated_padding', text=body)
+        for mutate in (lambda text, note: '', lambda text, note: text[:-5],
+                       lambda text, note: text.replace('compute', '\ufffd')):
+            self.hold('invalid_or_truncated_text', mutate=mutate)

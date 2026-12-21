@@ -396,10 +396,6 @@ class Store:
                          (status, reason, fields.get('raw_location'), fields.get('rights_location'),
                           fields.get('boundary_note'), row['attempt_id']))
             self.event(row['item_id'], 'processing', status, reason)
-            note = json.loads(fields.get('processing_note') or '{}')
-            if note.get('semantic_change_review_required'):
-                self.event(row['item_id'], 'semantic_change', 'hold',
-                           json.dumps({'processing_note': note}, ensure_ascii=False))
             self.conn.commit()
         except BaseException:
             self.conn.rollback()

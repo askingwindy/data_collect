@@ -3,7 +3,7 @@ import re
 from pathlib import PurePosixPath
 
 from .generated import generated_header
-from .text import EMAIL, unexplained_replacement
+from .text import EMAIL, context_scan, unexplained_replacement
 
 
 PR_FILE_LIMIT = 500_000
@@ -25,7 +25,7 @@ _EXTENSIONS = {
 }
 SUFFIXES = {ext: lang for lang, exts in _EXTENSIONS.items() for ext in exts.split()}
 _NAMES = {'dockerfile': 'Dockerfile', 'makefile': 'Makefile', 'gnumakefile': 'Makefile',
-          'cmakelists.txt': 'CMake', 'readme': 'Text', 'kconfig': 'Kconfig'}
+          'cmakelists.txt': 'CMake', 'authors': 'Text', 'contributors': 'Text', 'readme': 'Text', 'kconfig': 'Kconfig'}
 LANGUAGES = set(_EXTENSIONS) | set(_NAMES.values()) | DOCUMENTS
 
 
@@ -124,7 +124,7 @@ _WEB = re.compile(r'<(?:nav|footer|header)\b[^>]*>.*?</(?:nav|footer|header)>|'
 _WEB_TAG = re.compile(r'</?(?:html|head|body|div|span|p|article|main|section|br|nav|footer|header)\b[^>]*>', re.I)
 
 
-def clean_prose(value, *, discussion=False):
+def clean_prose(value, *, discussion=False, language=None):
     """Discard mail and web chrome outside code blocks. Keep quoted examples without reply headers."""
     lines = normalize(value or '').split('\n')
     kept, i, fence, reply = [], 0, '', False
@@ -132,7 +132,7 @@ def clean_prose(value, *, discussion=False):
     while i < len(lines):
         line = lines[i]
         i += 1
-        marker = _FENCE.match(line)
+        marker = language != 'reStructuredText' and _FENCE.match(line)
         if fence or marker:
             if not fence:
                 fence = marker[1]
@@ -176,10 +176,6 @@ def clean_prose(value, *, discussion=False):
 
 
 _HANDLE = re.compile(r'(?<![A-Za-z0-9_.%+@/\\])@([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_/-])')
-_PROFILE = re.compile(r'\[(@[a-z0-9][a-z0-9_-]*)\]\(https?://(?:www\.)?github\.com/([a-z0-9_-]+)/?'
-                      r'(?:[?#][^\s)]*)?\)', re.I)
-_INLINE = re.compile(_PROFILE.pattern + r'|`+[^`\n]+`+|<(?:code|pre|script|style)\b[^>]*>.*?</(?:code|pre|script|style)>'
-                     r'|</?[a-z][\w:-]*(?:\s+[^>]*)?/?>|https?://[^\s<>]+', re.I)
 _ADDRESS = re.compile(r'(?i)\b(?:thanks(?: to)?|ask|contact|ping|cc|consult|reviewed by|discuss(?: this)? with)'
                       r'\s*[:：,]?\s*$|(?:联系|感谢|咨询|请教)\s*$')
 _PERSON_ROLE = re.compile(r'(?i)\s*(?:in the (?:review thread|discussion)\b|\((?:lead |core )?'
@@ -190,172 +186,144 @@ _ANNOTATIONS = set('param params return returns throws throw see deprecated over
                    'font-face supports charset'.split())
 _ORGANIZATION = re.compile(r'(?i)\b(?:org|organization|organisation|team|package|scope)\s*[:=]?\s*$|(?:组织|团队)\s*$')
 _LITERAL = re.compile(r'(?i)<(pre|script|style|code)\b[^>]*>|^\s*#\+begin_(src|example)\b|^\\begin\{(verbatim|lstlisting)\}')
-_SIGNER = re.compile(r"(Signed-off-by|Co-authored-by|Reviewed-by|Acked-by|Tested-by|Reported-by|Suggested-by): "
-                     r"([\w][\w .,'’\-]{0,99}) <([^<>\s]+)>", re.I)
-_AMBIGUOUS_SIGNATURE = re.compile(
-    r'(?im)^(?:[ \t]*```|[ \t]*~~~|\+\+\+ |--- |@@ |diff --git |\s*#\+begin_)|'
-    r'<(?:pre|code|script|style)\b|"""|\x27{3}|\\begin\{|©|\b(?:copyright|SPDX|licen[cs]e|'
-    r'all rights reserved|attribution|example|sample|template)\b|版权|示例|样例')
-_NOREPLY = re.compile(r'(?:[0-9]+\+)?([a-z0-9]+(?:-[a-z0-9]+)*)@users\.noreply\.github\.com', re.I)
-_APPROVAL = re.compile(r'^This pull[- ]request has been approved by:\s*', re.I)
-_APPROVER = re.compile(
-    r'(<a href="https://github\.com/[\w.-]+/[\w.-]+/pull/\d+(?:#[\w-]*)?" '
-    r'title="(?:Author self-approved|Approved)">)(@?[\w-]+)</a>', re.I)
-_OWNERS = re.compile(r'\[(?:[^\]]*/)?OWNERS\]\([^)]+\)(?:~~)?\s+\[([^\]]+)\]\s*$')
-_CLA_SIGNER = re.compile(r'(<li>:[\w+-]+: login: )(@?[\w-]+)( / name: )[^<>\n]+?( \([0-9a-f]{7,40}\)</li>)', re.I)
-_PERSONAL_URL = r'https?://(?:www\.)?github\.com/([a-z0-9-]+)/?(?:[?#][^\s"\'<>)]*)?'
-_PERSONAL_LINK = re.compile(
-    r'\[([^\[\]]+)\]\(' + _PERSONAL_URL + r'\)|'
-    r'<a href=["\']' + _PERSONAL_URL + r'["\'][^>]*>([^<>]*)</a>|'
-    + _PERSONAL_URL + r'(?=$|[\s)>,!]|\.(?:\s|$))', re.I)
+_ASSIGNEE = re.compile(r'(\b(?:TODO|FIXME|NOTE)\()([\w-]+)(?=\))')
+_ATTRIBUTION = re.compile(
+    r"""(\b(?:by|author)\s+|(?:\bbranch|分支)\s*[:：]\s*`?)([\w-]+)(?=[ /·,:'"`]|$)""", re.I)
+_SIGNER = re.compile(r'([a-z-]+-by|Author|Committer):[ \t]+([^<>\n]+?)\s*<([^<>\s]+)>', re.I)
+_NOREPLY = re.compile(r'(?:[0-9]+\+)?([\w-]+(?:\[bot\])?)@users\.noreply\.github\.com', re.I)
+_PROFILE = r'https?://(?:www\.)?github\.com/([\w-]+)/?(?:[?#][^\s"\'<>)]*)?'
+_LINK = re.compile(r'\[([^\[\]]+)\]\(' + _PROFILE + r'\)|'
+                   r'<a\s+href=["\']' + _PROFILE + r'["\'][^>]*>([^<>]*)</a>|'
+                   r'`([^`<>]+?)\s+<' + _PROFILE + r'>`_{1,2}|'
+                   + _PROFILE + r'(?=$|[\s)>,!]|\.(?:\s|$))', re.I)
+# Indented Markdown changelog paragraphs may end with a credit and issue link.
+_BYLINE = re.compile(r'(?i)\b(?:by|thanks(?: to)?|author)\s*[:,-]?\s*\[@[\w-]+\]\(https?://(?:www\.)?github\.com/[\w-]+/?\)'
+                     r'(?:\s+in\s+\[#[0-9]+\]\(https?://[^\s)]+\))?[.!\s]*$')
+_LITERAL_SPAN = re.compile(r'`+[^`\n]+`+|<(code|pre|script|style)\b[^>]*>.*?</\1>', re.I)
+_INLINE = re.compile(r'</?[a-z][\w:-]*(?:\s+[^>]*)?/?>|https?://[^\s<>]+', re.I)
+_LOGIN = re.compile(r'''((?<![\w?&])(?:github_)?login["']?\s*[:=]\s*["']?)@?([\w-]+)(?![\w.@/-])(?:(\s*/\s*name:\s*)[^<>(\n]+(?<!\s))?''', re.I)
+_LABEL = re.compile(r'(?<=>)@?[\w-]+(?=</a>)|(?<=\[)@?[\w-]+(?:,\s*@?[\w-]+)*(?=\](?!\())', re.I)
 
 
 class Mentions:
-    """One alias table per sample, shared by discussion, documents and diff hunks."""
+    """One alias table per sample. Never replace a login globally in code or paths."""
     def __init__(self, project):
+        self.participants = set()
         self.owner = project.split('/')[0].lower()
         self.users = {}
         self.review_required = False
 
     def author(self, login):
-        if not login:
-            return None
-        return self.users.setdefault(login.lower(), f'ANON_USER_{len(self.users)+1}')
+        if login:
+            return self.users.setdefault(login.lower(), f'ANON_USER_{len(self.users)+1}')
 
-    def commit_trailers(self, original, rest):
-        """Only a complete, unchanged final paragraph of the original commit can qualify."""
-        if '<' not in rest or '@' not in rest:
-            return None
-        head, separator, tail = normalize(original).rstrip('\n').rpartition('\n\n')
-        if (not separator or not head.strip() or not rest.endswith('\n' + tail)
-                or _AMBIGUOUS_SIGNATURE.search(head)):
-            return None
-        signers = []
-        for line in tail.split('\n'):
-            m = _SIGNER.fullmatch(line)
-            if (not m or not any(c.isalpha() for c in m[2]) or not EMAIL.fullmatch(m[3])
-                    or re.search(r'(?i)\b(?:copyright|SPDX|licen[cs]e|all rights reserved)\b|版权', m[2])
-                    or '..' in m[3] or '%' in m[3]):
-                return None
-            signers.append((m[1], m[3]))
-        prefix = rest[:-len(tail)]
-        if prefix != '\n' and not prefix.endswith('\n\n'):
-            return None
-        # Allocate aliases only after validating the entire paragraph. Keep the
-        # email for the shared anonymizer, which records its final line and alias.
-        lines = []
-        for role, email in signers:
-            github = _NOREPLY.fullmatch(email)
-            by = self.author(github[1] if github else email)
-            lines.append(f'{role}: {by} <{email}>')
-        return prefix, '\n'.join(lines)
-
-    def _prose(self, line):
-        def mask(handle, before, after, *, linked=False, inline=False):
-            name = handle[1:].lower()
-            if (re.fullmatch(r'anon_user_[1-9]\d*', name)
-                    or _ORGANIZATION.search(before)
-                    or re.match(r'(?i)\s+(?:organi[sz]ation|team)\b|\s*(?:组织|团队)', after)):
-                return handle
-            addressed = _ADDRESS.search(before) or _PERSON_ROLE.match(after)
-            if not linked and name in _ANNOTATIONS and not (name == 'author' and name in self.users):
-                if addressed:
-                    self.review_required = True
-                return handle
-            if inline and not addressed:
-                if not (re.search(r'(?i)\b(?:example|annotation|decorator|syntax)\s*:?\s*$', before)
-                        or handle.endswith(('Decorator', 'Annotation', 'Mapping'))):
-                    self.review_required = True
-                return handle
-            if not linked and not addressed and (after.startswith('(') or re.match(r'\.\w+\s*\(', after)):
-                return handle
-            if name not in self.users:
-                if name == self.owner and f'@{name}/' in line.lower():
-                    return handle
-                if name == self.owner or (not linked and not before.strip() and not after.strip()):
-                    # Bare account vs. decorator, or personal vs. organizational owner.
-                    self.review_required = True
-                    return handle
-            if re.search(r'(?i)\bcopyright\b|SPDX-FileCopyrightText', line):
-                self.review_required = True
-            return '@' + self.author(name)
-
-        if '@' not in line:
+    def _prose(self, line, participants=None, language=None):
+        if '@' not in line and 'github.com/' not in line.lower() and participants is None:
             return line
-
-        def plain(m):
-            return mask(m[0], m.string[:m.start()], m.string[m.end():])
-
-        chunks, pos = [], 0
-        for part in _INLINE.finditer(line):
-            chunks.append(_HANDLE.sub(plain, line[pos:part.start()]))
-            token = part[0]
-            if part[1]:
-                # Drop the identifying destination too, without inventing a profile URL.
-                if part[1][1:].lower() != part[2].lower():
-                    self.review_required = True
-                else:
-                    label = mask(part[1], line[:part.start()], line[part.end():], linked=True)
-                    if label != part[1]:
-                        token = label
-            elif token.startswith('`') and _HANDLE.fullmatch(handle := token.strip('`')):
-                label = mask(handle, line[:part.start()], line[part.end():], inline=True)
-                token = token.replace(handle, label)
-            chunks.append(token)
-            pos = part.end()
-        chunks.append(_HANDLE.sub(plain, line[pos:]))
-        return ''.join(chunks)
-
-    def _discussion(self, line, participants):
-        """Resolve unprefixed logins only in structured review fields or personal links."""
-        def account(value):
-            login = value.lstrip('@').lower()
-            if login not in participants:
-                self.review_required = True
-                return value
-            return self.author(login)
-
-        approval = _APPROVAL.match(line)
-        owners = _OWNERS.search(line) if 'OWNERS' in line else None
-        cla = 'login:' in line.lower() and ('name:' in line.lower() or 'cla' in line.lower())
-        if '`' in line or _LITERAL.search(line):
-            if approval or owners or cla or _PERSONAL_LINK.search(line):
-                self.review_required = True
-            return line
-        if approval:
-            rest = line[approval.end():]
-            if not re.fullmatch(r'\*?@\*?(?:,\s*\*?@\*?)*', _APPROVER.sub('@', rest)):
-                self.review_required = True
-            line = _APPROVER.sub(lambda m: m[1] + account(m[2]) + '</a>', line)
-        elif owners:
-            users = re.sub(r'[^,\s]+', lambda m: account(m[0]), owners[1])
-            line = line[:owners.start(1)] + users + line[owners.end(1):]
-        elif 'OWNERS]' in line and re.search(r'\)(?:~~)?\s+\[', line):
-            self.review_required = True
-        elif cla:
-            def signer(m):
-                by = account(m[2])
-                return m[1] + by + m[3] + by + m[4]
-
-            line, count = _CLA_SIGNER.subn(signer, line)
-            if not count or count != line.lower().count('<li>') or count != line.lower().count('login:'):
-                self.review_required = True
 
         def profile(m):
-            label, login = m[1] or m[4], m[2] or m[3] or m[5]
-            if _ORGANIZATION.search(line[:m.start()]):
+            label, login = m[1] or m[4] or m[5] or '', m[2] or m[3] or m[6] or m[7]
+            if _ORGANIZATION.search(m.string[:m.start()]):
                 return m[0]
-            if login.lower() not in participants:
-                if not (m[1] and m[1].lower() == '@' + login.lower()):
-                    self.review_required = True
-                return m[0]
-            if label and label.startswith('@') and label[1:].lower() != login.lower():
+            if label.startswith('@') and label[1:].lower() != login.lower():
                 self.review_required = True
-            return ('@' if label and label.startswith('@') else '') + account(login)
+            return ('@' if label.startswith('@') else '') + self.author(login)
 
-        return _PERSONAL_LINK.sub(profile, line) if 'github.com/' in line.lower() else line
+        def login(m):
+            by = self.author(m[2])
+            return m[1] + by + (m[3] + by if m[3] else '')
 
-    def _line(self, line, block, participants=None):
+        def label(m):
+            # A bracketed list following a link or a byline is an account list.
+            before = m.string[:m.start()]
+            roster = re.search(r'\]\([^)]+\)[~*]*\s+\[$|\bby:\s*[^:]*$', before, re.I)
+
+            def account(word):
+                if word[0].lower() in participants:
+                    return self.author(word[0])
+                if roster and not word[0].startswith('ANON_USER_'):
+                    self.review_required = True
+                    return self.author(word[0])
+                return word[0]
+            return re.sub(r'[\w-]+', account, m[0])
+
+        def plain(m):
+            name = m[1].lower()
+            before, after = m.string[:m.start()], m.string[m.end():]
+            if (re.fullmatch(r'anon_user_[1-9]\d*', name) or _ORGANIZATION.search(before.rstrip('['))
+                    or re.match(r'(?i)\s+(?:organi[sz]ation|team)\b|\s*(?:组织|团队)', after)):
+                return m[0]
+            addressed = _ADDRESS.search(before) or _PERSON_ROLE.match(after)
+            if not addressed and name not in (participants or ()) and (
+                    name in _ANNOTATIONS or re.match(r'(?:\.\w+)?\(', after)):
+                return m[0]
+            if name not in self.users and (name == self.owner or (
+                    participants is None and not before.strip() and not after.strip())):
+                self.review_required = True
+                return m[0]
+            return '@' + self.author(name)
+
+        if participants is not None:
+            # Mask participant attribution in image labels and branch references.
+            # Keep URLs, repository paths and the rest of the branch name intact.
+            line = _ATTRIBUTION.sub(lambda m: m[1] + self.author(m[2]) if m[2].lower() in participants else m[0], line)
+            signer = _SIGNER.fullmatch(line.rstrip())
+            if signer and EMAIL.fullmatch(signer[3]):
+                github = _NOREPLY.fullmatch(signer[3])
+                by = self.author(github[1] if github else signer[3])
+                return line[:signer.start(2)] + by + line[signer.end(2):]
+
+        def prose(segment):
+            if 'github.com/' in segment.lower():
+                segment = _LINK.sub(profile, segment)
+            if participants is not None:
+                segment = _LABEL.sub(label, _LOGIN.sub(login, segment))
+            if '@' not in segment:
+                return segment
+            chunks, pos = [], 0
+            for tag in _INLINE.finditer(segment):
+                chunks.extend((_HANDLE.sub(plain, segment[pos:tag.start()]), tag[0]))
+                pos = tag.end()
+            return ''.join(chunks) + _HANDLE.sub(plain, segment[pos:])
+
+        chunks, pos = [], 0
+        if language == 'reStructuredText' and 'github.com/' in line.lower():
+            line = _LINK.sub(profile, line)
+        for part in _LITERAL_SPAN.finditer(line):
+            chunks.append(prose(line[pos:part.start()]))
+            token = part[0]
+            if token.startswith('`') and (handle := _HANDLE.fullmatch(token.strip('`'))):
+                if _ADDRESS.search(line[:part.start()]) or _PERSON_ROLE.match(line[part.end():]):
+                    token = token.replace(handle[0], '@' + self.author(handle[1]))
+                elif (not (language == 'reStructuredText' and token.startswith('``'))
+                      and handle[1].lower() not in _ANNOTATIONS and not handle[1].lower().startswith('anon_user_')
+                      and not handle[1].endswith(('Decorator', 'Annotation', 'Mapping'))
+                      and not re.search(r'(?i)\b(?:example|annotation|decorator|syntax)\s*:?\s*$', line[:part.start()])):
+                    self.review_required = True
+            chunks.append(token)
+            pos = part.end()
+        chunks.append(prose(line[pos:]))
+        return ''.join(chunks)
+
+    def _comment(self, text):
+        if self.participants:
+            text = _ASSIGNEE.sub(lambda m: m[1] + self.author(m[2]) if m[2].lower() in self.participants else m[0], text)
+        return self.document(text)
+
+    def code(self, text, language):
+        if not (('@' in text and _HANDLE.search(text)) or 'github.com/' in text.lower()
+                or (self.participants and _ASSIGNEE.search(text))):
+            return text
+        _, regions, _ = context_scan(text, language)
+        chunks, pos = [], 0
+        for r in regions:
+            if r['kind'] == 'comment':
+                begin, end = r['start_offset'], r['end_offset']
+                chunks.extend((text[pos:begin], self._comment(text[begin:end])))
+                pos = end
+        return ''.join(chunks) + text[pos:]
+
+    def _line(self, line, block, participants=None, language=None):
         if block:
             if block.startswith(('`', '~')):
                 closed = line.strip().startswith(block) and not line.strip().strip(block[0])
@@ -366,35 +334,34 @@ class Mentions:
                     pos = end + len(block)
                     line = line[:pos] + self._prose(line[pos:])
             return line, '' if closed else block
-        marker = _FENCE.match(line)
+        marker = language != 'reStructuredText' and _FENCE.match(line)
         if marker:
             return line, marker[1]
-        if line.startswith(('    ', '\t')):
+        if (line.startswith(('    ', '\t')) and language != 'Text'
+                and not (language == 'Markdown' and _BYLINE.search(line))):
             return line, ''
-        if participants is not None:
-            line = self._discussion(line, participants)
         literal = _LITERAL.search(line)
         if literal:
             tag, org, tex = literal.groups()
             end = (f'</{tag}>' if tag else f'#+end_{org}' if org else '\\end{' + tex + '}').lower()
             if end not in line.lower():
                 return self._prose(line[:literal.start()]) + line[literal.start():], end
-        return self._prose(line), ''
+        return self._prose(line, participants, language), ''
 
-    def document(self, text, *, participants=None):
-        if '@' not in text and participants is None:
+    def document(self, text, *, language=None, participants=None):
+        if '@' not in text and participants is None and 'github.com/' not in text.lower():
             return text
         lines, block = text.split('\n'), ''
         for i, line in enumerate(lines):
-            lines[i], block = self._line(line, block, participants)
+            lines[i], block = self._line(line, block, participants, language)
         if block and _HANDLE.search(text):
             self.review_required = True
         return '\n'.join(lines)
 
     def patch(self, path, diff):
-        if '@' not in diff.replace('@@', ''):
+        if '@' not in diff.replace('@@', '') and 'github.com/' not in diff.lower() and not _ASSIGNEE.search(diff):
             return diff
-        document = language_for(path) in DOCUMENTS
+        language = language_for(path)
         lines, blocks = diff.split('\n'), {'-':'', '+':''}
         for i, value in enumerate(lines):
             if value.startswith('@@'):
@@ -403,19 +370,19 @@ class Mentions:
             if not value or value[0] not in '+- ' or value.startswith(('+++ ', '--- ')):
                 continue
             prefix, line = value[0], value[1:]
-            if document:
+            if language in DOCUMENTS:
                 # Old and new versions can enter and leave fenced blocks separately.
                 sides = ('-', '+') if prefix == ' ' else (prefix,)
                 values = []
                 for side in sides:
-                    masked, blocks[side] = self._line(line, blocks[side])
+                    masked, blocks[side] = self._line(line, blocks[side], language=language)
                     values.append(masked)
                 if len(set(values)) > 1:
                     self.review_required = True
                 else:
                     lines[i] = prefix + values[0]
             elif re.match(r'^\s*(?:#|//|/\*|\* |-- |<!--)', line):
-                lines[i] = prefix + self._prose(line)
+                lines[i] = prefix + self._comment(line)
             elif _HANDLE.search(line):
                 # An isolated patch may lack the context to classify a source string.
                 if not re.match(r'^\s*@[\w.]+(?:\(.*\))?\s*$', line):

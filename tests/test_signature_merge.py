@@ -104,6 +104,16 @@ class IndexTests(unittest.TestCase):
                 dedup.restore(Mock(objects=objects), root/'damaged')
             self.assertFalse((root/'damaged'/'state.json').exists())
 
+    def test_small_batch_auto_runs_in_process_without_pool(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blob = SIGNATURE_TAG + bytes(112)
+            with patch('datacollect.signature_index.ProcessPoolExecutor', side_effect=AssertionError('pool should not start')):
+                state, pairs, hot = stage(root, [(1, blob), (2, blob)], b'\x06', workers=4)
+            self.assertEqual(state['batch'], 2)
+            self.assertEqual(pairs, {(1, 2): dict(logic=14, skel=0, frag=0)})
+            self.assertFalse(hot)
+
 
 @unittest.skipUnless(os.getenv('DATACOLLECT_MYSQL_TESTS') == '1' and
                      os.getenv('DATACOLLECT_DB_NAME') == 'datacollect_engine_test', 'Isolated MySQL only')

@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import threading
 import time
-from urllib.request import Request
 
 _LOCK = threading.Lock()
 _STATS = {}

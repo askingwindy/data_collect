@@ -1,6 +1,7 @@
 """Offline Git objects and GitHub pagination fixtures. No calls to public repositories."""
 import json
 import os
+import re
 from pathlib import Path
 import ssl
 import subprocess
@@ -15,7 +16,7 @@ from datacollect.assembly import build
 from datacollect import github_native as gh, http_client
 from datacollect.git_material import GitObjects
 from datacollect.pipeline import manifest, process
-from datacollect.store import runtime_work, WORK
+from datacollect.store import runtime_work, WORK, Store
 from scripts import discover_github
 
 
@@ -36,6 +37,291 @@ def comment(key, **kwargs):
 
 
 class GitHubTests(unittest.TestCase):
+    def test_adaptive_claim_sizes_before_creating_attempts(self):
+        hints = json.dumps(dict(pull_counts=dict(commits=2, reviewThreads=0, closingIssuesReferences=0)))
+        cases = [(hints, None, 10), ('{}', None, 5), ('broken', None, 5),
+                 (json.dumps(dict(pull_counts=dict(commits=2))), None, 5),
+                 ('{}', 10, 10), ('{}', 20, 20)]
+        with patch.dict(os.environ, {}, clear=True):
+            for note, limit, expected in cases:
+                with self.subTest(note=note, limit=limit):
+                    rows = [dict(item_id=n, status='queued', kind='pr', raw_location=None,
+                                 boundary_note=note) for n in range(1, 21)]
+                    db = Store.__new__(Store)
+                    db.node_id, db.conn = 'fixture', Mock()
+                    db._sources = Mock(return_value=[7])
+                    db.query = Mock(side_effect=[
+                        [dict(owner_node='fixture')], rows[:limit or 10],
+                        [dict(item_id=n, attempt_id=n+100) for n in range(1, expected+1)]])
+                    db.execute, db.executemany, db._extend_source = Mock(), Mock(), Mock()
+                    db.items = Mock(side_effect=lambda ids: [dict(rows[n-1]) for n in ids])
+                    claimed = db.claim_batch(None, 'worker', pr_limit=limit)
+                    self.assertEqual([r['item_id'] for r in claimed], list(range(1, expected+1)))
+                    self.assertEqual(db.executemany.call_args.args[1],
+                                     [(n, 'worker') for n in range(1, expected+1)])
+                    self.assertEqual([r['attempt_id'] for r in claimed],
+                                     list(range(101, 101+expected)))
+                    db.conn.commit.assert_called_once()
+            self.assertEqual(gh.pr_batch_size([dict(boundary_note=hints)] * 9 + [{}]), 5)
+            for value in ('1', '5', '10', '20'):
+                with patch.dict(os.environ, DATACOLLECT_PR_BATCH=value):
+                    self.assertEqual(gh.pr_batch_size([{}]), int(value))
+            for value in ('0', '21', 'bad'):
+                with patch.dict(os.environ, DATACOLLECT_PR_BATCH=value), self.assertRaises(ValueError):
+                    gh.pr_batch_size()
+
+    def test_hinted_forty_prs_share_four_priced_detail_requests(self):
+        def run(hinted, explicit=None):
+            rows = [dict(gh.candidate('org/fixture', number=n),
+                         boundary_note=json.dumps(dict(repository_id='R_fixture', pull_counts=(
+                             dict(commits=2, reviewThreads=0, closingIssuesReferences=0) if hinted else {}))))
+                    for n in range(1, 41)]
+            responses = []
+            env = dict(DATACOLLECT_GITHUB_TOKEN='fixture')
+            if explicit is not None:
+                env['DATACOLLECT_PR_BATCH'] = str(explicit)
+            with (patch.dict(os.environ, env, clear=True),
+                  patch.object(http_client, '_pool') as pool, patch.object(http_client, '_pace'),
+                  patch.object(http_client, 'proxy_bypass', return_value=True)):
+                def request(*args, **kwargs):
+                    query = json.loads(kwargs['body'])['query']
+                    numbers = [int(n) for n in re.findall(r'pullRequest\(number:(\d+)\)', query)]
+                    raw = Mock(status=200, headers={})
+                    raw.read.return_value = json.dumps(dict(data=dict(rateLimit=dict(cost=1), repository=repo(
+                        **{f'p{n}': dict(number=n, headRefOid='a'*40) for n in numbers})))).encode()
+                    responses.append(raw)
+                    return raw
+                pool.return_value.request.side_effect = request
+                size = gh.pr_batch_size(rows[:10])
+                for start in range(0, 40, size):
+                    gh.prefetch_details(rows[start:start+size])
+            self.assertEqual([r['_detail'][1]['number'] for r in rows], list(range(1, 41)))
+            self.assertEqual({r['_detail'][1]['headRefOid'] for r in rows}, {'a'*40})
+            self.assertEqual(sum(r.get('_traffic', {}).get('graphql_cost', 0) for r in rows), len(responses))
+            self.assertEqual(sum(r.get('_traffic', {}).get('graphql_requests', 0) for r in rows), len(responses))
+            self.assertEqual(sum(r.get('_traffic', {}).get('bytes_in', 0) for r in rows),
+                             sum(len(r.read.return_value) for r in responses))
+            return len(responses)
+        self.assertEqual(run(True, 5), 8)
+        self.assertEqual(run(True), 4)
+        self.assertEqual(run(False), 8)
+
+    def test_trial_pr_limit_caps_both_outputs_and_does_not_backfill_on_repeat(self):
+        rows = [gh.candidate('org/fixture', number=n) for n in (9, 7, 5, 3)]
+        def first_page(*args, page_info, **kwargs):
+            page_info.update(project='org/fixture', repo_id='R_fixture', total=200,
+                             decisions={9: {'reason': 'audit'}},
+                             pull_counts={9: {'commits': 2}},
+                             priorities={9: 'audit', 7: 'large_post', 5: 'other', 3: 'other'})
+            return [dict(r) for r in rows], 'next'
+        csv_path = self.work / 'trial.csv'
+        args = ['--project', 'org/fixture', '--line', 'pr', '--pages', '1', '--prioritize',
+                '--pr-per-project', '2', '--manifest', str(csv_path), '--register']
+        db = Mock()
+        with (patch.object(discover_github, 'inventory', side_effect=first_page) as scan,
+              patch.object(discover_github, 'Store', return_value=db),
+              patch.object(discover_github, 'register_rows', return_value=([1, 2], {})) as register,
+              patch.object(discover_github, 'github_wait', return_value=0),
+              patch('builtins.print') as output):
+            self.assertEqual(discover_github.main(args), 0)
+            self.assertEqual(discover_github.main(args), 0)
+        self.assertEqual(scan.call_count, 2)
+        for call in register.call_args_list:
+            self.assertEqual([r['native_key'] for r in call.args[1]], ['pull/9', 'pull/7'])
+            self.assertTrue(all(r['_repository_id'] == 'R_fixture' for r in call.args[1]))
+            self.assertEqual(call.args[1][0]['_pull_counts'], {'commits': 2})
+            self.assertNotIn('_pull_counts', call.args[1][1])
+        self.assertEqual([r['native_key'] for r in manifest(csv_path)], ['pull/9', 'pull/7'])
+        reports = [json.loads(c.args[0]) for c in output.call_args_list]
+        self.assertEqual(reports[0]['omitted_page_rows'], 2)
+        self.assertFalse(reports[0]['complete'])
+        self.assertEqual(reports[0]['priorities']['9'], 'audit')
+        self.assertFalse(reports[-1]['trial']['cursor_saved'])
+        self.assertEqual(reports[-1]['discovered']['manifest_new'], 0)
+        # A normal inventory still starts from page one and can publish omitted peers.
+        state = self.work / 'normal.json'
+        with (patch.object(discover_github, 'inventory', side_effect=first_page),
+              patch.object(discover_github, 'github_wait', return_value=0)):
+            self.assertEqual(discover_github.main([
+                '--project', 'org/fixture', '--line', 'pr', '--pages', '1', '--prioritize',
+                '--manifest', str(csv_path), '--state', str(state)]), 0)
+        self.assertEqual(len(manifest(csv_path)), 4)
+        self.assertEqual(json.loads(state.read_text())['cursors']['org/fixture'], 'next')
+
+    def test_trial_second_page_only_fetches_cursors_for_the_skipped_prefix(self):
+        path = self.work / 'deep.csv'
+        args = ['--line', 'pr', '--project', 'org/fixture', '--project', 'org/short',
+                '--pages', '1', '--prioritize', '--pr-per-project', '2', '--pr-trial-page', '2',
+                '--newest-first', '--manifest', str(path)]
+        def target(project, cursor, line, *, page_info, **kwargs):
+            self.assertEqual((project, cursor, line), ('org/fixture', 'after-100', 'pr'))
+            page_info.update(project=project, repo_id='R_fixture', total=103, decisions={})
+            return [gh.candidate(project, number=n) for n in [11, 12, 13]], None
+        response = dict(r0=repo(pullRequests=page({'number': 30}, cursor='after-100')),
+                        r1=dict(repo(pullRequests=page()), nameWithOwner='org/short', id='R_short'))
+        with (patch.object(discover_github, 'github_wait', return_value=0),
+              patch.object(discover_github, 'graphql', return_value=response) as skip,
+              patch.object(discover_github, 'inventory', side_effect=target) as read,
+              patch('builtins.print') as output):
+            self.assertEqual(discover_github.main(args), 0)
+        self.assertEqual((skip.call_count, read.call_count), (1, 1))
+        query = skip.call_args.args[0]
+        self.assertEqual(query.count('direction:DESC'), 2)
+        self.assertNotIn('files(', query)
+        self.assertEqual([x['native_key'] for x in manifest(path)], ['pull/11', 'pull/12'])
+        reports = [json.loads(c.args[0]) for c in output.call_args_list]
+        self.assertTrue(reports[0]['page_unavailable'])
+        self.assertEqual(reports[-1]['trial']['trial_page'], 2)
+        self.assertFalse(reports[-1]['trial']['cursor_saved'])
+
+    def test_trial_rejects_changed_repository_or_loop_without_publishing(self):
+        path = self.work / 'identity.csv'
+        args = ['--project', 'org/fixture', '--line', 'pr', '--pages', '1', '--prioritize',
+                '--pr-per-project', '1', '--manifest', str(path)]
+        def changed(project, cursor, line, *, page_info, **kwargs):
+            page_info.update(project=project, repo_id='R_recreated', total=101)
+            return [gh.candidate(project, number=101)], None
+        response = dict(r0=repo(pullRequests=page({'number': 1}, cursor='after-100')))
+        with (patch.object(discover_github, 'github_wait', return_value=0),
+              patch.object(discover_github, 'graphql', return_value=response),
+              patch.object(discover_github, 'inventory', side_effect=changed) as read,
+              patch('builtins.print')):
+            for n in (2, 3):
+                self.assertEqual(discover_github.main(args + ['--pr-trial-page', str(n)]), 1)
+            self.assertEqual(read.call_count, 1)
+            self.assertFalse(path.exists())
+            with self.assertRaises(SystemExit):
+                discover_github.main(args + ['--pr-trial-page', '0'])
+
+    def test_trial_excludes_skipped_page_numbers_before_the_cap(self):
+        path = self.work / 'overlap.csv'
+        prefix = [dict(r0=repo(pullRequests=page({'number': n}, cursor=f'after-{n}'))) for n in (1, 2)]
+
+        def target(project, cursor, line, *, page_info, **kwargs):
+            self.assertEqual(cursor, 'after-2')
+            page_info.update(project=project, repo_id='R_fixture', total=5,
+                             decisions={1: dict(reason='audit'), 2: dict(reason='likely_short'),
+                                        5: dict(reason='over_limit')})
+            return [gh.candidate(project, number=n) for n in (1, 3, 4)], None
+
+        with (patch.object(discover_github, 'github_wait', return_value=0),
+              patch.object(discover_github, 'graphql', side_effect=prefix),
+              patch.object(discover_github, 'inventory', side_effect=target),
+              patch('builtins.print') as output):
+            self.assertEqual(discover_github.main([
+                '--project', 'org/fixture', '--line', 'pr', '--pages', '1', '--prioritize',
+                '--pr-per-project', '1', '--pr-trial-page', '3', '--manifest', str(path)]), 0)
+        self.assertEqual([r['native_key'] for r in manifest(path)], ['pull/3'])
+        row, report = [json.loads(call.args[0]) for call in output.call_args_list]
+        self.assertEqual((row['prefix_duplicate_rows'], row['eligible_page_rows'], row['omitted_page_rows']),
+                         (2, 2, 1))
+        self.assertEqual(row['decisions'], {'5': {'reason': 'over_limit'}})
+        totals = report['discovered']
+        self.assertEqual((totals['prefix_duplicate_rows'], totals['audit'], totals['likely_short']), (2, 0, 0))
+
+    def test_trial_target_cursor_loop_does_not_publish_or_block_peers(self):
+        response = dict(r0=repo(pullRequests=page({'number': 1}, cursor='after-1')),
+                        r1=dict(repo(pullRequests=page({'number': 1}, cursor='after-1')),
+                                nameWithOwner='org/other', id='R_other'))
+
+        def target(project, cursor, line, *, page_info, **kwargs):
+            loop = project == 'org/fixture'
+            page_info.update(project=project, repo_id='R_fixture' if loop else 'R_other', total=2)
+            return [gh.candidate(project, number=2)], cursor if loop else None
+
+        with (patch.object(discover_github, 'github_wait', return_value=0),
+              patch.object(discover_github, 'graphql', return_value=response),
+              patch.object(discover_github, 'inventory', side_effect=target),
+              patch.object(discover_github, 'Store'),
+              patch.object(discover_github, 'register_rows', return_value=([1], {})) as register):
+            self.assertEqual(discover_github.main([
+                '--project', 'org/fixture', '--project', 'org/other', '--line', 'pr', '--pages', '1',
+                '--prioritize', '--pr-per-project', '1', '--pr-trial-page', '2', '--register']), 1)
+        self.assertEqual(register.call_count, 1)
+        self.assertEqual(register.call_args.args[1][0]['project'], 'org/other')
+
+    def test_trial_reports_full_page_screening_and_only_selected_audits(self):
+        def first_page(project, *args, page_info, **kwargs):
+            decisions = {5: {'reason': 'likely_short'}, 6: {'reason': 'likely_short'},
+                         7: {'reason': 'over_limit'}}
+            numbers = [] if project == 'org/filtered' else [1, 2, 3, 4]
+            decisions.update({n: {'reason': 'audit'} for n in numbers[:3]})
+            page_info.update(project=project, repo_id='R_' + project, total=100,
+                             decisions=decisions,
+                             priorities={n: 'audit' if n < 4 else 'large_post' for n in numbers})
+            return [gh.candidate(project, number=n) for n in numbers], 'next'
+        path = self.work / 'trial.csv'
+        with (patch.object(discover_github, 'inventory', side_effect=first_page),
+              patch.object(discover_github, 'github_wait', return_value=0),
+              patch('builtins.print') as output):
+            self.assertEqual(discover_github.main([
+                '--project', 'org/first', '--project', 'org/second', '--project', 'org/filtered',
+                '--line', 'pr', '--pages', '1', '--prioritize', '--pr-per-project', '2',
+                '--manifest', str(path)]), 0)
+        reports = [json.loads(call.args[0]) for call in output.call_args_list]
+        totals = reports[-1]['discovered']
+        self.assertEqual((totals['likely_short'], totals['over_limit'], totals['audit']), (6, 3, 4))
+        self.assertEqual((totals['pr'], totals['manifest_new'], totals['pages']), (4, 4, 3))
+        # Omitted eligible PRs, including an unselected audit, are not screening losses.
+        self.assertEqual([r['omitted_page_rows'] for r in reports[:-1]], [2, 2, 0])
+        self.assertEqual([r['selected_keys'] for r in reports[:-1]],
+                         [['pull/1', 'pull/2'], ['pull/1', 'pull/2'], []])
+        eligible = sum(r['eligible_page_rows'] for r in reports[:-1])
+        screened = sum(len(r['decisions']) - sum(d['reason'] == 'audit' for d in r['decisions'].values())
+                       for r in reports[:-1])
+        self.assertEqual(eligible + screened, 17)
+        self.assertEqual(screened, totals['likely_short'] + totals['over_limit'])
+        self.assertEqual(len(manifest(path)), 4)
+
+    def test_trial_failed_registration_preserves_manifest_consistency(self):
+        def first_page(*args, page_info, **kwargs):
+            page_info.update(project='org/fixture', repo_id='R_fixture', total=2,
+                             decisions={}, priorities={})
+            return [gh.candidate('org/fixture', number=n) for n in (1, 2)], None
+        csv_path = self.work / 'trial.csv'
+        with (patch.object(discover_github, 'inventory', side_effect=first_page),
+              patch.object(discover_github, 'Store', return_value=Mock()),
+              patch.object(discover_github, 'register_rows', return_value=([1, None], {1: 'failed'})),
+              patch.object(discover_github, 'github_wait', return_value=0)):
+            self.assertEqual(discover_github.main([
+                '--project', 'org/fixture', '--line', 'pr', '--pages', '1', '--prioritize',
+                '--pr-per-project', '2', '--manifest', str(csv_path), '--register']), 1)
+        self.assertEqual([r['native_key'] for r in manifest(csv_path)], ['pull/1'])
+
+    def test_trial_rejects_resume_and_nonbounded_arguments_before_inventory(self):
+        base = ['--project', 'org/fixture', '--line', 'pr', '--pages', '1', '--prioritize',
+                '--pr-per-project', '2', '--manifest', str(self.work / 'trial.csv')]
+        for extra in (['--state', str(self.work / 'state.json')], ['--refresh'],
+                      ['--line', 'both'], ['--pages', '2'], ['--pr-per-project', '0']):
+            with patch.object(discover_github, 'inventory') as scan, self.assertRaises(SystemExit):
+                discover_github.main(base + extra)
+            scan.assert_not_called()
+
+    def test_projects_files_keep_valid_peers_and_stop_between_projects(self):
+        path = self.work / 'projects.csv'
+        path.write_text('project,domain\norg/fixture,\ninvalid row,\norg/other,\n')
+        event = Mock()
+        event.is_set.return_value = False
+        def first_page(name, *args, page_info, **kwargs):
+            event.is_set.return_value = True
+            page_info.update(project=name, repo_id='R_fixture', total=0, decisions={}, priorities={})
+            return [], None
+        with (patch.object(discover_github, 'inventory', side_effect=first_page) as scan,
+              patch.object(discover_github, 'github_wait', return_value=0)):
+            self.assertEqual(discover_github.main([
+                '--projects-file', str(path), '--projects-file', str(self.work / 'missing.csv'),
+                '--line', 'pr', '--pages', '1', '--prioritize', '--pr-per-project', '2',
+                '--manifest', str(self.work / 'trial.csv')], stop=event), 1)
+        self.assertEqual([c.args[0] for c in scan.call_args_list], ['org/fixture'])
+        # Without the stop signal, bad identities and missing files do not lose valid peers.
+        with (patch.object(discover_github, 'inventory', side_effect=first_page) as scan,
+              patch.object(discover_github, 'github_wait', return_value=0)):
+            self.assertEqual(discover_github.main([
+                '--projects-file', str(path), '--projects-file', str(self.work / 'missing.csv'),
+                '--line', 'pr', '--pages', '1', '--prioritize', '--pr-per-project', '2',
+                '--manifest', str(self.work / 'trial.csv')]), 1)
+        self.assertEqual([c.args[0] for c in scan.call_args_list], ['org/fixture', 'org/other'])
+
     def test_page_cost_and_shared_path_only_affect_order(self):
         levels = {1:'large_post', 2:'audit', 3:'large_post', 4:'large_post', 5:'other', 6:'many_files'}
         signals = {1:dict(changedFiles=2109, post_bytes=500000, paths=['bulk']),
@@ -46,6 +332,18 @@ class GitHubTests(unittest.TestCase):
                    7:dict(changedFiles=1, post_bytes=160000, paths=['c'])}
         levels[7] = 'large_post'
         self.assertEqual(gh.order_by_signals(list(levels), levels, signals), [2, 4, 7, 3, 6, 5, 1])
+
+    def test_page_order_uses_new_bytes_and_keeps_duplicates_for_collection(self):
+        sizes = {1: {'shared.py': 300000, 'meta.py': 500}, 2: {'shared.py': 280000},
+                 3: {'branch.py': 190000, 'meta.py': 500}, 4: {'other.py': 150000},
+                 5: {'branch.py': 180000, 'news.md': 100}, 6: {'test.py': 90000}}
+        signals = {n: dict(paths=list(files), path_bytes=files, post_bytes=sum(files.values()),
+                           changedFiles=len(files)) for n, files in sizes.items()}
+        levels = {n: gh._priority(s) for n, s in signals.items()}
+        # A new large file outranks an already-covered one, even with shared metadata.
+        self.assertEqual(gh.order_by_signals(list(sizes), levels, signals), [1, 3, 4, 6, 5, 2])
+        self.assertEqual(levels[2], 'large_post')
+        self.assertEqual(gh.order_by_signals([2, 4], levels, signals), [2, 4])
 
     def test_batch_reads_each_alias_once_and_only_retries_partial_alias(self):
         rows = [dict(gh.candidate('org/fixture', number=n), item_id=n, source_id=8, _prefetch_ids=None)
@@ -226,6 +524,30 @@ class GitHubTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, DATACOLLECT_HTTP_PACE_DIR=str(self.work / 'pace'),
                                      DATACOLLECT_GRAPHQL_INTERVAL='0'))
 
+    def test_timeout_keeps_counts_without_using_them_to_skip_prs(self):
+        pr = dict(number=1, mergedAt='2021-01-01', headRefOid='a'*40)
+        hints = {k: i for i, k in enumerate(gh.FIRST, 1)}
+        for failures in (1, 2):
+            info = {}
+            hit = dict(pr, **{k: dict(totalCount=v) for k, v in hints.items()}) if failures == 1 else pr
+            errors = [HTTPError('url', 504, 'Gateway Timeout', {}, None) for _ in range(failures)]
+            with (patch.object(http_client, '_wait'), patch.object(gh, 'graphql', side_effect=[
+                    *errors, dict(repository=repo(pullRequests=page(hit, total=101)))]) as api):
+                rows, cursor = gh.inventory('org/fixture', 'previous', 'pr', page_info=info,
+                                            newest_first=True, prioritize=True, fill_sizes=True)
+            self.assertEqual([r['native_key'] for r in rows], ['pull/1'])
+            self.assertIsNone(cursor)
+            self.assertTrue(info['lightweight_page'])
+            self.assertEqual(info['decisions'], {})
+            self.assertEqual(info['pull_counts'][1], hints if failures == 1 else {})
+            for index, call in enumerate(api.call_args_list[1:], 1):
+                query = call.args[0]
+                self.assertEqual(call.kwargs['after'], 'previous')
+                self.assertIn('direction:DESC', query)
+                self.assertNotIn('files(first:', query)
+                self.assertEqual('reviewThreads{totalCount}' in query, index == 1)
+                self.assertEqual(query.count('{'), query.count('}'))
+
     def test_inventory_retries_only_the_failed_page(self):
         csv = self.work / 'manifest.csv'
         args = ['--project', 'org/fixture', '--line', 'pr', '--manifest', str(csv)]
@@ -390,7 +712,7 @@ class GitHubTests(unittest.TestCase):
         return updates, api.call_args_list
 
     def test_terminal_page_short_and_partial_registration_are_retried(self):
-        one = dict(number=1, mergedAt='2021-01-01', headRefOid='b'*40)
+        one = dict(number=1, mergedAt='2021-01-01', headRefOid='b'*40, commits={'totalCount': 2})
         two = dict(one, number=2)
         three = dict(one, number=3)
         db = Mock()
@@ -402,6 +724,10 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(updates, [(1, '', 1), (1, '', 2), (0, None, 3)])
         self.assertEqual([[r['native_key'] for r in c.args[0]] for c in db.register_group.call_args_list],
                          [['pull/1', 'pull/2'], ['pull/2'], ['pull/3']])
+        for call in db.register_group.call_args_list:
+            for row in call.args[0]:
+                self.assertEqual(row['_repository_id'], 'R_fixture')
+                self.assertEqual(row['_pull_counts'], {'commits': 2})
         self.assertEqual(len(manifest(self.work / 'inventory.csv')), 3)
         self.assertTrue(all('direction:ASC' in c.args[0] for c in calls))
 
@@ -700,7 +1026,8 @@ class GitHubTests(unittest.TestCase):
             rows, _ = gh.inventory('org/fixture', line='pr', page_info=info, prioritize=True)
             self.assertEqual(opener.return_value.open.call_count, 2)
         self.assertEqual(rows, [gh.candidate('org/fixture', number=2)])
-        self.assertEqual(info['signals'][2], dict(paths=paths[:2], post_bytes=120000, sized_paths=1, changedFiles=4))
+        self.assertEqual(info['signals'][2], dict(paths=paths[:2], path_bytes={'one.py': 120000},
+                                                post_bytes=120000, sized_paths=1, changedFiles=4))
         self.assertEqual(info['priorities'][2], 'large_post')
         self.assertEqual(info['decisions'], {})
         self.assertEqual(gh._signals(pr, {})['post_bytes'], None)

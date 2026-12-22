@@ -51,12 +51,14 @@ def language_share_report(counts):
     )
 
 
-def _format_share_violations(report):
+def require_language_share(report):
+    if report['passed']:
+        return
     parts = []
     for label, key in (('all_rows', 'all_denom_violations'), ('programming_only', 'programming_denom_violations')):
         for lang, detail in sorted(report[key].items()):
             parts.append(f"{label}:{lang}={detail['count']}/{detail['denom']} ({detail['share']:.2%})")
-    return ', '.join(parts)
+    raise ValueError('Delivery batch exceeds single programming language 80% limit: ' + ', '.join(parts))
 
 
 def batch_row(store, name):
@@ -172,11 +174,7 @@ def reserve(store, batch, ids, counter, *, enforce_language_share=True):
                 continue
             seen_texts.add(row['text_id'])
             lang_counts[row['primary_language']] += 1
-        if lang_counts:
-            share = language_share_report(lang_counts)
-            if not share['passed']:
-                raise ValueError('Delivery batch exceeds single programming language 80% limit: '
-                                 + _format_share_violations(share))
+        require_language_share(language_share_report(lang_counts))
     for row in store.iter_items(ids):
         if store.query('SELECT item_id FROM output_delivery_sample WHERE item_id=%s', (row['item_id'],)):
             continue
@@ -576,9 +574,8 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
                 after_part(part['part_no'])
         part_totals = []
         stats, dimensions = scan(store, batch, counter, part_totals, extra=extra)
-        if enforce_language_share and not stats['language_share']['passed']:
-            raise ValueError('Delivery batch exceeds single programming language 80% limit after scan: '
-                             + _format_share_violations(stats['language_share']))
+        if enforce_language_share:
+            require_language_share(stats['language_share'])
         documents(store, batch, stats, dimensions)
         # scan() has already re-read the actual JSONL and committed bodies.
         # Recheck generated companion files without cleaning the whole batch again.

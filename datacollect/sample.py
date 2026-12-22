@@ -6,8 +6,9 @@ import re
 from urllib.parse import quote
 
 from . import assembly, reference
-from .pipeline import limit_reason
+from .source_filter import LANGUAGES
 from .text import find_pii_candidates
+
 
 META_FIELDS = ('source', 'domain', 'primary_language', 'token_count', 'type', 'public_date',
                'url', 'author', 'vuln_related', 'is_truncated', 'cleaning_status', 'assembly')
@@ -77,7 +78,8 @@ def _repo(meta, a, text, omitted):
     url = parts[0].get('url')
     pin = _string(url) and re.fullmatch(rf'{re.escape(base)}/blob/({_SHA})/.+', url)
     _require(pin and pin[1].startswith(prefix) and meta['url'] == f'{base}/tree/{pin[1]}', 'repo commit')
-    _require(meta['author'] is None or meta['author'] == project.split('/')[0] + ' Contributors', 'repo author')
+    _require(meta['author'] is None or meta['author'] == project.split('/')[0] + ' Contributors'
+             or bool(re.fullmatch(r'ANON_USER_[1-9][0-9]* Contributors', meta['author'])), 'repo author')
     _require(text.startswith(f'# 仓库: {project}\n'), 'repo title')
     previous = ''
     cursor = 0
@@ -163,6 +165,21 @@ def _pr(meta, a, text, omitted):
     _require(commits and patches == sum(changes.values()) and patches > 0, 'PR changes')
 
 
+def validate_assembly(meta, text):
+    """Shared two-line contract, usable without a database, tokenizer or reference pack."""
+    a = meta['assembly']
+    _require(isinstance(a, dict) and _string(a.get('description')) and isinstance(a.get('parts'), list)
+             and a['parts'] and all(isinstance(p, dict) for p in a['parts']), 'assembly')
+    omitted = a.get('omitted_parts', [])
+    _require(isinstance(omitted, list) and meta['is_truncated'] is bool(omitted), 'truncation')
+    if a.get('method') == 'repo-level':
+        _repo(meta, a, text, omitted)
+    elif a.get('method') == 'pull-request':
+        _pr(meta, a, text, omitted)
+    else:
+        raise ValueError('Invalid assembly method')
+
+
 def _privacy(value):
     if isinstance(value, str):
         _require(not find_pii_candidates(value), 'residual personal information')
@@ -184,7 +201,7 @@ def validate_sample(obj, formal=False, *, check_privacy=True, check_limits=True)
     del body
     meta = obj['meta']
     _require(isinstance(meta, dict) and tuple(meta) == META_FIELDS, 'metadata keys or order')
-    for field, allowed in (('domain', assembly.DOMAINS), ('primary_language', assembly.LANGUAGES),
+    for field, allowed in (('domain', assembly.DOMAINS), ('primary_language', LANGUAGES),
                            ('type', assembly.TYPES)):
         valid = _string(meta[field]) and meta[field] in allowed
         if not valid and field == 'primary_language' and (gate := reference.checks()):
@@ -198,19 +215,10 @@ def validate_sample(obj, formal=False, *, check_privacy=True, check_limits=True)
     status = meta['cleaning_status']
     _require(status == dict(deduplicated=formal, denoised=formal, format_normalized=True)
              and all(type(v) is bool for v in status.values()), 'cleaning status')
-    a = meta['assembly']
-    _require(isinstance(a, dict) and _string(a.get('description')) and isinstance(a.get('parts'), list)
-             and a['parts'] and all(isinstance(p, dict) for p in a['parts']), 'assembly')
-    omitted = a.get('omitted_parts', [])
-    _require(isinstance(omitted, list) and meta['is_truncated'] is bool(omitted), 'truncation')
-    if a.get('method') == 'repo-level':
-        _repo(meta, a, obj['text'], omitted)
-    elif a.get('method') == 'pull-request':
-        _pr(meta, a, obj['text'], omitted)
-    else:
-        raise ValueError('Invalid assembly method')
+    validate_assembly(meta, obj['text'])
     if check_limits:
-        reason = limit_reason('repo' if a['method'] == 'repo-level' else 'pr', size, meta['token_count'])
+        from .pipeline import limit_reason
+        reason = limit_reason('repo' if meta['assembly']['method'] == 'repo-level' else 'pr', size, meta['token_count'])
         if reason:
             raise ValueError(reason)
     if check_privacy:

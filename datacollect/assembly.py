@@ -9,7 +9,7 @@ import re
 from urllib.parse import quote
 
 from . import reference
-from .source_filter import (DOCUMENTS, LANGUAGES, PR_FILE_LIMIT, Mentions, clean_prose, content_reason,
+from .source_filter import (DOCUMENTS, PR_FILE_LIMIT, Mentions, clean_prose, content_reason,
                             language_for, normalize, path_reason, translation)
 from .text import anonymize, find_pii_candidates, unexplained_replacement
 
@@ -91,11 +91,21 @@ def _domain(data, row):
         readme = next((f['text'][:4096] for f in data['files'] if f.get('text')
                        and '/' not in f['path'] and PurePosixPath(f['path']).stem.lower() == 'readme'), '')
         manifests = _manifest_hints(data)
-    for hints in (data['project'], (data.get('description') or '') + ' ' + ' '.join(data.get('topics') or []),
-                  manifests, readme):
+    metadata = ((data.get('description') or '') + ' ' + ' '.join(data.get('topics') or [])).lower().replace('-', ' ').replace('_', ' ')
+    for hints in (data['project'], metadata, manifests):
         for name, pattern in _DOMAIN_RULES.items():
             if hints and re.search(r'\b(?:' + pattern + r')\b', hints.lower().replace('-', ' ').replace('_', ' ')):
                 return name
+    # Repository metadata identifies terminal components before incidental README
+    # references to videos or LLMs. Keep existing strong classifications above.
+    if re.search(r'\bshell prompt\b|\bprompt for (?:any |the |your )?shell\b', metadata):
+        return 'Developer Tooling'
+    if re.search(r'\btui\b|\bterminal user interfaces?\b|\b(?:library|framework)\b.*\bterminal\b|'
+                 r'\bterminal\b.*\b(?:library|framework)\b', metadata):
+        return 'General Library'
+    for name, pattern in _DOMAIN_RULES.items():
+        if readme and re.search(r'\b(?:' + pattern + r')\b', readme.lower().replace('-', ' ').replace('_', ' ')):
+            return name
     return 'General Library'
 
 
@@ -319,8 +329,10 @@ def _repo(data, url, files, skipped, sizes, mentions):
     dates = [_day(f.get('first_date')) for _, f in files.values()]
     earliest = min(dates) if all(dates) else None
     public_date = earliest if data.get('public_date_verified') is True else None
+    owner_type = data.get('owner_type')
+    author = (owner if owner_type == 'Organization' else mentions.author(owner)) + ' Contributors'
     return lines, dict(source=f'GitHub: {project} ({sha[:12]}) 仓库级序列', url=url, assembly=assembly,
-                       public_date=public_date, author=owner + ' Contributors')
+                       public_date=public_date, author=author)
 
 
 def change_kind(status, diff):
@@ -340,6 +352,159 @@ def change_kind(status, diff):
     if ''.join(''.join(plus).split()) == ''.join(''.join(minus).split()):
         return 'whitespace'
     return 'tiny' if count <= 2 else 'substantive'
+
+
+_BOT_AUTHORS = frozenset({
+    'dependabot', 'dependabot[bot]', 'dependabot-preview', 'dependabot-preview[bot]',
+    'renovate', 'renovate[bot]', 'github-actions', 'github-actions[bot]',
+    'pyup-bot', 'depfu', 'depfu[bot]', 'snyk-bot', 'greenkeeper', 'greenkeeper[bot]',
+    'mergify', 'mergify[bot]', 'release-please', 'release-please[bot]',
+})
+_RELEASE_BASENAMES = frozenset({
+    'pyproject.toml', 'cargo.toml', 'cargo.lock', 'package.json', 'package-lock.json',
+    'yarn.lock', 'pnpm-lock.yaml', 'go.mod', 'go.sum', 'setup.py', 'setup.cfg',
+    'pipfile', 'pipfile.lock', 'poetry.lock', 'uv.lock', 'gemfile', 'gemfile.lock',
+    'pom.xml', 'build.gradle', 'build.gradle.kts', 'composer.json', 'composer.lock',
+    'version', 'version.txt', 'version.py', 'version.go', 'version.rs', 'version.json',
+    '__version__.py', '_version.py', 'flake.lock', 'mix.exs', 'mix.lock',
+    'pubspec.yaml', 'pubspec.lock',
+})
+_CHANGELOG_STEM = re.compile(r'^(?:changelog|changes|history|releases|news)(?:[._-].*)?$', re.I)
+_REQUIREMENTS_FILE = re.compile(r'^requirements(?:[._-].*)?\.txt$', re.I)
+_RELEASE_TITLE = re.compile(
+    r'^(?:'
+    r'(?:chore|build|ci)?(?:\([^)]+\))?:?\s*(?:release|bump|prepare(?:\s+for)?)\s+(?:version\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.]+)?'
+    r'|(?:chore|build)\(release\):\s*.*'
+    r'|release\s+v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.]+)?'
+    r'|bump\s+version(?:\s+(?:to|from)\s+v?\d[\w.+-]*)*'
+    r'|v?\d+\.\d+\.\d+(?:[-+][\w.]+)?'
+    r'|(?:build|chore)\(deps(?:-dev)?\):\s*bump\s+.+\s+from\s+\S+\s+to\s+\S+(?:\s+in\s+.+)?'
+    r'|bump\s+\S+\s+from\s+\S+\s+to\s+\S+(?:\s+in\s+.+)?'
+    r')$',
+    re.I,
+)
+_BOT_BUMP_TITLE = re.compile(
+    r'^(?:(?:build|chore)\(deps(?:-dev)?\):\s*)?bump\s+.+\s+from\s+\S+\s+to\s+\S+(?:\s+in\s+.+)?$',
+    re.I,
+)
+_TRIVIAL_MIXED_GUARD = re.compile(
+    r'\+|\b(?:regression|bugfix|feature|impl|support|completions?|refactor|perf|crash|panic|'
+    r'security|cve|vulnerability|memory|leak|race|deadlock)\b',
+    re.I,
+)
+_TRIVIAL_COMMENT_TITLE = re.compile(
+    r'^(?:[^\w\s]+\s*)*(?:(?:docs|chore|style|cleanup)(?:\([^)]+\))?:\s*)?'
+    r'(?:fix|correct|remove|clean(?:\s*up)?|update|resolve|address|align)\s+'
+    r'(?:a\s+|some\s+|few\s+|minor\s+|various\s+|the\s+|more\s+)?'
+    r'(?:(?:function|method|doc)\s+)?(?:comments?|formatting|whitespace)'
+    r'(?:\s+(?:in|to|across|for|from|of|with)\s+[\w./ -]+)?\s*$',
+    re.I,
+)
+_TRIVIAL_TYPO_TITLE = re.compile(
+    r'^(?:[^\w\s]+\s*)*(?:(?:docs|chore|style|cleanup)(?:\([^)]+\))?:\s*)?(?:'
+    r'(?:fix|correct|remove|clean(?:\s*up)?|update|resolve|address)\s+'
+    r'(?:a\s+|some\s+|few\s+|minor\s+|various\s+|the\s+|more\s+)?'
+    r'(?:typos?|spelling(?:\s+(?:errors?|mistakes?|issues?))?|misspellings?|'
+    r'dead\s+links?|broken\s+links?|comment\s+typos?|doc(?:s|umentation)?\s+typos?|grammars?)'
+    r'(?:\s+(?:in|to|across|for|from|of)\s+[\w./ -]+)?'
+    r'|(?:typos?|dead\s+links?|broken\s+links?)(?:\s+(?:fix|fixes|cleanup))?'
+    r')\s*$',
+    re.I,
+)
+_COMMENT_LINE = re.compile(
+    r'^\s*(?:///?!?|#(?![\[!]|(?:include|define|undef|ifdef|ifndef|if|elif|else|endif|'
+    r'pragma|error|warning|line|region|endregion)\b)|/\*|\*|\*/|--|<!--|"""|\'\'\'|;;|%|REM\b)',
+    re.I,
+)
+
+
+def _is_release_or_dep_file(path):
+    lower = path.lower()
+    if lower.startswith('.github/'):
+        return True
+    name = PurePosixPath(path).name.lower()
+    return (name in _RELEASE_BASENAMES
+            or bool(_CHANGELOG_STEM.match(name))
+            or bool(_REQUIREMENTS_FILE.match(name))
+            or name.endswith(('.gemspec', '.1')))
+
+
+def _diff_changed_lines(diff):
+    plus, minus, hunk = [], [], False
+    for line in diff.split('\n'):
+        if line.startswith('@@'):
+            hunk = True
+        elif hunk and line.startswith('+') and not line.startswith('+++ '):
+            plus.append(line[1:])
+        elif hunk and line.startswith('-') and not line.startswith('--- '):
+            minus.append(line[1:])
+    return plus, minus
+
+
+def _is_doc_or_typo_config(path):
+    name = PurePosixPath(path).name.lower()
+    return (language_for(path) in DOCUMENTS
+            or bool(_CHANGELOG_STEM.match(name))
+            or name == '_typos.toml')
+
+
+def _is_comment_only_diff(diff):
+    plus, minus = _diff_changed_lines(diff)
+    changed = [line for line in plus + minus if line.strip()]
+    return all(_COMMENT_LINE.match(line) for line in changed)
+
+
+def _is_minor_typo_diff(diff):
+    """True when code-file edits are comments or small spelling/link tweaks."""
+    if _is_comment_only_diff(diff):
+        return True
+    from difflib import SequenceMatcher
+    plus, minus = _diff_changed_lines(diff)
+    if not plus and not minus:
+        return True
+    if len(plus) != len(minus):
+        return False
+    for before, after in zip(minus, plus):
+        b, a = before.strip(), after.strip()
+        if b == a:
+            continue
+        if _COMMENT_LINE.match(b) and _COMMENT_LINE.match(a):
+            continue
+        if SequenceMatcher(None, b, a).ratio() < 0.72:
+            return False
+    return True
+
+
+def trivial_pr_reason(title, author, patches, changes):
+    """Return a canonical rejection tag for invalid/trivial PR changes, or None.
+
+    `patches` is an iterable of `(path, diff)` pairs for all retained diffs.
+    Never rejects solely on small diff size (`tiny`).
+    """
+    patch_list = list(patches)
+    if patch_list and changes and set(changes) <= {'no_diff', 'whitespace'}:
+        return 'trivial_whitespace_or_empty'
+
+    title_text = (title or '').strip()
+    author_key = (author or '').strip().lower()
+    paths = [path for path, _ in patch_list]
+
+    if author_key in _BOT_AUTHORS:
+        if (paths and all(_is_release_or_dep_file(p) for p in paths)) or _BOT_BUMP_TITLE.match(title_text):
+            return 'bot_dependency_or_release'
+
+    if _RELEASE_TITLE.match(title_text) and paths and all(_is_release_or_dep_file(p) for p in paths):
+        return 'release_or_bump_only'
+
+    if title_text and not _TRIVIAL_MIXED_GUARD.search(title_text):
+        if _TRIVIAL_COMMENT_TITLE.match(title_text):
+            if patch_list and all(_is_doc_or_typo_config(p) or _is_comment_only_diff(d) for p, d in patch_list):
+                return 'trivial_typo_or_comment'
+        elif _TRIVIAL_TYPO_TITLE.match(title_text):
+            if patch_list and all(_is_doc_or_typo_config(p) or _is_minor_typo_diff(d) for p, d in patch_list):
+                return 'trivial_typo_or_comment'
+
+    return None
 
 
 def patch_inventory(data):
@@ -430,10 +595,16 @@ def _rounds(data, files, skipped, omissions, restore):
             raise ValueError('Patch and HEAD inventory disagree')
     if paths and all(translation(p) for p in paths):
         raise AssemblyRejected('Translation-only PR')
+    if paths and not final:
+        raise AssemblyRejected('Trivial PR change (empty_net_change): net file changes are empty')
     if paths and not any(rounds.values()):
         raise AssemblyRejected('No eligible PR file diffs')
     if not any(rounds.values()) or not set(final).issubset(paths):
         raise ValueError('Missing key PR change context')
+    retained_pairs = [(path, diff) for patches in rounds.values() for path, diff in patches.items()]
+    trivial = trivial_pr_reason(data.get('title'), data.get('author'), retained_pairs, changes)
+    if trivial:
+        raise AssemblyRejected(f'Trivial PR change ({trivial}): {data.get("title") or ""}')
     return rounds, dict(changes), filtered
 
 

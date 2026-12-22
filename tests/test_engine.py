@@ -84,7 +84,8 @@ class EngineTests(unittest.TestCase):
             finally:
                 db.close()
 
-        with patch('datacollect.pipeline.fetch', side_effect=fetch):
+        with patch('datacollect.pipeline.fetch', side_effect=fetch), \
+                patch.dict('os.environ', DATACOLLECT_PRE_SCREEN='0'):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 list(pool.map(work, claimed))
         rows = self.db.items(ids)

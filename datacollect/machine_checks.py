@@ -2,6 +2,7 @@
 from collections import Counter
 from hashlib import sha1, sha256
 import json
+import posixpath
 from pathlib import PurePosixPath
 import re
 import tomllib
@@ -9,30 +10,49 @@ import tomllib
 from .assembly import review_hunk_allowed
 from .git_material import LICENSE
 from .repository_licenses import (GRANTS, LICENSE_SOURCE, PROHIBITED_LICENSE_NAME, canonical_spdx,
-                                  evaluate_spdx, license_hint, scan_license)
+                                  evaluate_spdx, license_hint, scan_component, scan_license)
 from .selection import checked_boundary
 from .source_filter import (DOCUMENTS, Mentions, clean_prose, find_residual_author_names,
                             language_for, normalize, path_reason)
 from .pipeline import screen
-from .text import EMAIL, context_scan, find_pii_candidates, length_status, unexplained_replacement
+from .text import EMAIL, anonymize, context_scan, find_pii_candidates, length_status, unexplained_replacement
 
 
 def _blob(body):
     return sha1(f'blob {len(body)}\0'.encode() + body).hexdigest()
 
 
-def _scope(row, rights, data, paths, proof, grant, approved):
+_GRANT_NAME = re.compile(r'(?:licen[cs]es?|copying)(?:[._-][^/]*)?', re.I)
+
+
+def _scope(row, rights, data, paths, proof, grant, approved, additional=None):
     witness = proof['license_path']
     if (row['expected_bytes'] <= 0 or proof.get('received_bytes') != row['expected_bytes']
-            or not re.fullmatch(r'(?:licen[cs]es?|copying)(?:[._-][^/]*)?', witness, re.I)
+            or not _GRANT_NAME.fullmatch(witness)
             or not re.fullmatch('[0-9a-f]{40}', proof['sha']) or data['sha'] != proof['sha']
             or data['project'].lower() != row['project'].lower()):
         return None
     entries = data.get('licenses', [])
-    inventory = {f['path']: f.get('text') for f in entries}
+    inventory = {}
+    for entry in entries:
+        body = entry.get('text')
+        if entry.get('mode') == '120000':
+            target, resolved = entry.get('link_target'), entry.get('resolved', {})
+            if (not isinstance(target, str) or target.startswith('/')
+                    or _blob(target.encode()) != entry.get('blob')
+                    or resolved.get('sha') != data['sha']
+                    or resolved.get('mode') not in ('100644', '100755')
+                    or resolved.get('path') != posixpath.normpath(posixpath.join(posixpath.dirname(entry['path']), target))
+                    or resolved.get('path') == '..' or resolved.get('path', '').startswith('../')
+                    or not resolved.get('text')
+                    or _blob(resolved['text'].encode()) != resolved.get('blob')):
+                return 'multiple'
+            body = resolved['text']
+        inventory[entry['path']] = body
     if len(inventory) != len(entries) or list(inventory) != proof.get('license_paths', []):
         return 'multiple'
-    if any(f.get('blob') and f.get('text') and _blob(f['text'].encode()) != f['blob'] for f in entries):
+    if any(f.get('mode') != '120000' and f.get('blob') and f.get('text')
+           and _blob(f['text'].encode()) != f['blob'] for f in entries):
         return 'multiple'
     if (entries or grant) and (not inventory.get(witness) or inventory[witness].encode() != rights):
         return None
@@ -60,20 +80,31 @@ def _scope(row, rights, data, paths, proof, grant, approved):
     dual = (not grant and witness in ('LICENSE-MIT', 'LICENSE-APACHE') and _dual_license(data, inventory))
     if dual:
         approved.update({p: body for p, body in inventory.items() if p in ('LICENSE-MIT', 'LICENSE-APACHE')})
-    for path, body in inventory.items():
+    unresolved = False
+    for entry in entries:
+        path = entry['path']
+        body = inventory[path]
         if path in approved or path == witness or str(PurePosixPath(path).parent) not in folders:
             continue
         if not body:
-            return 'multiple'
+            unresolved = True
+            continue
         if path in LICENSE_SOURCE and _blob(body.encode()) == LICENSE_SOURCE[path]:
             continue
         if body.strip() == root or _apache_template(body) == _apache_template(root):
+            if entry.get('mode') == '120000':
+                approved[path] = body
+            continue
+        if dual and body in (inventory.get('LICENSE-MIT'), inventory.get('LICENSE-APACHE')):
+            approved[path] = body
             continue
         if (not grant and re.fullmatch(r'(?i)notice(?:[-._].*)?', PurePosixPath(path).name)
                 and _copyright(body.strip().lower()) and not _RESTRICTION.search(body)):
             continue
-        return 'multiple'
-    return 'root'
+        unresolved = True
+        if additional is not None:
+            additional[path] = body
+    return 'multiple' if unresolved else 'root'
 
 
 # Fallback for new repositories only. Complete, whitespace-folded, lower-case grant texts.
@@ -118,6 +149,9 @@ _INLINE_CODE = re.compile(r'`+[^`\n]+`+')
 
 def _apache_template(body):
     # Only the two illustrative bracket pairs in the Apache appendix vary.
+    # HTTP and HTTPS on the exact official Apache URLs denote the same text.
+    body = re.sub(r'https://www\.apache\.org/licenses/(?:LICENSE-2\.0)?(?=\s|$)',
+                  lambda m: m[0].replace('https:', 'http:', 1), body, flags=re.I)
     return (' '.join(body.lower().split()).replace('brackets "{}"', 'brackets "[]"')
             .replace('copyright {yyyy} {name of copyright owner}', 'copyright [yyyy] [name of copyright owner]'))
 
@@ -127,12 +161,17 @@ def _strip_copyright_contact(line):
     cleaned = re.sub(r' \(https?://[\w.-]+/[\w./-]+\)', '', line)
     cleaned = re.sub(r'\s*<\s*' + EMAIL.pattern + r'\s*>', '', cleaned)
     cleaned = re.sub(r'(?<!\w)' + EMAIL.pattern, '', cleaned)
+    # Markdown holder names and angle-bracket website references are attribution
+    # formatting only. Keep the linked name for the normal holder checks.
+    cleaned = re.sub(r'\[([^\[\]\n]+)\]\(https?://[\w.-]+/[\w./-]*\)', r'\1', cleaned)
+    cleaned = re.sub(r',?\s*<(?:https?://)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+/?>', '', cleaned)
     return cleaned.strip().rstrip('.')
 
 
 def _copyright(line):
     # Do not discard a free-form sentence as part of the holder's name.
     line = _strip_copyright_contact(line)
+    line = re.sub(r'\b(inc|ltd|corp|co)\.(?=\s+and\b|$)', r'\1', line, flags=re.I)
     if re.search(r'\.\s|\b(?:except|unless|only|under|for|licen[cs]\w*|terms?|conditions?|must|shall|'
                  r'may|not|no|use[sd]?|restrict\w*|grant\w*|permission\w*|(?:re)?distribut\w*|commercial|'
                  r'sale|prohibit\w*|forbid\w*|requir\w*|fees?|payments?|[al]?gpl\w*|bsd|apache|mit)\b|'
@@ -142,7 +181,7 @@ def _copyright(line):
     return re.fullmatch(
         r'(?:copyright|版权所有)\s+(?:(?:\(c\)|©)\s*)?(?:\d{4}(?:[-–](?:\d{4}|present))?[, ]+)?'
         r"(?:[a-z\u00c0-\u024f\u4e00-\u9fff][\w\u00c0-\u024f\u4e00-\u9fff'./-]*)"
-        r"(?:,? [\w\u00c0-\u024f\u4e00-\u9fff'./-]+)*",
+        r"(?:,? (?:[\w\u00c0-\u024f\u4e00-\u9fff'./-]+|\([a-z\u00c0-\u024f\u4e00-\u9fff]+\)))*",
         line,
         re.I,
     ) is not None
@@ -175,13 +214,18 @@ def _family(rights):
         if _RESTRICTION.search(prefix) or not lines or not all(map(_copyright, lines)):
             return None
         declaration = declaration[start.start():]
+        if declaration.startswith('redistribution and use in source'):
+            # Unordered BSD clauses carry exactly the same obligations. Number
+            # only actual list items; the complete grant still has to match.
+            number = iter(range(1, len(declaration.splitlines()) + 1))
+            declaration = re.sub(r'(?m)^[ \t]*[*-] ', lambda m: f'{next(number)}. ', declaration)
     normalized = _apache_template(declaration)
     family = _TERMS.get(sha256(normalized.encode()).hexdigest())
     if not family and not start and 'APPENDIX: How to apply the Apache License to your work.' in original:
         # A filled example is not independent attribution. Keep actual holders distinct
         # in _scope, and check the complete grant after restoring just the example.
         holder = re.search(
-            r'(?m)^[ \t]*(Copyright (?:19|20)[0-9]{2} [^\r\n]+?)[ \t]*\r?$',
+            r'(?m)^[ \t]*(Copyright [^\r\n]+?)[ \t]*\r?$',
             original,
         )
         if holder and _copyright(holder[1].lower()) and not _RESTRICTION.search(holder[1]):
@@ -206,12 +250,32 @@ def _family(rights):
     return family
 
 
+def _manifest_evidence(data):
+    records = data.get('license_manifests', [])
+    paths = set()
+    for record in records:
+        if (record['path'] in paths or PurePosixPath(record['path']).name != 'Cargo.toml'
+                or record.get('sha') != data['sha'] or record.get('mode') not in ('100644', '100755')
+                or not record.get('text') or _blob(record['text'].encode()) != record.get('blob')):
+            raise ValueError('Invalid fixed-tree manifest evidence')
+        paths.add(record['path'])
+    return records
+
+
 def _dual_license(data, inventory, manifests=None):
     """Two complete grants plus an explicit root package OR declaration."""
     if (_family((inventory.get('LICENSE-MIT') or '').encode()) != 'MIT'
             or _family((inventory.get('LICENSE-APACHE') or '').encode()) != 'Apache-2.0'):
         return False
+    try:
+        evidence = _manifest_evidence(data)
+    except (KeyError, TypeError, ValueError):
+        return False
     cargo = next((f for f in data['files'] if f['path'] == 'Cargo.toml'), None)
+    fixed = next((f for f in evidence if f['path'] == 'Cargo.toml'), None)
+    if fixed and cargo and fixed['text'] != cargo.get('text'):
+        return False
+    cargo = fixed or cargo
     known = (manifests or {}).get(data.get('sha'))
     if cargo is None:
         # Only unchanged files can be absent from a PR's net inventory.
@@ -238,12 +302,42 @@ def _dual_license(data, inventory, manifests=None):
     if 'package' in root and not package:
         return False
     declared = [x for x in (package, workspace) if x is not None]
-    return bool(declared) and all(x in ('MIT OR Apache-2.0', 'Apache-2.0 OR MIT') for x in declared)
+    if not declared or not all(x in ('MIT OR Apache-2.0', 'Apache-2.0 OR MIT') for x in declared):
+        return False
+    parsed = {}
+    for record in evidence:
+        try:
+            parsed[record['path']] = tomllib.loads(record['text'])
+        except (tomllib.TOMLDecodeError, AttributeError):
+            return False
+    for path, manifest in parsed.items():
+        package = manifest.get('package', {})
+        if package and (not package.get('license') or 'license-file' in package):
+            return False
+        if package.get('license') == {'workspace': True}:
+            for parent in PurePosixPath(path).parents:
+                ancestor = parsed.get(str(parent / 'Cargo.toml'), {})
+                if 'workspace' in ancestor:
+                    terms = ancestor['workspace'].get('package', {})
+                    if not terms.get('license') or 'license-file' in terms:
+                        return False
+                    break
+            else:
+                return False
+    return True
 
 
-def _cargo_conflict(text, family):
+def _declared_families(family):
+    # The family is already verified root evidence. Preserve WITH obligations
+    # while exposing both AND obligations and available OR alternatives.
+    return list(dict.fromkeys(canonical_spdx(part.strip(' ()')) for part in
+                              re.split(r'\s+(?:AND|OR)\s+', family or '', flags=re.I)
+                              if part.strip(' ()')))
+
+
+def _cargo_conflict(text, family, selected=None):
     """Check explicit package terms in retained manifests, never fragments of a diff."""
-    repo_families = [f.strip() for f in family.split(' OR ') if f.strip()]
+    repo_families = _declared_families(family)
     try:
         manifest = tomllib.loads(text)
         for package in (manifest.get('package', {}), manifest.get('workspace', {}).get('package', {})):
@@ -254,15 +348,14 @@ def _cargo_conflict(text, family):
                 continue
             if not isinstance(terms, str):
                 return 'conflict'
-            ev = evaluate_spdx(terms, repo_families=repo_families)
+            ev = evaluate_spdx(canonical_spdx(terms), repo_families=repo_families)
             if ev['status'] == 'block':
                 return 'prohibited'
             if ev['status'] != 'allow':
                 return 'conflict'
-            if ' OR ' in terms.upper():
-                if not any(choice.lower() in {f.lower() for f in repo_families} for choice in ev['all_ids']):
-                    return 'conflict'
-            elif not set(map(str.lower, ev['all_ids'])) <= {f.lower() for f in repo_families}:
+            if selected is not None:
+                selected.extend(option for option in ev['selected'] if option not in selected)
+            if not set(map(str.lower, ev['selected'])) <= {f.lower() for f in repo_families}:
                 return 'conflict'
     except (tomllib.TOMLDecodeError, AttributeError, TypeError):
         return 'conflict'
@@ -299,11 +392,77 @@ def _no_train_hit(path, body):
     return any(_NO_TRAIN.search(line) for line in _active_lines(body, prose=prose, path=path))
 
 
+_WRAPPED_DUAL_GRANT = re.compile(
+    r'Licensed under the Apache License, Version 2\.0 <LICENSE-APACHE or '
+    r'https?://www\.apache\.org/licenses/LICENSE-2\.0> or the MIT license '
+    r'<LICENSE-MIT or https?://opensource\.org/licenses/MIT>, at your '
+    r'option\. This file may not be copied, modified, or distributed '
+    r'except according to those terms\.')
+_SPDX_LINE = re.compile(r'(?i)SPDX-License-Identifier:[ \t]*([^\n]*)')
+_ORDINARY_COLON_DECL = re.compile(r'(?i)^licen[cs]e\s*[:：]')
+_CONFLICT_LINE = re.compile(
+    r'(?i)^(?:permission to use, copy|permission is hereby granted|'
+    r'redistribution and use in source|keep this notice in all copies|'
+    r'see licen[cs]es?/[^\s]+|gnu (?:lesser |affero )?general public license|'
+    r'mozilla public license)\b')
+_BARE_GPL_LINE = re.compile(r'(?i)[al]?gpl(?:v?\d(?:\.\d)?)?')
+_FAMILY_LINE_PATTERNS = (
+    ('MIT', re.compile(r'mit licen[cs]e', re.I)),
+    ('BSD-3-Clause', re.compile(r'bsd[- ](?:3-clause|style|licen[cs]e)', re.I)),
+    ('BSD-2-Clause', re.compile(r'bsd[- ]2-clause(?: licen[cs]e)?', re.I)),
+    ('ISC', re.compile(r'isc licen[cs]e', re.I)),
+    ('Apache-2.0', re.compile(r'apache(?: license|[- ]2\.0)(?:,? version 2\.0)?', re.I)),
+)
+_LICENSE_FINDING_HINTS = (
+    'license', 'licence', 'permission', 'redistribution', 'keep this notice',
+    'spdx-license-identifier', 'mit', 'bsd', 'isc', 'apache', 'gpl',
+)
+_RESTRICTION_HINTS = (
+    'proprietary', 'confidential', 'commercial', 'non-free', 'non free', 'nonfree',
+    'distribut', 'use only', 'not for sale',
+)
+
+
 def _license_findings(path, text, family, *, prose=False, root_license=None):
-    families = [f.strip() for f in (family.split(' OR ') if family else []) if f.strip()]
+    lowered = text.lower()
+    if not (any(h in lowered for h in _LICENSE_FINDING_HINTS)
+            or ('under' in lowered and ('released' in lowered or 'distributed' in lowered))):
+        return dict(conflict=False, prohibited=[], selected=[])
+    families = _declared_families(family)
     family_keys = {f.lower() for f in families}
     conflict, prohibited, selected = False, [], []
+
+    def declaration_result(expr):
+        nonlocal conflict
+        ev = evaluate_spdx(canonical_spdx(expr), repo_families=families)
+        if ev['status'] == 'block':
+            prohibited.extend(ev['blocked'] or [expr])
+            conflict = True
+        elif ev['status'] != 'allow':
+            conflict = True
+            # An unparsed restrictive statement remains prohibited. A valid OR
+            # expression has already selected its usable branch above.
+            if not ev['all_ids'] and PROHIBITED_LICENSE_NAME.search(expr):
+                prohibited.append(canonical_spdx(expr))
+        else:
+            # selected contains one legal OR branch, including every obligation
+            # in that branch's AND clauses. all_ids also contains unusable arms.
+            selected.extend(ev['selected'])
+            if families and not {opt.lower() for opt in ev['selected']} <= family_keys:
+                conflict = True
+
     lines = list(_active_lines(text, prose=prose, path=path))
+    # A common Rust source header wraps an explicit OR grant over five lines.
+    # Consume only that complete form, leaving adjacent provenance and additional
+    # declarations visible to the other checks.
+    for i in range(len(lines) - 4):
+        if lines[i].startswith('Licensed under the Apache') and _WRAPPED_DUAL_GRANT.fullmatch(' '.join(lines[i:i + 5])):
+            matching = [name for name in families if name in ('Apache-2.0', 'MIT')]
+            if matching:
+                selected.append(matching[0])
+                lines[i:i + 5] = [''] * 5
+            else:
+                conflict = True
     for line in lines:
         if not line:
             continue
@@ -311,28 +470,10 @@ def _license_findings(path, text, family, *, prose=False, root_license=None):
                 'Licensed under the Apache License, Version 2.0 (the "License");',
                 'distributed under the License is distributed on an "AS IS" BASIS,'):
             continue
-        spdx_match = re.search(r'(?i)SPDX-License-Identifier:[ \t]*([^\n]*)', line)
+        spdx_match = _SPDX_LINE.search(line)
         if spdx_match:
             expr = spdx_match[1].rstrip(' \t*/').strip()
-            ev = evaluate_spdx(expr, repo_families=families)
-            if ev['status'] == 'block':
-                prohibited.extend(ev['blocked'] or [expr])
-                conflict = True
-            elif ev['status'] == 'defer':
-                conflict = True
-            elif ' OR ' in expr.upper():
-                matching = [opt for opt in ev['all_ids'] if opt.lower() in family_keys]
-                if matching:
-                    selected.append(matching[0])
-                elif families:
-                    conflict = True
-                else:
-                    selected.extend(ev['selected'])
-            else:
-                if families and not ({x.lower() for x in ev['selected']} <= family_keys):
-                    conflict = True
-                else:
-                    selected.extend(ev['selected'])
+            declaration_result(expr)
             continue
         declaration = _LICENSE_DECL.match(line)
         if declaration:
@@ -340,51 +481,18 @@ def _license_findings(path, text, family, *, prose=False, root_license=None):
             link = re.fullmatch(r'\[([^\[\]]+)\]\((?:\./)?([^()/\s]+)\)', label)
             if link and link[2] == root_license:
                 label = link[1]
-            # Bare "license:" inside prose/yaml without a real license expression is ignored only when ambiguous.
-            is_ordinary_colon = bool(re.match(r'(?i)^licen[cs]e\s*[:：]', line))
-            if PROHIBITED_LICENSE_NAME.search(label):
-                prohibited.append(canonical_spdx(label))
-                conflict = True
-                continue
-            ev = evaluate_spdx(label, repo_families=families)
-            if ev['status'] == 'block':
-                prohibited.extend(ev['blocked'] or [label])
-                conflict = True
-                continue
-            if is_ordinary_colon:
-                # For plain `License:` headers check known license names / expressions.
-                norm = canonical_spdx(label)
-                if ev['status'] == 'allow':
-                    if families and not any(opt.lower() in family_keys for opt in ev['selected']):
-                        conflict = True
-                    else:
-                        selected.extend(opt for opt in ev['selected'] if opt.lower() in family_keys or not families)
-                elif norm.lower() in family_keys:
-                    continue
-                elif re.search(r'(?i)\b(?:gpl|lgpl|agpl|mpl|bsd|apache|mit|isc|proprietary|sspl|busl|elastic)\b', label):
-                    conflict = True
-                continue
-            allowed = {'MIT': r'MIT(?: licen[cs]e)?', 'BSD-3-Clause': r'BSD[- ]3-clause(?: licen[cs]e)?',
-                       'BSD-2-Clause': r'BSD[- ]2-clause(?: licen[cs]e)?', 'ISC': r'ISC(?: licen[cs]e)?',
-                       'Apache-2.0': r'Apache(?:[- ]2\.0| licen[cs]e,? version 2\.0)'}
-            if not families or not any(re.fullmatch(allowed[f], label, re.I) for f in families if f in allowed):
-                if ev['status'] == 'allow' and any(opt.lower() in family_keys for opt in ev['selected']) and ' OR ' in label.upper():
-                    selected.extend(opt for opt in ev['selected'] if opt.lower() in family_keys)
-                else:
-                    conflict = True
+            # A bare empty section heading is not a license identifier. Every
+            # nonempty explicit declaration, including unknown IDs, needs review.
+            is_ordinary_colon = bool(_ORDINARY_COLON_DECL.match(line))
+            if label or not is_ordinary_colon:
+                declaration_result(label)
             continue
-        if re.match(r'(?i)^(?:permission to use, copy|permission is hereby granted|'
-                    r'redistribution and use in source|keep this notice in all copies|'
-                    r'see licen[cs]es?/[^\s]+|gnu (?:lesser |affero )?general public license|'
-                    r'mozilla public license)\b', line):
+        if _CONFLICT_LINE.match(line):
             conflict = True
-        if not prose and re.fullmatch(r'(?i)[al]?gpl(?:v?\d(?:\.\d)?)?', line):
+        if not prose and _BARE_GPL_LINE.fullmatch(line):
             conflict = True
-    patterns = {'MIT': r'mit licen[cs]e', 'BSD-3-Clause': r'bsd[- ](?:3-clause|style|licen[cs]e)',
-                'BSD-2-Clause': r'bsd[- ]2-clause(?: licen[cs]e)?', 'ISC': r'isc licen[cs]e',
-                'Apache-2.0': r'apache(?: license|[- ]2\.0)(?:,? version 2\.0)?'}
-    if any(name not in families and any(re.fullmatch(pattern, line, re.I) for line in lines)
-           for name, pattern in patterns.items()):
+    if any(name not in families and any(pattern.fullmatch(line) for line in lines)
+           for name, pattern in _FAMILY_LINE_PATTERNS):
         conflict = True
     return dict(conflict=conflict, prohibited=list(dict.fromkeys(prohibited)),
                 selected=list(dict.fromkeys(selected)))
@@ -405,6 +513,12 @@ _ORIGIN = re.compile(
     r'\b(?:copied|adapted|derived|taken|borrowed)\s+from\b[^\n]{0,140}'
     r'(?:https?://|[\w.-]+/[\w.-]+|\bsource:|\b(?:library|repository|package|project|stdlib)\b)|'
     r'\b(?:code|implementation|function|methods?)\s+(?:was |is )?(?:copied|adapted|taken) from\b')
+_COPIED_SYMBOL = re.compile(r'(?i)\bcopied from\s+(\w+)::\w+')
+_DATA_ORIGIN = re.compile(
+    r'(?i)\b(?:test (?:cases|data|fixtures)|fixtures|datasets?)\s+from[ \t]*(?:\.{3}|:)?[ \t]*'
+    r'(?:\r?\n[ \t]*(?:\#|//|\*)[ \t]*)?'
+    r'https?://(?:www\.)?(?:github|gitlab)\.com/(?P<repo>[\w.-]+/[\w.-]+)/'
+    r'(?:-/)?(?:blob|raw)/[^\s]+')
 _KEY_MARKER = re.compile(r'-----(BEGIN|END) ((?:[A-Z0-9]+ )*PRIVATE KEY)-----')
 _PROFILE = re.compile(r'https?://(?:www\.)?(?:github|gitlab)\.com/[\w-]+/?(?=[\s)>\]#?,，。]|\.(?:\s|$)|$)', re.I)
 _CREDIT = re.compile(r'(?i)\b(?:authors?|maintainers?|contributors?|written by|created by|authored by|'
@@ -421,6 +535,9 @@ _CONTACT = re.compile(
 _ATTRIBUTED = re.compile(r'(?i)\b(?:author|contact|thanks|credit|maintainer|written by|copyright)\b'
                          r'[^\n]{0,100}(?<!\w)@(?!ANON_USER_[1-9]\d*\b)[\w-]+')
 _COMMENT_ACCOUNT = re.compile(r'(?m)^[+ -]?[ \t]*(?:#|//|/\*|\* |-- |<!--)[ \t]*@[\w-]+[^\n]*')
+_TEMPLATE_DECORATOR = re.compile(
+    r'(?m)^([+-][ \t]+# )@(?:app\.template_|bp\.add_template_)(?:filter|test|global)'
+    r'\n\1def [A-Za-z_]\w*\(\):$')
 _DOC_REFERENCE = re.compile(
     r'(?m)(?:created by recording rules\]\(|author\. More info: )'
     r'(?P<url>https://(?P<site>[a-z0-9-]+)\.[a-z]{2,}/docs/[-a-z0-9_/]+#[-a-z0-9_]+)(?=\)\.?$|",?$)')
@@ -432,18 +549,29 @@ def _generated_file(path, content):
     for hit in _GENERATED.finditer(content[:8192]):
         if path.lower().endswith('.md') and hit[0].strip(' \t\r\n/*#!-').lower() == 'do not edit':
             tail = content[hit.end():].partition('\n')[0]
-            if re.fullmatch(r' [\w -]+ (?:markdown|Markdown) files directly\. The CLI preserves [\w ,.-]+\.', tail):
+            if re.match(r' [\w -]+ [Mm]arkdown files directly\.', tail):
                 continue
-            if (PurePosixPath(path).name.lower() == 'pull_request_template.md'
-                    and re.match(r' or recreate \x60[\w./-]+\.md\x60\.\*\* Release notes are generated from merged PRs\b',
-                                 tail)):
+            target = re.match(r' or recreate \x60([\w./-]+\.md)\x60\.', tail)
+            if target and PurePosixPath(target[1]).name.lower() != PurePosixPath(path).name.lower():
                 continue
         return True
     return False
 
 
 def _restricted_content(text):
+    lowered = text.lower()
+    if not any(h in lowered for h in _RESTRICTION_HINTS):
+        return False
     for hit in _RESTRICTION.finditer(text):
+        # A private API argument and an HTTP status annotation describe the
+        # interface, not the terms for using the source. Inspect other hits too.
+        start = text.rfind('\n', 0, hit.start()) + 1
+        end = text.find('\n', hit.end())
+        line = text[start:end if end != -1 else len(text)]
+        if re.fullmatch(r'[+-]?[ \t]*:param _\w+: Do not use\. For internal use only\.(?: Use)?', line):
+            continue
+        if re.fullmatch(r'[+-]?[ \t]*[1-5]\d\d: "[A-Za-z ]+",\s*# proprietary MS extension', line):
+            continue
         # A documented application of capture protection, not a distribution condition.
         if (hit[0] == 'Confidential' and text.startswith(' documents\n', hit.end())
                 and re.search(r'\*\*Use cases:\*\*\n\n(?:- [\w -]+\n){1,8}- $',
@@ -540,17 +668,33 @@ def _same_module(path, comment, sources):
     return False
 
 
-def _external_comment(path, body, sources=None):
+def _external_comment(path, body, sources=None, *, project=None):
     language = language_for(path)
-    if not language or language in DOCUMENTS or not _ORIGIN.search(body):
+    if (not language or language in DOCUMENTS
+            or not (_ORIGIN.search(body) or _DATA_ORIGIN.search(body) or _COPIED_SYMBOL.search(body))):
         return False
     # A string literal can quote these phrases without asserting the origin of this source.
     _, regions, _ = context_scan(body, language)
     for r in regions:
         start, end = r['start_offset'], r['end_offset']
-        if r['kind'] != 'comment' or not _ORIGIN.search(body, start, end):
+        if r['kind'] != 'comment':
             continue
         comment = body[start:end]
+        # An explicit test-data origin plus a foreign repository file is more
+        # than a reference link. Adjacent comment lines form one assertion.
+        if any(match['repo'].lower() != (project or '').lower()
+               for match in _DATA_ORIGIN.finditer(comment)):
+            return True
+        # A copied method of an imported Rust type has a separate source
+        # even when another component in this repository has a complete grant.
+        if path.endswith('.rs'):
+            source = (sources or {}).get(path, body)
+            for symbol in _COPIED_SYMBOL.findall(comment):
+                if re.search(r'(?m)^\s*use (?!crate::|self::|super::)\w+::[^;\n]*\b'
+                             + re.escape(symbol) + r'\b', source):
+                    return True
+        if not _ORIGIN.search(comment):
+            continue
         if (path.endswith('.rs') and re.fullmatch(
                 r'/// Derived from the repository after every sync; rebuilt when it\s*/// disagrees\.',
                 comment.strip()) and re.match(r'\s*#\[derive\([\w, ]+\)\]\s*(?:pub )?struct \w+', body[end:end+512])):
@@ -580,7 +724,16 @@ def _residual_mentions(text, note, project, documents):
         return True
     mentions, cursor = Mentions(project), 0
     for match in _COMMENT_ACCOUNT.finditer(text):
-        if mentions.document(match[0]) != match[0] or mentions.review_required:
+        # A commented Python example must include its function on the same diff side.
+        if _TEMPLATE_DECORATOR.match(text, match.start()):
+            continue
+        line = match[0]
+        directive = re.match(r'^[+ -]?[ \t]*//[ \t]*@ts-expect-error(?=[ \t]|$)', line)
+        if directive:
+            # Ignore just the compiler directive during this residual check;
+            # its explanation can still contain a real account or author name.
+            line = line[:directive.end()].replace('@ts-expect-error', '', 1) + line[directive.end():]
+        if mentions.document(line) != line or mentions.review_required:
             return True
     for (begin, end), language in zip(spans, documents):
         if not cursor <= begin < end <= len(text) or _ATTRIBUTED.search(text, cursor, begin):
@@ -628,6 +781,72 @@ def _review_hunks(data, retained, included):
         yield sha, path, body
 
 
+def _grant_comment(body):
+    """One complete, bounded grant in a file. Retain the rest for independent checks."""
+    for match in re.finditer(r'(?ms)^[ \t]*/\*.*?\*/|(?:^[ \t]*(?:#|//)[^\n]*(?:\n|$))+', body):
+        comment = match[0]
+        if not re.search(r'(?i)\b(?:permission is hereby granted|permission to use, copy|'
+                         r'redistribution and use in source)\b', comment):
+            continue
+        # Some shell comment runs have multiple sections separated by horizontal rules.
+        for block in re.split(r'(?m)^[ \t]*(?:#|//)[ \t]*-{8,}[ \t]*$', comment):
+            if re.search(r'(?i)\bcopyright\b', block) and re.search(
+                    r'(?i)\b(?:permission is hereby granted|permission to use, copy|'
+                    r'redistribution and use in source)\b', block):
+                return block.strip('\n')
+
+
+def _known_reference_without_grant(path, body, family):
+    """This known MIT URL is a reference; scanning the entire code cannot grant it."""
+    language = language_for(path)
+    if not language or language in DOCUMENTS:
+        return False
+    lines = list(_active_lines(body, path=path))
+    reference = re.compile(r'(?i)^Distributed under the MIT License '
+                           r'\(https?://opensource\.org/licenses/MIT/?\)\.?$')
+    if not any(reference.fullmatch(line) for line in lines):
+        return False
+    # Every other declaration, including unknown SPDX/custom terms, still goes
+    # through the existing scanner path. This never clears the original conflict.
+    remaining = '\n'.join(line for line in lines if not reference.fullmatch(line))
+    findings = _license_findings(None, remaining, family)
+    return not findings['conflict'] and not findings['prohibited']
+
+
+def _notice_retained(block, text, path):
+    if block in text:
+        return True
+    # Use the same contact masks as the delivered code. Alias numbers are
+    # local to a sample; do not discard names, years or any operative terms.
+    masked = anonymize(block, language_for(path), equal_length=True)[0]
+    if masked in text:
+        return True
+    aliases = anonymize(block, language_for(path))[0]
+    if aliases == block:
+        return False
+    number = re.compile(r'\b(ANON_[A-Z_]+)_\d+\b')
+    return number.sub(r'\1', aliases) in number.sub(r'\1', text)
+
+
+def _root_declaration(body):
+    # Only a complete, explicit licensing statement can select an alternative.
+    # A title, a repository hint or a reference inside another grant cannot.
+    match = re.fullmatch(r'(?i)(?:SPDX-License-Identifier:\s*|licen[cs]e\s*:\s*|'
+                         r'licensed under (?:the )?)([^\n]+)', body.strip())
+    if match:
+        return evaluate_spdx(canonical_spdx(match[1]))
+    if '\n' not in body.strip() and re.fullmatch(r'[\w.()+\- \t]+', body.strip()) and re.search(
+            r'\s(?:AND|OR)\s', body, re.I):
+        return evaluate_spdx(body)
+
+
+def _prohibited_terms(body, declaration):
+    # A blocked alternative plus an unknown one still needs evidence.
+    if declaration and declaration['all_ids']:
+        return declaration['status'] == 'block'
+    return bool(PROHIBITED_LICENSE_NAME.search(body))
+
+
 def assess(row, text, rights, note, raw, *, scancode_runner=None, scancode_cache=None):
     """Assess one cleaned original. The caller verifies body identity and global duplication."""
     reasons = []
@@ -644,25 +863,28 @@ def assess(row, text, rights, note, raw, *, scancode_runner=None, scancode_cache
     hunks = list(_review_hunks(data, retained, included))
     paths = included | {path for path, _ in patches} | {path for _, path, _ in hunks}
     grant = GRANTS.get(row['project'].lower())
-    approved = {}
+    approved, additional = {}, {}
     try:
         proof = checked_boundary(row, rights)
-        scope = _scope(row, rights, data, paths, proof, grant, approved)
+        scope = _scope(row, rights, data, paths, proof, grant, approved, additional)
     except (TypeError, ValueError, KeyError, AttributeError):
         scope = None
     if not scope:
         reasons.append('source_or_license_boundary')
-    if scope == 'multiple':
-        reasons.append('additional_license_review')
-    witness = proof['license_path'] if scope == 'root' else None
     family = grant.family if grant and scope == 'root' else _family(rights)
     if scope == 'root' and {'LICENSE-MIT', 'LICENSE-APACHE'} <= approved.keys():
         family = 'Apache-2.0 OR MIT'
     scancode_info = None
+    selected_options, supplemental = [], []
+    scan_options = dict(cache_dir=scancode_cache, runner=scancode_runner)
     rights_text = rights.decode('utf-8-sig', errors='ignore')
+    declaration = _root_declaration(rights_text) if not family else None
     if _NO_TRAIN.search(rights_text):
         reasons.append('no_training_clause')
-    if PROHIBITED_LICENSE_NAME.search(rights_text) or (
+    if declaration and declaration['status'] == 'allow':
+        family = declaration['normalized']
+        selected_options.extend(declaration['selected'])
+    elif _prohibited_terms(rights_text, declaration) or (
             not family and re.fullmatch(r'(?is)\s*(?:copyright[^\n]*\n\s*)*all rights reserved\.?\s*', rights_text)):
         reasons.append('prohibited_license')
     elif _NO_LICENSE.search(rights_text):
@@ -675,52 +897,108 @@ def assess(row, text, rights, note, raw, *, scancode_runner=None, scancode_cache
     if _private_key_block(text):
         reasons.append('private_key_block')
     sources = {f['path']: f['text'] for f in files}
-    if any(_external_comment(path, body, sources) for path, body in payloads):
+    try:
+        for manifest in _manifest_evidence(data):
+            if manifest['path'] in sources and sources[manifest['path']] != manifest['text']:
+                reasons.append('source_or_license_boundary')
+            if _no_train_hit(manifest['path'], manifest['text']):
+                reasons.append('no_training_clause')
+            sources[manifest['path']] = manifest['text']
+    except (KeyError, TypeError, ValueError):
+        reasons.append('source_or_license_boundary')
+    if any(_external_comment(path, body, sources, project=row['project']) for path, body in payloads):
         reasons.append('unconfirmed_origin_or_third_party')
     if any(_no_train_hit(path, body) for path, body in payloads):
         reasons.append('no_training_clause')
-    grant_blocks = 0
-    selected_options = []
-    if not family:
-        grant_blocks = len(re.findall(rb'(?im)^[ \t]*permission is hereby granted\b', rights))
-        if grant_blocks > 1:
-            reasons.append('license_unconfirmed')
-            reasons.append('additional_license_review')
-        elif rights.strip() and not _RESTRICTION.search(rights_text) and 'prohibited_license' not in reasons and 'no_license_grant' not in reasons:
-            scancode_info = scan_license(rights, cache_dir=scancode_cache, runner=scancode_runner)
-            if scancode_info['status'] == 'allow':
-                family = scancode_info['evaluation']['normalized']
-                selected_options.extend(scancode_info['evaluation']['selected'])
-            elif scancode_info['status'] == 'block':
-                reasons.append('prohibited_license')
-            elif scancode_info['status'] == 'no_license':
-                reasons.append('no_license_grant')
-            else:
-                reasons.append('license_unconfirmed')
+    grant_blocks = len(re.findall(rb'(?im)^[ \t]*permission is hereby granted\b', rights))
+    if not family and not {'prohibited_license', 'no_license_grant', 'no_training_clause'}.intersection(reasons):
+        if rights.strip():
+            scancode_info = scan_license(rights, **scan_options)
+        if scancode_info and scancode_info['status'] == 'block':
+            reasons.append('prohibited_license')
+        elif scancode_info and scancode_info['status'] == 'allow' and grant_blocks <= 1:
+            family = scancode_info['evaluation']['normalized']
+            selected_options.extend(scancode_info['evaluation']['selected'])
         else:
             reasons.append('license_unconfirmed')
-    if family:
-        root_stripped = rights.decode('utf-8-sig', errors='ignore').strip()
-        for path, body in sources.items():
-            if PurePosixPath(path).name == 'Cargo.toml':
-                cargo_issue = _cargo_conflict(body, family)
-                if cargo_issue == 'prohibited':
-                    reasons.append('prohibited_license')
-                    reasons.append('license_conflict')
-                elif cargo_issue == 'conflict':
-                    reasons.append('license_conflict')
-        for path, body in payloads:
-            if body.strip() == root_stripped:
-                continue
-            findings = _license_findings(
-                path, body, family, prose=language_for(path) in DOCUMENTS,
-                root_license=witness if '/' not in path and language_for(path) == 'Markdown' else None,
-            )
-            if findings['prohibited']:
+        if grant_blocks > 1:
+            reasons.append('additional_license_review')
+
+    # An explicit root OR can select one full grant supplied separately.
+    # Match the complete template, including identical attribution in every
+    # relevant copy. Repeat scope validation to keep missing evidence on hold.
+    choice = scancode_info.get('evaluation') if scancode_info else declaration
+    if (scope == 'multiple' and not grant and additional and family and choice
+            and len(set(choice.get('all_ids', ()))) > 1 and choice['selected'] == [family]
+            and len(set(additional.values())) == 1
+            and sum('/' not in path for path in additional) == 1
+            and all(_GRANT_NAME.fullmatch(PurePosixPath(p).name) for p in additional)):
+        body = next(iter(additional.values())).encode()
+        blob = _blob(body)
+        copies = (f for f in data['licenses'] if f['path'] in additional)
+        if (_family(body) == family
+                and all(f.get('blob') == blob and f.get('mode') in ('100644', '100755') for f in copies)
+                and _scope(row, rights, data, paths, proof, grant, dict(additional)) == 'root'):
+            approved.update(additional)
+            scope = 'root'
+    if scope == 'multiple':
+        reasons.append('additional_license_review')
+    witness = proof['license_path'] if scope == 'root' else None
+
+    def scan_extra(path, body):
+        info = scan_component(body.encode(), **scan_options)
+        supplemental.append(dict(path=path, **{k: info[k] for k in (
+            'status', 'expression', 'reason', 'sha256', 'matched_grants') if info.get(k) is not None}))
+        if info['status'] == 'block':
+            reasons.append('prohibited_license')
+        return info
+
+    identified = {}
+    for path, body in additional.items():
+        if _NO_TRAIN.search(body):
+            reasons.append('no_training_clause')
+        if _NO_LICENSE.search(body):
+            reasons.append('no_license_grant')
+        extra = _root_declaration(body)
+        if _prohibited_terms(body, extra):
+            reasons.append('prohibited_license')
+        # The exact complete template and its attribution have already been
+        # verified. Independent subtree applicability remains unresolved in scope.
+        if known := _family(body.encode()):
+            identified[path] = dict(expression=known, sha256=sha256(body.encode()).hexdigest())
+        else:
+            scan_extra(path, body)
+    for path, body in sources.items():
+        if PurePosixPath(path).name == 'Cargo.toml':
+            cargo_issue = _cargo_conflict(body, family, selected_options)
+            if cargo_issue == 'prohibited':
                 reasons.append('prohibited_license')
-            if findings['conflict']:
+            if cargo_issue:
                 reasons.append('license_conflict')
-            selected_options.extend(findings['selected'])
+    for path, body in payloads:
+        if body.strip() == rights_text.strip() or approved.get(path) == body:
+            continue
+        language = language_for(path)
+        options = dict(prose=language in DOCUMENTS,
+                       root_license=witness if '/' not in path and language == 'Markdown' else None)
+        if _NO_LICENSE.search(body) and any(_NO_LICENSE.search(line) for line in
+                                            _active_lines(body, prose=options['prose'], path=path)):
+            reasons.append('no_license_grant')
+        findings = _license_findings(path, body, family, **options)
+        if findings['conflict'] and not findings['prohibited']:
+            # Fragments, removed lines and partial review hunks cannot prove a grant.
+            block = _grant_comment(body) if sources.get(path) == body else None
+            info = (None if not block and _known_reference_without_grant(path, body, family)
+                    else scan_extra(path, block or body))
+            if block and info and info['status'] == 'allow' and _notice_retained(block, text, path):
+                selected_options.extend(info['evaluation']['selected'])
+                findings = _license_findings(path, body.replace(block, '', 1), family, **options)
+        if findings['prohibited']:
+            reasons.append('prohibited_license')
+        if findings['conflict']:
+            reasons.append('license_conflict')
+        selected_options.extend(findings['selected'])
+    if family:
         if 'license_conflict' not in reasons and 'prohibited_license' not in reasons and family == 'Apache-2.0':
             notices = [f['text'] for f in data.get('licenses', []) if f.get('text')
                        and re.match(r'(?i)^notice(?:[-._]|$)', PurePosixPath(f['path']).name)
@@ -746,9 +1024,10 @@ def assess(row, text, rights, note, raw, *, scancode_runner=None, scancode_cache
                or (row.get('author') or '').startswith('@'))
     for file in files:
         path, content = file['path'], file['text']
-        if _BUNDLED.search(path.lower()) or path_reason(path) == 'dependency':
+        reason = path_reason(path)
+        if _BUNDLED.search(path.lower()) or reason == 'dependency':
             reasons.append('unconfirmed_origin_or_third_party')
-        if path_reason(path) or _generated_file(path, content):
+        if reason or _generated_file(path, content):
             reasons.append('generated_or_bundled')
     if privacy:
         reasons.append('privacy_signal')
@@ -766,7 +1045,12 @@ def assess(row, text, rights, note, raw, *, scancode_runner=None, scancode_cache
     if row.get('kind') == 'pr' and len(files) < 2:
         metrics['single_or_zero_post_file_review'] = True
     if scancode_info is not None:
-        metrics['scancode'] = {k: scancode_info.get(k) for k in ('status', 'expression', 'reason') if scancode_info.get(k) is not None}
+        metrics['scancode'] = {k: scancode_info.get(k) for k in (
+            'status', 'expression', 'reason', 'sha256', 'matched_grants') if scancode_info.get(k) is not None}
+    if identified:
+        metrics['component_templates'] = identified
+    if supplemental:
+        metrics['scancode_components'] = supplemental
     if selected_options:
         metrics['selected_license_options'] = list(dict.fromkeys(selected_options))
     if grant_blocks > 1:
@@ -780,7 +1064,13 @@ def assess(row, text, rights, note, raw, *, scancode_runner=None, scancode_cache
     if family == 'Apache-2.0 OR MIT':
         reference = data['sha']
         cargo = next((f for f in data['files'] if f['path'] == 'Cargo.toml'), None)
-        metrics['cargo_blob'] = (_blob(cargo['text'].encode()) if cargo else grant.cargo_manifests[reference])
+        cargo = next((f for f in data.get('license_manifests', []) if f['path'] == 'Cargo.toml'), cargo)
+        cargo_blob = (_blob(cargo['text'].encode()) if cargo and cargo.get('text') else
+                      (grant.cargo_manifests.get(reference) if grant else None))
+        if cargo_blob:
+            metrics['cargo_blob'] = cargo_blob
+        if data.get('license_manifests'):
+            metrics['license_manifest_blobs'] = {f['path']: f['blob'] for f in data['license_manifests']}
     if scope == 'root' and approved:
         metrics['license_blobs'] = {p: _blob(body.encode()) for p, body in approved.items()}
     unique_reasons = list(dict.fromkeys(reasons))

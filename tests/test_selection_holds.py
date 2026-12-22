@@ -16,6 +16,18 @@ from datacollect.store import Store, WORK
 
 
 class ReviewScopeTests(unittest.TestCase):
+    def test_machine_exclusion_needs_source_resolution_and_fresh_quality(self):
+        rejected = dict(item_id=1, review_id=2, text_id=9, check_name='machine_screen',
+                        result='rejected', reason='recorded forbidden license')
+        deferred = dict(rejected, review_id=3, result='needs_review')
+        self.assertEqual(parse_review_state([rejected, deferred], 1, 10)[1], [rejected])
+        resolution = dict(rejected, review_id=4, check_name='hold_resolution', result='resolved',
+                          reason=json.dumps(dict(blocking_review_id=2, item_id=1, reviewer='reviewer',
+                                                 basis='original authorization independently verified')))
+        history, blockers, cutoff = parse_review_state([rejected, deferred, resolution], 1, 10)
+        self.assertEqual((blockers, cutoff), ([], 4))
+        self.assertEqual(history, [rejected, deferred, resolution])
+
     def test_only_definite_machine_observations_on_other_bodies_are_out_of_scope(self):
         note = dict(semantic_change_review_required=True, anonymization_events=[dict(context='string')])
         machine = dict(item_id=1, review_id=1, text_id=9, check_name='semantic_change',

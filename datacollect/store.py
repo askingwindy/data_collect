@@ -11,7 +11,7 @@ from pathlib import Path
 import pymysql
 
 from .objects import Objects
-from .github_native import INVENTORY_TTL, MAX_PR_BATCH, normalize
+from .github_native import INVENTORY_TTL, MAX_PR_BATCH, normalize, pr_batch_size
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / 'work'
@@ -375,6 +375,9 @@ class Store:
     def claim_batch(self, ids, worker, bundle=True, *, local_only=False, pr_limit=1):
         if ids is not None and not ids:
             return []
+        adaptive = pr_limit is None
+        if adaptive:
+            pr_limit = pr_batch_size()
         if type(pr_limit) is not int or not 1 <= pr_limit <= MAX_PR_BATCH:
             raise ValueError(f'Expected a PR batch size from 1 to {MAX_PR_BATCH}')
         saved = self._without_graphql if local_only else ''
@@ -399,7 +402,7 @@ class Store:
                     continue
                 # Fix both leading index columns so LIMIT stops at this source's first ready IDs.
                 for condition in conditions:
-                    rows = self.query('SELECT item_id,status,kind,raw_location FROM data_candidate ' +
+                    rows = self.query('SELECT item_id,status,kind,raw_location,boundary_note FROM data_candidate ' +
                                       ('' if args else 'FORCE INDEX (source_queue) ') +
                                       'WHERE source_id=%s AND ' + condition + (' AND item_id IN %s' if args else '') +
                                       ' ORDER BY item_id LIMIT %s FOR UPDATE SKIP LOCKED', (source, *args, pr_limit))
@@ -410,6 +413,9 @@ class Store:
                     continue
                 if rows[0]['kind'] != 'pr' or rows[0]['raw_location'] is not None:
                     rows = rows[:1]
+                elif adaptive:
+                    # Decide before creating attempts or extending item leases.
+                    rows = rows[:pr_batch_size(rows)]
                 items = tuple(r['item_id'] for i, r in enumerate(rows)
                               if i == 0 or (r['kind'] == 'pr' and r['raw_location'] is None))
                 if rows[0]['status'] == 'working':
@@ -536,11 +542,16 @@ class Store:
         rows = self.query('SELECT * FROM data_text WHERE text_sha256=%s', (digest,))
         return rows[0] if rows else None
 
-    def bind_text(self, plan):
-        """Called inside the source transaction. Only the unique-key winner buffers a signature."""
+    def bind_text(self, plan, *, buffer_signature=True):
+        """Called inside the source transaction. Buffers a signature when pending."""
         if not plan:
             return None
         if plan.get('text_id'):
+            if buffer_signature and plan.get('sig_blob'):
+                row = self.query('SELECT dedup_state FROM data_text WHERE text_id=%s FOR SHARE', (plan['text_id'],))
+                if row and row[0].get('dedup_state') == 'pending':
+                    self.execute('INSERT IGNORE INTO data_text_signature(text_id,sig_blob) VALUES(%s,%s)',
+                                 (plan['text_id'], plan['sig_blob']))
             return plan['text_id']
         try:
             text_id = self.execute('INSERT INTO data_text(text_sha256,text_bytes,line_breaks,token_count,text_location) '
@@ -553,11 +564,16 @@ class Store:
             row = self.query('SELECT * FROM data_text WHERE text_sha256=%s FOR SHARE', (plan['text_sha256'],))[0]
             if any(row[k] != plan[k] for k in ('text_bytes','token_count','line_breaks','text_location')):
                 raise ValueError('Concurrent final text metadata differs')
+            if buffer_signature and plan.get('sig_blob') and row.get('dedup_state') == 'pending':
+                self.execute('INSERT IGNORE INTO data_text_signature(text_id,sig_blob) VALUES(%s,%s)',
+                             (row['text_id'], plan['sig_blob']))
             return row['text_id']
-        self.execute('INSERT INTO data_text_signature(text_id,sig_blob) VALUES(%s,%s)', (text_id, plan['sig_blob']))
+        if buffer_signature and plan.get('sig_blob'):
+            self.execute('INSERT INTO data_text_signature(text_id,sig_blob) VALUES(%s,%s)',
+                         (text_id, plan['sig_blob']))
         return text_id
 
-    def finish(self, row, status, reason, *, plan=None, **fields):
+    def finish(self, row, status, reason, *, plan=None, pre_review=None, **fields):
         if fields.keys() - {'raw_location', 'rights_location', 'boundary_note', 'processing_note',
                            'expected_bytes', 'rights_url', 'domain', 'primary_language', 'type',
                            'public_date', 'author'}:
@@ -566,7 +582,7 @@ class Store:
         try:
             self.require_owner(row)
             if plan:
-                fields['text_id'] = self.bind_text(plan)
+                fields['text_id'] = self.bind_text(plan, buffer_signature=bool(plan.get('sig_blob')))
                 self.check_fetch_owner(row)
             assignments = ''.join(f',{key}=%s' for key in fields)
             self.execute('UPDATE data_candidate SET status=%s,reason=%s,lease_until=NULL' + assignments +
@@ -576,6 +592,16 @@ class Store:
                          (status, reason, fields.get('raw_location'), fields.get('rights_location'),
                           fields.get('boundary_note'), row['attempt_id']))
             self.event(row['item_id'], 'processing', status, reason)
+            if pre_review is not None:
+                check_name, outcome, proof = pre_review
+                if isinstance(proof, dict):
+                    proof = dict(proof, item_id=row['item_id'], text_id=fields.get('text_id'))
+                    if plan and plan.get('text_sha256') and not proof.get('text_sha256'):
+                        proof['text_sha256'] = plan['text_sha256'].hex()
+                    proof_text = json.dumps(proof, ensure_ascii=False)
+                else:
+                    proof_text = proof
+                self.event(row['item_id'], check_name, outcome, proof_text)
             self.conn.commit()
         except BaseException:
             self.conn.rollback()

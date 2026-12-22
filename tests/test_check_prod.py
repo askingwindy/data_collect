@@ -4,6 +4,8 @@ from hashlib import sha256
 import io
 import json
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -77,6 +79,53 @@ class ProdProbeTests(unittest.TestCase):
         with patch.dict(os.environ, DATACOLLECT_MODE='dev', DATACOLLECT_DB_SOCKET='/unused'):
             self.assertEqual(self.run_cli('--read-only', result=1)['status'], 'configuration_required')
         self.connect.assert_not_called()
+
+    def test_optional_tokenizer_loads_real_file_and_reports_same_digest(self):
+        from tokenizers import Tokenizer, models
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'tokenizer.json'
+            Tokenizer(models.WordLevel({'[UNK]': 0}, unk_token='[UNK]')).save(str(path))
+            report = self.run_cli('--tokenizer', str(path))
+            probe = report['runtime_checks']['tokenizer']
+            self.assertEqual(probe['status'], 'loaded')
+            self.assertEqual(probe['sha256'], sha256(path.read_bytes()).hexdigest())
+            self.assertTrue(probe['probe_tokens'] > 0 and probe['ready'] and report['runtime_ready'])
+            self.connect.assert_not_called()
+            report = self.run_cli('--read-only', '--tokenizer', str(path))
+            self.assertEqual(report['status'], 'sample_read')
+            self.assertTrue(report['runtime_ready'])
+            path.write_text('invalid tokenizer')
+            report = self.run_cli('--tokenizer', str(path), result=1)
+            self.assertFalse(report['runtime_ready'])
+            self.assertEqual(report['runtime_checks']['tokenizer']['status'], 'load_failed')
+            report = self.run_cli('--tokenizer', str(path.parent / 'missing.json'), result=1)
+            self.assertFalse(report['runtime_ready'])
+
+    def test_optional_scanner_runs_known_grant_with_fresh_cache_and_never_hides_failure(self):
+        expected = (Path(__file__).parent / 'fixtures/licenses/ISC.txt').read_bytes()
+        def scanner(body, *, cache_dir):
+            self.assertEqual(body, expected)
+            self.assertTrue(cache_dir.is_dir())
+            self.assertEqual(list(cache_dir.iterdir()), [])
+            return dict(status='allow', expression='ISC',
+                        evaluation=dict(status='allow', normalized='ISC', selected=['ISC']))
+        with patch.object(check_prod, 'scan_license', side_effect=scanner) as scan:
+            report = self.run_cli('--check-scancode')
+            self.assertTrue(report['runtime_ready'])
+            self.assertEqual(report['runtime_checks']['scancode']['expression'], 'ISC')
+            self.assertEqual(scan.call_count, 1)
+        self.connect.assert_not_called()
+        for status in ('unavailable', 'error', 'defer', 'block'):
+            with patch.object(check_prod, 'scan_license', return_value=dict(status=status, expression=None)):
+                report = self.run_cli('--check-scancode', result=1)
+                self.assertFalse(report['runtime_ready'])
+                self.assertEqual(report['runtime_checks']['scancode']['status'], status)
+        with patch.object(check_prod, 'scan_license', return_value=dict(
+                status='allow', expression='MIT', evaluation=dict(status='allow', selected=['MIT']))):
+            self.assertFalse(self.run_cli('--check-scancode', result=1)['runtime_ready'])
+        with patch.object(check_prod, 'scan_license', side_effect=OSError('private-secret in error')):
+            self.assertEqual(self.run_cli('--check-scancode', result=1)['runtime_checks']['scancode'],
+                             dict(status='check_failed', error_type='OSError', ready=False))
 
     def test_empty_and_partial_schemas_never_initialize_or_report_sample_success(self):
         for tables, expected in ((set(), 'no_visible_tables'), ({'data_text'}, 'incomplete_schema'),

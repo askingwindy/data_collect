@@ -20,6 +20,10 @@ class QualityHoldError(ValueError):
 def blocking_review(row, text_id):
     """Only a machine cleaning observation belongs exclusively to its own body."""
     result = row['result']
+    # Explicit machine exclusions apply to this source until an evidenced
+    # resolution is recorded, including historical events kept in the ledger.
+    if row['check_name'] == 'machine_screen' and result == 'rejected':
+        return True
     observed = row.get('text_id')
     if (result == 'hold' and row['check_name'] == 'semantic_change'
             and text_id and observed and observed != text_id):
@@ -260,6 +264,9 @@ def rebuild(store, row, *, body=None, text=None):
                     or witnesses[0]['path'] != boundary['license_path']
                     or sha256(witnesses[0]['text'].encode()).hexdigest() != boundary['rights_sha256']):
                 raise QualityHoldError('Retained license inventory disagrees with root license')
+        manifests = {m['path']: m['blob'] for m in raw.get('license_manifests', [])}
+        if manifests != boundary.get('license_manifest_blobs', {}):
+            raise QualityHoldError('Retained package license declarations changed')
         del raw
         rebuilt, note = build(row, body)
     except (KeyError, TypeError, AttributeError, IndexError) as exc:

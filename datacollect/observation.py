@@ -37,6 +37,7 @@ def supply_metrics(report):
     clear = [r for r in targets if r.get('text_id') and (r.get('token_count') or 0) >= 32000
              and r.get('dedup_state') == 'checked' and not r.get('open_pair')
              and not r.get('text_holds') and not r.get('source_holds') and not r.get('rights_issue')
+             and not r.get('excluded_reasons')
              and r.get('content_status') == 'pending_review' and r.get('status') == 'pending_review'
              and r['text_id'] not in reviewed and r['text_id'] not in selected]
     ready = {r['text_id'] for r in clear}
@@ -86,6 +87,7 @@ def supply_metrics(report):
                 machine_selected=total.get('machine_selected', 0),
                 independent_selected=total.get('independent_selected', 0),
                 machine_deferred=total.get('machine_deferred', 0),
+                machine_excluded=total.get('machine_excluded', 0),
                 internally_verified_sources=total.get('internal_verified'),
                 retry_items=len(retry_items),recovered_items=len(recovered),
                 retry_recovery_rate=len(recovered)/len(retry_items) if retry_items else None,

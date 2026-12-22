@@ -217,7 +217,7 @@ def limit_reason(kind, text_bytes, token_count=None):
     return None
 
 
-def prepare(store, row, text, rights, counter):
+def prepare(store, row, text, rights, counter, *, compute_signature=True):
     start = time.perf_counter()
     # Stream the encoding into one digest, avoiding a second full body during tokenization.
     hasher, size = sha256(), 0
@@ -260,12 +260,13 @@ def prepare(store, row, text, rights, counter):
     elif match:
         if any(match[k] != v for k, v in metrics.items()) or match['text_location'] != text_key(digest):
             raise ValueError('Stored text metadata conflicts with digest')
-        plan = match
+        plan = dict(match)
     else:
-        started = time.perf_counter()
-        plan = dict(metrics, text_sha256=digest, text_location=text_key(digest),
-                    sig_blob=signature(text, row['primary_language']))
-        timing['signature_s'] = time.perf_counter() - started
+        plan = dict(metrics, text_sha256=digest, text_location=text_key(digest))
+        if compute_signature:
+            started = time.perf_counter()
+            plan['sig_blob'] = signature(text, row['primary_language'])
+            timing['signature_s'] = time.perf_counter() - started
     return status, reason, plan, note
 
 
@@ -338,19 +339,55 @@ def _process(store, row, counter, fetcher, batch_tail):
         extra_fields = dict(row['_retained'])
         if 'record_too_big' in message:
             extra_fields['processing_note'] = json.dumps({'over_limit': True, 'limit_kind': 'record_too_big'})
+        elif message.startswith(('Trivial PR change', 'Translation-only PR')):
+            extra_fields['processing_note'] = json.dumps({'trivial_pr_change': True})
         store.finish(row, 'rejected', message, **extra_fields)
         return
-    del raw  # Already retained. Release the original before allocating token IDs.
+    pre_screen_enabled = (
+        (fetcher is None and os.getenv('DATACOLLECT_PRE_SCREEN', '1') != '0')
+        or (fetcher is not None and os.getenv('DATACOLLECT_PRE_SCREEN') == '1')
+    )
+    if not pre_screen_enabled:
+        del raw  # Already retained. Release the original before allocating token IDs.
     cleaned = time.perf_counter()
     metadata = {key: note[key] for key in ('domain', 'primary_language', 'type', 'author', 'public_date')}
     row.update(metadata)
-    status, reason, plan, stats = prepare(store, row, text, rights, counter)
+    status, reason, plan, stats = prepare(store, row, text, rights, counter, compute_signature=not pre_screen_enabled)
+    pre_review = None
+    if status == 'pending_review' and pre_screen_enabled:
+        from .machine_checks import assess
+        pre_started = time.perf_counter()
+        assess_row = dict(row, token_count=plan['token_count'], **metadata,
+                          boundary_note=row['_retained']['boundary_note'])
+        proof = assess(assess_row, text, rights, note, raw)
+        del raw
+        stats['stage_metrics']['pre_screen_s'] = time.perf_counter() - pre_started
+        proof['rights_sha256'] = boundary.get('rights_sha256')
+        if plan.get('text_sha256'):
+            proof['text_sha256'] = plan['text_sha256'].hex()
+        if proof['passed'] is True:
+            pre_review = ('machine_screen', 'passed', proof)
+            if not plan.get('sig_blob') and (not plan.get('text_id') or plan.get('dedup_state', 'pending') == 'pending'):
+                sig_started = time.perf_counter()
+                plan['sig_blob'] = signature(text, row['primary_language'])
+                stats['stage_metrics']['signature_s'] = time.perf_counter() - sig_started
+        elif proof.get('disposition') == 'reject':
+            status, reason = 'quality_rejected', 'machine_screen: rejected'
+            pre_review = ('machine_screen', 'rejected', proof)
+            plan.pop('sig_blob', None)
+        else:
+            status, reason = 'pending_review', 'machine_screen: needs_review'
+            pre_review = ('machine_screen', 'needs_review', proof)
+            plan.pop('sig_blob', None)
+    elif pre_screen_enabled:
+        del raw
     before = time.perf_counter()
     if plan and not plan.get('text_id'):
         store.objects.put(plan['text_location'], text.encode())
     stats['stage_metrics'].update(fetch_s=fetched-start, clean_s=cleaned-fetched, text_publish_s=time.perf_counter()-before)
     note.update(stats)
-    store.finish(row, status, reason, plan=plan, processing_note=json.dumps(note, ensure_ascii=False),
+    store.finish(row, status, reason, plan=plan, pre_review=pre_review,
+                 processing_note=json.dumps(note, ensure_ascii=False),
                  **metadata, **row['_retained'])
 
 
@@ -374,7 +411,7 @@ def download_failed(store, rows, error):
 def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
     results = []
     stop = stop or Event()
-    batch_size = 1 if fetcher else pr_batch_size()
+    batch_size = 1 if fetcher else (pr_batch_size() if 'DATACOLLECT_PR_BATCH' in os.environ else None)
     while not stop.is_set():
         cooldown = 0 if fetcher else github_wait('graphql')
         rows = store.claim_batch(ids, worker, bundle=fetcher is None, local_only=cooldown > 0,

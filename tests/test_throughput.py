@@ -116,10 +116,66 @@ class ThroughputTests(unittest.TestCase):
         self.assertEqual([first[k] for k in ('registered','finished','failed','reached_min','internal_verified')],
                          ['3','2','1','1','1'])
         self.assertEqual(float(first['internal_verified_pct']), 50)
+        self.assertEqual(json.loads(first['machine_selected_languages']), {})
+        # Use this body's actual language, and only the selection-bound machine
+        # pass. An independent pass must not contribute to the machine mix.
+        language = self.db.items([item])[0]['primary_language']
+        self.db.execute("UPDATE data_review q JOIN data_selection x USING(review_id) "
+                        "SET q.check_name='machine_quality' WHERE x.item_id=%s", (item,))
+        selected = project_yield(self.db, 'pr')[0]
+        mix = json.loads(selected['machine_selected_languages'])
+        self.assertEqual(mix, {language: 1})
+        self.assertEqual(sum(mix.values()), selected['machine_selected'])
+        self.db.execute("UPDATE data_candidate SET status='pending_review' WHERE item_id=%s", (item,))
+        pending = project_yield(self.db, 'pr')[0]
+        self.assertEqual((pending['machine_selected'], json.loads(pending['machine_selected_languages'])), (0, {}))
+        self.db.execute("UPDATE data_candidate SET status='selected' WHERE item_id=%s", (item,))
         self.assertEqual((short['reached_min'], new['reached_min_pct']), ('0', ''))
         self.assertEqual(project_yield(self.db, 'repo')[0]['registered'], 1)
         self.db.execute("UPDATE output_delivery_batch SET status='correction_required'")
         self.assertEqual(project_yield(self.db, 'pr')[0]['internal_verified'], 0)
+
+    def test_project_feedback_reports_current_reasons_without_free_form_evidence(self):
+        counter = Mock()
+        counter.count.return_value = 32000
+        item = register_material(self.db, counter, 'example/feedback', 'print("review")\n', kind='pr')
+        short = self.db.register(candidate('example/feedback', number=7))
+        self.db.execute("UPDATE data_candidate SET status='rejected',reason='Final body below 32000 tokens' "
+                        "WHERE item_id=%s", (short,))
+        failed = self.db.register(candidate('example/feedback', number=8))
+        private = 'Do not export this exception, account@example.invalid'
+        self.db.execute("UPDATE data_candidate SET status='failed',reason=%s WHERE item_id=%s", (private, failed))
+        for number, reason in enumerate(('Reference quality: fragmented_parts:219/1350',
+                                         'Reference quality: fragmented_parts:30/1338',
+                                         'Reference quality: fragmentedXparts:' + private,
+                                         'Reference noise or format',
+                                         'Reference quality: bytes<min'), 9):
+            screened = self.db.register(candidate('example/feedback', number=number))
+            self.db.execute("UPDATE data_candidate SET status='rejected',reason=%s WHERE item_id=%s",
+                            (reason, screened))
+        self.db.event(item, 'machine_screen', 'needs_review', json.dumps(dict(
+            reasons=['privacy_signal', 'license_unconfirmed'], evidence=private)))
+        # A new screen supersedes earlier findings, and duplicated codes count once per item.
+        self.db.event(item, 'machine_screen', 'needs_review', json.dumps(dict(
+            reasons=['additional_license_review', 'additional_license_review',
+                     'unresolved_or_missing_evidence', private], evidence=private)))
+        report, = project_yield(self.db, 'pr')
+        self.assertEqual(json.loads(report['status_counts']), dict(pending_review=1, rejected=6, failed=1))
+        self.assertEqual(json.loads(report['reason_counts']), {
+            'pending_review/reviews_pending': 1, 'rejected/below_32000': 1, 'failed/recorded_other': 1,
+            'rejected/fragmented_parts': 2, 'rejected/recorded_other': 1,
+            'rejected/reference_noise_or_format': 1, 'rejected/bytes_below_min': 1})
+        self.assertEqual(json.loads(report['machine_reason_counts']), {
+            'additional_license_review': 1, 'unresolved_or_missing_evidence': 1, 'recorded_other': 1})
+        output = self.folder / 'feedback.csv'
+        subprocess.run([sys.executable, 'scripts/daily_status.py', '--project-yield', 'pr', '--output', output],
+                       check=True)
+        feedback = output.read_text(encoding='utf-8')
+        self.assertNotIn(private, feedback)
+        self.assertNotIn('219/1350', feedback)
+        self.assertNotIn('30/1338', feedback)
+        self.db.event(item, 'independent_quality', 'rejected', private)
+        self.assertEqual(json.loads(project_yield(self.db, 'pr')[0]['machine_reason_counts']), {})
 
     def test_costs_include_failed_retries_and_previous_open_attempt_not_reused_proof(self):
         item = self.db.register(candidate('example/app', number=1))

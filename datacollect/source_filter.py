@@ -1,4 +1,5 @@
 """Shared per-path and per-text decisions for GitHub trees and PR diffs."""
+import ast
 import re
 from pathlib import PurePosixPath
 from urllib.parse import parse_qsl, quote
@@ -212,6 +213,7 @@ _ANNOTATIONS = set('param params return returns throws throw see deprecated over
                    'abstractmethod nullable notnull suppresswarnings since inheritdoc media import keyframes '
                    'font-face supports charset'.split())
 _ORGANIZATION = re.compile(r'(?i)\b(?:org|organization|organisation|team|package|scope)\s*[:=]?\s*$|(?:组织|团队)\s*$')
+_ISSUE_CREDIT = re.compile(r'(?<!\w)#\d+[ \t]+\(@[\w-]+(?:(?:, | and )@[\w-]+)*\)\.?[ \t]*$')
 _LITERAL = re.compile(r'(?i)<(pre|script|style|code)\b[^>]*>|^\s*#\+begin_(src|example)\b|^\\begin\{(verbatim|lstlisting)\}')
 _ASSIGNEE = re.compile(r'(\b(?:TODO|FIXME|NOTE)\()([\w-]+)(?=\))')
 _ATTRIBUTION = re.compile(
@@ -244,7 +246,7 @@ _CN_NAME_STOPWORDS = frozenset("""
 """.split())
 
 
-def _is_person_name(name, prefix=''):
+def _is_person_name(name):
     if re.fullmatch(r'ANON_USER_[1-9]\d*', name) or re.fullmatch(r'x+(?: +x+)*', name, re.I):
         return False
     # Never replace an organization or technical noun phrase.
@@ -269,7 +271,7 @@ def _plain_signer_match(line):
     # Match bare trailer lines like "Signed-off-by: John Smith" or "Author: 张三" without <email>.
     m = re.match(r'^([ \t]*(?:[A-Za-z-]+-by|Author|Committer|作者|维护者|提交者)[ \t]*[:：][ \t]*)'
                  r'([A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+){1,2}|[\u4e00-\u9fff]{2,4})[ \t]*$', line)
-    if m and _is_person_name(m[2], m[1]):
+    if m and _is_person_name(m[2]):
         return m
     return None
 
@@ -293,10 +295,7 @@ def find_residual_author_names(value, *, code_language=None):
             continue
         for m in _NAME_ANCHOR.finditer(line):
             name = m.group('name')
-            # Skip inline lowercase words like "ask for help"
-            if re.fullmatch(r'[A-Za-z ]+', name) and not all(w[0].isupper() and w[1:].islower() for w in name.split()):
-                continue
-            if _is_person_name(name, m.group('prefix')):
+            if _is_person_name(name):
                 hits.append(name)
     return hits
 _NOREPLY = re.compile(r'(?:[0-9]+\+)?([\w-]+(?:\[bot\])?)@users\.noreply\.github\.com', re.I)
@@ -313,6 +312,8 @@ _SYNTAX_ACTION = re.compile(r'(?i)\b(?:support(?:s|ed|ing)?|add(?:s|ed|ing)?|use
                             r'\s+(?:(?:the|an?)\s+)?$')
 _PY_DECORATOR_OPEN = re.compile(r'[ \t]*@[^\W\d]\w*(?:\.[^\W\d]\w*)+\([ \t]*')
 _PY_SIMPLE_CALL = re.compile(r'[ \t]*@([^\W\d]\w*)\([ \t]*')
+_PY_TYPED_DECORATOR = re.compile(
+    r'([ \t]*)@[^\W\d]\w*(?:\.[^\W\d]\w*)*[ \t]+#[ \t]*type:[ \t]*ignore(?:\[[\w-]+(?:, *[\w-]+)*\])?[ \t]*')
 _PY_API_MESSAGE = re.compile(
     r'''\s*(["'])(?:Use )?@([^\W\d]\w*)(?:\.[^\W\d]\w*)+ '''
     r'''(?:is deprecated\.|instead[;.][^@"'\n]*)(?:\\n)?\1,?\s*''')
@@ -399,10 +400,6 @@ _NAME_HINT = re.compile(
     r'作者|编写|维护者|评审|提交者|审核|贡献者|撰写|感谢|联系|咨询|请教)')
 
 
-def _has_name_anchor(text):
-    return bool(_NAME_HINT.search(text))
-
-
 class Mentions:
     """One alias table per sample. Never replace a login globally in code or paths."""
     def __init__(self, project):
@@ -434,9 +431,7 @@ class Mentions:
 
         def replace(match):
             name = match.group('name')
-            if re.fullmatch(r'[A-Za-z ]+', name) and not all(w[0].isupper() and w[1:].islower() for w in name.split()):
-                return match.group(0)
-            if not _is_person_name(name, match.group('prefix')):
+            if not _is_person_name(name):
                 return match.group(0)
             return match.group('prefix') + self.author(name)
 
@@ -480,11 +475,26 @@ class Mentions:
                     or re.match(r'(?i)\s+(?:organi[sz]ation|team)\b|\s*(?:组织|团队)', after)):
                 return m[0]
             addressed = _ADDRESS.search(before) or _PERSON_ROLE.match(after)
-            if not addressed and name not in (participants or ()) and (
+            issue_credit = False
+            if name == self.owner and line.endswith(m.string):
+                credit = _ISSUE_CREDIT.search(m.string)
+                issue_credit = credit is not None and credit.start() < m.start()
+            if (m[1] == 'this' and not addressed and name not in self.participants
+                    and ((re.fullmatch(r'[ \t]*(?://|/\*\*?|\*)[ \t]*', before)
+                          and re.match(r'\s+tag\b', after))
+                         or (re.fullmatch(r'[ \t]*(?:/\*\*?|\*)[ \t]*', before)
+                             and re.fullmatch(r'[ \t]+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*'
+                                              r'[ \t]*(?:\*/)?[ \t]*', after)))):
+                # A JSDoc tag and its type are syntax, not an addressed account.
+                return m[0]
+            if not addressed and not issue_credit and name not in (participants or ()) and (
                     name in _ANNOTATIONS or re.match(r'(?:\.\w+)?\(', after)):
                 return m[0]
-            if name not in self.users and (name == self.owner or (
-                    participants is None and not before.strip() and not after.strip())):
+            # An earlier issue credit does not resolve a later ambiguous owner reference.
+            if ((name == self.owner and name not in self.participants
+                 and not issue_credit and not (addressed and name in self.users))
+                    or (name not in self.users and participants is None
+                        and not before.strip() and not after.strip())):
                 self.review_required = True
                 return m[0]
             return '@' + self.author(name)
@@ -547,6 +557,14 @@ class Mentions:
                       and re.match(r'(?i)\s+(?:annotation|decorator)\b', line[part.end():])):
                     # An explicit syntax description can put the keyword after the literal.
                     pass
+                elif (handle[1].lower() not in self.participants and (
+                        (handle[1] == 'on' and re.match(r'\s+decorator\b', line[part.end():]))
+                        or (handle[1] == 'route' and re.match(
+                            r'\s+(?:or `add_url_rule`|and other decorators\b)', line[part.end():]))
+                        or (handle[1] == 'this' and re.match(
+                            r'\s+(?:tag\b|in (?:its|the) (?:leading )?comments\b)', line[part.end():])))):
+                    # Preserve only the documented decorator / JSDoc tag token.
+                    pass
                 elif (not (language == 'reStructuredText' and token.startswith('``'))
                       and handle[1].lower() not in _ANNOTATIONS and not handle[1].lower().startswith('anon_user_')
                       and not handle[1].endswith(('Decorator', 'Annotation', 'Mapping'))
@@ -564,7 +582,7 @@ class Mentions:
 
     def code(self, text, language):
         if not (('@' in text and _HANDLE.search(text)) or 'github.com/' in text.lower()
-                or (self.participants and _ASSIGNEE.search(text)) or _has_name_anchor(text)):
+                or (self.participants and _ASSIGNEE.search(text)) or _NAME_HINT.search(text)):
             return text
         _, regions, _ = context_scan(text, language)
         chunks, pos = [], 0
@@ -615,7 +633,7 @@ class Mentions:
         return self._prose(line, participants, language), ''
 
     def document(self, text, *, language=None, participants=None):
-        if '@' not in text and participants is None and 'github.com/' not in text.lower() and not _has_name_anchor(text):
+        if '@' not in text and participants is None and 'github.com/' not in text.lower() and not _NAME_HINT.search(text):
             return text
         # Some projects store reStructuredText as .txt. A tilde underline
         # matching a section title is not an unclosed Markdown code fence.
@@ -632,7 +650,7 @@ class Mentions:
 
     def patch(self, path, diff):
         if ('@' not in diff.replace('@@', '') and 'github.com/' not in diff.lower()
-                and not _ASSIGNEE.search(diff) and not _has_name_anchor(diff)):
+                and not _ASSIGNEE.search(diff) and not _NAME_HINT.search(diff)):
             return diff
         language = language_for(path)
         lines, blocks = diff.split('\n'), {'-':'', '+':''}
@@ -660,6 +678,27 @@ class Mentions:
             elif re.match(r'^\s*(?:#|//|/\*|\* |-- |<!--)', line):
                 lines[i] = prefix + self._comment(line)
             elif _HANDLE.search(line):
+                if language == 'Python' and set(_HANDLE.findall(line)) == {'font-face'}:
+                    # A complete SVG literal can contain real CSS at-rules.
+                    # Count only those tokens, so accounts elsewhere on this
+                    # same line or inside the SVG still require review.
+                    _, regions, error = context_scan(line, language)
+                    rules = 0
+                    for region in regions if not error else ():
+                        if region['kind'] != 'string':
+                            continue
+                        try:
+                            svg = ast.literal_eval(line[region['start_offset']:region['end_offset']])
+                        except (ValueError, SyntaxError):
+                            continue
+                        if not isinstance(svg, str) or not re.fullmatch(r'\s*<svg\b[^>]*>.*</svg>\s*', svg, re.S):
+                            continue
+                        for style in re.findall(r'<style\b[^>]*>(.*?)</style\s*>', svg, re.S):
+                            css, _, css_error = context_scan(style, 'CSS')
+                            if not css_error:
+                                rules += len(re.findall(r'(?:^|})\s*(@font-face)\s*\{', css, re.M))
+                    if rules == len(_HANDLE.findall(line)):
+                        continue
                 # A diff hunk may end before a Python decorator's closing parenthesis.
                 # Match only the opening line and keep scanning subsequent arguments.
                 if language == 'Python' and _PY_DECORATOR_OPEN.fullmatch(line):
@@ -669,6 +708,11 @@ class Mentions:
                     # Require a keyword argument on the same side of this diff.
                     call = _PY_SIMPLE_CALL.fullmatch(line)
                     following = lines[i+1] if i+1 < len(lines) else ''
+                    decorator = _PY_TYPED_DECORATOR.fullmatch(line)
+                    if (decorator and following and following[0] in (' ', prefix)
+                            and re.match(re.escape(decorator[1]) + r'(?:(?:async +)?def|class) +[^\W\d]\w*\b',
+                                         following[1:])):
+                        continue
                     if (call and call[1].lower() not in self.participants
                             and following and following[0] in (' ', prefix)
                             and re.match(r'^[ \t]+[^\W\d]\w*[ \t]*=(?!=)', following[1:])):

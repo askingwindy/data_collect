@@ -220,6 +220,45 @@ class SupplyTests(unittest.TestCase):
         self.assertEqual(batch_row(self.db, 'published')['status'], 'correction_required')
 
     @patch('datacollect.machine_checks.assess')
+    def test_machine_exclusion_rejects_only_source_and_requires_resolution_for_recheck(self, assess):
+        from datacollect.selection import resolve_hold, review_state
+        first, _ = self.add('restricted')
+        peer, _ = self.add('permitted')
+        retry, _ = self.add('corrected', 'different body')
+        assess.return_value = dict(passed=False, reasons=['no_license_grant'], disposition='reject')
+        history = machine_review.History([])
+        results = [machine_review.review_one(self.db, item, history, self.counter, apply=True)
+                   for item in (first, retry)]
+        self.assertEqual([r['status'] for r in results], ['rejected', 'rejected'])
+        self.assertEqual(self.db.items([first])[0]['status'], 'quality_rejected')
+        self.assertEqual(self.db.items([first])[0]['content_status'], 'pending_review')
+        with self.assertRaises(QualityHoldError):
+            self.quality(first)
+        unrelated = self.db.event(first, 'rights', 'hold', 'Separate attribution question')
+        resolve_hold(self.db, first, unrelated, 'reviewer', 'Attribution question separately resolved')
+        self.assertEqual([h['review_id'] for h in review_state(self.db, first)[1]], [results[0]['review_id']])
+        self.quality(peer)
+        self.assertEqual(self.db.items([peer])[0]['status'], 'selected')
+        self.assertEqual(self.db.items([first])[0]['status'], 'quality_rejected')
+        report = supply_report(self.db)['total']
+        self.assertEqual((report['machine_rejected'], report['quality_rejected'], report['pending_quality'],
+                          report['pending_rights'], report['selected']), (2, 2, 0, 0, 1))
+        with self.assertRaises(QualityHoldError):
+            machine_review.review_one(self.db, retry, history, self.counter, apply=True, recheck=True)
+        resolve_hold(self.db, retry, results[1]['review_id'], 'reviewer', 'Corrected rule verified against original grant')
+        self.assertEqual(review_state(self.db, retry)[1], [])
+        assess.return_value = dict(passed=False, reasons=['license_unconfirmed'], disposition='review')
+        machine_review.review_one(self.db, retry, history, self.counter, apply=True, recheck=True)
+        self.assertEqual(self.db.items([retry])[0]['status'], 'pending_review')
+        assess.return_value = dict(passed=True, reasons=[], disposition='pass')
+        result = machine_review.review_one(self.db, retry, history, self.counter, apply=True, recheck=True)
+        self.assertEqual(result['status'], 'selected')
+        self.assertEqual(len(self.db.query("SELECT * FROM data_review WHERE check_name='machine_screen' "
+                                           "AND result='rejected'")), 2)
+        report = supply_report(self.db)['total']
+        self.assertEqual((report['machine_rejected'], report['quality_rejected'], report['selected']), (1, 1, 2))
+
+    @patch('datacollect.machine_checks.assess')
     def test_machine_screen_defers_history_and_respects_rejection(self, assess):
         assess.side_effect = lambda *args: dict(passed=True, reasons=[])
         first, a = self.add('one')
@@ -234,6 +273,30 @@ class SupplyTests(unittest.TestCase):
         self.assertFalse(self.db.query('SELECT * FROM data_selection'))
         self.assertEqual(supply_report(self.db)['total']['quality_rejected'], 1)
         self.assertEqual(supply_report(self.db)['total']['machine_deferred'], 1)
+
+    @patch('datacollect.machine_checks.assess')
+    def test_screened_exclusions_do_not_reappear_as_ready_work(self, assess):
+        item, _ = self.add('pending')
+        reasons = ['additional_license_review', 'privacy_signal']
+        assess.return_value = dict(passed=False, disposition='review', reasons=reasons, metrics={})
+        history = machine_review.History([])
+        machine_review.run_batch(self.db, history, self.counter, Event(), apply=True)
+        result = supply_report(self.db)
+        self.assertEqual(result['targets'][0]['excluded_reasons'], reasons)
+        self.assertEqual([result['total'][k] for k in ('machine_excluded', 'ready_for_quality',
+                                                      'pending_rights', 'pending_quality', 'selected')],
+                         [1, 0, 0, 0, 0])
+        self.assertFalse(machine_review.candidates(self.db, 5))
+        assess.return_value = dict(passed=False, disposition='review', reasons=reasons,
+                                   metrics={'scancode_components': [{'status': 'error'}]})
+        machine_review.review_one(self.db, item, history, self.counter, recheck=True, apply=True)
+        stats = supply_report(self.db)['total']
+        self.assertEqual((stats['machine_excluded'], stats['pending_quality'], stats['ready_for_quality']),
+                         (0, 1, 0))
+        assess.return_value = dict(passed=True, reasons=[])
+        machine_review.review_one(self.db, item, history, self.counter, recheck=True, apply=True)
+        stats = supply_report(self.db)['total']
+        self.assertEqual((stats['machine_excluded'], stats['machine_deferred'], stats['selected']), (0, 0, 1))
 
     @patch('datacollect.machine_checks.assess')
     def test_machine_review_one_bad_source_does_not_stop_others(self, assess):
@@ -436,3 +499,28 @@ class SupplyTests(unittest.TestCase):
         (self.folder / row['rights_location']).write_bytes(b'other')
         with self.assertRaises(QualityHoldError):
             eligible(self.db, row)
+
+    def test_trivial_pr_change_reported_separately(self):
+        from datacollect.pipeline import process
+        from tests.assembly_fixtures import material
+
+        data = material('pr', project='demo/trivial', number=7)
+        data['title'] = 'release version 1.2.3'
+        data['files'] = [dict(path='pyproject.toml', text='version = "1.2.3"\n', blob='b' * 40, size=18)]
+        data['commits'][0]['patches'] = [dict(
+            path='pyproject.toml', status='modified',
+            diff='diff --git a/pyproject.toml b/pyproject.toml\n--- a/pyproject.toml\n+++ b/pyproject.toml\n'
+                 '@@ -1 +1 @@\n-version = "1.2.2"\n+version = "1.2.3"\n',
+        )]
+        item = self.db.register(candidate('demo/trivial', number=7))
+        process(self.db, self.db.claim([item], 'fixture'), self.counter,
+                lambda db, row: (json.dumps(data).encode(), b'Fixture licence',
+                                 dict(sha=data['sha'], license_path='LICENSE')))
+        report = supply_report(self.db)
+        total = report['total']
+        self.assertEqual(total['trivial_pr_change'], 1)
+        self.assertEqual(total['outcomes'].get('trivial_pr_change'), 1)
+        self.assertEqual(total['below_32000'], 0)
+        self.assertEqual(total['over_limit'], 0)
+        self.assertEqual(total['platform_limit'], 0)
+        self.assertEqual(total['process_budget'], 0)

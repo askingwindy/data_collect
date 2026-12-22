@@ -216,10 +216,63 @@ class Stage2Tests(unittest.TestCase):
         commits, files = reader.reconstruct_pr(base, head, None, 1, 2)
         self.assertEqual([c['oid'] for c in commits], [head])
         self.assertEqual({f['path']: f['changeType'] for f in files}, {'a.py': 'MODIFIED', 'b.py': 'ADDED'})
+        # A cold cache must fetch the actual base/head from this local remote,
+        # even when the platform merge commit no longer exists there.
+        cold = GitObjects(self.work, 'org/cold')
+        cold.remote = str(repo_dir)
+        rebuilt, changed = cold.reconstruct_pr(base, head, 'f' * 40, 1, 2)
+        self.assertEqual((rebuilt, changed), (commits, files))
+        self.assertEqual(cold.fetches, 1)
         with self.assertRaises(ReconstructionMismatch):
             reader.reconstruct_pr(base, head, None, 2, 2)
         with self.assertRaises(ReconstructionMismatch):
             reader.reconstruct_pr(base, head, None, 1, 3)
+
+    def test_repo_metadata_cache_never_restores_pr_details_or_extends_ttl(self):
+        sha = 'c' * 40
+        metadata = dict(id='R_99', nameWithOwner='Org/Cached', isPrivate=False, isFork=False,
+                        isMirror=False, description='Current repo metadata',
+                        defaultBranchRef={'target': {'oid': sha}}, repositoryTopics={'nodes': []})
+        rows = [dict(gh.candidate('org/cached', number=n),
+                     boundary_note=json.dumps({'repository_id': 'R_99'})) for n in (1, 2)]
+        full = dict(metadata, p1={'number': 1, 'body': 'old'}, p2={'number': 2, 'body': 'old'},
+                    pullRequest={'number': 3})
+        cache_dir = self.work / 'meta'
+        with patch.object(gh.time, 'time', return_value=100):
+            gh._write_repo_meta('org/cached', full, cache_dir)
+        path = gh._repo_meta_file('org/cached', cache_dir)
+        self.assertEqual(json.loads(path.read_text())['repo'], metadata)
+        # Also sanitize older disk files that already contain aliases.
+        path.write_text(json.dumps({'checked_at': 100, 'repo': full}))
+        gh.clear_repo_meta_cache()
+        light = {k: metadata[k] for k in ('id', 'nameWithOwner', 'isPrivate', 'isFork', 'isMirror')}
+        with (patch.object(gh.time, 'time', return_value=110),
+              patch.object(gh, 'graphql', return_value={'repository': dict(light, p1={'number': 1})}) as api):
+            result = gh._repository('org/cached', [1, 2], rows, cache_dir=cache_dir)
+        self.assertNotIn('p2', result)
+        self.assertNotIn('pullRequest', result)
+        self.assertEqual(result['p1'], {'number': 1})
+        self.assertNotIn('repositoryTopics', api.call_args.args[0])
+        self.assertEqual(gh._REPO_META_CACHE['org/cached']['checked_at'], 100)
+        self.assertEqual(json.loads(path.read_text())['checked_at'], 100)
+        with patch.dict(os.environ, DATACOLLECT_REPO_META_TTL='20'), patch.object(gh.time, 'time', return_value=121):
+            self.assertIsNone(gh._read_repo_meta('org/cached', 'R_99', cache_dir))
+
+    def test_inventory_codeload_proof_records_actual_transport(self):
+        sha = 'c' * 40
+        repo = dict(id='R_99', description='Repo', repositoryTopics={'nodes': []})
+        row = gh.candidate('org/cached', sha=sha)
+        store = Mock(work=self.work)
+        loaded = dict(compressed_bytes=123, files=[], licenses=[{'path': 'LICENSE', 'text': 'MIT'}],
+                      first_date_basis='unverified')
+        with (patch.object(gh, '_repo_source', return_value=(repo, 100)),
+              patch('datacollect.git_material.GitObjects', return_value=Mock(fetches=0)),
+              patch('datacollect.git_material.fetch_codeload_repo', return_value=loaded),
+              patch.dict(os.environ, DATACOLLECT_REPO_TRANSPORT='codeload')):
+            _, _, proof = gh.collect(store, row)
+        self.assertEqual(proof['retrieval'], 'GitHub inventory and codeload archive')
+        self.assertEqual(proof['codeload_compressed_bytes'], 123)
+        self.assertEqual(proof['inventory_checked_at'], 100)
 
     def test_slim_pr_fallback_repo_meta_cache_and_zero_api_repo(self):
         sha = 'c' * 40

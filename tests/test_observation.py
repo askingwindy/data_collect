@@ -71,7 +71,8 @@ class ObservationTests(unittest.TestCase):
                  dict(row,item_id=2,text_id=1,machine_deferred=False,source_holds=[1]),
                  dict(row,item_id=3,text_id=2,machine_deferred=True),
                  dict(row,item_id=4,text_id=2,machine_deferred=False),
-                 dict(row,item_id=5,text_id=3,machine_deferred=True,open_pair=True)]
+                 dict(row,item_id=5,text_id=3,machine_deferred=True,open_pair=True),
+                 dict(row,item_id=6,text_id=4,machine_deferred=True,excluded_reasons=['privacy_signal'])]
         result=supply_metrics(dict(total={},targets=targets))
         self.assertEqual(result['ready_unique_bodies'],2)
         self.assertEqual(result['unscreened_ready_bodies'],1)

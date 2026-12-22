@@ -100,10 +100,16 @@ def graphql(query, *, partial_aliases=(), repo_aliases=(), **variables):
 
 
 PAGE = 'totalCount pageInfo{hasNextPage endCursor}'
-REPO = '''id nameWithOwner isPrivate isFork isMirror isArchived description licenseInfo{spdxId}
+REPO = '''id nameWithOwner owner{__typename} isPrivate isFork isMirror isArchived description licenseInfo{spdxId}
 defaultBranchRef{target{oid}} repositoryTopics(first:100){nodes{topic{name}}}'''
 REPO_LIGHT = 'id nameWithOwner isPrivate isFork isMirror'
 _REPO_META_CACHE = {}
+_REPO_META_FIELDS = ('id', 'nameWithOwner', 'owner', 'isPrivate', 'isFork', 'isMirror', 'isArchived',
+                     'description', 'licenseInfo', 'defaultBranchRef', 'repositoryTopics')
+
+
+def _repo_metadata(repo):
+    return {key: repo[key] for key in _REPO_META_FIELDS if key in repo}
 
 
 def pr_slim_mode():
@@ -134,12 +140,12 @@ def _read_repo_meta(project, expected_id, cache_dir=None):
     key = project_name(project)
     entry = _REPO_META_CACHE.get(key)
     if entry and entry['repo'].get('id') == expected_id and 0 <= now - entry['checked_at'] < ttl:
-        return entry['repo']
+        return _repo_metadata(entry['repo'])
     path = _repo_meta_file(key, cache_dir)
     if path and path.is_file():
         try:
             loaded = json.loads(path.read_text(encoding='utf-8'))
-            repo = loaded.get('repo') or {}
+            repo = _repo_metadata(loaded.get('repo') or {})
             checked_at = float(loaded.get('checked_at', 0))
             if repo.get('id') == expected_id and 'repositoryTopics' in repo and 0 <= now - checked_at < ttl:
                 _REPO_META_CACHE[key] = dict(checked_at=checked_at, repo=repo)
@@ -153,7 +159,7 @@ def _write_repo_meta(project, repo, cache_dir=None):
     if _repo_meta_ttl() <= 0 or not isinstance(repo, dict) or not repo.get('id') or 'repositoryTopics' not in repo:
         return
     key = project_name(project)
-    entry = dict(checked_at=time.time(), repo=repo)
+    entry = dict(checked_at=time.time(), repo=_repo_metadata(repo))
     _REPO_META_CACHE[key] = entry
     path = _repo_meta_file(key, cache_dir)
     if path:
@@ -290,7 +296,7 @@ def _signals(pr, sizes):
     files = connection_data.get('nodes') if isinstance(connection_data, dict) else None
     if not isinstance(files, list):
         files = []
-    paths, measured = [], []
+    paths, measured = [], {}
     for entry in files[:4]:
         path = entry.get('path') if isinstance(entry, dict) else None
         if (not isinstance(path, str) or not path or path in paths or path_reason(path, pr=True)
@@ -301,10 +307,11 @@ def _signals(pr, sizes):
         if size is not None:
             if size > PR_FILE_LIMIT:
                 continue
-            measured.append(size)
+            measured[path] = size
         paths.append(path)
     count = pr.get('changedFiles')
-    return dict(paths=paths, post_bytes=sum(measured) if measured else None, sized_paths=len(measured),
+    return dict(paths=paths, path_bytes=measured, post_bytes=sum(measured.values()) if measured else None,
+                sized_paths=len(measured),
                 changedFiles=count if type(count) is int and count >= 0 else None)
 
 
@@ -371,8 +378,10 @@ def prefilter(project, pulls, *, priorities=None, signals=None, fill_sizes=False
 PRIORITY_ORDER = ('audit', 'large_post', 'many_files', 'other')
 
 
-def order_by_signals(numbers, priorities, signals):
-    """Order a single page without dropping audits, unknown sizes or expensive PRs."""
+def order_by_signals(numbers, priorities, signals, *, covered_paths=()):
+    """Prefer fresh file bytes, including known collected paths. Never reject a PR."""
+    seen = set(covered_paths)
+
     def rank(number):
         tier = priorities.get(number, 'other')
         signal = signals.get(number, {})
@@ -380,18 +389,23 @@ def order_by_signals(numbers, priorities, signals):
         # Each files page after the first consumes another request. An
         # unusually large nested diff may also tie up the rest of its batch.
         pages = 0 if tier == 'audit' else max(0, (count - 1) // 100)
-        return pages, PRIORITY_ORDER.index(tier), -(signal.get('post_bytes') or 0)
+        total = signal.get('post_bytes') or 0
+        measured = signal.get('path_bytes', {})
+        fresh = total - sum(size for path, size in measured.items() if path in seen)
+        if tier == 'large_post' and fresh < total:
+            tier = _priority(dict(post_bytes=fresh, changedFiles=count))
+        repeated_unknown = not measured and not seen.isdisjoint(signal.get('paths', ()))
+        return pages, PRIORITY_ORDER.index(tier), repeated_unknown, -fresh
 
-    seen, ordered, later = set(), [], []
-    for number in sorted(numbers, key=rank):
-        paths = signals.get(number, {}).get('paths', [])
-        if priorities.get(number) != 'audit' and not seen.isdisjoint(paths):
-            later.append(number)
-        else:
-            ordered.append(number)
-            seen.update(paths)
-    # Prefer unseen paths within each tier. Preserve the page-cost ordering.
-    return sorted(ordered + later, key=lambda n: rank(n)[:2])
+    # At most 100 PRs, with at most four file hints each. Re-evaluate after
+    # every pick so a small shared metadata file cannot hide a large new file.
+    remaining, ordered = list(numbers), []
+    while remaining:
+        number = min(remaining, key=rank)
+        remaining.remove(number)
+        ordered.append(number)
+        seen.update(signals.get(number, {}).get('paths', ()))
+    return ordered
 
 
 def inventory(project, cursor=None, line='both', *, errors=None, page_info=None, newest_first=False,
@@ -426,10 +440,11 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
                 if delay is None or delay > http_client.MAX_WAIT:
                     raise
                 if isinstance(error, HTTPError) and error.code in (502, 504):
-                    # A timed-out diff is not evidence of a small change. Keep the cursor,
-                    # fetch identifiers only and let the normal detail reader recover all fields.
-                    query = query[:query.index('nodes{number mergedAt')] + (
-                        'nodes{number mergedAt headRefOid}}}}')
+                    # Drop the expensive file diff, but keep counts for sizing the
+                    # batched detail query. A second timeout falls back to IDs only.
+                    counts = '' if lightweight_used else ' '.join(key + '{totalCount}' for key in FIRST)
+                    query = (query[:query.index('nodes{number mergedAt')] +
+                             'nodes{number mergedAt headRefOid ' + counts + '}}}}')
                     lightweight_used = True
                 http_client._wait(delay)
         if lightweight_used and page_info is not None:
@@ -544,14 +559,25 @@ def connection(field, body, after=False, *, first=100):
     return f'{field}({args}){{{PAGE} nodes{{{body}}}}}'
 
 
-PR_BATCH = 5
+PR_BATCH = 10
 MAX_PR_BATCH = 20
 
 
-def pr_batch_size():
+def pr_batch_size(rows=None):
     value = os.getenv('DATACOLLECT_PR_BATCH', str(PR_BATCH))
     if not value.isdecimal() or not 1 <= int(value) <= MAX_PR_BATCH:
         raise ValueError(f'DATACOLLECT_PR_BATCH must be 1..{MAX_PR_BATCH}')
+    if rows is not None and 'DATACOLLECT_PR_BATCH' not in os.environ:
+        # The fixed-PR comparison saved points at ten only with inventory
+        # counts. Missing counts retain the smaller five-PR detail request.
+        for row in rows:
+            try:
+                hints = json.loads(row.get('boundary_note') or '{}').get('pull_counts') or {}
+                complete = all(type(hints.get(key)) is int and hints[key] >= 0 for key in FIRST)
+            except (ValueError, TypeError, AttributeError):
+                complete = False
+            if not complete:
+                return 5
     return int(value)
 
 
@@ -646,7 +672,7 @@ def _repository(project, numbers, rows=(), *, cache_dir=None, slim=False):
             return repo
     if public_project(repo) != project:
         raise ValueError('Repository changed canonical name')
-    if 'repositoryTopics' in repo:
+    if not cached and 'repositoryTopics' in repo:
         _write_repo_meta(project, repo, cache_dir)
     return repo
 
@@ -906,6 +932,9 @@ def collect(store, row):
             pr = _pull_request(row, repo, 'pullRequest')
         source = dict(kind=kind, project=project, description=repo['description'],
                       topics=[n['topic']['name'] for n in repo['repositoryTopics']['nodes']])
+        owner_type = (repo.get('owner') or {}).get('__typename')
+        if owner_type in ('Organization', 'User'):
+            source['owner_type'] = owner_type
         if repo.get('_inventory_mode') == 'ls-remote':
             source['github_api_metadata'] = False
         if 'licenseInfo' in repo:
@@ -944,6 +973,8 @@ def collect(store, row):
         proof = dict(sha=source['sha'], license_path=witness['path'], license_paths=[l['path'] for l in source['licenses']],
                      pages=counts, file_count=len(source['files']), commit_count=len(commits), git_fetches=git.fetches,
                      **_usage(before, stats(local=True)), retrieval=retrieval)
+        if source.get('license_manifests'):
+            proof['license_manifest_blobs'] = {m['path']: m['blob'] for m in source['license_manifests']}
         if codeload_bytes is not None:
             proof['codeload_compressed_bytes'] = codeload_bytes
         if reconstruct_state == 'used':
@@ -952,8 +983,7 @@ def collect(store, row):
             proof['git_reconstruct_fallback'] = True
             proof['git_reconstruct_reason'] = reconstruct_reason
         if checked_at is not None:
-            proof.update(retrieval=retrieval if repo.get('_inventory_mode') == 'ls-remote'
-                         else 'GitHub inventory and fixed Git objects',
+            proof.update(retrieval=retrieval.replace('GitHub GraphQL', 'GitHub inventory'),
                          repository_id=repo['id'], inventory_checked_at=checked_at)
         if row.get('_prefetch_failed'):
             proof['prefetch_failed'] = True

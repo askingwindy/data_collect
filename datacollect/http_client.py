@@ -28,24 +28,8 @@ _quota = {}
 _thread = threading.local()
 
 
-def discovery_worker(stop, counters=None):
-    """Only discovery workers stop early. Claimed collection jobs finish as usual."""
-    _thread.discovery_stop = stop
-    _thread.discovery_counters = counters
-
-
-def _check_stop():
-    stop = getattr(_thread, 'discovery_stop', None)
-    if stop is not None and stop.is_set():
-        raise InterruptedError('Discovery stopped')
-
-
 def _wait(seconds):
-    stop = getattr(_thread, 'discovery_stop', None)
-    if stop is None:
-        time.sleep(seconds)
-    elif stop.wait(seconds):
-        raise InterruptedError('Discovery stopped')
+    time.sleep(seconds)
 
 
 def token_pool_active():
@@ -68,10 +52,6 @@ def _count(field, amount):
     setattr(_thread, field, getattr(_thread, field, 0) + amount)
     with _lock:
         _totals[field] = _totals.get(field, 0) + amount
-    counters = getattr(_thread, 'discovery_counters', None)
-    if counters is not None and field in ('requests', 'bytes_in'):
-        with counters.get_lock():
-            counters[0 if field == 'requests' else 1] += amount
 
 
 def server_delay(headers):
@@ -303,7 +283,6 @@ def _pace(url):
     if not 0 <= interval <= MAX_WAIT:
         raise ValueError(f'{setting} must be between 0 and 60 seconds')
     while True:
-        _check_stop()
         if graphql:
             # Reads may overlap. Honor both the shared secondary and GraphQL primary deadline.
             delay = _host_delay(host)
@@ -341,7 +320,6 @@ class Response:
         self.raw.release_conn()
 
     def read(self, size=-1):
-        _check_stop()
         data = self.raw.read(size)
         self.size += len(data)
         _count('bytes_in', len(data))
@@ -430,7 +408,6 @@ def get_stream(url, consume):
                     raise IncompleteRead(b'')
                 return result
         except (OSError, IncompleteRead, urllib3.exceptions.HTTPError) as error:
-            _check_stop()
             delay = retry_delay(error, attempt)
             if delay is None or delay > MAX_WAIT:
                 if isinstance(error, OSError):

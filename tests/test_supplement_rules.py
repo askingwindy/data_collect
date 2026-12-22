@@ -91,11 +91,15 @@ class LicenseSupplementTests(unittest.TestCase):
     def test_scancode_adapter_cache_and_dispositions(self):
         calls = []
 
+        from tests.test_scancode_fallback import detection
+
         def fake_runner(payload):
             calls.append(payload)
-            return dict(files=[dict(detected_license_expression_spdx='MPL-2.0')])
+            return detection('MIT', MIT, start_line=2)
 
-        unknown = b'Mozilla Public License Version 2.0 custom header fixture\n'
+        # A real complete MIT grant with a non-license project heading.
+        # The exact-template classifier must defer, then ScanCode verifies the grant.
+        unknown = b'Example Project\n' + MIT
         data = material('repo', text=CODE)
         data['licenses'] = [dict(path='LICENSE', text=unknown.decode())]
         raw = json.dumps(data).encode()
@@ -110,13 +114,15 @@ class LicenseSupplementTests(unittest.TestCase):
                    rights_location='rights/example', rights_url=terms, boundary_note=json.dumps(proof), token_count=32000)
         res = assess(row, cleaned, unknown, note, raw, scancode_runner=fake_runner)
         self.assertTrue(res['passed'], res)
-        self.assertEqual(res['metrics']['scancode']['expression'], 'MPL-2.0')
+        self.assertEqual(res['metrics']['scancode']['expression'], 'MIT')
         res_block = assess(row, cleaned, unknown, note, raw, scancode_runner=lambda _: 'SSPL-1.0')
-        self.assertEqual(res_block['disposition'], 'reject')
-        self.assertIn('prohibited_license', res_block['reasons'])
+        self.assertEqual(res_block['disposition'], 'review')
+        self.assertIn('license_unconfirmed', res_block['reasons'])
+        self.assertNotIn('prohibited_license', res_block['reasons'])
         res_none = assess(row, cleaned, unknown, note, raw, scancode_runner=lambda _: '')
-        self.assertEqual(res_none['disposition'], 'reject')
-        self.assertIn('no_license_grant', res_none['reasons'])
+        self.assertEqual(res_none['disposition'], 'review')
+        self.assertIn('license_unconfirmed', res_none['reasons'])
+        self.assertNotIn('no_license_grant', res_none['reasons'])
         with TemporaryDirectory() as tmp:
             with patch('datacollect.repository_licenses.shutil.which', return_value=None), \
                  patch.dict(os.environ, DATACOLLECT_SCANCODE_BIN=''):

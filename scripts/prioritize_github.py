@@ -84,8 +84,8 @@ def prioritize(args):
     upstream, errors = load_catalogs(args.catalog)
     for error in errors:
         print(f"{error['source']}: {error['reason']}", file=sys.stderr)
-    catalog = {row['project'].lower() for row in upstream} & projects
     licenses = {r['project'].lower(): r.get('spdx', '') for r in upstream}
+    catalog = licenses.keys() & projects
     seen, taken = set(pr) | set(repo), set(repo)
     # Stream old manifests, keeping only matches in the current candidate pool.
     for path in args.known_manifest:
@@ -164,7 +164,7 @@ def prioritize(args):
 
     manifest, batches = [], 0
     for project, _ in pick(set(pulls), args.pr_limit):
-        numbers = sorted(pulls[project])[:args.pr_limit - len(manifest)]
+        numbers = nsmallest(args.pr_limit - len(manifest), pulls[project])
         manifest.extend(candidate(project, number=n) for n in numbers)
         batches += (len(numbers) + args.batch_size - 1) // args.batch_size
         if len(manifest) == args.pr_limit:

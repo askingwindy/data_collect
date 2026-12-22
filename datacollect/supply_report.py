@@ -12,11 +12,28 @@ METRICS = """
 discovered target registered attempted attempts deferred_attempts retries failed_attempts requests bytes_in
 rights_requests rights_bytes_in rights_cache_hits network_requests network_bytes retry_requests retry_bytes
 complete complete_bytes counted below_32000 over_limit platform_truncated qualified no_count failed_no_count
-platform_limit single_file_omitted record_too_big process_budget missing_root_license
+platform_limit single_file_omitted record_too_big process_budget missing_root_license trivial_pr_change
 screen_passed exact_excess unique_texts pending_merge checked pending_human pending_dedup
 pending_quality pending_rights source_holds quality_passed quality_rejected selected
-assigned internal_verified correction_required ready_for_quality machine_selected independent_selected machine_deferred machine_rejected
+assigned internal_verified correction_required ready_for_quality machine_selected independent_selected machine_deferred machine_rejected machine_excluded
 """.split()
+
+
+def _excluded_reasons(screen):
+    """Unresolved content leaves this batch. Operational failures still need attention."""
+    try:
+        proof = json.loads(screen['reason'])
+        reasons, metrics = proof['reasons'], proof['metrics']
+        if (proof.get('disposition') != 'review' or not isinstance(reasons, list)
+                or not set(reasons) <= {'additional_license_review', 'license_conflict',
+                                        'unconfirmed_origin_or_third_party', 'privacy_signal'}):
+            return []
+        scans = [metrics.get('scancode', {}), *metrics.get('scancode_components', [])]
+        if any(scan.get('status') in ('unavailable', 'error') for scan in scans):
+            return []
+        return reasons
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return []
 
 
 def _stats():
@@ -79,6 +96,11 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
         stats['over_limit'] += 1
         stats['counted' if count is not None else 'no_count'] += 1
         return 'over_limit'
+    if (note.get('trivial_pr_change') is True
+            or (status == 'rejected' and (row.get('reason') or '').startswith(('Trivial PR change', 'Translation-only PR')))):
+        stats['trivial_pr_change'] += 1
+        stats['counted' if count is not None else 'no_count'] += 1
+        return 'trivial_pr_change'
     if note.get('platform_truncated') is True:
         stats['platform_truncated'] += 1
         stats['counted' if count is not None else 'no_count'] += 1
@@ -97,14 +119,18 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
     stats['screen_passed'] += 1
     stats['source_holds'] += len(holds)
     stats['quality_passed'] += quality == 'passed'
-    stats['quality_rejected'] += quality == 'rejected'
+    machine_rejected = bool(row.get('_machine_rejected'))
+    stats['quality_rejected'] += quality == 'rejected' or machine_rejected
     if row.get('_rights_issue'):
         stats['rights_issues'][row['_rights_issue']] += 1
-    if quality is None and row['content_status'] != 'rejected':
+    excluded = bool(row.get('_excluded_reasons'))
+    stats['machine_excluded'] += excluded
+    if quality is None and not machine_rejected and not excluded and row['content_status'] != 'rejected':
         # Independent quality covers rights on this exact source. No separate permission inferred.
         stats['pending_rights'] += 1
         stats['pending_quality'] += 1
-        if not row['_blocked'] and row['content_status'] in ('pending_review', 'eligible', 'selected'):
+        if (not row['_blocked'] and not row.get('_machine_deferred')
+                and row['content_status'] in ('pending_review', 'eligible', 'selected')):
             stats['ready_for_quality'] += 1
     selected = bool(assignment and assignment['selected'] and quality == 'passed'
                     and row['content_status'] == 'selected' and status == 'selected' and not row['_blocked'])
@@ -122,7 +148,10 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
         stats['exact_excess'] += 1
         return 'exact_excess'
     stats['unique_texts'] += 1
-    stats['checked' if row['dedup_state'] == 'checked' else 'pending_merge'] += 1
+    if row['dedup_state'] == 'checked':
+        stats['checked'] += 1
+    elif not machine_rejected and not row.get('_machine_deferred'):
+        stats['pending_merge'] += 1
     state = row['content_status']
     stats['text_states'][state] += 1
     if state in ('pending_human', 'pending_dedup'):
@@ -282,12 +311,16 @@ def _reconcile(store, directory=None):
                         quality = None
                         row['_blocked'] = True
                 row['_quality_method'] = quality_method
-                row['_machine_deferred'] = quality is None and any(
-                    h['check_name'] == 'machine_screen' and h['result'] == 'needs_review'
-                    and h['text_id'] == number for h in reviews)
-                row['_machine_rejected'] = quality is None and any(
-                    h['check_name'] == 'machine_screen' and h['result'] == 'rejected'
-                    and h['text_id'] == number for h in reviews)
+                screens = [h for h in reviews if h['check_name'] == 'machine_screen'
+                           and h['text_id'] == number]
+                screen = screens[-1] if screens else None
+                # A resolution of another finding does not clear this rejection.
+                row['_machine_rejected'] = any(h['check_name'] == 'machine_screen' and h['result'] == 'rejected'
+                                               for h in holds)
+                row['_machine_deferred'] = quality is None and not row['_machine_rejected'] and bool(
+                    screen and screen['result'] == 'needs_review')
+                if row['_machine_deferred'] and not (unresolved or holds or number in blocked) and row['status'] == 'pending_review':
+                    row['_excluded_reasons'] = _excluded_reasons(screen)
                 if assignments[item]['selected'] and (not q or assignments[item]['selected'] != q['review_id']):
                     row['_blocked'] = True
         for stats in (total, projects[project], channels[channel], languages[language], lines[kind]):
@@ -311,6 +344,8 @@ def _reconcile(store, directory=None):
                           'bytes_in', 'rights_requests', 'rights_bytes_in', 'rights_cache_hit')} for a in attempts[item]],
                           source_holds=[h['review_id'] for h in holds], quality=quality, quality_method=quality_method,
                           machine_deferred=row.get('_machine_deferred', False),
+                          excluded_reasons=row.get('_excluded_reasons', []),
+                          machine_rejected=row.get('_machine_rejected', False),
                           rights_issue=row.get('_rights_issue'),
                           text_holds=[h['review_id'] for h in issues[number][0]] if number else [],
                           open_pair=number in blocked,

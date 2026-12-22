@@ -128,6 +128,8 @@ def export(store, batch, parent, first_part=1):
             return path.open('x', encoding='utf-8', newline='')
 
         stats = delivery.verify_delivery(store, batch, CounterTokens(tokenizer), output_part=output_part)
+        # Only an internal trial may have opted out of the batch language limit.
+        delivery.require_language_share(stats['language_share'])
         names = documents(folder, parts, stats)
         verify_stdout = ''
         for script, args in [('lt_qc.py', [folder, '--no-glm', '--exact-n', str(stats['rows']),

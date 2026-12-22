@@ -7,11 +7,11 @@ from pathlib import Path
 import tokenize
 from collections import Counter
 
-from tokenizers import Tokenizer
-
 
 class CounterTokens:
     def __init__(self, path):
+        from tokenizers import Tokenizer
+
         if os.getenv('DATACOLLECT_REFERENCE_PACK'):
             configured = Path(os.getenv('QWEN_TOKENIZER', ''))
             if not configured.is_file() or not configured.samefile(path):
@@ -147,11 +147,31 @@ SOCIAL_LITERAL = re.compile(
 )
 
 
+_PERCENT_RUN = re.compile(r'(?:%[0-9a-fA-F]{2})+')
+_HAS_DIGIT = re.compile(r'\d')
+_LABELLED_EN = ('phone', 'mobile', 'id_card', 'bank_card')
+_LABELLED_CN = ('联系', '手机', '电话', '身份证', '银行卡')
+_SOCIAL_EN = ('social_account', 'wechat', 'weixin', 'qq')
+_SOCIAL_CN = ('微信', '社交账号')
+_PII_CONTEXT_EN = (
+    'card', 'visa', 'amex', 'american express', 'discover', 'unionpay', 'jcb',
+    'credit', 'debit', 'pan', 'ccnum', 'cc_num', 'phone', 'mobile', 'tel',
+    'contact', 'whatsapp',
+)
+_PII_CONTEXT_CN = ('账号', '卡号', '银行卡', '信用卡', '储蓄卡', '手机', '电话', '联系方式', '号码')
+
+
+def _has_any_pii_context_word(decoded, lowered):
+    if any(w in lowered for w in _PII_CONTEXT_EN):
+        return True
+    return not decoded.isascii() and any(w in decoded for w in _PII_CONTEXT_CN)
+
+
 def _decoded_view(value):
     """Decode percent escapes with sparse conversion offsets, without copying ordinary positions."""
     if '%' not in value:
         return value, []
-    matches = list(re.finditer(r'(?:%[0-9a-fA-F]{2})+', value))
+    matches = list(_PERCENT_RUN.finditer(value))
     if not matches:
         return value, []
     pieces, segments, position, size = [], [], 0, 0
@@ -201,8 +221,18 @@ def _contact_pattern(pattern, value, lowered):
             return None
         if '/pipermail/' not in lowered:
             return DOTTED_LOCAL_CONTACT if '<' in value or '(' in value else None
-    if pattern in (LABELLED, SOCIAL_LITERAL) and not any(mark in value for mark in ':=：'):
-        return None
+    if pattern is LABELLED:
+        if (not any(mark in value for mark in ':=：')
+                or not (any(w in lowered for w in _LABELLED_EN)
+                        or (not value.isascii() and any(w in value for w in _LABELLED_CN)))):
+            return None
+        return pattern
+    if pattern is SOCIAL_LITERAL:
+        if (not any(mark in value for mark in ':=：')
+                or not (any(w in lowered for w in _SOCIAL_EN)
+                        or (not value.isascii() and any(w in value for w in _SOCIAL_CN)))):
+            return None
+        return pattern
     return pattern
 
 
@@ -317,8 +347,17 @@ def _valid_cn_id(value):
     return value[17].upper() == _CN_ID_CHECK[check]
 
 
-def _secret_guard(guard, value):
-    return (guard in value) if isinstance(guard, str) else bool(guard.search(value))
+def _secret_guard(guard, value, lowered=None):
+    if isinstance(guard, str):
+        return guard in value
+    if guard is _SECRET_PATTERNS[3][0]:  # gh[pousr]_
+        return ('ghp_' in value or 'gho_' in value or 'ghu_' in value
+                or 'ghs_' in value or 'ghr_' in value)
+    if guard is _SECRET_PATTERNS[9][0]:  # (?i:secret|token|key|password|pwd)
+        target = lowered if lowered is not None else value.lower()
+        return ('secret' in target or 'token' in target or 'key' in target
+                or 'password' in target or 'pwd' in target)
+    return bool(guard.search(value))
 
 
 def _pii_spans(value):
@@ -383,30 +422,31 @@ def _pii_spans(value):
             found.append((left, right, category, identity, encoded))
     # Core sensitive credential and unlabelled PII coverage shared by default and reference modes.
     for guard, rx in _SECRET_PATTERNS:
-        if not _secret_guard(guard, decoded):
+        if not _secret_guard(guard, decoded, lowered):
             continue
         for match in rx.finditer(decoded):
             a, b = match.span()
             left, right = _original_offset(a, original), _original_offset(b, original)
             if not any(left < y and right > x for x, y, *_ in found):
                 found.append((left, right, 'secret', match.group(), '%' in value[left:right]))
-    if any(ch.isdigit() for ch in decoded):
-        for rx in (_CN_PHONE, _INTL_PHONE, _LOCAL_PHONE):
-            for match in rx.finditer(decoded):
+    if _HAS_DIGIT.search(decoded):
+        if _has_any_pii_context_word(decoded, lowered):
+            for rx in (_CN_PHONE, _INTL_PHONE, _LOCAL_PHONE):
+                for match in rx.finditer(decoded):
+                    raw = match.group()
+                    if not _has_pii_context(decoded, match.start(), match.end()) or _is_placeholder_phone(raw):
+                        continue
+                    left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
+                    if not any(left < y and right > x for x, y, *_ in found):
+                        found.append((left, right, 'phone', raw, '%' in value[left:right]))
+            for match in _DIGSEQ.finditer(decoded):
                 raw = match.group()
-                if not _has_pii_context(decoded, match.start(), match.end()) or _is_placeholder_phone(raw):
+                if (not _CARD_IIN.match(raw) or _is_degenerate_digits(raw) or not _luhn(raw)
+                        or not _has_pii_context(decoded, match.start(), match.end())):
                     continue
                 left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
                 if not any(left < y and right > x for x, y, *_ in found):
-                    found.append((left, right, 'phone', raw, '%' in value[left:right]))
-        for match in _DIGSEQ.finditer(decoded):
-            raw = match.group()
-            if (not _CARD_IIN.match(raw) or _is_degenerate_digits(raw) or not _luhn(raw)
-                    or not _has_pii_context(decoded, match.start(), match.end())):
-                continue
-            left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
-            if not any(left < y and right > x for x, y, *_ in found):
-                found.append((left, right, 'bank_card', raw, '%' in value[left:right]))
+                    found.append((left, right, 'bank_card', raw, '%' in value[left:right]))
         for match in _CN_ID.finditer(decoded):
             raw = match.group()
             if not _valid_cn_id(raw):
@@ -442,7 +482,7 @@ def anonymize(text, language=None, *, aliases=None, plain_prose=False, equal_len
     matches = _pii_spans(text)
     social_values = {m.span('value') for m in SOCIAL_LITERAL.finditer(text)} if equal_length and matches else set()
     masked, regions, error = context_scan(text, language) if matches and not plain_prose else ('', [], None)
-    starts = offsets(text)
+    starts = offsets(text) if matches else ()
     supported = language in {'Python', 'C', 'C++', 'Java', 'JavaScript', 'TypeScript', 'Go', 'Rust', 'Scala', 'C#', 'Diff', 'JSON'}
     pieces, previous, semantic = [], 0, False
     # Preserve the historical category/pattern priority for stable aliases.
@@ -547,7 +587,9 @@ def context_scan(text, language):
                 break
             tokens.append((match.start(), match.end(), 'string' if kind == 'raw' else kind))
     for a, b, kind in tokens:
-        pieces.extend((text[previous:a], re.sub(r'[^\n]', ' ', text[a:b])))
+        chunk = text[a:b]
+        blank = ' ' * len(chunk) if '\n' not in chunk else '\n'.join(' ' * len(s) for s in chunk.split('\n'))
+        pieces.extend((text[previous:a], blank))
         region = dict(start=line_at(starts, a), end=line_at(starts, max(a, b - 1)), kind=kind,
                       start_offset=a, end_offset=b)
         if regions and kind == 'comment' and regions[-1]['kind'] == kind and region['start'] <= regions[-1]['end'] + 1 and not text[previous:a].strip():

@@ -1,5 +1,6 @@
 """Read-only collection costs and net internally verified rows, aggregated in MySQL."""
 from datetime import datetime, timedelta
+import json
 
 
 TARGET = 16_000_000
@@ -72,6 +73,15 @@ def project_yield(store, kind):
     """One line per GitHub project. Count terminal candidates once, including failed retrievals."""
     if kind not in LINES:
         raise ValueError('Choose pr or repo')
+    store.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+    store.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
+    try:
+        return _project_yield(store, kind)
+    finally:
+        store.conn.rollback()
+
+
+def _project_yield(store, kind):
     scope = 'simulation' if store.simulation else 'real'
     # Aggregate traffic before joining candidate and delivery rows. Retries
     # contribute their own costs but never multiply the finished population.
@@ -125,6 +135,78 @@ def project_yield(store, kind):
         for key in ('reached_min', 'internal_verified'):
             row[key + '_pct'] = round(100 * row[key] / row['finished'], 3) if row['finished'] else None
         row.update(kind=kind, scope=scope)
+        row.update(status_counts={}, reason_counts={}, machine_reason_counts={}, machine_selected_languages={})
+    by_project = {row['project']: row for row in rows}
+    # Return recorded categories, never free-form exceptions, paths or identities.
+    # Group in MySQL rather than loading individual candidates or original bodies.
+    for detail in store.query("""
+        SELECT r.project, c.status, c.primary_language,
+               CASE
+                 WHEN JSON_VALUE(c.processing_note,'$.limit_kind') IN
+                      ('platform_limit','platform_truncated','record_too_big','process_budget')
+                   THEN JSON_VALUE(c.processing_note,'$.limit_kind')
+                 WHEN JSON_VALUE(c.processing_note,'$.missing_root_license')='true' THEN 'missing_root_license'
+                 WHEN JSON_VALUE(c.processing_note,'$.semantic_change_review_required')='true' THEN 'semantic_change'
+                 WHEN c.reason='Final body below 32000 tokens' THEN 'below_32000'
+                 WHEN c.reason='Reference noise or format' THEN 'reference_noise_or_format'
+                 WHEN c.reason='Reference quality: bytes<min' THEN 'bytes_below_min'
+                 WHEN LOCATE('Reference quality: fragmented_parts:',c.reason)=1 THEN 'fragmented_parts'
+                 WHEN c.reason='Source and content reviews pending' THEN 'reviews_pending'
+                 WHEN c.reason='Missing licence material' THEN 'missing_license'
+                 WHEN c.reason='Explicitly restricted source licence' THEN 'restricted_license'
+                 WHEN c.reason='Explicit confidential source header' THEN 'confidential_header'
+                 WHEN c.reason='Explicit malicious payload declaration' THEN 'malicious_payload'
+                 WHEN c.reason='Constant padding or numeric data without logic' THEN 'constant_padding'
+                 WHEN c.reason IS NULL THEN 'unspecified'
+                 ELSE 'recorded_other'
+               END AS reason_code, COUNT(*) AS n,
+               SUM(c.status='selected' AND x.item_id IS NOT NULL AND
+                   IFNULL(q.check_name='machine_quality' AND q.result='passed',0)) AS machine_selected
+        FROM data_candidate c JOIN data_source_registry r USING(source_id)
+        LEFT JOIN data_selection x ON x.item_id=c.item_id AND x.text_id=c.text_id
+        LEFT JOIN data_review q ON q.review_id=x.review_id AND q.item_id=x.item_id AND q.text_id=x.text_id
+        WHERE r.channel='GitHub' AND c.kind=%s
+        GROUP BY r.source_id,r.project,c.status,c.primary_language,reason_code
+        """, (kind,)):
+        row = by_project[detail['project']]
+        status, n = detail['status'], int(detail['n'])
+        row['status_counts'][status] = row['status_counts'].get(status, 0) + n
+        if detail['machine_selected']:
+            language = detail['primary_language'] or 'Unknown'
+            counts = row['machine_selected_languages']
+            counts[language] = counts.get(language, 0) + int(detail['machine_selected'])
+        if status not in ('selected', 'duplicate', 'working') and (status != 'queued' or detail['reason_code'] != 'unspecified'):
+            key = status + '/' + detail['reason_code']
+            row['reason_counts'][key] = row['reason_counts'].get(key, 0) + n
+    # Only the latest quality decision on the current body describes the current
+    # pending candidate. Old screens and superseded bodies must not add failures.
+    for detail in store.query("""
+        SELECT r.project, j.code, COUNT(DISTINCT c.item_id) AS n
+        FROM data_candidate c JOIN data_source_registry r USING(source_id)
+        JOIN data_review q ON q.review_id=(
+            SELECT MAX(z.review_id) FROM data_review z
+            WHERE z.item_id=c.item_id AND z.text_id=c.text_id
+              AND z.check_name IN ('machine_screen','machine_quality','independent_quality'))
+        JOIN JSON_TABLE(IF(JSON_VALID(q.reason),q.reason,JSON_OBJECT()),
+                        '$.reasons[*]' COLUMNS(code VARCHAR(128) PATH '$')) j ON TRUE
+        WHERE r.channel='GitHub' AND c.kind=%s AND c.status='pending_review'
+          AND q.check_name='machine_screen' AND q.result IN ('needs_review','rejected')
+        GROUP BY r.source_id,r.project,j.code
+        """, (kind,)):
+        # These are the fixed codes written by assess/review_one/run_batch, not evidence.
+        allowed = {'source_or_license_boundary', 'additional_license_review', 'no_training_clause',
+                   'prohibited_license', 'no_license_grant', 'private_key_block',
+                   'unconfirmed_origin_or_third_party', 'license_unconfirmed', 'license_conflict',
+                   'attribution_missing', 'restricted_or_prohibited', 'missing_key_context_review',
+                   'generated_or_bundled', 'privacy_signal', 'below_token_floor',
+                   'invalid_or_truncated_text', 'repeated_padding', 'repository_license_review',
+                   'historical_exact', 'historical_pair', 'unresolved_or_missing_evidence'}
+        code = detail['code'] if detail['code'] in allowed else 'recorded_other'
+        counts = by_project[detail['project']]['machine_reason_counts']
+        counts[code] = counts.get(code, 0) + int(detail['n'])
+    for row in rows:
+        for key in ('status_counts', 'reason_counts', 'machine_reason_counts', 'machine_selected_languages'):
+            row[key] = json.dumps(row[key], ensure_ascii=False, sort_keys=True)
     return rows
 
 

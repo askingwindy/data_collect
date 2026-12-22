@@ -40,7 +40,9 @@ def main():
             writer = csv.DictWriter(output, ['project', 'kind', 'scope', 'registered', 'finished', 'failed',
                                              'pending_review', 'reached_min', 'reached_min_pct', 'machine_selected',
                                              'internal_verified', 'internal_verified_pct', 'graphql_cost',
-                                             'graphql_unknown', 'unmetered_attempts'], lineterminator='\n')
+                                             'graphql_unknown', 'unmetered_attempts', 'status_counts',
+                                             'reason_counts', 'machine_reason_counts',
+                                             'machine_selected_languages'], lineterminator='\n')
             writer.writeheader()
             writer.writerows(project_yield(store, args.project_yield))
         elif args.throughput:

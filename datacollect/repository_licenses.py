@@ -4,12 +4,19 @@ The reference commit locates the inspected root and accompanying notices. Reuse 
 conditional on the same Git blob contents and paths in the candidate's own tree.
 """
 from hashlib import sha256
+import atexit
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import shutil
+import select
+import signal
+import socket
 import subprocess
+import sys
+import threading
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
@@ -228,7 +235,7 @@ def _combine_or(left, right, preferred):
     # Prefer an allowed option matching the repository root license when available.
     candidates = [branch for branch in (left, right) if branch['status'] == 'allow']
     if candidates:
-        pick = next((b for b in candidates if preferred and set(map(_spdx_key, b['all_ids'])) <= preferred),
+        pick = next((b for b in candidates if preferred and set(map(_spdx_key, b['selected'])) <= preferred),
                     candidates[0])
         return dict(status='allow', selected=list(pick['selected']), blocked=[], deferred=[],
                     all_ids=list(dict.fromkeys(left['all_ids'] + right['all_ids'])))
@@ -276,8 +283,11 @@ def evaluate_spdx(expr, *, allowed=None, repo_families=()):
 
     def parse_with():
         nonlocal pos
+        grouped = peek() == '('
         node = parse_primary()
         if peek() and peek().upper() == 'WITH':
+            if grouped or len(node['all_ids']) != 1:
+                raise ValueError('WITH requires a single license identifier')
             pos += 1
             exc = peek()
             if not exc or exc in ('(', ')') or exc.upper() in ('AND', 'OR', 'WITH'):
@@ -330,63 +340,541 @@ def license_hint(spdx):
         return 'defer' if key == 'noassertion' else 'block'
     if ' ' in raw or '(' in raw:
         return evaluate_spdx(raw)['status']
-    return 'allow' if _spdx_key(key) in OPEN_SPDX else ('block' if _atom_status(key, OPEN_SPDX) == 'block' else 'block')
+    return 'allow' if _spdx_key(key) in OPEN_SPDX else 'block'
 
 
 _SCANCODE_MEMORY = {}
+_SCANCODE_WORKER = None
+_SCANCODE_LOCK = threading.Lock()
+
+
+def _close_scancode_worker():
+    global _SCANCODE_WORKER
+    worker, _SCANCODE_WORKER = _SCANCODE_WORKER, None
+    if worker is None or worker[0] != os.getpid():
+        return
+    process = worker[2]
+    if process.poll() is None:
+        process.kill()
+    process.wait()
+    process.stdin.close()
+    process.stdout.close()
+
+
+atexit.register(_close_scancode_worker)
+
+
+def _reset_scancode_after_fork():
+    global _SCANCODE_WORKER, _SCANCODE_LOCK
+    # A forked collector must never use or terminate its parent's scanner.
+    if _SCANCODE_WORKER is not None:
+        _SCANCODE_WORKER[2].stdin.close()
+        _SCANCODE_WORKER[2].stdout.close()
+    _SCANCODE_WORKER = None
+    _SCANCODE_LOCK = threading.Lock()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_scancode_after_fork)
+
+
+def _scancode_python(binary):
+    """Recognize the ordinary Python entry point; custom wrappers keep their CLI."""
+    if os.name != 'posix':
+        return None
+    try:
+        with binary.open('rb') as stream:
+            launcher = stream.read(4096).decode('utf-8')
+        first = launcher.splitlines()[0]
+        python = first[2:] if first.startswith('#!') else ''
+        # Match the unmodified pip/uv entry point, not a custom scanner wrapper
+        # which might apply its own options or environment before calling CLI.
+        source = '\n'.join(line.strip() for line in launcher.splitlines()[1:]
+                           if line.strip() and not line.lstrip().startswith('#'))
+        standard = '''import sys
+from scancode.cli import scancode
+if __name__ == "__main__":
+if sys.argv[0].endswith("-script.pyw"):
+sys.argv[0] = sys.argv[0][:-11]
+elif sys.argv[0].endswith(".exe"):
+sys.argv[0] = sys.argv[0][:-4]
+sys.exit(scancode())'''
+        if (source == standard
+                and Path(python).is_absolute() and Path(python).is_file()
+                and Path(python).name.startswith('python')):
+            # Do not resolve this symlink: its directory selects the virtualenv.
+            return python
+    except (OSError, UnicodeError, IndexError):
+        pass
+    return None
+
+
+def _run_scancode_socket(sock_path, binary, args, timeout):
+    """Send one independent single-file scan request to a shared local Unix socket server."""
+    payload = (json.dumps(dict(args=args, timeout=timeout)) + '\n').encode()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(timeout + 5)
+        client.connect(sock_path)
+        client.sendall(payload)
+        chunks = []
+        while True:
+            try:
+                data = client.recv(64)
+            except (socket.timeout, TimeoutError) as exc:
+                raise subprocess.TimeoutExpired(str(binary), timeout) from exc
+            if not data:
+                break
+            chunks.append(data)
+            if b'\n' in data:
+                break
+        response = b''.join(chunks).splitlines()
+        if not response or response[0] != b'0':
+            raise subprocess.CalledProcessError(1, str(binary))
+
+
+def _run_scancode(binary, output, target, timeout):
+    """Run complete, independent one-file CLI scans, retaining warm initialization."""
+    global _SCANCODE_WORKER
+    args = ['--license', '--license-text', '--license-references', '--quiet',
+            '--json-pp', str(output), str(target)]
+    sock_path = os.getenv('DATACOLLECT_SCANCODE_SOCKET')
+    if sock_path:
+        _run_scancode_socket(sock_path, binary, args, timeout)
+        return
+    python = _scancode_python(binary)
+    if python is None:
+        subprocess.run([str(binary), *args], check=True, timeout=timeout,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    with _SCANCODE_LOCK:
+        stat = binary.stat()
+        identity = (str(binary), stat.st_size, stat.st_mtime_ns,
+                    tuple(sorted(os.environ.items())))
+        if _SCANCODE_WORKER is not None and _SCANCODE_WORKER[1] != identity:
+            _close_scancode_worker()
+        try:
+            if _SCANCODE_WORKER is None:
+                process = subprocess.Popen(
+                    [python, '-u', str(Path(__file__).resolve()), '--scancode-worker'],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                _SCANCODE_WORKER = (os.getpid(), identity, process)
+            process = _SCANCODE_WORKER[2]
+            # Only paths cross the pipe; full scanner JSON stays in the output file.
+            process.stdin.write((json.dumps(args) + '\n').encode())
+            process.stdin.flush()
+            if not select.select([process.stdout], [], [], timeout)[0]:
+                raise subprocess.TimeoutExpired(str(binary), timeout)
+            response = process.stdout.readline()
+            if response != b'0\n':
+                raise subprocess.CalledProcessError(1, str(binary))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            # Failed scans do not poison later files or populate the evidence cache.
+            _close_scancode_worker()
+            raise
+
+
+def _scancode_worker_main():
+    from contextlib import redirect_stderr, redirect_stdout
+    from scancode.cli import scancode
+
+    protocol = sys.stdout
+    with open(os.devnull, 'w') as silent:
+        for line in sys.stdin:
+            try:
+                args = json.loads(line)
+                with redirect_stdout(silent), redirect_stderr(silent):
+                    # Each invocation creates its own Codebase and full JSON. Only
+                    # scheduling changes: no per-file pool; thread timeout remains.
+                    code = scancode.main(args=['--processes', '0', *args], standalone_mode=False)
+                protocol.write('0\n' if code == 0 else '1\n')
+            except (Exception, SystemExit):
+                protocol.write('1\n')
+            protocol.flush()
+
+
+def _license_lines(text):
+    """Remove comment decoration only, preserving every word of the terms."""
+    return [re.sub(r'^(?://|/\*+|\*+/?|[#;]|--)[ \t]?', '', line.strip()).strip()
+            for line in text.splitlines()]
+
+
+_ATTRIBUTION_TERMS = re.compile(
+    r'(?i)\b(?:except|unless|only|under|for|licen[cs]\w*|terms?|conditions?|must|shall|'
+    r'may|not|no|use[sd]?|restrict\w*|grant\w*|permission\w*|(?:re)?distribut\w*|'
+    r'commercial|sale|prohibit\w*|forbid\w*|requir\w*|fees?|payments?)\b|'
+    r'禁止|商业|付费|仅限|不得|限制|协议|条款|许可')
+
+
+def _attribution_holder(line):
+    """Recognize a whole attribution, never a sentence containing extra terms."""
+    line = re.sub(r'\[([^\]]+)\]\(https?://[^)]+\)', r'\1', line)
+    line = re.sub(r'<[^<>\s]+@[^<>\s]+>|<https?://[^<>]+>', '', line).strip()
+    match = re.fullmatch(r'(?i)(?:copyright|版权所有)\s*(?:\(c\)|©)?\s*'
+                         r'(?:\d{4}(?:[ \t]*(?:-|–|to)[ \t]*(?:\d{4}|present))?[, \t]*)?(.+)', line)
+    if not match:
+        return None
+    holder = match[1].strip().rstrip('.')
+    holder = re.sub(r'(?i)\b(inc|ltd|corp|co)\.(?=\s+and\b|$)', r'\1', holder)
+    if (not holder or _ATTRIBUTION_TERMS.search(holder)
+            or ';' in holder or re.search(r'\.[ \t]+', holder)):
+        return None
+    return holder
+
+
+def _license_words(text):
+    lines = [re.sub(r'^(?:[123]\.|[*-])[ \t]+', '', line) for line in _license_lines(text)]
+    # Attribution is checked independently. Rule reference texts also contain
+    # placeholders in example copyright lines; these are not operative grants.
+    lines = [line for line in lines if not _attribution_holder(line)
+             and not re.fullmatch(r'(?i)copyright \[yyyy\] \[name of copyright owner\]', line)]
+    words = ' '.join(re.findall(r'[^\W_]+', ' '.join(lines).lower()))
+    # BSD clause 3 parameterizes the name but keeps the entire prohibition.
+    def holder(match):
+        name = match[1].strip()
+        if name and (_ATTRIBUTION_TERMS.search(name) or len(name.split()) > 12):
+            return match[0]
+        return 'neither the name of nor the names of its contributors'
+    words = re.sub(r'neither the name of (.*?)nor the names of its contributors', holder, words)
+    # BSD disclaimers name the owner in this one fixed grammatical slot.
+    # Never normalize statements carrying obligations or restrictions as names.
+    def disclaimer_owner(match):
+        name = match[1].strip()
+        if name and (_ATTRIBUTION_TERMS.search(name) or len(name.split()) > 12):
+            return match[0]
+        return 'in no event shall be liable'
+    words = re.sub(r'in no event shall (.*?)be liable', disclaimer_owner, words)
+    return words
+
+
+def _scancode_result(payload, digest, rights_bytes):
+    """Verify complete grant segments against the scanner's actual rule texts."""
+    def result(status, expression=None, evaluation=None, reason=None, **extra):
+        return dict(status=status, expression=expression, evaluation=evaluation,
+                    reason=reason, sha256=digest, **extra)
+
+    if isinstance(payload, str):
+        return result('defer', payload.strip() or None, reason=(
+            'scancode_evidence_unconfirmed' if payload.strip() and payload.strip().upper() != 'NONE' else 'scancode_no_detection'))
+    if not isinstance(payload, dict):
+        return result('error', reason='invalid_scancode_payload')
+    files = payload.get('files')
+    if files is not None:
+        if not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], dict):
+            return result('error', reason='invalid_scancode_files')
+        entry = files[0]
+    else:
+        entry = payload
+    headers = payload.get('headers') or []
+    if not isinstance(headers, list) or any(not isinstance(h, dict) for h in headers):
+        return result('error', reason='invalid_scancode_headers')
+    if entry.get('scan_errors') or any(h.get('errors') for h in headers):
+        return result('error', reason='scancode_scan_errors')
+    expr = entry.get('detected_license_expression_spdx') or entry.get('detected_license_expression') or ''
+    if not isinstance(expr, str):
+        return result('error', reason='invalid_scancode_expression')
+    expr = expr.strip()
+    if not expr or expr.upper() == 'NONE':
+        return result('defer', expr or None, reason='scancode_no_detection')
+    ev = evaluate_spdx(expr)
+    if entry.get('license_clues'):
+        return result('defer', expr, ev, 'scancode_unresolved_license_clues')
+    detections = entry.get('license_detections') or []
+    if (not isinstance(detections, list) or any(
+            not isinstance(d, dict) or not isinstance(d.get('matches'), list)
+            or any(not isinstance(m, dict) for m in d['matches']) for d in detections)):
+        return result('error', expr, ev, 'invalid_scancode_detections')
+    references = payload.get('license_rule_references') or []
+    if not isinstance(references, list) or any(not isinstance(r, dict) for r in references):
+        return result('error', expr, ev, 'invalid_scancode_rule_references')
+    rules = {r.get('identifier'): r for r in references if r.get('identifier')}
+    license_references = payload.get('license_references') or []
+    if not isinstance(license_references, list) or any(not isinstance(r, dict) for r in license_references):
+        return result('error', expr, ev, 'invalid_scancode_license_references')
+    complete_licenses = {_spdx_key(r.get('spdx_license_key')): r.get('text') for r in license_references
+                         if r.get('spdx_license_key') and r.get('text')
+                         and not r.get('is_unknown') and not r.get('is_generic')}
+    matches = [m for d in detections for m in d['matches']]
+    if not matches or not rules:
+        return result('defer', expr, ev, 'scancode_rule_evidence_unconfirmed')
+    try:
+        text = rights_bytes.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return result('defer', expr, ev, 'scancode_text_encoding_unconfirmed')
+    original_lines = text.splitlines()
+    lines = _license_lines(text)
+    covered, grants, evidenced = set(), [], set()
+    for match in matches:
+        rule = rules.get(match.get('rule_identifier'))
+        start, end = match.get('start_line'), match.get('end_line')
+        if (not rule or not rule.get('text') or not isinstance(start, int) or not isinstance(end, int)
+                or not 1 <= start <= end <= len(lines)):
+            return result('defer', expr, ev, 'scancode_match_extent_unconfirmed')
+        # A confidence floor alone does not authorize anything. The complete
+        # operative words must independently match the identified rule below.
+        if any(not isinstance(match.get(key), (int, float)) or match[key] < 90
+               for key in ('score', 'match_coverage', 'rule_relevance')):
+            return result('defer', expr, ev, 'scancode_low_confidence_match')
+        words = _license_words('\n'.join(original_lines[start - 1:end]))
+        if not words or words != _license_words(rule['text']):
+            return result('defer', expr, ev, 'scancode_unconfirmed_grant_words')
+        covered.update(range(start - 1, end))
+        if rule.get('is_license_text') or rule.get('is_license_notice'):
+            expression = match.get('license_expression_spdx')
+            if not expression:
+                return result('defer', expr, ev, 'scancode_grant_expression_unconfirmed')
+            ids = evaluate_spdx(expression)['all_ids']
+            if rule.get('is_license_text') and (
+                    match['match_coverage'] < 100
+                    or not re.search(r'[.!?][\"\')\]]*\s*$', lines[end - 1])):
+                # Some text rules end mid-sentence (observed in BSD fragments).
+                # For these suspicious/incomplete matches only, verify against
+                # the full standard text; do not make this a blanket variant gate.
+                if not ids or any(not complete_licenses.get(_spdx_key(identifier))
+                                  or words != _license_words(complete_licenses[_spdx_key(identifier)])
+                                  for identifier in ids):
+                    return result('defer', expr, ev, 'scancode_incomplete_license_text')
+            grants.append(dict(start_line=start, end_line=end, rule_identifier=match['rule_identifier']))
+            evidenced.update(ids)
+    if not grants:
+        return result('defer', expr, ev, 'scancode_reference_without_grant')
+    # Each operative alternative/conjunct must be evidenced by an actual grant,
+    # rather than solely by a title, reference, tag, or introductory fragment.
+    needed = ev['selected'] if ev['status'] == 'allow' else ev['all_ids']
+    if not set(needed) <= evidenced:
+        return result('defer', expr, ev, 'scancode_incomplete_grant_expression')
+    holders = {holder.casefold() for line in lines if (holder := _attribution_holder(line))}
+    for index, line in enumerate(lines):
+        if index in covered or not line or re.fullmatch(r'[-=*_# \t]+', line):
+            continue
+        if _attribution_holder(line) or line.casefold().rstrip('.') in holders:
+            continue
+        if re.fullmatch(r'(?i)(?:all rights reserved\.?|licen[cs]ing|licen[cs]e|copyright|attributions?)', line):
+            continue
+        return result('defer', expr, ev, 'scancode_uncovered_terms')
+    return result(ev['status'], expr, ev, matched_grants=grants)
 
 
 def scan_license(rights_bytes, *, cache_dir=None, runner=None, timeout=60):
-    """Identify an unrecognized license blob with ScanCode, cached by SHA-256."""
+    """Scan exact license bytes; cache evidence, re-evaluate policy on each use."""
     digest = sha256(rights_bytes).hexdigest()
-    if runner is None and digest in _SCANCODE_MEMORY:
-        return _SCANCODE_MEMORY[digest]
+    if not rights_bytes.strip():
+        return dict(status='no_license', expression=None, evaluation=None,
+                    reason='empty_license_material', sha256=digest)
     cache_path = None
-    if cache_dir is None and os.getenv('DATACOLLECT_SCANCODE_CACHE'):
-        cache_dir = Path(os.environ['DATACOLLECT_SCANCODE_CACHE'])
-    if cache_dir is not None and runner is None:
-        cache_path = Path(cache_dir) / (digest + '.json')
-        if cache_path.is_file():
-            data = json.loads(cache_path.read_text(encoding='utf-8'))
-            _SCANCODE_MEMORY[digest] = data
-            return data
+    cache_key = None
     if runner is not None:
-        payload = runner(rights_bytes)
+        try:
+            payload = runner(rights_bytes)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            return dict(status='error', expression=None, evaluation=None,
+                        reason=type(exc).__name__, sha256=digest)
     else:
         binary = os.getenv('DATACOLLECT_SCANCODE_BIN') or shutil.which('scancode')
         if not binary:
             return dict(status='unavailable', expression=None, evaluation=None,
                         reason='scancode_not_installed', sha256=digest)
+        binary_path = Path(shutil.which(binary) or binary).resolve()
+        try:
+            stat = binary_path.stat()
+            scanner = dict(path=str(binary_path), size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+        except OSError as exc:
+            return dict(status='error', expression=None, evaluation=None,
+                        reason=type(exc).__name__, sha256=digest)
+        if cache_dir is None:
+            cache_dir = os.getenv('DATACOLLECT_SCANCODE_CACHE')
+        if cache_dir is not None:
+            cache_path = Path(cache_dir) / (digest + '.json')
+        cache_key = (digest, str(binary_path), scanner['size'], scanner['mtime_ns'])
+        cached = None
+        if cache_path is None:
+            cached = _SCANCODE_MEMORY.get(cache_key)
+        else:
+            try:
+                cached = json.loads(cache_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                pass
+        # Old decision-only caches cannot certify match completeness.
+        if (isinstance(cached, dict) and cached.get('sha256') == digest
+                and cached.get('scanner') == scanner and isinstance(cached.get('payload'), dict)
+                and 'license_rule_references' in cached['payload']
+                and 'license_references' in cached['payload']):
+            return _scancode_result(cached['payload'], digest, rights_bytes)
         with TemporaryDirectory() as tmp:
             target = Path(tmp) / 'LICENSE'
             output = Path(tmp) / 'scancode.json'
             target.write_bytes(rights_bytes)
             try:
-                subprocess.run([binary, '--license', '--quiet', '--json-pp', str(output), str(target)],
-                               check=True, timeout=timeout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _run_scancode(binary_path, output, target, timeout)
                 payload = json.loads(output.read_text(encoding='utf-8'))
             except (OSError, subprocess.SubprocessError, ValueError) as exc:
                 return dict(status='error', expression=None, evaluation=None,
                             reason=type(exc).__name__, sha256=digest)
-    if isinstance(payload, str):
-        expr = payload.strip()
-    elif isinstance(payload, dict):
-        files = payload.get('files') or []
-        entry = files[0] if files else payload
-        expr = (entry.get('detected_license_expression_spdx')
-                or entry.get('detected_license_expression') or '').strip()
-    else:
-        expr = ''
-    if not expr or expr.upper() == 'NONE':
-        result = dict(status='no_license', expression=expr or None, evaluation=None, sha256=digest)
-    else:
-        ev = evaluate_spdx(expr)
-        result = dict(status=ev['status'], expression=expr, evaluation=ev, sha256=digest)
-    if runner is None:
-        _SCANCODE_MEMORY[digest] = result
-        if cache_path is not None:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            temp = cache_path.with_name(f'.{cache_path.name}.{os.getpid()}')
-            temp.write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
-            temp.replace(cache_path)
+    result = _scancode_result(payload, digest, rights_bytes)
+    if runner is None and result['status'] != 'error':
+        evidence = dict(sha256=digest, scanner=scanner, payload=payload)
+        if cache_path is None:
+            if len(_SCANCODE_MEMORY) >= 256:
+                _SCANCODE_MEMORY.pop(next(iter(_SCANCODE_MEMORY)))
+            _SCANCODE_MEMORY[cache_key] = evidence
+        else:
+            # A cache write failure must not change this object's assessment.
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(dir=cache_path.parent) as tmp:
+                    temp = Path(tmp) / 'cache.json'
+                    temp.write_text(json.dumps(evidence, ensure_ascii=False), encoding='utf-8')
+                    temp.replace(cache_path)
+            except OSError:
+                pass
     return result
+
+
+def scan_component(component_bytes, *, cache_dir=None, runner=None, timeout=60):
+    """Scan a complete licensing comment block from an actual component file.
+
+    The caller must keep adjacent terms and every statement in the block. Never
+    pass only the lines that happen to look like a standard license. Source-code
+    comment decoration is accepted; unrelated executable code stays outside the
+    block, while any unrecognized extra words within it require review.
+    """
+    return scan_license(component_bytes, cache_dir=cache_dir, runner=runner, timeout=timeout)
+
+
+def _scancode_server_main(socket_path, workers=1, python_bin=None):
+    """Serve shared persistent ScanCode workers over a local Unix domain socket."""
+    if workers < 1:
+        raise ValueError('workers must be >= 1')
+    sock_file = Path(socket_path)
+    sock_file.parent.mkdir(parents=True, exist_ok=True)
+    sock_file.unlink(missing_ok=True)
+    exe = python_bin
+    if not exe:
+        binary = os.getenv('DATACOLLECT_SCANCODE_BIN') or shutil.which('scancode')
+        if binary:
+            exe = _scancode_python(Path(shutil.which(binary) or binary).resolve())
+    exe = exe or sys.executable
+    script = str(Path(__file__).resolve())
+    pool = queue.Queue()
+    live = set()
+    live_lock = threading.Lock()
+    stop_event = threading.Event()
+
+    def spawn_worker():
+        proc = subprocess.Popen(
+            [exe, '-u', script, '--scancode-worker'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        with live_lock:
+            live.add(proc)
+        return proc
+
+    def kill_worker(proc):
+        if proc is None:
+            return
+        with live_lock:
+            live.discard(proc)
+        try:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        for stream in (proc.stdin, proc.stdout):
+            if stream:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    for _ in range(workers):
+        pool.put(spawn_worker())
+
+    def handle_client(conn):
+        ok = False
+        try:
+            conn.settimeout(30)
+            buf = bytearray()
+            while b'\n' not in buf:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if not buf:
+                return
+            req = json.loads(buf.splitlines()[0].decode('utf-8'))
+            args = req['args']
+            timeout = float(req.get('timeout', 60))
+            if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+                return
+            proc = pool.get()
+            try:
+                if proc is None or proc.poll() is not None:
+                    kill_worker(proc)
+                    proc = spawn_worker()
+                proc.stdin.write((json.dumps(args) + '\n').encode())
+                proc.stdin.flush()
+                if select.select([proc.stdout], [], [], timeout)[0]:
+                    response = proc.stdout.readline()
+                    ok = response == b'0\n'
+                    if not response:
+                        kill_worker(proc)
+                        proc = None
+                else:
+                    kill_worker(proc)
+                    proc = None
+            except (OSError, subprocess.SubprocessError, ValueError):
+                kill_worker(proc)
+                proc = None
+            finally:
+                pool.put(proc)
+        except (OSError, ValueError, KeyError, TypeError):
+            ok = False
+        finally:
+            try:
+                conn.sendall(b'0\n' if ok else b'1\n')
+            except OSError:
+                pass
+            conn.close()
+
+    def _handle_stop(signum, frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_stop)
+    signal.signal(signal.SIGTERM, _handle_stop)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server.bind(str(sock_file))
+        server.listen(max(16, workers * 8))
+        server.settimeout(0.5)
+        while not stop_event.is_set():
+            try:
+                conn, _ = server.accept()
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                if stop_event.is_set():
+                    break
+                raise
+            t = threading.Thread(target=handle_client, args=(conn,), daemon=True)
+            t.start()
+    finally:
+        server.close()
+        with live_lock:
+            procs = list(live)
+        for proc in procs:
+            kill_worker(proc)
+        try:
+            sock_file.unlink()
+        except OSError:
+            pass
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--scancode-worker']:
+        _scancode_worker_main()
+    elif len(sys.argv) >= 3 and sys.argv[1] == '--scancode-server':
+        import argparse
+        parser = argparse.ArgumentParser(description='Shared local ScanCode Unix socket server')
+        parser.add_argument('--scancode-server', required=True, help='Unix domain socket path')
+        parser.add_argument('--workers', type=int, default=1, help='Number of persistent ScanCode worker processes')
+        args = parser.parse_args()
+        _scancode_server_main(args.scancode_server, workers=args.workers)

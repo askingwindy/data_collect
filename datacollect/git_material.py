@@ -5,6 +5,7 @@ import fcntl
 import gzip
 import io
 import os
+import posixpath
 import re
 import subprocess
 import tarfile
@@ -427,6 +428,70 @@ class GitObjects:
                         continue
         return None
 
+    def license_evidence(self, source, *, manifest_entries=None):
+        """Supplement terms from the cached fixed tree without changing delivered files.
+
+        This deliberately never calls ensure/fetch, so original PRs can be replayed
+        offline into an isolated workspace using the same immutable Git objects.
+        """
+        head = source['sha']
+        if not SHA.fullmatch(head):
+            raise ValueError('Invalid license evidence commit')
+
+        def entry(path):
+            raw = self.git('ls-tree', '-z', head, '--', path)
+            if not raw:
+                return None
+            meta, _, name = raw.partition(b'\t')
+            if name != path.encode() + b'\0':
+                raise ValueError('Ambiguous license evidence path')
+            mode, kind, oid = meta.decode().split()
+            if kind != 'blob':
+                raise ValueError('Non-file license evidence')
+            record = dict(path=path, mode=mode, blob=oid, sha=head)
+            raw, = self._contents([oid], 'blob')
+            record.update(text=raw.decode(), size=len(raw))
+            return record
+
+        if manifest_entries is None and source['kind'] == 'pr':
+            paths = {f['path'] for f in source['files']}
+            paths.update(p['path'] for c in source.get('commits', []) for p in c['patches'] if p.get('diff'))
+            paths.update(c['path'] for c in source.get('review_comments', []) if c.get('diff_hunk'))
+            folders = {str(p) for path in paths for p in PurePosixPath(path).parents}
+            manifest_entries = self.tree_entries(head, folders)
+        manifests = []
+        for raw in manifest_entries or ():
+            if not raw:
+                continue
+            meta, path = raw.split(b'\t', 1)
+            if PurePosixPath(path.decode()).name != 'Cargo.toml':
+                continue
+            mode, kind, oid = meta.decode().split()
+            if kind == 'blob':
+                manifests.append(dict(path=path.decode(), mode=mode, blob=oid, sha=head))
+        sizes = self.sizes(sorted({m['blob'] for m in manifests}))
+        for manifest in manifests:
+            manifest['size'] = sizes[manifest['blob']]
+        if manifests:
+            check_bytes(sum(m['size'] for m in manifests))
+            self.blobs(manifests)
+            source['license_manifests'] = sorted(manifests, key=lambda m: m['path'])
+        for license in source.get('licenses', []):
+            if license.get('mode') != '120000':
+                continue
+            link = entry(license['path'])
+            if not link or link['blob'] != license['blob'] or link['mode'] != '120000':
+                raise ValueError('License link differs from fixed Git tree')
+            target = link['text']
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(link['path']), target))
+            # One tree-local link to a regular file is sufficient. Unresolved,
+            # external or chained links remain explicit incomplete evidence.
+            if target.startswith('/') or resolved == '..' or resolved.startswith('../'):
+                continue
+            destination = entry(resolved)
+            if destination and destination['mode'] in ('100644', '100755'):
+                license.update(link_target=target, resolved=destination)
+
     def restore_evidence(self, data):
         """Prove an upstream-equivalent final path using only the cached Git trees."""
         from .assembly import patch_inventory
@@ -496,7 +561,9 @@ class GitObjects:
             raise ReconstructionMismatch('Unexpected PR changed file count')
         depth = min(expected_commits + 4, 260)
         with self._locked_cache():
-            need = [base_oid, head_oid] + ([merge_oid] if merge_oid and SHA.fullmatch(merge_oid) else [])
+            # Reconstruction uses the PR base/head only. The platform's merge
+            # commit can be unavailable without affecting either source object.
+            need = list(dict.fromkeys((base_oid, head_oid)))
             known = self.git('cat-file', '--batch-check', data=('\n'.join(need) + '\n').encode())
             missing = [oid for oid, line in zip(need, known.decode().splitlines(), strict=True)
                        if ' commit ' not in line]
@@ -590,13 +657,15 @@ class GitObjects:
             patch_bytes = 0
 
         gate = reference.checks()
-        files, licenses, load = {}, [], []
+        files, licenses, load, manifest_entries = {}, [], [], []
         for entry in self.tree_entries(head, ancestors):
             if not entry:
                 continue
             meta, name = entry.split(b'\t', 1)
             mode, kind, oid = meta.decode().split()
             path = name.decode()
+            if targets is not None and path.rsplit('/', 1)[-1] == 'Cargo.toml':
+                manifest_entries.append(entry)
             selected = targets is None or path in targets
             is_license = (kind == 'blob' and LICENSE.fullmatch(path.rsplit('/', 1)[-1])
                           and (ancestors is None or str(PurePosixPath(path).parent) in ancestors))
@@ -641,3 +710,4 @@ class GitObjects:
                 or not licenses[0]['path'].lower().startswith(('license', 'licence', 'copying'))):
             raise MissingRootLicense('Missing root license at fixed Git commit')
         source.update(files=list(files.values()), licenses=licenses)
+        self.license_evidence(source, manifest_entries=manifest_entries)

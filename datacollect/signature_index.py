@@ -17,6 +17,8 @@ BUCKETS = tuple(f'{kind}_{i:02}.bin' for kind, n in
                 [('logic_band', 14), ('frag_shard', 16)] for i in range(n))
 POSTING = Struct('>QQ')
 HOT_LIMIT = 200
+SMALL_BATCH_ROWS = 500
+SMALL_INDEX_BYTES = 16 * 1024 * 1024
 BASE = 'signatures/base'
 
 
@@ -181,6 +183,11 @@ def stage(folder, rows, bitmap, workers, resolve_groups=None):
 
     jobs = ((folder / name, prior.get(name), data, bitmap, resolve_groups is not None)
             for name, data in zip(BUCKETS, split(rows)))
+    existing_bytes = 0
+    if workers > 1 and len(rows) < SMALL_BATCH_ROWS:
+        existing_bytes = sum((folder / name).stat().st_size for name in BUCKETS if (folder / name).exists())
+        if existing_bytes < SMALL_INDEX_BYTES:
+            workers = 1
     if workers == 1:
         for job in jobs:
             collect(stage_bucket(*job))

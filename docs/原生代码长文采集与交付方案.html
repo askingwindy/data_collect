@@ -197,21 +197,26 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
 
 <main class="wrap">
 <header id="summary">
-  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-21">2026 年 12 月 21 日 · P0-P1 修复与阶段二升级</time></div>
+  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-22">2026 年 12 月 22 日 · 1+5 前置机审改造与 30 分钟多进程试跑</time></div>
+  <p><a href="#cluster-roles">1+5 分布式分工与零 ScanCode 终审 ↓</a>　单件 <code>machine_checks</code>（含本机共享 ScanCode）已前置至 2～6 号采集机（达长后、签名入队前），1 号机 <code>--finalize-only</code> 彻底零 ScanCode 运行。全量隔离 MySQL 回归 <b>596 项通过</b>；本机 30 分钟隔离多进程试跑累计处理 <b>6,410 件（3.50 件/秒）</b>、零内存泄漏（<a href="项目进度.md#三十分钟多进程后端试跑">试跑数据与优化方向 ↗</a>）。</p>
+  <p><a href="#concurrency">4 和 8 进程实采 ↓</a>　160 件 PR，38 条内部回读。按两项重合指标排除后试算留 16 条。<a href="#capacity">40 天交付缺口 ↓</a>　按本批成本和速度，现有额度和六机设想均不足以支撑 1,600 万条。</p>
+  <p><a href="#local-ready">第一步 · 单机复验 ↓</a>　574 项回归通过，固定批 24 条与上轮文件一致。<a href="代码修改与量产收敛清单.md#当前交付顺序">第二步 · 量产策略与部署 ↗</a>　待服务器信息。未启动云端任务。</p>
   <p id="acceptance"><a href="../request/03_文本-原生代码长文_技术规范书.pdf#page=8">交付目标</a>　至少 <b>1,600 万条</b>完整原生长文，每条 <b>≥ 32K Token</b>（两线按 32,000 实算）。全局文本重复率 <b>≤ 2%</b>，不得有大规模高度相似内容。</p>
-  <p><a href="系统分析与设计.md#需求分析">需求分析 ↗</a>　冲突以 PDF 为准。每批单一编程语言占比 <b>≤80%</b>，暂按全批条数算。两线无配额，来源和领域须避免过度集中。<a href="#requirements">查看历史样本影响 ↓</a></p>
-  <div class="milestones" aria-label="本机两线验证进度">
+  <p><a href="系统分析与设计.md#需求分析">需求分析 ↗</a>　冲突以 PDF 为准。每批单一编程语言占比 <b>≤80%</b>，同时按全批条数和编程样本条数核算。两线无配额，来源和领域须避免过度集中。<a href="#requirements">查看历史样本影响 ↓</a></p>
+  <p><a href="#admission">本机固定批复验 ↓</a>　相同 40 件回读 <b>21 → 24 条</b>，6 件前置筛退，10 件证据不足不入选。<a href="运行手册.md#上线执行规范">上线执行规范 ↗</a>　<a href="#same-page">前轮同页对照 ↓</a>　<a href="#capacity">试算产能 ↓</a>　未对外提交或验收。以下为原 dev 历史数据。</p>
+  <div class="milestones" aria-label="原 dev 两线历史数据">
     <a href="#two-lines"><b>01　真实取件 ↘</b><strong>816 份原件 · 358 份达长</strong><span>817 件登记 · 1 件缺根许可</span></a>
-    <a href="#machine-selection"><b>02　本轮机审入选 ↘</b><strong>新仓回读 20 条</strong><span>另有 4 条来自旧账纠正</span></a>
+    <a href="#machine-selection"><b>02　历史机审入选 ↘</b><strong>新仓回读 20 条</strong><span>另有 4 条来自旧账纠正</span></a>
     <a href="#verification"><b>03　累计内部回读 ↘</b><strong>121 条 PR · 1 个整仓</strong><span>七批 18 片 · 12,355,279 Token</span></a>
   </div>
-  <p>本机 dev 本轮已结束，19:43 确认保持停采。累计 122 条机审内部回读，236 条候选待核、458 条筛退。独立人工质审、人工抽检、正式入选、对外提交和采购验收均为 0。<a href="项目进度.md#三项-p0-与新仓实跑">查看分组与证据 ↗</a></p>
+  <p>原 dev 自 12 月 21 日 19:43 保持停采。累计 122 条机审内部回读，236 条候选待核、458 条筛退。独立人工质审、人工抽检、正式入选、对外提交和采购验收均为 0。<a href="项目进度.md#三项-p0-与新仓实跑">查看分组与证据 ↗</a></p>
   <p><a href="#division">Codex 选仓与六机分工 ↓</a>　同一 VPC 内计划部署 1 台中央服务器和 5 台采集服务器，尚未联测。<a href="#capacity">按 40 天试算 ↓</a></p>
-  <p>已完成全部 P0-P1 规则修复、阶段二获取升级与单机全链路入口 <code>scripts/single_machine.py</code>（本机开箱即用，多机与 OSS 为可选扩展）。122 件原件回放：默认 52→51，参考 42→46 PR，并修复 GPL-3.0 误报。<a href="项目进度.md#p0-p1-修复阶段二升级与单机入口">查看回放与回归 ↗</a>　<a href="#phase1-stage2">本轮改动 ↓</a></p>
+  <p>单机入口 <code>scripts/single_machine.py</code> 使用本机 MySQL、本地对象目录、SSD 索引和本地分词器。<a href="运行手册.md#单机上线判定">单机执行标准 ↗</a>　<a href="项目进度.md#p0-p1-修复阶段二升级与单机入口">历史 122 件回放 ↗</a>　<a href="#phase1-stage2">既有获取优化 ↓</a></p>
 </header>
 
 <section id="architecture">
   <h2><span>01</span>总体架构</h2>
+  <p>第一步用单机完成原件到内部包的核验。单条看来源、许可、完整性、匿名化、长度及判重，批次看文件、语言比例和随附材料，全集另核 1,600 万条、全局重复率和分布。第二步再按云资源、配额和实测净写出决定分工与部署。<a href="系统分析与设计.md#单机优先的设计规范">后续设计约束 ↗</a></p>
   <p>固定提交整仓和已合并 PR 共用一条处理流程。每条保留原始材料、许可依据、完整正文、来源清单与最终分片位置。</p>
   <div class="inline-refs">
     <a href="#tech-solution">核心技术方案 ↓</a>
@@ -220,22 +225,169 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
     <a href="#core-sequence-diagram">核心时序图 ↓</a>
     <a href="#issues">实测与进度 ↓</a>
   </div>
-  <h3 id="division">Codex 选仓，程序执行两条产线 <em>六机部署计划</em></h3>
+  <h3 id="division">Codex 选仓，程序执行两条产线 <em>默认单机，六机为可选方案</em></h3>
   <p>本地 Mac 上的 Codex 寻找完整工程和有实质变更记录的仓库，分别交出 <code>repo-projects.csv</code> 与 <code>pr-projects.csv</code>。两份清单以 <code>project</code> 为首列。程序保留原有发现渠道，自行向 GitHub 核实来源、许可和合并状态。推荐理由不写入正文。</p>
-  <div class="flow" aria-label="从仓库推荐到出包和反馈">
+  <p>单机分别用 <code>--repo-projects-file</code> 和 <code>--pr-projects-file</code> 接收清单。普通盘点分线保存游标。限量试采只取 PR 首屏排序后的前 N 件，抽查项计入上限，登记失败不向后补位，不写 PR 游标。<a href="运行手册.md#单机一键运行">运行与恢复 ↗</a></p>
+  <div class="flow" aria-label="1+5 分工部署下的采集、前置机审与零 ScanCode 出包">
     <ol>
       <li>Mac · Codex<small>推荐 Repo 和 PR 候选仓</small></li>
       <li>1 号机 · 盘点<small>核验原站，分线登记到 MySQL</small></li>
-      <li>2～6 号机 · 采集<small>按仓取件、清洗与分词，正文存 OSS</small></li>
-      <li>1 号机 · 查重<small>SSD 归并签名，从 OSS 取候选全文比较</small></li>
-      <li>1 号机 · 出包<small>机审、入选、写出分片与回读</small></li>
+      <li>2～6 号机 · 采集+前置机审<small>按仓取件、清洗、分词、本机共享 ScanCode 单件机审；仅合规项算签名</small></li>
+      <li>1 号机 · 查重<small>SSD 30 桶归并签名（零 ScanCode），从 OSS 取候选全文比较</small></li>
+      <li>1 号机 · 终审出包<small><code>--finalize-only</code> 零 ScanCode 入选、错峰写出分片与回读</small></li>
     </ol>
-    <div id="cluster-sequence"><b>按仓反馈给 Codex</b>　分线比较达长率、内部回读率、待核原因和取件成本，调整下一轮清单。Mac 离线期间云端可继续处理已登记任务。</div>
+    <div id="cluster-sequence"><b>按仓反馈给 Codex</b>　两线分别导出每仓完成数、达长率、内部回读率、候选状态、当前待核原因、机审入选语言分布和取件成本。盘点费用另列。仅合规项进入 1 号机 30 桶索引，显著减轻中央机存储与归并压力。</div>
   </div>
   <div id="execution-modes" class="modes">
-    <p><b>本机验证</b> <code>dev</code><br>本机 MySQL 存业务记录，文件存于工作目录。Git 对象和原件在 T7，复验前先检查挂载。Mac 通过文件与生产侧交接。<a href="运行手册.md#codex-清单交接">清单格式与操作 ↗</a></p>
+    <p><b>本机验证</b> <code>dev</code><br>本机 MySQL 存业务记录，文件存于工作目录。本次用独立目录。原 dev 的 Git 对象和原件在 T7，复验历史数据前检查挂载。Mac 通过文件与生产侧交接。<a href="运行手册.md#codex-清单交接">清单格式与操作 ↗</a></p>
     <p><b>生产计划</b> <code>prod</code><br>共享自建 MySQL 和同地域 OSS。1 号机独占全局索引，全文比较积压时可由采集机分担。先做双机预检，再验证接管、恢复和持续吞吐。<a href="系统分析与设计.md#仓库发现与六机分工">六机分工 ↗</a></p>
   </div>
+
+  <h3 id="cluster-roles">1+5 分布式职责对比与进程估算</h3>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>节点角色</th><th>核心职责</th><th>ScanCode</th><th>对象存储 / 索引</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><b>1 号中央机</b><br><small>MySQL + 判重 + 交付</small></td>
+          <td>唯一盘点登记（<code>discover_github.py</code>）、共享自建 MySQL 11 表、30 桶 SSD 签名归并（<code>merge_signatures.py</code>）、CPU 全文比对（<code>verify_pairs.py</code>）、零 ScanCode 终审入选（<code>machine_review.py --apply --finalize-only</code>）与错峰出包复验。</td>
+          <td><b>零安装 / 零调用</b><br><small>不读 <code>raw/</code>，不跑 <code>assess()</code></small></td>
+          <td>独占本地 NVMe SSD <code>signatures/base/*.bin</code>；OSS 存备份与交付包。</td>
+        </tr>
+        <tr>
+          <td><b>2～6 号采集机</b><br><small>采集 + 前置机审（共 5 台）</small></td>
+          <td>按仓领取 Repo/PR 任务（同仓限一台机器），复用本地 Git 缓存，完成取件、组装清洗、脱敏、分词；达长（<code>≥32,000</code> Token）后就地运行单件 <code>machine_checks</code>，<b>仅 <code>passed</code> 计算 <code>sig_blob</code> 入签名缓冲</b>，拒收与待核留原件和 <code>data_review</code> 线索但不入 30 桶索引。</td>
+          <td><b>每台 1 个共享常驻</b><br><small><code>--scancode-server --workers 1</code></small></td>
+          <td><code>raw/</code>、<code>rights/</code>、新正文 <code>text/</code> 写 OSS；状态与合规项签名写 1 号机 MySQL。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>节点与建议规格</th><th>运行进程</th><th>建议并发</th><th>单进程内存</th><th>总 RSS 估算</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><b>2～6 号采集机 · PR 线</b><br><small>云端 8C / 16 GiB</small></td>
+          <td><code>python -m datacollect run</code> + 共享 ScanCode server</td>
+          <td>6～8 进程<br><small><code>PR_BATCH=10</code>，可选 <code>PR_SLIM=1</code></small></td>
+          <td>~0.4 GiB / 采集进程<br><small>~1.5 GiB / ScanCode server</small></td>
+          <td><b>~3.9～4.7 GiB</b></td>
+        </tr>
+        <tr>
+          <td><b>2～6 号采集机 · 整仓线</b><br><small>云端 8C / 16 GiB</small></td>
+          <td><code>python -m datacollect run</code> + 共享 ScanCode server</td>
+          <td>4 进程</td>
+          <td>~1.0 GiB / 采集进程<br><small>~1.5 GiB / ScanCode server</small></td>
+          <td><b>~5.5 GiB</b></td>
+        </tr>
+        <tr>
+          <td><b>1 号中央机</b><br><small>云端 16C / 32～64 GiB + NVMe</small></td>
+          <td>MySQL 8.4 + <code>merge_signatures.py</code> + <code>verify_pairs.py</code> + <code>machine_review.py --finalize-only</code></td>
+          <td>归并 1 实例（小批自动单进程，大批 <code>--workers 2</code>）；比对 1～2 进程；终审按 <code>item_id</code> 分 4 片</td>
+          <td>归并/终审无 ScanCode 负担，单进程 ~0.2～0.5 GiB</td>
+          <td><b>~2～4 GiB</b>（应用）+ MySQL Buffer Pool</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="note">基于本机 4P+4E / 16 GiB 离线压测（160 PR + 48 Repo）：采集机共享 <code>--scancode-server --workers 1</code> 实测进程树总 RSS <b>1,549.4 MiB</b>（较 4 分片各自加载节约约 70%）；前置机审在 114 件达长样本上将 <code>data_text_signature</code> 写入量由 114 降至 <b>35（缩减 69.3%）</b>，1 号机 <code>--finalize-only</code> 终审全程 0 次 ScanCode 与 0 次 <code>raw/</code> 读取。</p>
+
+  <figure class="diagram-card" id="cluster-split-diagram">
+    <figcaption>1 号中央机 vs 2～6 号采集机独立架构流程图 <small>前置机审在采集端拦截约 69% 无效/待核签名 · 1 号机彻底零 ScanCode</small></figcaption>
+    <div class="diagram-scroll">
+      <svg viewBox="0 0 1040 310" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="1号中央机与2至6号采集机分工架构流程图">
+        <defs>
+          <marker id="cs-a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M1,1.5 L8.5,5 L1,8.5 z" fill="#07695d"/>
+          </marker>
+          <marker id="cs-b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M1,1.5 L8.5,5 L1,8.5 z" fill="#1d4e78"/>
+          </marker>
+        </defs>
+        <style>
+          .cs-zone{fill:#f4f9f7;stroke:#b9d4cd;stroke-width:1.4;stroke-dasharray:6 4}
+          .cs-zone-b{fill:#f3f7fb;stroke:#b9cee0;stroke-width:1.4;stroke-dasharray:6 4}
+          .cs-zt{font:700 12.5px -apple-system,"PingFang SC",sans-serif;fill:#07695d}
+          .cs-zt-b{font:700 12.5px -apple-system,"PingFang SC",sans-serif;fill:#1d4e78}
+          .cs-box{fill:#ffffff;stroke:#07695d;stroke-width:1.4}
+          .cs-box-b{fill:#ffffff;stroke:#1d4e78;stroke-width:1.4}
+          .cs-box-w{fill:#fff8eb;stroke:#b4690e;stroke-width:1.4}
+          .cs-t{font:700 12px -apple-system,"PingFang SC",sans-serif;fill:#162f39;text-anchor:middle}
+          .cs-s{font:500 10.5px ui-monospace,Menlo,monospace;fill:#4a636a;text-anchor:middle}
+          .cs-l{fill:none;stroke:#07695d;stroke-width:1.5;marker-end:url(#cs-a)}
+          .cs-lb{fill:none;stroke:#1d4e78;stroke-width:1.5;marker-end:url(#cs-b)}
+        </style>
+
+        <!-- Collector zone -->
+        <rect x="16" y="16" width="1008" height="122" rx="10" class="cs-zone"/>
+        <text x="30" y="38" class="cs-zt">2～6 号采集机（每台 6～8 PR 或 4 Repo 进程 + 1 个共享 --scancode-server · 约 1.5 GiB）</text>
+
+        <rect x="34" y="54" width="145" height="62" rx="7" class="cs-box"/>
+        <text x="106" y="80" class="cs-t">按仓领取与取件</text><text x="106" y="99" class="cs-s">Git 缓存 + 许可取证</text>
+
+        <line x1="179" y1="85" x2="213" y2="85" class="cs-l"/>
+        <rect x="215" y="54" width="145" height="62" rx="7" class="cs-box"/>
+        <text x="287" y="80" class="cs-t">组装清洗脱敏</text><text x="287" y="99" class="cs-s">assembly + text.py</text>
+
+        <line x1="360" y1="85" x2="394" y2="85" class="cs-l"/>
+        <rect x="396" y="54" width="135" height="62" rx="7" class="cs-box"/>
+        <text x="463" y="80" class="cs-t">实算分词</text><text x="463" y="99" class="cs-s">Qwen2.5 ≥ 32,000</text>
+
+        <line x1="531" y1="85" x2="565" y2="85" class="cs-l"/>
+        <rect x="567" y="54" width="185" height="62" rx="7" class="cs-box-w"/>
+        <text x="659" y="78" class="cs-t">前置单件 machine_checks</text><text x="659" y="98" class="cs-s">本机共享 ScanCode Socket</text>
+
+        <line x1="752" y1="72" x2="796" y2="72" class="cs-l"/>
+        <rect x="798" y="48" width="206" height="36" rx="6" class="cs-box"/>
+        <text x="901" y="71" class="cs-t">passed → 算 sig_blob 写签名</text>
+
+        <line x1="752" y1="104" x2="796" y2="104" class="cs-l"/>
+        <rect x="798" y="90" width="206" height="36" rx="6" class="cs-box-w"/>
+        <text x="901" y="113" class="cs-t">rejected/待核 → 不入 30 桶索引</text>
+
+        <!-- Hand-off arrows -->
+        <line x1="901" y1="126" x2="901" y2="162" class="cs-lb"/>
+        <text x="910" y="150" class="cs-s" style="text-anchor:start">MySQL 11 表 + OSS</text>
+
+        <!-- Central node zone -->
+        <rect x="16" y="164" width="1008" height="128" rx="10" class="cs-zone-b"/>
+        <text x="30" y="186" class="cs-zt-b">1 号中央机（零 ScanCode · 零 raw/ 读取 · NVMe SSD 独占主索引 · 出包与重任务错峰）</text>
+
+        <rect x="34" y="206" width="175" height="64" rx="7" class="cs-box-b"/>
+        <text x="121" y="232" class="cs-t">MySQL 11 表 + 盘点</text><text x="121" y="252" class="cs-s">discover_github / 短事务</text>
+
+        <line x1="209" y1="238" x2="245" y2="238" class="cs-lb"/>
+        <rect x="247" y="206" width="180" height="64" rx="7" class="cs-box-b"/>
+        <text x="337" y="232" class="cs-t">30 桶 SSD 签名归并</text><text x="337" y="252" class="cs-s">merge_signatures.py</text>
+
+        <line x1="427" y1="238" x2="463" y2="238" class="cs-lb"/>
+        <rect x="465" y="206" width="170" height="64" rx="7" class="cs-box-b"/>
+        <text x="550" y="232" class="cs-t">CPU 全文比对</text><text x="550" y="252" class="cs-s">verify_pairs.py (1～2 进程)</text>
+
+        <line x1="635" y1="238" x2="671" y2="238" class="cs-lb"/>
+        <rect x="673" y="206" width="170" height="64" rx="7" class="cs-box-b"/>
+        <text x="758" y="232" class="cs-t">零 ScanCode 终审</text><text x="758" y="252" class="cs-s">--finalize-only (4 分片)</text>
+
+        <line x1="843" y1="238" x2="873" y2="238" class="cs-lb"/>
+        <rect x="875" y="206" width="130" height="64" rx="7" class="cs-box-b"/>
+        <text x="940" y="232" class="cs-t">错峰出包复验</text><text x="940" y="252" class="cs-s">5 步核验 + ZIP</text>
+      </svg>
+    </div>
+  </figure>
+
+  <h3 id="delivery-steps">标准出包与五步独立复验（1 号机与重任务错峰执行）</h3>
+  <ol>
+    <li><b>内部预留写出</b>：<code>python -m datacollect delivery --batch "$BATCH" --ids-file "$IDS"</code>（从 <code>data_selection</code> 预留 <code>output_delivery_sample</code> 并流式写 <code>part-*.jsonl</code>）。</li>
+    <li><b>内部回读核验</b>：<code>python -m datacollect delivery-verify --batch "$BATCH"</code>（逐行核验原件摘要、正文 SHA-256、Token 与元数据一致性）。</li>
+    <li><b>客户格式重建与参考脚本检查</b>：运行 <code>scripts/reference_delivery.py</code> 生成 <code>03_native_code_longtext/</code>、<code>metadata_*.csv</code>、<code>README_*.md</code>、<code>qc_report_*.md</code>、<code>manifest.csv</code> 与 <code>SHA256SUMS</code>，并用参考脚本 <code>lt_qc</code> / <code>lt_verify</code> 复查。</li>
+    <li><b>全量独立验包与实算 Token</b>：<code>python scripts/verify_package.py --recount-all</code> 复核 schema、字段顺序、密度、语言双分母占比与脱敏反向闸门。</li>
+    <li><b>独立判重与打包封存</b>：<code>python scripts/verify_delivery_datatrove.py --all-pairs</code> 核对批次内及跨批近重，确认无误后打包 <code>03_native_code_longtext.zip</code> 并生成/核对 <code>SHA256SUMS</code>。</li>
+  </ol>
 </section>
 
 <section id="tech-solution">
@@ -244,7 +396,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
     <article class="tech-card"><h3><b>T1</b>整仓如何界定</h3><p>同仓只计一次，固定一个 Git 提交。源码、测试、技术文档与构建配置按完整路径的 UTF-8 字节排序，逐项对应目录、原文与链接。记录省略项和覆盖率，缺关键上下文时整条退出。</p></article>
     <article class="tech-card"><h3><b>T2</b>PR 如何取全</h3><p>以仓库全名和编号唯一定位。依次保留标题、已关闭的关联 Issue 与评论、变更说明、讨论、逐轮提交与补丁、评审和最终变更文件。无法定位的评审只进讨论一次。保留意见时不带回已过滤的片段。删除文件只保留合规补丁。</p></article>
     <article class="tech-card"><h3><b>T3</b>哪些小改动值得继续取件</h3><p>先查变更行数、文件、提交、讨论及关联 Issue，再按固定提交批查文件大小。改动少也可能引用很长的文件。证据不全或仅删除时保留详情取件，对预判短件按 1% 概率稳定抽审。</p></article>
-    <article class="tech-card"><h3><b>T4</b>怎样核查许可与隐私</h3><p>版权行保留姓名并遮盖同行联系方式，普通作者、讨论与提交摘要统一代称，核心层一致拦截密钥。支持中英文禁训与限制性许可拦截、白名单及 AND/OR 判定，并接入 ScanCode 适配（本机未安装时诚实返回待核）。</p></article>
+    <article class="tech-card"><h3><b>T4</b>怎样核查许可与隐私</h3><p>版权行保留姓名并遮盖同行联系方式，普通作者、讨论与提交摘要统一代称，核心层一致拦截密钥。支持中英文禁训与限制性许可拦截、白名单及 AND/OR 判定，按固定提交核验 Cargo 声明及树内许可链接。ScanCode 核对未知根许可、附属声明与完整授权注释，保留路径和证据。明确禁收剔除该来源，未覆盖的实质条款待核。</p></article>
     <article class="tech-card"><h3><b>T5</b>全等与近重如何区分</h3><p>最终正文按 SHA-256 查全等。归并与外加历史分片比对均补查同仓整仓与 PR，按整条连续 5 词片段集合核对。当前采用 Jaccard ≥ 88% 或包含率 ≥ 70%。同仓异号 PR 分别建档，仍须核查是否出现大规模高度相似的样本。</p></article>
     <article class="tech-card"><h3><b>T6</b>最终检查哪些文件</h3><p>UTF-8 JSONL 每行仅含 id、text、meta。逐行复算正文摘要和 Qwen2.5 Token，核对 12 个有序元数据键、来源清单与批次统计。另核 metadata.csv、质检抽检报告和数据集 README。</p></article>
   </div>
@@ -716,19 +868,19 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
         <!-- 5 Actors -->
         <rect x="20" y="14" width="160" height="48" rx="7" class="actor"/>
-        <text x="100" y="34" class="at">采集进程 Collect</text><text x="100" y="51" class="as">生产计划 · 2～6 号机</text>
+        <text x="100" y="34" class="at">采集+前置机审</text><text x="100" y="51" class="as">2～6 号机 · 共享 ScanCode</text>
 
         <rect x="225" y="14" width="160" height="48" rx="7" class="actor-b"/>
-        <text x="305" y="34" class="at">MySQL 11 表</text><text x="305" y="51" class="as">dev 本机 / prod 1 号机</text>
+        <text x="305" y="34" class="at">MySQL 11 表</text><text x="305" y="51" class="as">1 号机 · 无外键短事务</text>
 
         <rect x="430" y="14" width="160" height="48" rx="7" class="actor-s"/>
         <text x="510" y="34" class="at">对象存储 Objects</text><text x="510" y="51" class="as">本地工作根 / OSS</text>
 
         <rect x="635" y="14" width="168" height="48" rx="7" class="actor"/>
-        <text x="719" y="34" class="at">30 桶归并 Dedup</text><text x="719" y="51" class="as">1 号机 SSD · 单写入者</text>
+        <text x="719" y="34" class="at">30 桶归并 Dedup</text><text x="719" y="51" class="as">1 号机 SSD · 零 ScanCode</text>
 
         <rect x="848" y="14" width="172" height="48" rx="7" class="actor-b"/>
-        <text x="934" y="34" class="at">复核 / 选样 / 出包</text><text x="934" y="51" class="as">生产计划 · 1 号机</text>
+        <text x="934" y="34" class="at">终审入选 / 错峰出包</text><text x="934" y="51" class="as">1 号机 · --finalize-only</text>
 
         <!-- Lifelines -->
         <line x1="100" y1="62" x2="100" y2="704" class="life"/>
@@ -739,22 +891,22 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
         <!-- Phase 1: 24x7 Collect -->
         <rect x="14" y="76" width="1012" height="176" rx="6" class="band"/>
-        <text x="24" y="95" class="btag">阶段一 · 两线原子采集、Git 对象复用与正文判重（不设停写窗）</text>
+        <text x="24" y="95" class="btag">阶段一 · 采集机原子采集、前置机审（本机共享 ScanCode）与合规项签名</text>
 
         <line x1="100" y1="116" x2="303" y2="116" class="msg"/>
-        <text x="112" y="110" class="mt">1. 先锁仓再领任务，同仓限一台机器，每批默认 5 个 PR</text>
+        <text x="112" y="110" class="mt">1. 先锁仓再领任务，同仓限一台机器（PR 6～8 / Repo 4 进程）</text>
 
         <line x1="100" y1="146" x2="303" y2="146" class="msg"/>
-        <text x="112" y="140" class="mt">2. 固定 Git 提交，取全并组装脱敏 → SHA-256 点查 data_text</text>
+        <text x="112" y="140" class="mt">2. 固定 Git 提交，组装脱敏 → SHA-256 点查 data_text → 分词(≥32000)</text>
 
         <line x1="305" y1="168" x2="102" y2="168" class="msg-ret"/>
-        <text x="112" y="162" class="mc">命中复用 text_id/token_count。未命中分词(≥32000)+低成本初筛+算 120–376B sig_blob</text>
+        <text x="112" y="162" class="mc">达长后就地跑 machine_checks + 共享 ScanCode；仅 passed 算 120–376B sig_blob</text>
 
         <line x1="100" y1="202" x2="508" y2="202" class="msg-s"/>
-        <text x="112" y="196" class="mt">3. 先上传 raw/、rights/ 及新正文 text/&lt;2hex&gt;/&lt;sha256&gt;.txt 并回读校验</text>
+        <text x="112" y="196" class="mt">3. 上传 raw/、rights/ 及新正文 text/&lt;2hex&gt;/&lt;sha256&gt;.txt 并核验摘要</text>
 
         <line x1="100" y1="234" x2="303" y2="234" class="msg"/>
-        <text x="112" y="228" class="mt">4. finish 短事务中核归属 → UK(text_sha256) 裁决 → 写 data_text + data_text_signature + candidate</text>
+        <text x="112" y="228" class="mt">4. finish 短事务：写 data_text + data_review(machine_screen)；仅 passed 写签名缓冲</text>
 
         <!-- Phase 2: 46-Bucket Zipper Merge -->
         <rect x="14" y="264" width="1012" height="170" rx="6" class="band-b"/>
@@ -790,10 +942,10 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
         <!-- Phase 4: Selection & Delivery -->
         <rect x="14" y="600" width="1012" height="100" rx="6" class="band"/>
-        <text x="24" y="619" class="btag">阶段四 · 统一选样、流式出包与第五层独立回读</text>
+        <text x="24" y="619" class="btag">阶段四 · 1 号机零 ScanCode 终审入选（--finalize-only）、错峰出包与独立回读</text>
 
         <line x1="934" y1="642" x2="307" y2="642" class="msg"/>
-        <text x="322" y="636" class="mt">13. quality: group_lock(text_id) 核实 checked + 无未决对 + 无暂缓 → 写 data_selection &amp; 同步 content_status='selected'</text>
+        <text x="322" y="636" class="mt">13. finalize-only: 按 item_id 分片核验 machine_screen/passed + 无未决对 → 写 data_selection（零 ScanCode/零 raw 读取）</text>
 
         <line x1="934" y1="670" x2="512" y2="670" class="msg-s"/>
         <text x="524" y="664" class="mt">14. delivery: 预留 output_delivery_sample → 流式写 part-*.jsonl 与配套物料</text>
@@ -878,10 +1030,61 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
 <section id="issues">
   <h2><span>05</span>当前进度与实测验证</h2>
+  <h3 id="concurrency">四进程与八进程实采 <em>2026-12-22 · 本机独立库</em></h3>
+  <p>每条线先跑 4 个采集进程，退出后再跑 8 个。两个 PR 组来自同八仓第二页，相邻名次分组，每仓每组 10 件。共 160 个不同编号，各领取一次。<a href="项目进度.md#四进程与八进程实采">漏斗与证据 ↗</a>　<a href="运行手册.md#单机并发验证">运行方法 ↗</a></p>
+  <dl>
+    <div><dt>整仓</dt><dd>各 24 件。4 和 8 进程取件分别耗时 37.47 和 34.59 秒。共 25 件达长，后续单路机审分别耗时 329.53 和 1,613.45 秒。仅 1 件 JavaScript 通过机审，因语言占比上限未单独出包。</dd></div>
+    <div><dt>4 进程 PR</dt><dd>80 件取件和初处理 57.88 秒，45 件达长，回读 17 条，占登记 21.25%。归并与机审等用时 128.38 秒。</dd></div>
+    <div><dt>8 进程 PR</dt><dd>80 件取件和初处理 31.54 秒，49 件达长，回读 21 条，占登记 26.25%。归并与机审等用时 162.75 秒。原件少约四分之一，不能把产出率差异归因于并发。</dd></div>
+    <div><dt>同仓重合</dt><dd>38 条新包之间及与历史 215 条有 94 对同仓异号高重合。只按 Jaccard ≥88% 排除试算留 36 条，另纳入短侧覆盖率 ≥70% 试算留 16 条。采购判定方式待确认。</dd></div>
+    <div><dt>两线混合包</dt><dd>按两项指标排除后从原件重建 16 条 PR 和 1 条整仓，实际内部回读 17 条，1,276,597 Token。包内 136 对及与历史 3,655 对均未达阈。复用的 PR 不重复计产。<a href="项目进度.md#同仓重合对产出的影响">混合包证据 ↗</a></dd></div>
+  </dl>
+  <p>同一批 48 份整仓原件本地重放 111.48 与 108.33 秒，结果一致。两组 PR 出包复验合计约 212 秒。内部复验不代表全局达标，未对外提交或采购验收。</p>
+  <h3 id="local-ready">单机上线复验 <em>2026-12-22 · 本机离线</em></h3>
+  <p>扫描 56 个 Python 文件，清理重复盘点、许可判断、全量查询和两套组装校验。文件复验从成品独立读数。渠道按实对账，README 逐项列名只作提示。574 项回归用时 35.717 秒。<a href="项目进度.md#单机上线复验">证据及限制 ↗</a></p>
+  <dl>
+    <div><dt>原件与对照</dt><dd>八仓 54 件重新处理，47 件达长。原八仓 47 件与四仓 25 件均能重建。原包分别回读 24 条与 21 条，不能合计为新增。</dd></div>
+    <div><dt>两线混合包</dt><dd>历史包把两条产线列为两个来源。隔离重算为 GitHub 43 条，其中 PR 42 条、Repo 1 条。三片正文不变，两套文件检查通过。</dd></div>
+    <div><dt>适用范围</dt><dd>可进入受控单机运行。未新增采集，未验证云端持续吞吐及全集指标。独立人工质审、抽检、正式入选、提交与采购验收均为 0。</dd></div>
+  </dl>
+  <h3 id="admission">上线执行规范与本机复验 <em>2026-12-22 · 仅重放已有原件</em></h3>
+  <p>影响交付的缺陷和可复现的通用误判立即修复。个别授权范围不清或隐私疑点未解的样本当轮不入选，保留原件、编号和原因，其他样本继续。没有新证据时不自动重试，不按仓库或个别语句放行。工具故障与材料缺失另查。<a href="运行手册.md#本机放行检查">执行核账与复验 ↗</a></p>
+  <dl>
+    <div><dt>内部回读 24 / 40</dt><dd><progress max="40" value="24" aria-label="固定批回读 60%"></progress>　60%　34 件达长，24 条写出，2,073,187 Token。原 21 条逐条一致，按通用许可副本规则恢复 3 条。</dd></div>
+    <div><dt>排除直接重合试算 21 / 40</dt><dd><progress max="40" value="21" aria-label="固定批排重试算 52.5%"></progress>　52.50%　4 对同仓异号高重合涉及 6 条。按原顺序保留后为 1,817,961 Token，仅作试算。</dd></div>
+    <div><dt>当轮不入选 10 件</dt><dd>5 件附属许可和账号不明确，4 件测试内容有脱敏语义风险，1 件许可适用范围未明。另有 6 件前置筛退。不重复计入待办。</dd></div>
+  </dl>
+  <p>两组达长样本分别重建 47 件、25 件，569 项隔离回归通过。未开展新仓实采或六机联调，独立人审、抽检、正式入选、提交和验收各 0。<a href="项目进度.md#通用误判修复与长尾处理">复验依据 ↗</a></p>
+  <h3 id="same-page">八仓同页排序对照 <em>2026-12-22 · 本机单轮结束</em></h3>
+  <p>盘点 800 个 PR，606 个可选。每仓首屏各取 5 件，原排序与新排序共用 26 件，合并后 54 件各取一次。47 件达长，修正私有参数、HTTP 注释和装饰器误判后，30 件机审通过。5 件纠错前后正文和 Token 不变。<a href="项目进度.md#本机八仓同页排序对照">核对逐仓漏斗和纠错范围 ↗</a></p>
+  <dl>
+    <div><dt>原排序试算 16 / 40</dt><dd><progress max="40" value="16" aria-label="原排序试算 40%"></progress>　40%　达长 34，机审通过 21，高重合 8 对，按顺序保留 1,392,020 Token。对照组未单独出包。</dd></div>
+    <div><dt>新排序试算 18 / 40</dt><dd><progress max="40" value="18" aria-label="新排序试算 45%"></progress>　45%　达长 34，机审通过 21，高重合 4 对，按顺序保留 1,629,545 Token。只排除直接命中已保留件的候选。</dd></div>
+    <div><dt>实际回读 21 / 40</dt><dd><progress max="40" value="21" aria-label="八仓新排序回读 52.5%"></progress>　52.5%　1,884,771 Token。Go 7、Python 6、Rust 5、文档 3。4 对高重合涉及 6 条，单列待核。独立人审、抽检、正式入选、提交与验收各 0。</dd></div>
+  </dl>
+  <p>同页按尚未选过的路径字节调整顺序，全部候选继续保留。47 件内比 1,081 对，另比历史正文 11,139 对，未见全文全等或跨仓达阈。565 项隔离回归通过。<a href="GitHub获取架构升级方案.md#同页新路径排序">核对排序与请求成本 ↗</a></p>
+  <h3 id="local-trial">本机续页与同件复验 <em>2026-12-22 · 本轮已结束</em></h3>
+  <p>四仓各取第二页最多 10 件。目标页 400 条中预筛偏短 95 条，305 条可选，按仓限额登记 40 条。40 条均已取回，15 条在长度或内容检查中退出，另有 4 条待核第三方来源。<a href="项目进度.md#本机续页优化与实测">核对分仓漏斗与证据 ↗</a></p>
+  <dl>
+    <div><dt>达长 25 / 40</dt><dd><progress max="40" value="25" aria-label="本机达长 62.50%"></progress>　62.50%　达长后 21/25 机审写出。</dd></div>
+    <div><dt>回读 21 / 40</dt><dd><progress max="40" value="21" aria-label="本机写出 52.50%"></progress>　52.50%　1,675,800 Token。Go 7、Rust 5、Python 5、Markdown 4。保持语言限制。</dd></div>
+    <div><dt>直接重合排除试算 9 / 40</dt><dd><progress max="40" value="9" aria-label="直接重合排除试算 22.50%"></progress>　22.50%　本批 13 对、对前批 20 对同仓异号高重合，涉及 16 条。先保留历史包，再按本批编号升序只排除直接命中已保留件的 12 条。保留顺序影响正文总量，未改包。</dd></div>
+  </dl>
+  <p>25 条达长正文与历史 212 条逐对比较，另核本轮 300 对，未见全文全等或跨仓达阈。33 对成品高重合均集中在末态文件，<a href="需求方确认单.md#排产前优先确认">验收范围待确认 ↗</a>。独立人工质审、抽检、正式入选、对外提交与采购验收各 0。</p>
+  <p>前批新仓 44 件复验结论一致，ScanCode 独立输入 7 → 3，机审核心 50.0 → 26.5 秒。另对固定 40 个 PR 复测，保留分页计数时每批 5 → 10 件，详情 8 → 4 点。缺计数时均为 13 点。560 项隔离回归通过。<a href="运行手册.md#本机续页试跑">本机操作 ↗</a>　<a href="GitHub获取架构升级方案.md#本机续页与固定提交对照">点耗对照 ↗</a></p>
   <h3 id="phase1-stage2">P0-P1 修复、阶段二升级与单机入口 <em>2026-12-21 · 496 项隔离测试通过</em></h3>
   <p>已完成全部 P0-P1 修复、阶段二获取接线（PAT/App 令牌池、<code>DATACOLLECT_PR_SLIM=1</code> 本地 Git 还原回退、同仓元数据缓存、Repo <code>--zero-api</code> 与 <code>codeload</code>、crates/PyPI/Go/npm 离线索引）与开箱即用单机入口 <code>scripts/single_machine.py</code>。122 件历史原件只读回放：默认 <b>52→51</b>（<code>808</code> 漏 606 KB 核心源码转核），参考 <b>42→46 PR</b>（恢复 5 条单文件 PR，<code>803</code> 实为 21,415 Token 过短），并修复 GPL-3.0 误触发 <code>prohibited_license</code>。原 dev 817 件与七批 122 条、人审/入选/提交/验收均为 0。<a href="项目进度.md#p0-p1-修复阶段二升级与单机入口">查看明细 ↗</a></p>
-  <h3 id="discovery-check">仓库清单交接 <em>2026-12-21 · 仅离线</em></h3>
-  <p>本地历史线索与 Homebrew 上游目录交叉匹配，排除已知仓后得到 49 个候选仓。Repo、PR 各选 5 仓，验证两份清单能进入对应的盘点分支，在联网前停止。未登记、取件或增加产量。每日补仓、每周复盘和每仓先取 5 个优先 PR 都是建议，尚未自动执行。<a href="项目进度.md#codex-选仓与程序采集">查看样本与验证范围 ↗</a></p>
+  <h3 id="trial-funnel">许可复核与新仓试跑 <em>2026-12-22 · 单轮均已结束</em></h3>
+  <p>每组 4 件整仓和 40 件 PR，全部取回。两份正式格式测试包均已独立回读，成品均为 PR。达长以最终正文实算 32,000 Token 为准。</p>
+  <dl>
+    <div><dt>同批达长 36 / 44</dt><dd><progress max="44" value="36" aria-label="同批达长 81.82%"></progress>　此前 30 条均保留。完整 MIT 声明与署名核实后，ESLint #21595 增加 1 条。</dd></div>
+    <div><dt>同批写出 31 / 44</dt><dd><progress max="44" value="31" aria-label="同批写出 70.45%"></progress>　70.45%　2,636,636 Token。另 5 件待核，包括 fd 的独立复制来源。</dd></div>
+    <div><dt>新仓达长 26 / 44</dt><dd><progress max="44" value="26" aria-label="新仓达长 59.09%"></progress>　从首屏 800 个 PR 中优先取 40 个，另取 4 个整仓。前置筛退 18 件。</dd></div>
+    <div><dt>新仓写出 17 / 44</dt><dd><progress max="44" value="17" aria-label="新仓写出 38.64%"></progress>　38.64%　1,654,975 Token。Python 5、Rust 4、Go 4、Markdown 4。达长后 9 件待核。</dd></div>
+  </dl>
+  <p>两包各自跨仓穷举 415 对和 113 对，均无达阈对。同仓异号高重合分别为 17 对和 7 对，保留逐对复核依据。553 项隔离测试通过。独立人审、抽检、正式入选、提交和采购验收均为 0。<a href="项目进度.md#许可复核与新仓试跑">查看按仓损失与证据 ↗</a></p>
+  <h3 id="discovery-check">仓库清单交接 <em>2026-12-22 · 独立单机实采</em></h3>
+  <p>本地历史线索与 Homebrew 上游目录交叉匹配，排除已知仓后得到 49 个候选仓。12 月 21 日<a href="项目进度.md#codex-选仓与程序采集">离线选仓</a>后，次日用这两份清单核验 GitHub 原站。Repo 5 仓登记 5 件，PR 5 仓各登记 5 件，含 1 件抽查。28 份达长正文穷举 378 对，336 对跨仓均未达阈。42 对同仓异号 PR 中 8 对高重合，机审入选中有 1 对 Istio PR 待重点核实。未启用定时补仓。<a href="项目进度.md#双清单小批试跑">核对实采与回读 ↗</a></p>
   <h3 id="static-review">静态审查与原件核对 <em>2026-12-21 · 459 项隔离测试通过</em></h3>
   <p>43 条既有分卷记录重建后正文和分词均一致，共 5,400,884 Token。此前退出的 10 条中，6 条有效末态文件少于两份，2 条不足 32,000 Token，另有字节预筛和未解析包含指令各 1 条。未新增入包或验收量。</p>
   <dl>
@@ -924,10 +1127,18 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
   </dl>
   <details id="capacity">
     <summary>40 天完成全量需要多大产能？调整采集机、供给和工期假设</summary>
-    <p>若承担 1,600 万条，40 天预留 5 天，剩余时间按 80% 有效生产，整套系统每秒须净入包 <b>6.61 条</b>。默认按 2～6 号机共 5 台、每台 8 核试算采集侧预算。1 号机的数据库、归并、全文比较和出包能力须另测。</p>
+    <p><b>八仓并发实测</b>　160 件 PR 盘点与取件已知 48 点，另 2 次未知。按 672 有效小时和每小时 5,000 点，单看额度最多支持 266 万条内部回读，按两项重合指标排除试算为 112 万条。即使五台都能保持本机 8 进程取件速度，按两种产出率折算也仅为每秒 3.01 或 1.27 条。<a href="项目进度.md#四十天交付缺口">计算依据 ↗</a></p>
+    <p><b>前轮四仓续页实测</b>　盘点至机审 145.27 秒，出包复验另约 66 秒，折合每秒 0.099 条。实采已知 13 点，另 1 次未知。按 672 小时和单主体每小时 5,000 点，单看额度上限约 543 万条，直接重合排除情景约 233 万条。两种情景均未验证持续吞吐。只读对照另用 41 点。</p>
+    <p><b>前轮新仓实测</b>　盘点至机审 249.09 秒，出包和复验另约 69 秒。每 17 条已计价至少 24 点。按 672 小时、每小时 5,000 点，单主体最多支撑约 238 万条。新增采集机共用同一身份时仍共用额度。按样本比例，原件、许可、正文和 JSONL 约需 30.86 TB，另计数据库与备份。<a href="项目进度.md#一千六百万条产能评估">查看计算依据 ↗</a>　<a href="运行手册.md#多机部署">六机联调顺序 ↗</a></p>
+    <p><a href="需求方确认单.md#已答复及暂缓项">我方独家承担 1,600 万条，工期 40 天 ↗</a>，只核自产库。假设预留 5 天，剩余时间按 80% 有效生产，整套系统每秒须净入包 <b>6.61 条</b>。默认按 2～6 号机共 5 台、每台 8 核试算采集侧预算。1 号机的数据库、归并、全文比较和出包能力须另测。</p>
     <p class="small">试算分母为整仓和已合并 PR，包含最终未入包的候选。同仓同号只计一次。合格率、平均净条数和日产量仅演示计算。只做 Repo 时，每个有产出的仓填 1。日产量按包含停机及预留日的日历日均值填写。</p>
     <p class="small">点数按同一窗口的发现、取件、续页、失败与重试合计，除以去重候选数。默认 0.20 借用 Tokio 100 条详情的均值。新五仓详情对照为 0.12 点/候选，实际全程成本未知。<a href="运行手册.md#核对取件成本与回读净增">核对取件成本与回读净增 ↗</a></p>
-    <p class="small">仅代入本批 PR 入包率，其他参数保持当前值。<button type="button" data-trial-rate="0.8">首轮 4/500 · 0.8%</button> <button type="button" data-trial-rate="3.4">复验 17/500 · 3.4%</button></p>
+    <p class="small">本次八仓并发试算同时填入产出率及已知最低点耗 0.30 点/候选。<button type="button" data-trial-rate="23.75" data-trial-cost="0.3">内部回读 38/160</button> <button type="button" data-trial-rate="22.5" data-trial-cost="0.3">仅 Jaccard 排重 36/160</button> <button type="button" data-trial-rate="10" data-trial-cost="0.3">双指标排重 16/160</button></p>
+    <p class="small">按下列样本的 PR 入包率试算，其他参数保持当前值。各次选仓和限额不同，不能据此预测量产。<button type="button" data-trial-rate="0.8">首轮 4/500 · 0.8%</button> <button type="button" data-trial-rate="3.4">复验 17/500 · 3.4%</button> <button type="button" data-trial-rate="30">原包 12/40 · 30%</button> <button type="button" data-trial-rate="60">许可复测 24/40 · 60%</button> <button type="button" data-trial-rate="75">技术复核 30/40 · 75%</button> <button type="button" data-trial-rate="77.5">同批 PR 31/40 · 77.5%</button> <button type="button" data-trial-rate="42.5">新仓 PR 17/40 · 42.5%</button></p>
+    <p class="small">固定批回放仅更新比例，不重置成本或吞吐假设。<button type="button" data-trial-rate="60">固定批回读 24/40</button> <button type="button" data-trial-rate="52.5">直接排重试算 21/40</button></p>
+    <p class="small">前轮八仓同页对照仅调整比例。合并取件已知 22 点，另 2 次未知，不能用合并成本替代单组点耗。<button type="button" data-trial-rate="52.5">新排序回读 21/40</button> <button type="button" data-trial-rate="40">原排序排重试算 16/40</button> <button type="button" data-trial-rate="45">新排序排重试算 18/40</button></p>
+    <p class="small"><button type="button" id="deep-batch">前轮四仓续页 21/40 · 52.5%</button> <button type="button" id="direct-overlap">直接重合排除试算 9/40 · 22.5%</button>　两项都填入每候选最低点耗 13/40，其他输入保留。后一项仅为离线估算。</p>
+    <p class="small"><button type="button" id="fresh-batch">按新仓全部 44 件试算</button>　填入前轮写出率 17/44 和最低点耗 24/44，其他输入保留。显示值按输入精度四舍五入。</p>
     <div class="calc">
       <div class="calc-grid">
         <label for="target">目标净样本数<input id="target" type="number" min="1" max="1000000000" step="1" value="16000000"></label>
@@ -986,9 +1197,22 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
       '<p>最终正文 Token 下限约 '+strong(Math.ceil(target*tokens))+'。JSONL 字节、原件、索引、复核材料和工作空间需另测。</p>';
   }
   ids.forEach(function(id){document.getElementById(id).addEventListener('input',update);});
+  [['deep-batch',21],['direct-overlap',9]].forEach(function([id,kept]){
+    document.getElementById(id).addEventListener('click',function(){
+      document.getElementById('yield').value=100*kept/40;
+      document.getElementById('candidate-cost').value=13/40;
+      update();
+    });
+  });
+  document.getElementById('fresh-batch').addEventListener('click',function(){
+    document.getElementById('yield').value=(100*17/44).toFixed(2);
+    document.getElementById('candidate-cost').value=(24/44).toFixed(4);
+    update();
+  });
   document.querySelectorAll('#capacity [data-trial-rate]').forEach(function(button){
     button.addEventListener('click',function(){
       document.getElementById('yield').value=button.dataset.trialRate;
+      if(button.dataset.trialCost) document.getElementById('candidate-cost').value=button.dataset.trialCost;
       update();
     });
   });

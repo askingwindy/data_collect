@@ -1,12 +1,13 @@
 """Check prod settings offline. With --read-only, compare a merged sample across production nodes."""
 import argparse
 from contextlib import closing
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
 import re
 import sys
+from tempfile import TemporaryDirectory
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -14,6 +15,35 @@ if not __package__:
 from datacollect.objects import text_key
 from datacollect.selection import checked_rights, rebuild
 from datacollect.store import Store, TABLES
+from datacollect.text import CounterTokens
+from datacollect.repository_licenses import scan_license
+
+
+def check_tokenizer(path):
+    try:
+        counter = CounterTokens(path)
+        count = counter.count('DataCollect tokenizer deployment check')
+        with Path(path).open('rb') as stream:
+            digest = file_digest(stream, 'sha256').hexdigest()
+        return dict(status='loaded', sha256=digest, probe_tokens=count, ready=count > 0)
+    except Exception as exc:
+        return dict(status='load_failed', error_type=type(exc).__name__, ready=False)
+
+
+def check_scancode():
+    try:
+        fixture = Path(__file__).resolve().parents[1] / 'tests/fixtures/licenses/ISC.txt'
+        # An empty private cache forces this deployment's scanner to execute.
+        with TemporaryDirectory(prefix='datacollect-scancode-check-') as tmp:
+            result = scan_license(fixture.read_bytes(), cache_dir=Path(tmp))
+        evaluation = result.get('evaluation') or {}
+        ready = (result['status'] == 'allow' and evaluation.get('status') == 'allow'
+                 and evaluation.get('selected') == ['ISC'])
+        return dict(status=result['status'], expression=result.get('expression'),
+                    evaluation={k: evaluation.get(k) for k in ('status', 'normalized', 'selected')},
+                    expected_license='ISC', ready=ready)
+    except Exception as exc:
+        return dict(status='check_failed', error_type=type(exc).__name__, ready=False)
 
 
 def configuration_issues():
@@ -82,6 +112,9 @@ def main(argv=None):
     parser.add_argument('--read-only', action='store_true', help='Connect to shared MySQL and read existing OSS objects')
     parser.add_argument('--item', type=int, help='Merged item ID from the first node')
     parser.add_argument('--expect', help='First node comparison_sha256, for the same --item')
+    parser.add_argument('--tokenizer', type=Path, help='Load a local tokenizer and report its SHA-256')
+    parser.add_argument('--check-scancode', action='store_true',
+                        help='Run local ScanCode on a complete ISC fixture (required on collector nodes 2-6; node 1 runs zero-ScanCode)')
     args = parser.parse_args(argv)
     if args.item is not None and (not args.read_only or args.item < 1):
         parser.error('--item requires --read-only and a positive ID')
@@ -101,8 +134,16 @@ def main(argv=None):
             report = dict(status='read_failed', error_type=type(exc).__name__)
         if args.expect and report['status'] == 'sample_read':
             report['status'] = 'matched' if report['comparison_sha256'] == args.expect else 'mismatch'
+    checks = {}
+    if args.tokenizer is not None:
+        checks['tokenizer'] = check_tokenizer(args.tokenizer)
+    if args.check_scancode:
+        checks['scancode'] = check_scancode()
+    if checks:
+        report.update(runtime_checks=checks, runtime_ready=all(c['ready'] for c in checks.values()))
     print(json.dumps(report, sort_keys=True))
-    return int(report['status'] not in ('configuration_present', 'sample_read', 'matched'))
+    return int(report['status'] not in ('configuration_present', 'sample_read', 'matched')
+               or report.get('runtime_ready') is False)
 
 
 if __name__ == '__main__':

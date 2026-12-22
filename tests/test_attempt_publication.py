@@ -153,6 +153,10 @@ class AttemptPublicationTests(unittest.TestCase):
         self.assertEqual((row['status'], row['token_count']), ('pending_review', 32000))
         self.assertNotEqual(row['raw_location'], first['raw_location'])
         self.assertEqual(rebuild(self.db, row)[1]['assembly']['method'], 'repo-level')
+        proof = json.loads(row['boundary_note'])
+        proof['license_manifest_blobs'] = {'Cargo.toml': 'a' * 40}
+        with self.assertRaisesRegex(ValueError, 'package license declarations changed'):
+            rebuild(self.db, dict(row, boundary_note=json.dumps(proof)))
         self.db.set_metadata(self.item, vuln_related=False, reviewer='fixture', basis='fixture')
         self.assertEqual(self.db.items([self.item])[0]['author'], row['author'])
         with self.assertRaises(ValueError):

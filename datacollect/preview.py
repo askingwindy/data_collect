@@ -8,7 +8,7 @@ from pathlib import Path
 from .pipeline import write_once
 from .store import WORK
 from .text import same_text
-from .sample import META_FIELDS, decode, sample, validate_sample
+from .sample import decode, sample, validate_sample
 from .selection import checked_rights, rebuild
 
 

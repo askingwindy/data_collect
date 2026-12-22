@@ -22,15 +22,19 @@ def main():
     parser.add_argument('--apply', action='store_true', help='Record machine-only decisions and select eligible texts')
     parser.add_argument('--limit', type=int, default=100)
     parser.add_argument('--interval', type=float, default=30)
-    parser.add_argument('--shards', type=int, default=1, help='Number of workers scanning disjoint repositories')
-    parser.add_argument('--shard', type=int, help='Unique zero-based worker index (source_id modulo --shards)')
+    parser.add_argument('--shards', type=int, default=1, help='Number of workers scanning disjoint items')
+    parser.add_argument('--shard', type=int, help='Unique zero-based worker index (item_id modulo --shards)')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--items', type=Path, help='One pass over a JSON list of item IDs')
     mode.add_argument('--continuous', action='store_true')
     parser.add_argument('--recheck', action='store_true', help='Reassess previous machine deferrals in --items')
+    parser.add_argument('--finalize-only', action='store_true',
+                        help='Central zero-ScanCode mode: only finalize items with collector machine_screen/passed evidence')
     args = parser.parse_args()
     if args.interval <= 0 or args.limit <= 0 or (args.recheck and not args.items):
         parser.error('Positive interval and limit required. Use --recheck with --items only.')
+    if args.recheck and args.finalize_only:
+        parser.error('Cannot combine --recheck with --finalize-only.')
     if (args.shards != 1 or args.shard is not None) and (
             args.items or args.shard is None or not 0 <= args.shard < args.shards):
         parser.error('Use --shards N --shard I for queue scans only, with 0 <= I < N.')
@@ -48,7 +52,8 @@ def main():
                 with closing(Store()) as store:
                     result = run_batch(store, history, counter, stop, apply=args.apply,
                                        items=ids, limit=args.limit, recheck=args.recheck,
-                                       shards=args.shards, shard=args.shard or 0)
+                                       shards=args.shards, shard=args.shard or 0,
+                                       finalize_only=args.finalize_only)
             except Exception as exc:
                 if not args.continuous:
                     raise

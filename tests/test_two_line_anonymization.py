@@ -3,11 +3,99 @@ import json
 import unittest
 
 from datacollect.source_filter import Mentions, anonymous_share, share_links
+from datacollect.machine_checks import _residual_mentions
 from tests.assembly_fixtures import material
 from tests.test_assembly import render
 
 
 class StructuredAnonymization(unittest.TestCase):
+    def test_python_decorator_with_type_directive_requires_adjacent_definition(self):
+        snippet = '+    @cached  # type: ignore[misc]\n+    def value(self):'
+        for text in (snippet, snippet.replace('@cached', '@lib.cached').replace('def', 'async def'),
+                     snippet.replace('+    def', '     def')):
+            mentions = Mentions('org/demo')
+            self.assertEqual(mentions.patch('feature.py', text), text)
+            self.assertFalse(mentions.review_required)
+        for path, text in [('feature.go', snippet), ('feature.py', snippet.splitlines()[0]),
+                           ('feature.py', snippet.replace('+    def', '-    def')),
+                           ('feature.py', snippet.replace('+    def', '+  def')),
+                           ('feature.py', snippet.replace('ignore[misc]', 'ignore[misc] ask @someone')),
+                           ('feature.py', snippet.replace('# type: ignore[misc]', '# Contact Jane Doe'))]:
+            mentions = Mentions('org/demo')
+            mentions.patch(path, text)
+            self.assertTrue(mentions.review_required, text)
+
+    def test_issue_credit_aliases_owner_but_preserves_explicit_organization_and_paths(self):
+        mentions = Mentions('demo/package')
+        text = ('Fixed #13 (@Demo)\nThanks @demo\nOrganization @demo and @demo/pkg\n'
+                'Fixed #21 (@alice and @demo).\nhttps://github.com/demo/package')
+        self.assertEqual(mentions.document(text),
+                         'Fixed #13 (@ANON_USER_1)\nThanks @ANON_USER_1\nOrganization @demo and @demo/pkg\n'
+                         'Fixed #21 (@ANON_USER_2 and @ANON_USER_1).\nhttps://github.com/demo/package')
+        self.assertFalse(mentions.review_required)
+        self.assertEqual(mentions.document('See @demo'), 'See @demo')
+        self.assertTrue(mentions.review_required)
+        for text in ('See @demo', 'Fix (#13) for @demo', 'Use #13 (@demo) as a scope'):
+            mentions = Mentions('demo/package')
+            self.assertEqual(mentions.document(text), text)
+            self.assertTrue(mentions.review_required)
+
+    def test_known_decorator_and_jsdoc_tag_require_local_syntax_context(self):
+        for line in ('The `@on` decorator now accepts selectors.',
+                     'Register a URL with `@route` or `add_url_rule`.',
+                     'Use `@route` and other decorators.',
+                     'Checks whether a node has a `@this` tag in its comments.',
+                     '// Checks `@this` in its leading comments for callbacks,',
+                     '// @this tag.', '/** @this Obj */', ' * @this Obj',
+                     '/** @this sinon.Sandbox */'):
+            mentions = Mentions('demo/app')
+            self.assertEqual(mentions.document(line), line)
+            self.assertFalse(mentions.review_required, line)
+        for line in ('`@on`', 'See `@on` here.', 'See `@this` here.', 'See `@route` here.',
+                     'See `@somebody` decorator.'):
+            mentions = Mentions('demo/app')
+            mentions.document(line)
+            self.assertTrue(mentions.review_required, line)
+        for line in ('Contact `@on` decorator maintainer.',
+                     'Contact `@route` and other decorators.',
+                     'Ask `@this` tag maintainer.', 'Contact @this tag maintainer.',
+                     '@this tag in the review discussion.',
+                     '// @THIS tag.',
+                     'The `@on` decorator was reviewed by: Jane Doe; ask @alice.',
+                     '// @this tag. Contact Jane Doe or @alice.'):
+            mentions = Mentions('demo/app')
+            masked = mentions.document(line)
+            self.assertNotEqual(masked, line)
+            self.assertNotIn('Jane Doe', masked)
+            self.assertNotIn('@alice', masked)
+        for token in ('on', 'this'):
+            mentions = Mentions('demo/app')
+            mentions.participants = {token}
+            mentions.document(f'The `@{token}` ' + ('decorator.' if token == 'on' else 'tag.'))
+            self.assertTrue(mentions.review_required)
+
+    def test_commented_template_decorator_needs_a_matching_function(self):
+        note = dict(document_spans=[], assembly={'parts': []})
+        example = '+    # @app.template_filter\n+    # def convert():'
+        self.assertFalse(_residual_mentions(example, note, 'demo/app', []))
+        for text in (example.replace('+    # def', '-    # def'),
+                     example.splitlines()[0], example + '\n+    # @somebody',
+                     example.replace('@app.template_filter', '@somebody')):
+            self.assertTrue(_residual_mentions(text, note, 'demo/app', []), text)
+
+    def test_ts_directive_residual_check_still_checks_its_explanation(self):
+        note = dict(document_spans=[], assembly={'parts': []})
+        for line in ('// @ts-expect-error the option is a boolean',
+                     '+    // @ts-expect-error the length is required',
+                     '-    // @ts-expect-error the alphabet is a string'):
+            self.assertFalse(_residual_mentions(line, note, 'demo/app', []), line)
+        for line in ('// @ts-expect-error ask @alice',
+                     '// @ts-expect-error Contact Jane Doe',
+                     '// @ts-expect-error\n// @alice',
+                     '// @ts-expect-errors explanation', '# @ts-expect-error explanation',
+                     '// @unknown the option is a boolean'):
+            self.assertTrue(_residual_mentions(line, note, 'demo/app', []), line)
+
     def test_markdown_directives_survive_post_and_diff_but_mentions_inside_are_masked(self):
         source = ('@tabs{sync-key="platform"}\n@note{type="info" title="Setup"}\n'
                   'Ask @author for details.\n@end\n@end\n'
@@ -363,7 +451,8 @@ class StructuredAnonymization(unittest.TestCase):
         text, note = render(data)
         self.assertNotIn('examplemaintainer', text.lower())
         self.assertEqual(text.count('@ANON_USER_1'), 2)
-        self.assertEqual(note['anonymized_users'], 1)
+        self.assertEqual(note['anonymized_users'], 2)
+        self.assertEqual(note['author'], 'ANON_USER_2 Contributors')
         self.assertFalse(note['mention_review_required'])
         docs = [text[start:end] for start, end in note['document_spans']]
         self.assertEqual(docs, [
@@ -384,7 +473,8 @@ class StructuredAnonymization(unittest.TestCase):
         data['files'][0]['path'] = 'README.md'
         text, note = render(data)
         self.assertIn(original, text)
-        self.assertEqual(note['anonymized_users'], 0)
+        self.assertEqual(note['anonymized_users'], 1)
+        self.assertEqual(note['author'], 'ANON_USER_1 Contributors')
         self.assertFalse(note['mention_review_required'])
         data = material(text='See @demo for details.\n@MaybeDecorator\n')
         data['files'][0]['path'] = 'manual.txt'

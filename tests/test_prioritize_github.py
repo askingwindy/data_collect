@@ -6,12 +6,12 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from datacollect.github_native import FIELDS, candidate
+from datacollect.github_native import FIELDS, candidate, order_by_signals
 from datacollect.pipeline import manifest
 from scripts.discover_gharchive import write_csv
-from scripts.discover_github import projects
+from scripts.discover_github import collected_paths, prefer_uncollected, projects
 from scripts.prioritize_github import main
 
 
@@ -25,6 +25,58 @@ class PrioritizeTests(unittest.TestCase):
         header = 'project,kind,scope,registered,finished,reached_min,internal_verified\n'
         (self.root / (kind + '.csv')).write_text(header + ''.join(
             f'{p},{kind},{scope},{n},{n},{reached},{verified}\n' for p, n, reached, verified in rows))
+
+    def test_collected_large_path_changes_order_without_rejecting_or_mutating(self):
+        signals = {1: dict(paths=['core.py'], path_bytes={'core.py': 300000},
+                           post_bytes=300000, changedFiles=1),
+                   2: dict(paths=['module.py'], path_bytes={'module.py': 160000},
+                           post_bytes=160000, changedFiles=1),
+                   3: dict(paths=['core.py'], path_bytes={'core.py': 300000},
+                           post_bytes=300000, changedFiles=1)}
+        levels = {1: 'large_post', 2: 'large_post', 3: 'audit'}
+        before = json.dumps(signals, sort_keys=True)
+        covered = {'core.py'}
+        self.assertEqual(order_by_signals([1, 2, 3], levels, signals, covered_paths=covered), [3, 2, 1])
+        self.assertEqual(covered, {'core.py'})
+        self.assertEqual(json.dumps(signals, sort_keys=True), before)
+        self.assertEqual(levels[1], 'large_post')
+
+    def test_history_query_is_bounded_selected_source_and_exact_file_role(self):
+        store = Mock()
+        store.query.return_value = [dict(path='Core.py')]
+        signals = {1: dict(path_bytes={'Core.py': 300000, 'mid.py': 32000, 'small.py': 500}),
+                   2: dict(paths=['unknown.py'])}
+        self.assertEqual(collected_paths(store, 'Org/Repo', signals), {'Core.py'})
+        sql, args = store.query.call_args.args
+        self.assertEqual(args, ('GitHub', 'org/repo', '["Core.py", "mid.py"]'))
+        self.assertIn('FORCE INDEX (source_queue)', sql)
+        self.assertIn("status IN ('selected', 'pending_review')", sql)
+        self.assertLess(sql.index('LIMIT 128'), sql.index('JOIN JSON_TABLE'))
+        self.assertIn('recent.text_id IS NOT NULL', sql)
+        self.assertIn("recent.kind='pr' AND part.role='post-file'", sql)
+        self.assertIn('BINARY part.path=BINARY hint.path', sql)
+        self.assertNotIn('raw_location', sql)
+        self.assertNotIn('data_text ', sql)
+        store.query.reset_mock()
+        self.assertEqual(collected_paths(store, 'org/repo', {1: dict(paths=['unknown.py'])}), set())
+        store.query.assert_not_called()
+        self.assertEqual(collected_paths(None, 'org/repo', signals), set())
+
+    def test_each_page_reuses_selected_evidence_without_reserving_uncollected_rows(self):
+        store = Mock()
+        store.query.side_effect = [[], [dict(path='shared.py')], [dict(path='shared.py')]]
+        page = dict(project='org/repo', priorities={1: 'large_post', 2: 'large_post'},
+                    signals={1: dict(paths=['shared.py'], path_bytes={'shared.py': 300000},
+                                     post_bytes=300000, changedFiles=1),
+                             2: dict(paths=['new.py'], path_bytes={'new.py': 200000},
+                                     post_bytes=200000, changedFiles=1)})
+        rows = [candidate('org/repo', number=n) for n in (1, 2)]
+        self.assertEqual(prefer_uncollected(store, page, rows), rows)
+        # A previous page has now actually entered selected text. Both peers
+        # remain eligible, and querying again never reserves the uncollected new.py.
+        for _ in range(2):
+            self.assertEqual(prefer_uncollected(store, page, rows), rows[::-1])
+        self.assertEqual(store.query.call_count, 3)
 
     def invoke(self, name, *options):
         self.out = self.root / name
@@ -58,6 +110,8 @@ class PrioritizeTests(unittest.TestCase):
         options = ['--projects', '5', '--pr-limit', '10', '--batch-size', '10', '--seed', 'field']
         report = self.invoke('plan', *options)
         self.assertEqual((report['eligible_pr'], report['direct_pr'], report['first_requests_planned']), (13, 10, 1))
+        self.assertEqual(manifest(self.out / 'pr-manifest.csv'),
+                         [candidate('org/dense', number=n) for n in range(1, 11)])
         self.assertEqual(report['pr_inventory']['unseen'], 1)
         self.assertEqual(report['repo_inventory']['unseen'], 1)
         original = (self.out / 'pr-projects.csv').read_text()
@@ -119,3 +173,30 @@ class PrioritizeTests(unittest.TestCase):
         self.invoke('plan', '--catalog', str(catalog))
         rows = list(csv.DictReader(io.StringIO((self.out / 'pr-projects.csv').read_text())))
         self.assertEqual([(r['project'],r['catalog_license']) for r in rows], [('org/z','MIT'),('org/a','')])
+
+    def test_discover_github_concurrent_workers_preserve_manifest_and_state(self):
+        from scripts import discover_github
+        manifest_path = self.root / 'manifest.csv'
+        state_path = self.root / 'state.json'
+
+        def fake_inventory(name, cursor, line, errors, page_info, **kwargs):
+            page_info.update(project=name, repo_id='R_' + name, total=1, decisions={}, pull_counts={})
+            return [candidate(name, number=1)], None
+
+        with patch.object(discover_github, 'check_graphql'), \
+                patch.object(discover_github, 'inventory', side_effect=fake_inventory), \
+                redirect_stdout(io.StringIO()) as out:
+            rc = discover_github.main([
+                '--project', 'org/a', '--project', 'org/b', '--project', 'org/c',
+                '--line', 'pr', '--workers', '3',
+                '--manifest', str(manifest_path), '--state', str(state_path),
+            ])
+        self.assertEqual(rc, 0)
+        saved_state = json.loads(state_path.read_text())
+        self.assertEqual(set(saved_state['progress'].keys()), {'org/a', 'org/b', 'org/c'})
+        self.assertTrue(all(info['complete'] for info in saved_state['progress'].values()))
+        found_rows = manifest(manifest_path)
+        self.assertEqual({r['project'] for r in found_rows}, {'org/a', 'org/b', 'org/c'})
+        summary = json.loads(out.getvalue().strip().splitlines()[-1])
+        self.assertEqual(summary['discovered']['manifest_new'], 3)
+        self.assertEqual(summary['errors'], [])

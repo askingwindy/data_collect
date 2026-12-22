@@ -30,8 +30,16 @@ def _apply_defaults(args):
     if os.getenv('DATACOLLECT_MODE') == 'dev':
         work = Path(os.environ.setdefault('DATACOLLECT_WORK_ROOT', str(WORK / 'dev' / 'native'))).resolve()
         os.environ.setdefault('DATACOLLECT_HTTP_PACE_DIR', str(work / 'pace'))
+        scanner = WORK / 'scancode'
+        if 'DATACOLLECT_SCANCODE_BIN' not in os.environ and (scanner / 'bin/scancode').is_file():
+            os.environ['DATACOLLECT_SCANCODE_BIN'] = str(scanner / 'bin/scancode')
+            magic = scanner / 'libmagic'
+            if (magic / 'lib/libmagic.dylib').is_file() and (magic / 'share/misc/magic.mgc').is_file():
+                os.environ.setdefault('TYPECODE_LIBMAGIC_PATH', str(magic / 'lib/libmagic.dylib'))
+                os.environ.setdefault('TYPECODE_LIBMAGIC_DB_PATH', str(magic / 'share/misc/magic.mgc'))
     else:
         work = Path(os.environ['DATACOLLECT_WORK_ROOT']).resolve()
+    os.environ.setdefault('DATACOLLECT_SCANCODE_CACHE', str(work / 'scancode-cache'))
     if getattr(args, 'pr_slim', False):
         os.environ['DATACOLLECT_PR_SLIM'] = '1'
     if getattr(args, 'repo_transport', None):
@@ -154,7 +162,7 @@ def stop_runner(work: Path, timeout: float) -> int:
     return 1
 
 
-def _run_discovery(args, work: Path) -> dict:
+def _discover_one(args, work: Path, stop=None) -> dict:
     has_source = bool(args.project or args.projects_file or args.catalog)
     if args.manifest and not has_source:
         with closing(Store()) as store:
@@ -181,10 +189,48 @@ def _run_discovery(args, work: Path) -> dict:
         argv.append('--prioritize')
     if args.fill_sizes:
         argv.append('--fill-sizes')
-    state_path = Path(args.state) if args.state else (work / 'inventory-state.json')
-    argv += ['--state', str(state_path)]
-    rc = discover_github.main(argv)
-    return dict(rc=rc, state=str(state_path), traffic=http_client.stats())
+    state_path = Path(args.state) if args.state else (work / f'inventory-{args.line}-state.json')
+    if args.pr_per_project and args.line == 'pr':
+        argv += ['--pr-per-project', str(args.pr_per_project)]
+        if args.pr_trial_page and args.pr_trial_page > 1:
+            argv += ['--pr-trial-page', str(args.pr_trial_page)]
+        state_path = None
+    if state_path:
+        argv += ['--state', str(state_path)]
+    rc = discover_github.main(argv, stop=stop)
+    return dict(rc=rc, state=str(state_path) if state_path else None)
+
+
+def _run_discovery(args, work: Path, stop=None) -> dict:
+    separate = bool(args.repo_projects_file or args.pr_projects_file)
+    jobs = []
+    if separate:
+        for line, paths in [('repo', args.repo_projects_file), ('pr', args.pr_projects_file)]:
+            if not paths:
+                continue
+            job = argparse.Namespace(**vars(args))
+            job.line, job.projects_file = line, paths
+            # Each line owns its inventory cursor; trial PRs do not persist cursors.
+            job.state = args.state.with_name(f'{args.state.stem}-{line}{args.state.suffix}') if args.state else None
+            job.zero_api = args.zero_api and line == 'repo'
+            job.prioritize = args.prioritize and line == 'pr'
+            job.fill_sizes = args.fill_sizes and line == 'pr'
+            jobs.append(job)
+    else:
+        jobs.append(args)
+    results = {}
+    for job in jobs:
+        if stop is not None and stop.is_set():
+            break
+        try:
+            results[job.line] = _discover_one(job, work, stop)
+        except SystemExit as exc:
+            results[job.line] = dict(rc=int(exc.code or 0), error='inventory_arguments_rejected')
+        except Exception as exc:
+            results[job.line] = dict(rc=1, error=f'{type(exc).__name__}: {str(exc)[:300]}')
+    if not separate:
+        return next(iter(results.values()), dict(skipped=True, rc=0))
+    return dict(rc=int(any(r.get('rc') for r in results.values())), lines=results)
 
 
 def _drain_pairs(store: Store, worker: str, max_pairs: int, stop) -> dict:
@@ -200,12 +246,15 @@ def _drain_pairs(store: Store, worker: str, max_pairs: int, stop) -> dict:
 
 
 def _export_and_verify(store: Store, args, counter, work: Path) -> dict:
-    rows = store.query(
-        'SELECT item_id FROM data_selection '
-        'WHERE item_id NOT IN (SELECT item_id FROM output_delivery_sample) '
-        'ORDER BY item_id'
-    )
-    ids = [r['item_id'] for r in rows]
+    existing = store.query('SELECT requested_ids FROM output_delivery_batch WHERE name=%s', (args.batch.encode(),))
+    if existing:
+        ids = json.loads(existing[0]['requested_ids'])
+    else:
+        ids = [r['item_id'] for r in store.query(
+            'SELECT item_id FROM data_selection '
+            'WHERE item_id NOT IN (SELECT item_id FROM output_delivery_sample) '
+            'ORDER BY item_id'
+        )]
     if not ids:
         return dict(skipped=True, reason='no_new_selected_items')
     out_dir = Path(args.delivery_dir) if args.delivery_dir else (work / 'delivery' / args.batch)
@@ -227,54 +276,82 @@ def _export_and_verify(store: Store, args, counter, work: Path) -> dict:
             )
             result['datatrove'] = dict(rc=proc.returncode, stdout=proc.stdout[-2000:], stderr=proc.stderr[-1000:])
         else:
-            result['datatrove'] = dict(skipped=True, reason='venv_verify_missing')
+            result['datatrove'] = dict(rc=1, skipped=True, reason='venv_verify_missing')
     return result
 
 
 def run_round(args, work: Path, counter: CounterTokens, stop) -> dict:
     worker = args.worker or f'single:{os.getpid()}'
     started = time.time()
-    summary = dict(started_at=started, worker=worker, errors=[])
+    summary = dict(started_at=started, worker=worker, errors=[], stage_metrics={})
+
+    def measured(name, begin, before):
+        after = http_client.stats()
+        delta = {key: after.get(key, 0) - before.get(key, 0)
+                 for key in ('graphql_requests', 'graphql_cost', 'graphql_priced')}
+        summary['stage_metrics'][name] = dict(elapsed_s=round(time.perf_counter() - begin, 6),
+                                              graphql_unknown=max(0, delta['graphql_requests'] - delta['graphql_priced']),
+                                              **delta)
     # 1. Optional discovery/registration (partial errors do not block queued items).
-    if args.project or args.projects_file or args.catalog or args.manifest:
+    if args.project or args.projects_file or args.catalog or args.manifest or args.repo_projects_file or args.pr_projects_file:
+        stage_start, stage_before = time.perf_counter(), http_client.stats()
         try:
-            disc = _run_discovery(args, work)
+            disc = _run_discovery(args, work, stop)
             summary['discover'] = disc
             if disc.get('rc'):
                 summary['errors'].append('discover_nonzero')
         except Exception as exc:
             summary['discover'] = dict(error=f'{type(exc).__name__}: {str(exc)[:300]}')
             summary['errors'].append('discover_failed')
+        finally:
+            measured('discover', stage_start, stage_before)
     if stop.is_set():
+        summary.update(stopped=True, finished_at=time.time(), traffic=http_client.stats(),
+                       traffic_scope='process_cumulative')
+        summary['elapsed_s'] = round(summary['finished_at'] - started, 3)
         return summary
     with closing(Store()) as store:
         # 2. Fetch, assemble, anonymize, tokenize.
-        collected = []
+        statuses = Counter()
         batches = 0
+        stage_start = None
         while not stop.is_set() and (args.max_batches is None or batches < args.max_batches):
+            if stage_start is None:
+                stage_start, stage_before = time.perf_counter(), http_client.stats()
             items = pipeline.run(store, None, worker, counter, once=True, stop=stop)
             if not items:
                 break
-            collected.extend(items)
+            statuses.update(item['status'] for item in items)
             batches += 1
-        summary['collect'] = dict(
-            batches=batches,
-            items=len(collected),
-            statuses=dict(Counter(x['status'] for x in collected)),
-        )
+        if stage_start is not None:
+            measured('collect', stage_start, stage_before)
+        summary['collect'] = dict(batches=batches, items=sum(statuses.values()), statuses=dict(statuses))
         # 3. Local SSD 30-bucket signature merge.
         if not stop.is_set():
+            stage_start, stage_before = time.perf_counter(), http_client.stats()
             summary['merge'] = dedup.merge_pending(store, limit=args.merge_limit, workers=args.merge_workers)
+            measured('merge', stage_start, stage_before)
         # 4. CPU full-text pair verification.
         if not stop.is_set():
+            stage_start, stage_before = time.perf_counter(), http_client.stats()
             summary['pairs'] = _drain_pairs(store, worker, args.max_pairs, stop)
+            measured('pairs', stage_start, stage_before)
         # 5. Deterministic machine review & internal selection.
         if not stop.is_set():
+            stage_start, stage_before = time.perf_counter(), http_client.stats()
             history = machine_review.History([])
             review = machine_review.run_batch(store, history, counter, stop, apply=True, limit=args.review_limit)
             summary['machine_review'] = review['counts']
+            measured('machine_review', stage_start, stage_before)
+            if review['counts'].get('error', 0):
+                summary['errors'].append('machine_review_failed')
+                summary['machine_review_errors'] = [
+                    dict(item_id=row['item_id'], error=str(row.get('error', 'Exception'))[:100])
+                    for row in review.get('items', []) if row.get('status') == 'error'
+                ][:20]
         # 6. Optional delivery export & independent readback.
         if args.batch and not stop.is_set():
+            stage_start, stage_before = time.perf_counter(), http_client.stats()
             try:
                 summary['delivery'] = _export_and_verify(store, args, counter, work)
                 if (summary['delivery'].get('datatrove') or {}).get('rc', 0) != 0:
@@ -282,8 +359,11 @@ def run_round(args, work: Path, counter: CounterTokens, stop) -> dict:
             except Exception as exc:
                 summary['delivery'] = dict(error=f'{type(exc).__name__}: {str(exc)[:400]}')
                 summary['errors'].append('delivery_failed')
+            finally:
+                measured('delivery', stage_start, stage_before)
         summary['ledger'] = _db_summary(store)
     summary['traffic'] = http_client.stats()
+    summary['traffic_scope'] = 'process_cumulative'
     tok = http_client.token_stats()
     if tok:
         summary['by_token'] = tok
@@ -308,11 +388,15 @@ def build_parser():
     parser.add_argument('--project', action='append', default=[])
     parser.add_argument('--projects-file', type=Path, action='append', default=[])
     parser.add_argument('--catalog', type=Path, action='append', default=[])
-    parser.add_argument('--manifest', type=Path)
-    parser.add_argument('--state', type=Path)
+    parser.add_argument('--repo-projects-file', type=Path, action='append', default=[], help='Repo-only Codex project list; repeatable')
+    parser.add_argument('--pr-projects-file', type=Path, action='append', default=[], help='PR-only Codex project list; repeatable')
+    parser.add_argument('--manifest', type=Path, help='With sources: append discovered candidates; alone: register candidate CSV')
+    parser.add_argument('--state', type=Path, help='Cursor path; separate lists add -repo/-pr before the suffix')
     parser.add_argument('--line', choices=['repo', 'pr', 'both'], default='both')
     parser.add_argument('--zero-api', action='store_true')
     parser.add_argument('--pages', type=int)
+    parser.add_argument('--pr-per-project', type=int, help='Bounded PR trial; requires --pages 1 --prioritize')
+    parser.add_argument('--pr-trial-page', type=int, help='Positive PR trial page; use with --pr-per-project')
     parser.add_argument('--newest-first', action='store_true')
     parser.add_argument('--prioritize', action='store_true')
     parser.add_argument('--fill-sizes', action='store_true')
@@ -340,6 +424,22 @@ def main(argv=None):
         parser.error('--max-batches must be positive')
     if args.max_pairs < 1 or args.review_limit < 1 or args.merge_limit < 1 or args.merge_workers < 1:
         parser.error('Batch limits and workers must be positive')
+    separate = bool(args.repo_projects_file or args.pr_projects_file)
+    if separate and (args.project or args.projects_file or args.catalog or args.line != 'both'):
+        parser.error('Use line-specific project lists alone with --line both')
+    pr_input = bool(args.pr_projects_file) if separate else bool(args.project or args.projects_file or args.catalog)
+    if args.pr_trial_page is not None and (args.pr_trial_page < 1 or args.pr_per_project is None):
+        parser.error('--pr-trial-page must be positive and requires --pr-per-project')
+    args.pr_trial_page = args.pr_trial_page or 1
+    if args.pr_per_project is not None and (not 1 <= args.pr_per_project <= 100 or args.pages != 1 or not args.prioritize
+            or not pr_input or (not separate and args.line != 'pr') or args.state):
+        parser.error('--pr-per-project requires 1..100, PR input, --pages 1 --prioritize and no --state')
+    if args.zero_api and (not args.repo_projects_file if separate else args.line != 'repo'):
+        parser.error('--zero-api requires --line repo or a Repo project list')
+    if args.pages is not None and args.pages < 1:
+        parser.error('--pages must be positive')
+    if args.fill_sizes and not args.prioritize:
+        parser.error('--fill-sizes requires --prioritize')
     work = _apply_defaults(args)
     if args.status:
         return show_status(work)
@@ -365,7 +465,10 @@ def main(argv=None):
                     break
                 # Only discover on the first round in continuous mode unless new items arrive externally.
                 args.project, args.projects_file, args.catalog, args.manifest = [], [], [], None
-                if not summary['collect']['items'] and not summary['pairs']['processed']:
+                args.repo_projects_file, args.pr_projects_file = [], []
+                if stop.is_set():
+                    break
+                if not summary.get('collect', {}).get('items') and not summary.get('pairs', {}).get('processed'):
                     stop.wait(args.sleep)
         return int(had_error)
     finally:

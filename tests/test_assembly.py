@@ -3,7 +3,7 @@ import json
 import math
 import unittest
 
-from datacollect.assembly import build, change_kind
+from datacollect.assembly import AssemblyRejected, _domain, build, change_kind, trivial_pr_reason
 from datacollect.sample import sample, validate_sample
 from datacollect.selection import _same_assembly
 from tests.assembly_fixtures import material, row_for
@@ -74,6 +74,42 @@ class RepositoryTests(unittest.TestCase):
         data['files'][-1]['path'] = 'manual.rst'
         self.assertEqual(render(data)[1]['type'], '软件工程全生命周期长文档')
 
+    def test_terminal_metadata_precedes_incidental_readme_categories(self):
+        examples = [
+            ('Rich is a Python library for rich text and beautiful formatting in the terminal.',
+             ['python-library', 'terminal', 'tui'], 'For a video introduction', 'General Library'),
+            ('A powerful little TUI framework', ['cli', 'framework', 'tui'],
+             'point your LLM at it', 'General Library'),
+            ('The lean application framework for Python. Build sophisticated user interfaces',
+             ['terminal', 'tui', 'framework'], 'Watch the video', 'General Library'),
+            ('The minimal, blazing-fast, and infinitely customizable prompt for any shell!',
+             ['shell-prompt', 'zsh-prompt', 'fish-prompt'], 'Ask an LLM', 'Developer Tooling'),
+        ]
+        for description, topics, readme, expected in examples:
+            with self.subTest(description=description):
+                data = material()
+                data.pop('domain')
+                data.update(description=description, topics=topics)
+                data['files'].append(dict(path='README.md', text=readme))
+                self.assertEqual(render(data)[1]['domain'], expected)
+
+    def test_terminal_fallback_preserves_labels_and_strong_classifications(self):
+        data = material()
+        data.pop('domain')
+        data.update(description='A terminal TUI framework', topics=['tui'])
+        self.assertEqual(_domain(data, {'domain': 'Database'}), 'Database')
+        self.assertEqual(_domain(dict(data, domain='Web Framework'), {}), 'Web Framework')
+        self.assertEqual(_domain(dict(data, description='A database with a terminal TUI'), {}), 'Database')
+        self.assertEqual(_domain(dict(data, project='example/linux-kernel'), {}), 'OS Kernel')
+        manifest = dict(path='pyproject.toml', text='description = "A compiler"')
+        self.assertEqual(_domain(dict(data, files=data['files'] + [manifest]), {}), 'Compiler / Language Toolchain')
+        pr = dict(data, kind='pr', repository_readme={'excerpt': 'point your LLM at it'})
+        self.assertEqual(_domain(pr, {'boundary_note': {'repo_label': {'domain': 'Network Protocol'}}}), 'Network Protocol')
+        self.assertEqual(_domain(pr, {}), 'General Library')
+        plain = dict(data, description='A component library', topics=[],
+                     files=[dict(path='README.md', text='A web framework')])
+        self.assertEqual(_domain(plain, {}), 'Web Framework')
+
     def test_technical_documents_test_and_ddl_counts(self):
         data = material()
         data['files'] = [dict(path='tests/driver.py', text='import app\n'),
@@ -95,6 +131,23 @@ class RepositoryTests(unittest.TestCase):
         data['files'] += [dict(path=p, text=t) for p,t in excluded.items()]
         _, note = render(data)
         self.assertEqual(set(note['assembly']['omitted_parts']), set(excluded))
+
+    def test_repo_author_anonymization_by_owner_type(self):
+        for owner_type, expected in [
+            ('Organization', 'demo Contributors'),
+            ('User', 'ANON_USER_1 Contributors'),
+            (None, 'ANON_USER_1 Contributors'),
+            ('Unknown', 'ANON_USER_1 Contributors'),
+        ]:
+            with self.subTest(owner_type=owner_type):
+                data = material(project='demo/cache', text='// by @alice\nprint(1)\n')
+                if owner_type is not None:
+                    data['owner_type'] = owner_type
+                text, note = render(data)
+                self.assertEqual(note['author'], expected)
+                self.assertEqual(note['source'], f"GitHub: demo/cache ({data['sha'][:12]}) 仓库级序列")
+                self.assertEqual(note['url'], f"https://github.com/demo/cache/tree/{data['sha']}")
+                self.assertTrue(text.startswith('# 仓库: demo/cache\n'))
 
     def test_incomplete_mismatched_or_private_source(self):
         for key, val in [('channel','Other'), ('native_key','pull/44'), ('project','other/project'),
@@ -215,3 +268,140 @@ class PullRequestTests(unittest.TestCase):
               ('modified','@@...\n-x y\n+x    y', 'whitespace'), ('modified','@@...\n-a\n+b\n+c','tiny'),
               ('modified','@@...\n-a\n+b\n+c\n+d','substantive')]:
             self.assertEqual(change_kind(status, diff), expected)
+
+    def test_trivial_pr_rejects_four_invalid_categories(self):
+        # 1. Pure whitespace diff
+        data = material('pr')
+        data['commits'][0]['patches'][0]['diff'] = (
+            'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n'
+            '@@ -1 +1 @@\n-print( 1 )\n+print(1)\n'
+        )
+        with self.assertRaisesRegex(AssemblyRejected, 'trivial_whitespace_or_empty'):
+            render(data)
+
+        # 2. Empty net change after revert (data['files'] empty while commit touched file)
+        data = material('pr')
+        data['files'] = []
+        data['commits'][0]['patches'][0].update(before='1' * 40, after='1' * 40)
+        with self.assertRaisesRegex(AssemblyRejected, 'empty_net_change'):
+            render(data)
+
+        # 3a. Bot dependency bump PR
+        data = material('pr')
+        data['author'] = 'dependabot[bot]'
+        data['title'] = 'build(deps): bump requests from 2.31.0 to 2.32.0'
+        data['files'] = [dict(path='pyproject.toml', text='version = "1.0"\n', blob='b' * 40, size=16)]
+        data['commits'][0]['patches'] = [dict(
+            path='pyproject.toml', status='modified',
+            diff='diff --git a/pyproject.toml b/pyproject.toml\n--- a/pyproject.toml\n+++ b/pyproject.toml\n'
+                 '@@ -1 +1 @@\n-requests==2.31.0\n+requests==2.32.0\n',
+        )]
+        with self.assertRaisesRegex(AssemblyRejected, 'bot_dependency_or_release'):
+            render(data)
+
+        # 3b. Human release version PR touching only manifest + changelog
+        data = material('pr')
+        data['author'] = 'maintainer'
+        data['title'] = 'release version 3.1.4'
+        data['files'] = [
+            dict(path='CHANGES.rst', text='Version 3.1.4\n', blob='b' * 40, size=14),
+            dict(path='pyproject.toml', text='version = "3.1.4"\n', blob='c' * 40, size=18),
+        ]
+        data['commits'][0]['patches'] = [
+            dict(path='CHANGES.rst', status='modified',
+                 diff='diff --git a/CHANGES.rst b/CHANGES.rst\n--- a/CHANGES.rst\n+++ b/CHANGES.rst\n'
+                      '@@ -1 +1 @@\n-Unreleased\n+Released 2026-01-01\n'),
+            dict(path='pyproject.toml', status='modified',
+                 diff='diff --git a/pyproject.toml b/pyproject.toml\n--- a/pyproject.toml\n+++ b/pyproject.toml\n'
+                      '@@ -1 +1 @@\n-version = "3.1.3"\n+version = "3.1.4"\n'),
+        ]
+        with self.assertRaisesRegex(AssemblyRejected, 'release_or_bump_only'):
+            render(data)
+
+        # 4a. Pure comment fix PR
+        data = material('pr')
+        data['title'] = 'chore: fix some comments'
+        data['commits'][0]['patches'][0]['diff'] = (
+            'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n'
+            '@@ -1 +1 @@\n-# old commnt\n+# old comment\n'
+        )
+        with self.assertRaisesRegex(AssemblyRejected, 'trivial_typo_or_comment'):
+            render(data)
+
+        # 4b. Dead link fix in docs
+        data = material('pr')
+        data['title'] = 'docs: fix dead links in guide'
+        data['files'] = [dict(path='docs/guide.md', text='[ok](https://example.org/new)\n', blob='b' * 40, size=30)]
+        data['commits'][0]['patches'] = [dict(
+            path='docs/guide.md', status='modified',
+            diff='diff --git a/docs/guide.md b/docs/guide.md\n--- a/docs/guide.md\n+++ b/docs/guide.md\n'
+                 '@@ -1 +1 @@\n-[old](https://example.org/old)\n+[ok](https://example.org/new)\n',
+        )]
+        with self.assertRaisesRegex(AssemblyRejected, 'trivial_typo_or_comment'):
+            render(data)
+
+    def test_trivial_pr_preserves_tiny_fixes_and_mixed_prs(self):
+        # Tiny 1-2 line source bug/type fix (werkzeug#3070 style)
+        data = material('pr')
+        data['title'] = '`Request.json` property is only `Any`'
+        data['commits'][0]['patches'][0]['diff'] = (
+            'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n'
+            '@@ -1 +1 @@\n-def json(self) -> Any:\n+def json(self) -> t.Any:\n'
+        )
+        _, note = render(data)
+        self.assertEqual(note['assembly']['change_kinds'], {'tiny': 1})
+
+        # Tiny flaky test fix (textual#6223 style)
+        data = material('pr')
+        data['title'] = 'test: fix flaky test_focus_on_click snapshot test'
+        data['commits'][0]['patches'][0]['diff'] = (
+            'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n'
+            '@@ -1 +1 @@\n-await pilot.click()\n+await pilot.click(offset=(1, 1))\n'
+        )
+        render(data)
+
+        # Mixed PR mentioning typos alongside real features/fixes (ripgrep#2663 style)
+        self.assertIsNone(trivial_pr_reason(
+            'rollup: fish shell completions + typos + `--null-data` regression + deb sha256 sum file fix',
+            'BurntSushi',
+            [('docs/rg.1', '@@ -1 +1 @@\n-old\n+new\n')],
+            {'tiny': 1},
+        ))
+
+        # Title says fix comments but diff modifies executable code -> keep
+        self.assertIsNone(trivial_pr_reason(
+            'chore: fix comments',
+            'dev',
+            [('a.py', '@@ -1 +1 @@\n-return x\n+return x + 1\n')],
+            {'tiny': 1},
+        ))
+
+        # Bot PR touching real source code without a pure bump title -> keep
+        self.assertIsNone(trivial_pr_reason(
+            'fix: handle retry timeout',
+            'dependabot[bot]',
+            [('src/client.py', '@@ -1 +1 @@\n-timeout = 1\n+timeout = 5\n')],
+            {'tiny': 1},
+        ))
+
+        # Rust attributes (#[...]) and C preprocessor directives (#define) are NOT comments
+        self.assertIsNone(trivial_pr_reason(
+            'chore: fix some comments',
+            'dev',
+            [('src/lib.rs', '@@ -1 +1 @@\n-#[inline]\n+#[inline(always)]\n')],
+            {'tiny': 1},
+        ))
+        self.assertIsNone(trivial_pr_reason(
+            'chore: fix some comments',
+            'dev',
+            [('src/conf.h', '@@ -1 +1 @@\n-#define LIMIT 10\n+#define LIMIT 20\n')],
+            {'tiny': 1},
+        ))
+
+        # Pure Go doc-comment name alignment (gin#4814 style) -> reject
+        self.assertEqual(trivial_pr_reason(
+            'docs: align function comments with names',
+            'dev',
+            [('render/render_test.go', '@@ -1 +1 @@\n-// Hook MarshalYAML\n+// MarshalYAML returns an error.\n')],
+            {'tiny': 1},
+        ), 'trivial_typo_or_comment')

@@ -237,14 +237,15 @@ class MachineChecks(unittest.TestCase):
             self.hold('additional_license_review', rights=filled.encode(), text=APACHE_HEADER + CODE,
                       proof_updates={'license_paths': ['LICENSE', 'src/LICENSE']},
                       extra_licenses=[dict(path='src/LICENSE', text=filled.replace('Example Author', 'Another Author'))])
-            for value in ('Copyright Example Author', 'Copyright 2025', 'Copyright 2025 Restricted Use',
+            for value in ('Copyright Example Author under exclusive terms', 'Copyright 2025', 'Copyright 2025 Restricted Use',
                           'Copyright 2025 Confidential Material', 'Copyright 2025 Extra Fees',
                           holder + '. Additional terms apply.',
                           holder + '\nCopyright 2024 Another Holder'):
                 self.hold('license_unconfirmed', rights=root.replace(placeholder, value).encode())
-            for valid_holder in (holder + ' <user@example.org>', 'Copyright 2025 张三'):
+            for valid_holder in (holder + ' <user@example.org>', 'Copyright 2025 张三', 'Copyright Example Author'):
                 res = evaluate(rights=root.replace(placeholder, valid_holder).encode(), text=APACHE_HEADER + CODE)
                 self.assertTrue(res['passed'], (valid_holder, res))
+                self.hold('attribution_missing', rights=root.replace(placeholder, valid_holder).encode())
             for changed in (filled.replace('Complete fixture terms.', ''), filled.split('Licensed under')[0],
                             filled + 'No redistribution.'):
                 self.hold('license_unconfirmed', rights=changed.encode())

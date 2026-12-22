@@ -308,7 +308,7 @@ class DeliveryReviewTests(unittest.TestCase):
         meta = json.loads(path.read_text())['meta']
         self.assertIsNone(meta['public_date'])
         self.assertIs(meta['vuln_related'], False)
-        self.assertEqual(meta['author'], 'fixtures Contributors')
+        self.assertEqual(meta['author'], 'ANON_USER_1 Contributors')
         with self.assertRaises(ValueError):
             self.store.set_metadata(item_id, author='Changed', reviewer='fixture', basis='Changed')
         self.assertEqual(verify_delivery(self.store, self.batch_name('delivery'), self.counter)['rows'], 1)

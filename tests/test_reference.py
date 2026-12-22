@@ -75,10 +75,22 @@ class ReferenceContract(unittest.TestCase):
 @unittest.skipUnless((PACK/'pipeline/gate.py').is_file() and TOKENIZER.is_file(), 'local customer checks')
 @patch.dict(os.environ, DATACOLLECT_REFERENCE_PACK=str(PACK), QWEN_TOKENIZER=str(TOKENIZER))
 class CustomerExamples(unittest.TestCase):
+    def test_internal_language_exception_never_publishes_customer_copy(self):
+        share = reference_delivery.delivery.language_share_report({'Python': 1, 'Markdown': 4})
+        self.assertTrue(share['all_denom_passed'])
+        self.assertFalse(share['programming_denom_passed'])
+        with TemporaryDirectory() as tmp, patch.object(reference_delivery.delivery, 'verify_delivery',
+                return_value={'language_share': share}), patch.object(reference_delivery.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'programming_only:Python=1/1'):
+                reference_delivery.export(None, 'fixture', tmp)
+            run.assert_not_called()
+            self.assertFalse((Path(tmp) / reference_delivery.DATASET).exists())
+
     def test_status_change_during_reference_verification_prevents_publication(self):
         from unittest.mock import Mock
         with TemporaryDirectory() as tmp, patch.object(reference_delivery.delivery, 'verify_delivery',
-                return_value={'rows': 1}), patch.object(reference_delivery, 'documents', return_value=[]), \
+                return_value={'rows': 2, 'language_share': {'passed': True}}), \
+                patch.object(reference_delivery, 'documents', return_value=[]), \
                 patch.object(reference_delivery.subprocess, 'run',
                              return_value=Mock(returncode=0, stdout='', stderr='')) as run, \
                 patch.object(reference_delivery.delivery, 'batch_row', return_value={'status': 'correction_required'}):

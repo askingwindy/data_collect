@@ -81,11 +81,16 @@ class History:
         return []
 
 
-def candidates(store, limit, *, shards=1, shard=0):
+def candidates(store, limit, *, shards=1, shard=0, finalize_only=False):
     """Skip open relations and processed rows before reading any large object."""
     if not 0 <= shard < shards:
         raise ValueError('Expected a shard index in [0, shards)')
-    partition = 'AND MOD(c.source_id,%s)=%s ' if shards > 1 else ''
+    partition = 'AND MOD(c.item_id,%s)=%s ' if shards > 1 else ''
+    prescreen = (
+        "AND EXISTS (SELECT 1 FROM data_review r WHERE r.item_id=c.item_id AND r.text_id=c.text_id "
+        "AND r.check_name='machine_screen' AND r.result='passed') "
+        if finalize_only else ''
+    )
     return [r['item_id'] for r in store.query(
         "SELECT c.item_id FROM data_candidate c JOIN data_text t USING(text_id) "
         "WHERE c.kind IN ('repo','pr') AND c.status='pending_review' AND t.content_status='pending_review' AND t.dedup_state='checked' "
@@ -93,8 +98,9 @@ def candidates(store, limit, *, shards=1, shard=0):
         "AND NOT EXISTS (SELECT 1 FROM data_pair_review_task p WHERE p.text_id_a=t.text_id AND p.status<>'done') "
         "AND NOT EXISTS (SELECT 1 FROM data_pair_review_task p WHERE p.text_id_b=t.text_id AND p.status<>'done') "
         "AND NOT EXISTS (SELECT 1 FROM data_review r WHERE r.item_id=c.item_id AND r.text_id=c.text_id "
-        "AND r.check_name IN ('independent_quality','machine_screen','human_quality','human_license')) "
-        f"{partition}ORDER BY c.item_id LIMIT %s", (shards, shard, limit) if partition else (limit,))]
+        "AND (r.check_name IN ('independent_quality','human_quality','human_license') "
+        "OR (r.check_name='machine_screen' AND r.result<>'passed'))) "
+        f"{prescreen}{partition}ORDER BY c.item_id LIMIT %s", (shards, shard, limit) if partition else (limit,))]
 
 
 def suspend_blocked(store):
@@ -138,27 +144,105 @@ def suspend_blocked(store):
 
 def _source_unchanged(store, source, recheck):
     row = store.items([source['item_id']])[0]
-    if (selection.binding(row) != selection.binding(source) or row['status'] != 'pending_review'
+    statuses = ('pending_review', 'quality_rejected') if recheck else ('pending_review',)
+    if (selection.binding(row) != selection.binding(source) or row['status'] not in statuses
             or store.query('SELECT item_id FROM data_selection WHERE text_id=%s', (row['text_id'],))):
         raise selection.QualityHoldError('Source no longer awaiting machine review')
-    decisions = store.query("SELECT check_name FROM data_review WHERE item_id=%s AND text_id=%s "
+    decisions = store.query("SELECT check_name,result FROM data_review WHERE item_id=%s AND text_id=%s "
                             "AND check_name IN ('independent_quality','human_quality','human_license','machine_screen') "
-                            "ORDER BY review_id DESC", (row['item_id'],row['text_id']))
-    if any(r['check_name'] != 'machine_screen' for r in decisions) or (decisions and not recheck):
+                            "ORDER BY review_id DESC", (row['item_id'], row['text_id']))
+    if any(r['check_name'] != 'machine_screen' for r in decisions):
+        raise selection.QualityHoldError('Separate decision already recorded')
+    screens = [r for r in decisions if r['check_name'] == 'machine_screen']
+    if screens and not recheck and screens[0]['result'] != 'passed':
         raise selection.QualityHoldError('Separate decision already recorded')
 
 
-def review_one(store, item, history, counter, *, apply=False, recheck=False):
-    from .machine_checks import assess
+def _latest_pre_screen(store, source, replay):
+    """Return validated collector-side machine_screen/passed proof, or None."""
+    rows = store.query(
+        "SELECT review_id,result,reason FROM data_review WHERE item_id=%s AND text_id=%s "
+        "AND check_name='machine_screen' ORDER BY review_id DESC LIMIT 1",
+        (source['item_id'], source['text_id']))
+    if not rows or rows[0]['result'] != 'passed':
+        return None
+    try:
+        proof = json.loads(rows[0]['reason'])
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(proof, dict):
+        return None
+    expected_sha = source['text_sha256'].hex() if isinstance(source.get('text_sha256'), (bytes, bytearray)) else source.get('text_sha256')
+    if (proof.get('passed') is not True
+            or proof.get('reasons')
+            or proof.get('rights_sha256') != replay.boundary['rights_sha256']
+            or (proof.get('text_sha256') and proof['text_sha256'] != expected_sha)):
+        return None
+    return proof
 
+
+def review_one(store, item, history, counter, *, apply=False, recheck=False, finalize_only=False):
     sources = store.items([item])
     if not sources:
         return dict(item_id=item, status='not_found')
     source = sources[0]
-    if not source['text_id'] or source['status'] != 'pending_review':
+    statuses = ('pending_review', 'quality_rejected') if recheck else ('pending_review',)
+    if not source['text_id'] or source['status'] not in statuses:
         return dict(item_id=item, status='ineligible')
     _source_unchanged(store, source, recheck)
-    replay = selection.check_eligibility(store, source, require_fresh_quality=False)
+    if recheck and source.get('dedup_state') == 'pending':
+        from types import SimpleNamespace
+        from .objects import text_key
+        body_bytes = store.objects.read(source['text_location'])
+        digest = sha256(body_bytes).digest()
+        if (digest != source['text_sha256'] or source['text_location'] != text_key(digest)
+                or len(body_bytes) != source['text_bytes']):
+            raise selection.QualityHoldError('Stored text changed')
+        rights_bytes = store.objects.read(source['rights_location'])
+        boundary = selection.checked_boundary(source, rights_bytes)
+        replay = SimpleNamespace(
+            text=body_bytes.decode('utf-8'),
+            rights=rights_bytes,
+            note=json.loads(source['processing_note'] or '{}'),
+            boundary=boundary,
+        )
+    else:
+        replay = selection.check_eligibility(store, source, require_fresh_quality=False)
+
+    # Zero-ScanCode fast path: trust verified collector-side machine_screen/passed evidence.
+    if not recheck:
+        pre_proof = _latest_pre_screen(store, source, replay)
+        if pre_proof is not None:
+            hits = history.matches(source, replay.text)
+            proof = dict(pre_proof)
+            if hits:
+                proof['reasons'] = list(proof.get('reasons') or []) + [
+                    'historical_exact' if hits == ['exact'] else 'historical_pair']
+            proof.update(item_id=item, text_id=source['text_id'], rights_sha256=replay.boundary['rights_sha256'],
+                         historical_documents=history.counts, historical_hits=hits,
+                         passed=proof.get('passed') is True and not proof.get('reasons'))
+            result = dict(item_id=item, text_id=source['text_id'], reasons=proof['reasons'],
+                          status='would_select' if proof['passed'] else 'needs_review')
+            if not apply:
+                return result
+            if not proof['passed']:
+                with transaction(store):
+                    store.query('SELECT item_id FROM data_candidate WHERE item_id=%s FOR UPDATE', (item,))
+                    _source_unchanged(store, source, recheck)
+                    result['status'] = 'needs_review'
+                    result['review_id'] = store.event(item, 'machine_screen', 'needs_review',
+                                                      json.dumps(proof, ensure_ascii=False))
+                return result
+            outcome = selection.record_quality(
+                store, item, 'passed', 'machine_checks', 'Automated source, content, license and duplication checks',
+                counter, review_precondition=lambda: _source_unchanged(store, source, recheck),
+                machine_evidence=proof, checked=replay)
+            return dict(result, **outcome, status='selected' if outcome['selected_item_id'] == item else 'reviewed')
+        if finalize_only:
+            return dict(item_id=item, text_id=source['text_id'], status='blocked', reasons=['pre_screen_required'])
+
+    from .machine_checks import assess
+
     raw = store.objects.read(source['raw_location'])
     if len(raw) != source['expected_bytes'] or sha256(raw).hexdigest() != replay.boundary['raw_sha256']:
         raise selection.QualityHoldError('Original material changed')
@@ -193,6 +277,32 @@ def review_one(store, item, history, counter, *, apply=False, recheck=False):
             result['status'] = 'rejected' if outcome == 'rejected' else 'needs_review'
             result['review_id'] = store.event(item, 'machine_screen', outcome,
                                               json.dumps(proof, ensure_ascii=False))
+            if outcome == 'rejected':
+                # Reject this source only. Another independently licensed source
+                # may legitimately share its exact text.
+                store.execute("UPDATE data_candidate SET status='quality_rejected',reason='machine_screen: rejected' "
+                              "WHERE item_id=%s", (item,))
+            elif source['status'] == 'quality_rejected':
+                store.execute("UPDATE data_candidate SET status='pending_review',reason='machine_screen: needs_review' "
+                              "WHERE item_id=%s", (item,))
+        return result
+    if recheck and source.get('dedup_state') == 'pending':
+        # Never bypass central dedup on a previously un-buffered text. Record
+        # machine_screen/passed, enqueue its signature, and let merge + finalize run.
+        sig_blob = signature(replay.text, source['primary_language'])
+        expected_sha = source['text_sha256'].hex() if isinstance(source.get('text_sha256'), (bytes, bytearray)) else source.get('text_sha256')
+        proof['text_sha256'] = expected_sha
+        with transaction(store):
+            store.query('SELECT item_id FROM data_candidate WHERE item_id=%s FOR UPDATE', (item,))
+            _source_unchanged(store, source, recheck)
+            store.execute('INSERT IGNORE INTO data_text_signature(text_id,sig_blob) VALUES(%s,%s)',
+                          (source['text_id'], sig_blob))
+            result['review_id'] = store.event(item, 'machine_screen', 'passed',
+                                              json.dumps(proof, ensure_ascii=False))
+            if source['status'] == 'quality_rejected':
+                store.execute("UPDATE data_candidate SET status='pending_review',reason='machine_screen: passed' "
+                              "WHERE item_id=%s", (item,))
+            result['status'] = 'queued_for_dedup'
         return result
     outcome = selection.record_quality(
         store, item, 'passed', 'machine_checks', 'Automated source, content, license and duplication checks',
@@ -202,18 +312,21 @@ def review_one(store, item, history, counter, *, apply=False, recheck=False):
 
 
 def run_batch(store, history, counter, stop, *, apply=False, items=None, limit=100, recheck=False,
-              shards=1, shard=0):
+              shards=1, shard=0, finalize_only=False):
     if (recheck and items is None) or (items is not None and (shard or shards != 1)) or not 0 <= shard < shards:
         raise ValueError('Rechecks require explicit items. Only queue scans can use shards.')
+    if recheck and finalize_only:
+        raise ValueError('Cannot combine --recheck with --finalize-only.')
     # Explicit rechecks must not suspend selections in unrelated historical batches.
     removed = suspend_blocked(store) if apply and not recheck else 0
-    ids = candidates(store, limit, shards=shards, shard=shard) if items is None else items
+    ids = candidates(store, limit, shards=shards, shard=shard, finalize_only=finalize_only) if items is None else items
     rows = []
     for item in ids:
         if stop.is_set():
             break
         try:
-            result = review_one(store, item, history, counter, apply=apply, recheck=recheck)
+            result = review_one(store, item, history, counter, apply=apply, recheck=recheck,
+                                finalize_only=finalize_only)
         except (selection.QualityHoldError, FileNotFoundError, ValueError) as exc:
             result = dict(item_id=item, status='blocked', error=type(exc).__name__)
             if apply and items is None:

@@ -17,6 +17,7 @@ from datacollect.pipeline import _process, fetch
 from datacollect.github_native import candidate
 from datacollect.resources import ResourceLimitError
 from datacollect.signature_index import stage
+from datacollect.source_filter import Mentions
 from datacollect.signatures import overlap, words, SIGNATURE_TAG
 from datacollect.text import find_pii_candidates
 from tests.assembly_fixtures import material, row_for
@@ -26,6 +27,26 @@ LICENSES = Path(__file__).parent / 'fixtures' / 'licenses'
 
 
 class LocalFixes(unittest.TestCase):
+    def test_python_svg_font_face_patch_only_exempts_real_style_rules(self):
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"><style>\n    @font-face { font-family: "Demo"; }\n    @font-face { font-weight: bold; }</style></svg>\n'
+        safe = 'EXPECTED_SVG = ' + repr(svg)
+        checks = [(safe, False), ('EXPECTED_SVG = ' + repr(svg.replace('@font-face {', '@font-face-helper {')), True),
+                  ('EXPECTED_SVG = ' + repr(svg.replace('<style>', '<text>')), True),
+                  ('EXPECTED_SVG = ' + repr(svg.replace('</svg>', '<text>@actual_user</text></svg>')), True),
+                  ('EXPECTED_SVG = ' + repr(svg.replace('</svg>', '<text>@font-face</text></svg>')), True),
+                  ('EXPECTED_SVG = ' + repr(svg.replace('@font-face {', '/* @font-face { */')), True),
+                  ('EXPECTED_SVG = ' + repr(svg.replace('@font-face {', 'content: "@font-face {";')), True),
+                  ('EXPECTED_SVG = ' + repr(svg).rstrip("'"), True),
+                  ('message = "Ask @font-face { for help"', True),
+                  (safe + '; account = "@actual_user"', True),
+                  (safe + '; account = "@font-face"', True)]
+        for line, review in checks:
+            with self.subTest(line=line):
+                mentions = Mentions('demo/cache')
+                diff = '@@ -1 +1 @@\n+' + line + '\n'
+                self.assertEqual(mentions.patch('tests/test_console.py', diff), diff)
+                self.assertEqual(mentions.review_required, review)
+
     def test_asset_path_in_any_directory_and_real_email_stays_blocked(self):
         data = material()
         data['files'].append(dict(path='ui/icons/icon-20@2x.png', size=100, why='asset'))

@@ -68,13 +68,26 @@ class PreScreenTests(unittest.TestCase):
         self.assertEqual(r_def['status'], 'pending_review')
         self.assertEqual(r_def['reason'], 'machine_screen: needs_review')
 
+        # Default mode: ONLY passed writes raw/, rights/, text/ and data_text/data_text_signature.
+        self.assertIsNotNone(r_pass['raw_location'])
+        self.assertIsNotNone(r_pass['text_id'])
+        self.assertIsNone(r_rej['raw_location'])
+        self.assertIsNone(r_rej['rights_location'])
+        self.assertIsNone(r_rej['text_id'])
+        self.assertIsNone(r_def['raw_location'])
+        self.assertIsNone(r_def['rights_location'])
+        self.assertIsNone(r_def['text_id'])
+
+        # Rejected/deferred retain boundary_note hashes and token_count in processing_note.
+        self.assertIn('raw_sha256', json.loads(r_rej['boundary_note']))
+        self.assertEqual(json.loads(r_rej['processing_note'])['screened_out']['token_count'], 32500)
+        self.assertEqual(json.loads(r_def['processing_note'])['screened_out']['token_count'], 32500)
+
         note_pass = json.loads(r_pass['processing_note'])
         self.assertIn('pre_screen_s', note_pass['stage_metrics'])
 
         sig_ids = {r['text_id'] for r in self.db.query('SELECT text_id FROM data_text_signature')}
         self.assertEqual(sig_ids, {r_pass['text_id']})
-        self.assertNotIn(r_rej['text_id'], sig_ids)
-        self.assertNotIn(r_def['text_id'], sig_ids)
 
         reviews = {r['item_id']: (r['check_name'], r['result'])
                    for r in self.db.query("SELECT item_id,check_name,result FROM data_review WHERE check_name='machine_screen'")}
@@ -82,9 +95,10 @@ class PreScreenTests(unittest.TestCase):
         self.assertEqual(reviews[i_rej], ('machine_screen', 'rejected'))
         self.assertEqual(reviews[i_def], ('machine_screen', 'needs_review'))
 
-        # Supply report must count deferred/rejected accurately and NOT treat them as pending_merge.
+        # Supply report must count deferred/rejected accurately even with text_id IS NULL.
         report = supply_report.supply_report(self.db)
         total = report['total']
+        self.assertEqual(total['qualified'], 3)
         self.assertEqual(total['machine_deferred'], 1)
         self.assertEqual(total['machine_rejected'], 1)
         self.assertEqual(total['machine_excluded'], 1)
@@ -94,7 +108,8 @@ class PreScreenTests(unittest.TestCase):
         deferred_proof = dict(passed=False, disposition='review', reasons=['license_conflict'],
                               license_family=None, license_scope='multiple', metrics={},
                               license_reference=None, license_attachments=[])
-        _, r1, _ = self._collect('org/first', 10, deferred_proof, body=self.body)
+        with patch.dict(os.environ, DATACOLLECT_RETAIN_NEEDS_REVIEW='1'):
+            _, r1, _ = self._collect('org/first', 10, deferred_proof, body=self.body)
         self.assertEqual(self.db.query('SELECT * FROM data_text_signature'), [])
 
         # Simulate a second source arriving with the exact same text_sha256 that passes pre-screen.
@@ -194,8 +209,10 @@ class PreScreenTests(unittest.TestCase):
                               license_reference=None, license_attachments=[])
         passed_proof = dict(passed=True, disposition='pass', reasons=[], license_family='MIT',
                             license_scope='root', metrics={}, license_reference=None, license_attachments=[])
-        item, row, _ = self._collect('org/recheck', 33, deferred_proof, body=self.body + '# recheck\n')
+        with patch.dict(os.environ, DATACOLLECT_RETAIN_NEEDS_REVIEW='1'):
+            item, row, _ = self._collect('org/recheck', 33, deferred_proof, body=self.body + '# recheck\n')
         self.assertEqual(self.db.query('SELECT * FROM data_text_signature'), [])
+        self.assertIsNotNone(row['raw_location'])
 
         history = machine_review.History([])
         with patch('datacollect.machine_checks.assess', return_value=passed_proof):
@@ -210,6 +227,24 @@ class PreScreenTests(unittest.TestCase):
         with patch('datacollect.machine_checks.assess', side_effect=AssertionError('assess must not run')):
             fin = machine_review.review_one(self.db, item, history, self.counter, apply=True, finalize_only=True)
         self.assertEqual(fin['status'], 'selected')
+
+    def test_deferred_upload_retryable_error_queues_retry_instead_of_failing(self):
+        data = material('pr', 'org/retryable', 77, self.body + '# retry\n')
+        item = self.db.register(candidate('org/retryable', data['sha'], 77))
+        raw = json.dumps(data).encode()
+        passed_proof = dict(passed=True, disposition='pass', reasons=[], license_family='MIT',
+                            license_scope='root', metrics={}, license_reference=None, license_attachments=[])
+        with patch('datacollect.machine_checks.assess', return_value=passed_proof), \
+                patch.object(self.db.objects, 'put', side_effect=TimeoutError('transient upload timeout')):
+            results = pipeline.run(
+                self.db, [item], 'collector-retry', self.counter,
+                lambda store, row: (raw, b'MIT fixture license', dict(sha=data['sha'], license_path='LICENSE')),
+                once=True,
+            )
+        self.assertEqual(results[0]['status'], 'queued')
+        row = self.db.items([item])[0]
+        self.assertEqual(row['status'], 'queued')
+        self.assertIsNone(row['raw_location'])
 
 
 if __name__ == '__main__':

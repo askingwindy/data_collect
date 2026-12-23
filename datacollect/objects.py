@@ -1,13 +1,45 @@
 """Relative object keys shared by dev files and the configured OSS prefix."""
 from contextlib import contextmanager
 from base64 import b64encode
+import gzip
 from hashlib import md5, file_digest
 import json
 from pathlib import Path
 import os
 import tempfile
 
+try:
+    from compression import zstd as _zstd
+except ImportError:
+    _zstd = None
+
 MULTIPART_BYTES = 64 * 1024 * 1024
+COMPRESS_PREFIXES = ('raw/', 'rights/', 'text/', 'pairs/')
+COMPRESS_MIN_BYTES = 256
+ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
+GZIP_MAGIC = b'\x1f\x8b'
+
+
+def _maybe_compress(key, data):
+    if (os.getenv('DATACOLLECT_COMPRESS_OBJECTS', '1') == '0'
+            or not key.startswith(COMPRESS_PREFIXES)
+            or len(data) < COMPRESS_MIN_BYTES):
+        return data
+    if _zstd is not None:
+        packed = _zstd.compress(data)
+    else:
+        packed = gzip.compress(data, compresslevel=6)
+    return packed if len(packed) < len(data) else data
+
+
+def _maybe_decompress(data):
+    if data.startswith(ZSTD_MAGIC):
+        if _zstd is None:
+            raise RuntimeError('zstd-compressed object requires Python compression.zstd')
+        return _zstd.decompress(data)
+    if data.startswith(GZIP_MAGIC):
+        return gzip.decompress(data)
+    return data
 
 
 def content_md5(data):
@@ -69,25 +101,39 @@ class Objects:
     def read(self, key):
         checked(key)
         if self.bucket is None:
-            return (self.root / key).read_bytes()
-        try:
-            return self.bucket.get_object(self.prefix + key).read()
-        except Exception as exc:
-            raise OSError(f'OSS read failed for {key}') from exc
+            raw = (self.root / key).read_bytes()
+        else:
+            try:
+                raw = self.bucket.get_object(self.prefix + key).read()
+            except Exception as exc:
+                raise OSError(f'OSS read failed for {key}') from exc
+        return _maybe_decompress(raw) if key.startswith(COMPRESS_PREFIXES) else raw
 
     def put(self, key, data):
         """Check transport on upload; compare existing bytes only after a name conflict."""
         checked(key)
+        stored = _maybe_compress(key, data)
         if self.bucket is None:
-            from .pipeline import write_once
-            write_once(self.root / key, data)
-            if self.read(key) != data:
-                raise ValueError(f'Object readback differs: {key}')
-            return key
+            target = self.root / key
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.writing-', delete=False) as stream:
+                    temporary = Path(stream.name)
+                    stream.write(stored)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                try:
+                    os.link(temporary, target)
+                except FileExistsError:
+                    pass
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
         else:
             try:
-                self.bucket.put_object(self.prefix + key, data,
-                                       headers={'x-oss-forbid-overwrite': 'true', 'Content-MD5': content_md5(data)})
+                self.bucket.put_object(self.prefix + key, stored,
+                                       headers={'x-oss-forbid-overwrite': 'true', 'Content-MD5': content_md5(stored)})
                 return key
             except Exception as exc:
                 if getattr(exc, 'status', None) != 409:

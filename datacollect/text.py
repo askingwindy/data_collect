@@ -422,7 +422,18 @@ def _pii_spans(value):
             found.append((left, right, category, identity, encoded))
     # Core sensitive credential and unlabelled PII coverage shared by default and reference modes.
     for guard, rx in _SECRET_PATTERNS:
-        if not _secret_guard(guard, decoded, lowered):
+        if isinstance(guard, str):
+            if guard not in decoded:
+                continue
+        elif guard is _SECRET_PATTERNS[3][0]:
+            if not ('ghp_' in decoded or 'gho_' in decoded or 'ghu_' in decoded
+                    or 'ghs_' in decoded or 'ghr_' in decoded):
+                continue
+        elif guard is _SECRET_PATTERNS[9][0]:
+            if not ('secret' in lowered or 'token' in lowered or 'key' in lowered
+                    or 'password' in lowered or 'pwd' in lowered):
+                continue
+        elif not guard.search(decoded):
             continue
         for match in rx.finditer(decoded):
             a, b = match.span()

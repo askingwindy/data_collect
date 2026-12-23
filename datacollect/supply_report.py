@@ -114,16 +114,21 @@ def _candidate(stats, row, attempts, owner, pairs, holds, quality, assignment):
         stats['below_32000'] += 1
         return 'below_32000'
     stats['qualified'] += 1
+    machine_rejected = bool(row.get('_machine_rejected'))
+    excluded = bool(row.get('_excluded_reasons'))
     if not row['text_id']:
+        stats['machine_rejected'] += int(machine_rejected)
+        stats['machine_deferred'] += int(row.get('_machine_deferred', False))
+        stats['machine_excluded'] += int(excluded)
+        if machine_rejected:
+            stats['quality_rejected'] += 1
         return 'screen:' + (row['reason'] or status)
     stats['screen_passed'] += 1
     stats['source_holds'] += len(holds)
     stats['quality_passed'] += quality == 'passed'
-    machine_rejected = bool(row.get('_machine_rejected'))
     stats['quality_rejected'] += quality == 'rejected' or machine_rejected
     if row.get('_rights_issue'):
         stats['rights_issues'][row['_rights_issue']] += 1
-    excluded = bool(row.get('_excluded_reasons'))
     stats['machine_excluded'] += excluded
     if quality is None and not machine_rejected and not excluded and row['content_status'] != 'rejected':
         # Independent quality covers rights on this exact source. No separate permission inferred.
@@ -323,6 +328,15 @@ def _reconcile(store, directory=None):
                     row['_excluded_reasons'] = _excluded_reasons(screen)
                 if assignments[item]['selected'] and (not q or assignments[item]['selected'] != q['review_id']):
                     row['_blocked'] = True
+            else:
+                screens = store.query(
+                    "SELECT review_id,result,reason FROM data_review WHERE item_id=%s "
+                    "AND check_name='machine_screen' ORDER BY review_id DESC LIMIT 1", (item,))
+                screen = screens[0] if screens else None
+                row['_machine_rejected'] = bool(screen and screen['result'] == 'rejected')
+                row['_machine_deferred'] = bool(screen and screen['result'] == 'needs_review')
+                if row['_machine_deferred'] and row['status'] == 'pending_review':
+                    row['_excluded_reasons'] = _excluded_reasons(screen)
         for stats in (total, projects[project], channels[channel], languages[language], lines[kind]):
             stats['discovered'] += 1
             stats['target'] += 1

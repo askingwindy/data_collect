@@ -72,11 +72,12 @@ def reconcile(store, manifest, reference, counter, size, seed):
         try:
             row, = store.items([item])
             target = expected[item]
-            body = (manifest.parent / entry['待核正文']).read_bytes()
+            from datacollect.objects import _maybe_decompress
+            body = _maybe_decompress((manifest.parent / entry['待核正文']).read_bytes())
             if (row['project'] != entry['仓库'] or row['native_key'] != entry['原生键']
                     or int(entry['试验编号']) != target['item_id'] or sha256(body).hexdigest() != target['digest']
-                    or store.objects.read(row['raw_location']) != (manifest.parent / entry['原件']).read_bytes()
-                    or store.objects.read(row['rights_location']) != (manifest.parent / entry['许可原件']).read_bytes()):
+                    or store.objects.read(row['raw_location']) != _maybe_decompress((manifest.parent / entry['原件']).read_bytes())
+                    or store.objects.read(row['rights_location']) != _maybe_decompress((manifest.parent / entry['许可原件']).read_bytes())):
                 raise ValueError('Replay evidence does not match the manifest and original')
             texts[item] = body.decode('utf-8')
             original = row['text_sha256'].hex()

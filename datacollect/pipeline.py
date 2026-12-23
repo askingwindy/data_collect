@@ -270,17 +270,21 @@ def prepare(store, row, text, rights, counter, *, compute_signature=True):
     return status, reason, plan, note
 
 
-def retain(store, row, raw, rights, boundary):
-    item, attempt = row['item_id'], row['attempt_id']
-    raw_key = store.objects.put(f'raw/{item}/{attempt}.bin', raw)
-    rights_key = store.objects.put(f'rights/{item}/{attempt}.txt', rights)
+def build_boundary(row, raw, rights, boundary, *, raw_key=None, rights_key=None):
     url = license_url(row['project'], boundary['sha'], boundary['license_path'])
     boundary.update(project=row['project'], kind=row['kind'], native_key=row['native_key'], url=row['url'],
                     expected_bytes=len(raw), received_bytes=len(raw), rights_location=rights_key,
                     rights_url=url, rights_bytes=len(rights), raw_sha256=sha256(raw).hexdigest(),
                     rights_sha256=sha256(rights).hexdigest(), rights_status='candidate_unreviewed')
-    row['_retained'] = dict(raw_location=raw_key, rights_location=rights_key, expected_bytes=len(raw),
-                            rights_url=url, boundary_note=json.dumps(boundary, ensure_ascii=False))
+    return dict(raw_location=raw_key, rights_location=rights_key, expected_bytes=len(raw),
+                rights_url=url, boundary_note=json.dumps(boundary, ensure_ascii=False))
+
+
+def retain(store, row, raw, rights, boundary):
+    item, attempt = row['item_id'], row['attempt_id']
+    raw_key = store.objects.put(f'raw/{item}/{attempt}.bin', raw)
+    rights_key = store.objects.put(f'rights/{item}/{attempt}.txt', rights)
+    row['_retained'] = build_boundary(row, raw, rights, boundary, raw_key=raw_key, rights_key=rights_key)
 
 
 def process(store, row, counter, fetcher=None, *, pending=(), prime=False):
@@ -313,11 +317,19 @@ def _process(store, row, counter, fetcher, batch_tail):
     fetched = time.perf_counter()
     if row.get('expected_bytes') is not None and len(raw) != row['expected_bytes']:
         raise ValueError('Retained original differs from registered length')
-    if row['kind'] == 'pr' and not fetcher and row.get('raw_location'):
+    pre_screen_enabled = (
+        (fetcher is None and os.getenv('DATACOLLECT_PRE_SCREEN', '1') != '0')
+        or (fetcher is not None and os.getenv('DATACOLLECT_PRE_SCREEN') == '1')
+    )
+    had_retained = bool(row.get('raw_location') and row.get('rights_location'))
+    if row['kind'] == 'pr' and not fetcher and had_retained:
         # fetch() verified both immutable inputs. Only this attempt's traffic changes.
         row['_retained'] = dict(raw_location=row['raw_location'], rights_location=row['rights_location'],
                                 expected_bytes=len(raw), rights_url=row['rights_url'],
                                 boundary_note=json.dumps(boundary, ensure_ascii=False))
+    elif pre_screen_enabled and not had_retained:
+        # Defer all object uploads until build + prepare + pre-screen pass.
+        row['_retained'] = build_boundary(row, raw, rights, boundary)
     else:
         retain(store, row, raw, rights, boundary)
         if row['kind'] == 'pr':
@@ -335,6 +347,7 @@ def _process(store, row, counter, fetcher, batch_tail):
             row['_retained']['boundary_note'] = row['boundary_note'] = json.dumps(boundary, ensure_ascii=False)
             text, note = build(row, raw)
     except AssemblyRejected as exc:
+        del raw
         message = str(exc)
         extra_fields = dict(row['_retained'])
         if 'record_too_big' in message:
@@ -343,10 +356,6 @@ def _process(store, row, counter, fetcher, batch_tail):
             extra_fields['processing_note'] = json.dumps({'trivial_pr_change': True})
         store.finish(row, 'rejected', message, **extra_fields)
         return
-    pre_screen_enabled = (
-        (fetcher is None and os.getenv('DATACOLLECT_PRE_SCREEN', '1') != '0')
-        or (fetcher is not None and os.getenv('DATACOLLECT_PRE_SCREEN') == '1')
-    )
     if not pre_screen_enabled:
         del raw  # Already retained. Release the original before allocating token IDs.
     cleaned = time.perf_counter()
@@ -354,18 +363,19 @@ def _process(store, row, counter, fetcher, batch_tail):
     row.update(metadata)
     status, reason, plan, stats = prepare(store, row, text, rights, counter, compute_signature=not pre_screen_enabled)
     pre_review = None
+    retain_objects = not pre_screen_enabled or had_retained
     if status == 'pending_review' and pre_screen_enabled:
         from .machine_checks import assess
         pre_started = time.perf_counter()
         assess_row = dict(row, token_count=plan['token_count'], **metadata,
                           boundary_note=row['_retained']['boundary_note'])
         proof = assess(assess_row, text, rights, note, raw)
-        del raw
         stats['stage_metrics']['pre_screen_s'] = time.perf_counter() - pre_started
         proof['rights_sha256'] = boundary.get('rights_sha256')
         if plan.get('text_sha256'):
             proof['text_sha256'] = plan['text_sha256'].hex()
         if proof['passed'] is True:
+            retain_objects = True
             pre_review = ('machine_screen', 'passed', proof)
             if not plan.get('sig_blob') and (not plan.get('text_id') or plan.get('dedup_state', 'pending') == 'pending'):
                 sig_started = time.perf_counter()
@@ -374,15 +384,30 @@ def _process(store, row, counter, fetcher, batch_tail):
         elif proof.get('disposition') == 'reject':
             status, reason = 'quality_rejected', 'machine_screen: rejected'
             pre_review = ('machine_screen', 'rejected', proof)
-            plan.pop('sig_blob', None)
+            stats['screened_out'] = dict(text_bytes=plan['text_bytes'], line_breaks=plan['line_breaks'],
+                                         token_count=plan['token_count'])
+            if not retain_objects:
+                plan = None
+            else:
+                plan.pop('sig_blob', None)
         else:
             status, reason = 'pending_review', 'machine_screen: needs_review'
             pre_review = ('machine_screen', 'needs_review', proof)
-            plan.pop('sig_blob', None)
-    elif pre_screen_enabled:
-        del raw
+            if os.getenv('DATACOLLECT_RETAIN_NEEDS_REVIEW', '0') == '1':
+                retain_objects = True
+                plan.pop('sig_blob', None)
+            elif not retain_objects:
+                stats['screened_out'] = dict(text_bytes=plan['text_bytes'], line_breaks=plan['line_breaks'],
+                                             token_count=plan['token_count'])
+                plan = None
+            else:
+                plan.pop('sig_blob', None)
     before = time.perf_counter()
-    if plan and not plan.get('text_id'):
+    if pre_screen_enabled:
+        if retain_objects and not had_retained:
+            retain(store, row, raw, rights, boundary)
+        del raw
+    if retain_objects and plan and not plan.get('text_id'):
         store.objects.put(plan['text_location'], text.encode())
     stats['stage_metrics'].update(fetch_s=fetched-start, clean_s=cleaned-fetched, text_publish_s=time.perf_counter()-before)
     note.update(stats)
@@ -447,7 +472,7 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
                 return results
             except Exception as exc:
                 try:
-                    if not row.get('_retained') and retry_delay(exc, 1) is not None:
+                    if not (row.get('_retained') or {}).get('raw_location') and retry_delay(exc, 1) is not None:
                         superseded = row['item_id'] in download_failed(store, [row], exc)
                     else:
                         extra = dict(row.get('_retained', {}))

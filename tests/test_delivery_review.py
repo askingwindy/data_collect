@@ -145,7 +145,7 @@ class DeliveryReviewTests(unittest.TestCase):
         current = self.store.items([item_id])[0]
         self.assertEqual(self.store.mode, 'dev')
         self.assertIn(current['status'], ('pending_review', 'duplicate'))
-        self.assertEqual((self.directory/current['text_location']).read_text(), build(current, self.store.objects.read(current['raw_location']))[0])
+        self.assertEqual(self.store.objects.read(current['text_location']).decode('utf-8'), build(current, self.store.objects.read(current['raw_location']))[0])
         requests = self.store.query('SELECT requests FROM data_collection_attempt WHERE item_id=%s', (item_id,))
         self.assertEqual([r['requests'] for r in requests], [0])
         if passed:
@@ -172,7 +172,7 @@ class DeliveryReviewTests(unittest.TestCase):
     def rewrite_same_size_body(self, item_id):
         row = self.store.items([item_id])[0]
         path = self.directory/row['text_location']
-        old = path.read_bytes()
+        old = self.store.objects.read(row['text_location'])
         changed = old.replace(b'"alpha"', b'"bravo"')
         self.assertNotEqual(old, changed)
         self.assertEqual(len(old), len(changed))
@@ -600,7 +600,7 @@ class DeliveryReviewTests(unittest.TestCase):
                     self.assertNotIn(row['raw_location'],reasons[-1]['reason'])
                     with self.assertRaisesRegex(ValueError,'No qualified'):
                         self.export(bad,suffix=damage+'-only-bad')
-                self.assertEqual(text_path.read_bytes(),build(row, raw_path.read_bytes())[0].encode())
+                self.assertEqual(self.store.objects.read(row['text_location']), build(row, self.store.objects.read(row['raw_location']))[0].encode())
 
     def test_new_hold_before_locked_validation_skips_only_that_object(self):
         held=self.fixture('late-held.py')
@@ -683,15 +683,17 @@ class DeliveryReviewTests(unittest.TestCase):
             self.assertEqual(clean_call.call_count, 4)
             self.assertEqual(audit(self.store, reversed(ids), self.counter, rate=0.25, seed=92), result)
             bad, good = ids[:2]
-            path = self.directory / self.store.items([bad])[0]['raw_location']
-            original = path.read_bytes()
+            raw_key = self.store.items([bad])[0]['raw_location']
+            path = self.directory / raw_key
+            original_raw = path.read_bytes()
+            plain_raw = self.store.objects.read(raw_key)
             try:
-                path.write_bytes(original.replace(b'alpha', b'bravo'))
+                path.write_bytes(plain_raw.replace(b'alpha', b'bravo'))
                 report = audit(self.store, [bad, good, 99999999999], self.counter)
                 self.assertEqual(report['passed'], 1)
                 self.assertEqual([f['stage'] for f in report['failures']], ['rebuild', 'lookup'])
             finally:
-                path.write_bytes(original)
+                path.write_bytes(original_raw)
 
     def test_equal_length_final_or_rights_change_under_lock_is_skipped(self):
         for changed_path in ('rights_location', 'text_location'):

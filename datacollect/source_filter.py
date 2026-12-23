@@ -114,7 +114,7 @@ def content_reason(path, text, *, patch=False):
         return 'generated'
     if generated_header(path, text) or _GENERATED.search(text[:4096]):
         return 'generated'
-    if path.lower().endswith(('.js', '.mjs', '.cjs', '.css')):
+    if len(text) > 1000 and path.lower().endswith(('.js', '.mjs', '.cjs', '.css')):
         for line in text.split('\n'):
             if len(line) > 1000 and line.count(' ') < len(line) / 10 and (
                     line.count(';') + line.count('{') + line.count('=>') > 15):

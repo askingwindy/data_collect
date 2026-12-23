@@ -258,9 +258,9 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
         </tr>
         <tr>
           <td><b>2～6 号采集机</b><br><small>采集 + 前置机审（共 5 台）</small></td>
-          <td>按仓领取 Repo/PR 任务（同仓限一台机器），复用本地 Git 缓存，完成取件、组装清洗、脱敏、分词；达长（<code>≥32,000</code> Token）后就地运行单件 <code>machine_checks</code>，<b>仅 <code>passed</code> 计算 <code>sig_blob</code> 入签名缓冲</b>，拒收与待核留原件和 <code>data_review</code> 线索但不入 30 桶索引。</td>
+          <td>按仓领取 Repo/PR 任务（同仓限一台机器），复用本地 Git 缓存，完成取件、组装清洗、脱敏、分词；达长（<code>≥32,000</code> Token）后就地运行单件 <code>machine_checks</code>，<b>仅 <code>passed</code> 上传对象存储并计算 <code>sig_blob</code> 入签名缓冲</b>；拒收与默认灰区待核不写 OSS（仅 MySQL 留存摘要与 <code>data_review</code> 线索，可选 <code>DATACOLLECT_RETAIN_NEEDS_REVIEW=1</code>）。</td>
           <td><b>每台 1 个共享常驻</b><br><small><code>--scancode-server --workers 1</code></small></td>
-          <td><code>raw/</code>、<code>rights/</code>、新正文 <code>text/</code> 写 OSS；状态与合规项签名写 1 号机 MySQL。</td>
+          <td><code>raw/</code>、<code>rights/</code>、<code>text/</code>、<code>pairs/</code> 默认透明 <b>zstd 压缩</b>写 OSS（<code>DATACOLLECT_COMPRESS_OBJECTS=1</code>，读取自动兼容明文）。</td>
         </tr>
       </tbody>
     </table>

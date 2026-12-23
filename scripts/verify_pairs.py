@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 import json
+import math
 from pathlib import Path
 import socket
 import os
@@ -20,12 +21,15 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--worker', default=f'{socket.gethostname()}:{os.getpid()}')
     parser.add_argument('--lease-seconds', type=int, default=600)
+    parser.add_argument('--interval', type=float, default=2.0, help='Idle poll wait seconds in --continuous mode')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--continuous', action='store_true')
     mode.add_argument('--max-tasks', type=int, help='Process at most N claims, stopping when idle (default 1)')
     args = parser.parse_args()
     if args.max_tasks is not None and args.max_tasks < 1:
         parser.error('Use a positive task limit')
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        parser.error('Use a positive interval')
     if args.lease_seconds < 1 or not args.worker.strip():
         parser.error('Use a positive lease and a nonempty worker')
     with stop_on_signal() as stop, closing(Store()) as store:
@@ -38,7 +42,7 @@ def main():
                 result['elapsed_ms'] = round((time.perf_counter() - start) * 1000, 3)
                 print(json.dumps(result), flush=True)
             elif args.continuous:
-                stop.wait(2)
+                stop.wait(args.interval)
             else:
                 return
 

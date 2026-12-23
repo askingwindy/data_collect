@@ -33,6 +33,9 @@ SUFFIXES = {ext: lang for lang, exts in _EXTENSIONS.items() for ext in exts.spli
 _NAMES = {'dockerfile': 'Dockerfile', 'makefile': 'Makefile', 'gnumakefile': 'Makefile',
           'cmakelists.txt': 'CMake', 'authors': 'Text', 'contributors': 'Text', 'readme': 'Text', 'kconfig': 'Kconfig'}
 LANGUAGES = set(_EXTENSIONS) | set(_NAMES.values()) | DOCUMENTS
+LANGUAGES.add('V')
+
+_VLANG_FN = re.compile(r'(?m)^\s*(?:pub\s+)?fn\s+[A-Za-z_]\w*\s*\(')
 
 
 def language_category(language):
@@ -44,12 +47,17 @@ def language_category(language):
     return 'programming'
 
 
-def language_for(path):
+def language_for(path, text=None):
     name = PurePosixPath(path).name
     if name.endswith('.C'):
         return 'C++'
     name = name.lower()
-    return _NAMES.get(name) or SUFFIXES.get(PurePosixPath(name).suffix[1:])
+    language = _NAMES.get(name) or SUFFIXES.get(PurePosixPath(name).suffix[1:])
+    if language is None and name.endswith('.v') and text is not None and _VLANG_FN.search(text):
+        # .v is also Verilog/Coq.  V code is characterized here by its fn
+        # declarations; a path-only lookup deliberately stays unclassified.
+        return 'V'
+    return language
 
 
 _ASSETS = set('png jpg jpeg webp gif svg bmp tiff ico avif psd ai pdf eps mp3 wav flac ogg '

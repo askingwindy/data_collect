@@ -133,7 +133,13 @@ def _day(value):
 def _path(path):
     if not path or any(p in ('', '.', '..') for p in path.split('/')) or re.search(r'[\x00-\x1f]', path):
         raise ValueError('Missing or invalid relative file path')
-    if find_pii_candidates(path):
+    # npm/patch-package filenames contain @scope@version and look like an
+    # email to the generic detector.  Only those numeric version tokens are
+    # ignored, and only under a patches/ directory ending in .patch.
+    check_path = path
+    if 'patches' in path.split('/') and path.endswith('.patch'):
+        check_path = re.sub(r'@[A-Za-z0-9_.-]+@\d[A-Za-z0-9_.+-]*', '', path)
+    if find_pii_candidates(check_path):
         raise ValueError('Private file path cannot be represented by a public source URL')
     return path
 
@@ -248,6 +254,8 @@ def _files(data):
             reason = 'oversize'
         if not reason:
             body = normalize(raw)
+            if language is None:
+                language = language_for(path, body)
             reason = content_reason(path, body)
             if language in DOCUMENTS - {'HTML', 'Jupyter Notebook'}:
                 body = clean_prose(body, language=language)
@@ -279,6 +287,11 @@ def _files(data):
             stats['other'] += 1
     if gate and included:
         language, _ = gate.LANGS.dominant([f for _, f in included.values()])
+        if language in ('Verilog', 'Coq') and languages.get('V', 0) == max(languages.values(), default=0):
+            # The supplied ambiguous .v rule checks for Verilog hints first.
+            # V files contain "module" too, so its bytes must win after the
+            # content-aware language_for above.
+            language = 'V'
         return included, skipped, sizes, language, dict(stats)
     language = max(languages, key=lambda name: (languages[name], name), default='Text')
     return included, skipped, sizes, language, dict(stats)

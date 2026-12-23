@@ -14,6 +14,7 @@ from datacollect.machine_checks import _copyright, assess
 from datacollect.pipeline import limit_reason
 from datacollect.repository_licenses import evaluate_spdx, license_hint, scan_license
 from datacollect.source_filter import DOCUMENTS, find_residual_author_names, language_category
+from datacollect.source_filter import language_for
 from datacollect.text import anonymize, find_pii_candidates
 from scripts import reference_delivery, verify_delivery_datatrove
 from tests.assembly_fixtures import material, row_for
@@ -66,6 +67,20 @@ class LicenseSupplementTests(unittest.TestCase):
         fixture = CODE + 'EXAMPLE = "License: SSPL-1.0"\nNO_TRAIN = "prohibits AI model training"\n'
         res_code = evaluate(text=fixture)
         self.assertTrue(res_code['passed'], res_code)
+
+    def test_vlang_is_distinguished_from_verilog_and_coq(self):
+        self.assertEqual(language_for('vlib/v/transform/comptime.v',
+                                      'module transform\nimport os\nfn helper() {}\n'), 'V')
+        self.assertNotEqual(language_for('rtl/top.v', 'module top(input a);\nalways @(*) begin\nendmodule\n'),
+                            'V')
+        self.assertNotEqual(language_for('proof.v', 'Theorem t : True.\nProof.\nQed.\n'), 'V')
+        self.assertIsNone(language_for('rtl/top.v'))
+
+    def test_package_patch_filename_is_not_a_private_email_path(self):
+        self.assertEqual(assembly._path('patches/@vscode__test-cli@0.0.15.patch'),
+                         'patches/@vscode__test-cli@0.0.15.patch')
+        with self.assertRaisesRegex(ValueError, 'Private file path'):
+            assembly._path('tests/fixtures/gpg/user1@gitsecret.io/public.key')
 
     def test_no_training_clause_is_not_dropped_because_it_mentions_an_example(self):
         for line in (

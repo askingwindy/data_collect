@@ -197,7 +197,9 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
 
 <main class="wrap">
 <header id="summary">
-  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-22">2026 年 12 月 22 日 · 1+5 前置机审改造与 30 分钟多进程试跑</time></div>
+  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-23">2026 年 12 月 23 日 · GH Archive 七日供给摸底与小批真网验证</time></div>
+  <p><a href="#gh-archive-1223">GH Archive 七日供给摸底 ↓</a>　168 个完整 UTC 小时有 954,108 个事件、61,522 个有 merged PR 的仓库、83,397 条去重 merged PR lead。按同速 20 天仅约 23.8 万条，是 1,600 万条所需候选的 0.36%～0.60%，供给缺口远大于机器缺口。</p>
+  <p>T7 隔离 MySQL 全量回归 <b>622 项通过</b>；修复两条禁训/受限上下文误放行，补上 V 语言与 npm patch 路径误判。14 仓小批真网验证的 50 个 PR 候选得 18 条入选（36%）、2,351,503 Token；仅为内部试跑，无独立人审或抽检。</p>
   <p><a href="#cluster-roles">1+5 分布式分工与零 ScanCode 终审 ↓</a>　单件 <code>machine_checks</code>（含本机共享 ScanCode）已前置至 2～6 号采集机（达长后、签名入队前），1 号机 <code>--finalize-only</code> 彻底零 ScanCode 运行。全量隔离 MySQL 回归 <b>596 项通过</b>；本机 30 分钟隔离多进程试跑累计处理 <b>6,410 件（3.50 件/秒）</b>、零内存泄漏（<a href="项目进度.md#三十分钟多进程后端试跑">试跑数据与优化方向 ↗</a>）。</p>
   <p><a href="#concurrency">4 和 8 进程实采 ↓</a>　160 件 PR，38 条内部回读。按两项重合指标排除后试算留 16 条。<a href="#capacity">40 天交付缺口 ↓</a>　按本批成本和速度，现有额度和六机设想均不足以支撑 1,600 万条。</p>
   <p><a href="#local-ready">第一步 · 单机复验 ↓</a>　574 项回归通过，固定批 24 条与上轮文件一致。<a href="代码修改与量产收敛清单.md#当前交付顺序">第二步 · 量产策略与部署 ↗</a>　待服务器信息。未启动云端任务。</p>
@@ -1030,6 +1032,15 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
 <section id="issues">
   <h2><span>05</span>当前进度与实测验证</h2>
+  <h3 id="gh-archive-1223">GH Archive 七日供给摸底与小批真网验证 <em>2026-12-23 · T7 独立空间</em></h3>
+  <p>用 GH Archive 2026-12-16 至 22 的 168 个完整 UTC 小时、809 MB 原始小时文件离线解析，零 GitHub API。原始包、逐小时 SHA-256、状态位图、小时清单与排序候选全部保存在 <code>/Volumes/T7/DataCollect/discovery/gharchive/</code>，可直接复用。<a href="项目进度.md#代码误放行修复t7-迁移gh-archive-七日摸底与小批真网验证">本轮记录 ↗</a></p>
+  <dl>
+    <div><dt>七日供给流量</dt><dd>954,108 个事件、241,316 个去重仓库、61,522 个有 merged PR 的仓库、83,397 条去重 merged PR lead。只有 11 个仓库 ≥50 条 merged PR；前 1,000 仓只占 11.7%。</dd></div>
+    <div><dt>与 20 天目标的量级</dt><dd>按同速 20 天约 23.8 万条 merged PR，是 1,600 万条所需 4,000 万～6,670 万候选的 0.36%～0.60%，差 168～280 倍；这些仍未过许可、长度、质量和排重。该数是 PR 主线一周流量，不是全历史或整仓供给的最终结论。</dd></div>
+    <div><dt>小批真网验证</dt><dd>10 个 PR 仓 + 4 个整仓：50 个 PR 候选得 18 条入选（36%）、2,351,503 Token；54 个候选共 18 入选、30 待核、20 拒绝、1 质量拒绝、3 失败。32 次 GraphQL 请求、30 点已计价、2 点未知；无独立人审/抽检。</dd></div>
+    <div><dt>本轮代码修复</dt><dd>含 <code>fixture</code>/<code>for example</code> 的禁训条款不再整行跳过；受限关键文件被省略会触发上下文复核；<code>--all-pairs</code> 改为小批显式选项；.v 内容识别区分 V / Verilog / Coq；npm patch 文件名不再误判为邮箱路径。T7 隔离 MySQL 全量回归 622 项通过。</dd></div>
+  </dl>
+  <p>vlang 3 条在修复前标成 Verilog，当前试跑包只能作发现缺陷的证据，不得按最终语言分布引用；语言修正后需重跑。原 dev 未改，没有正式入选、提交或验收。常驻 agent 挖掘需待重跑及净增、点耗稳定后启动。</p>
   <h3 id="concurrency">四进程与八进程实采 <em>2026-12-22 · 本机独立库</em></h3>
   <p>每条线先跑 4 个采集进程，退出后再跑 8 个。两个 PR 组来自同八仓第二页，相邻名次分组，每仓每组 10 件。共 160 个不同编号，各领取一次。<a href="项目进度.md#四进程与八进程实采">漏斗与证据 ↗</a>　<a href="运行手册.md#单机并发验证">运行方法 ↗</a></p>
   <dl>

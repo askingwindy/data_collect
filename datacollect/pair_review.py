@@ -2,10 +2,29 @@
 from contextlib import contextmanager
 from hashlib import sha256
 import json
+import random
+import time
+
+import pymysql
 
 from .objects import pair_key, text_key
 from .store import TaskOwnershipError
 from .signatures import direct_decisions, exempt_group, overlap
+
+
+def _is_lock_retryable(exc):
+    return (isinstance(exc, pymysql.err.OperationalError)
+            and bool(exc.args) and exc.args[0] in (1213, 1205))
+
+
+def _with_deadlock_retry(fn, max_attempts=5, base_delay=0.02):
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            if not _is_lock_retryable(exc) or attempt + 1 >= max_attempts:
+                raise
+            time.sleep(base_delay * (2 ** attempt) * (0.5 + random.random() * 0.5))
 
 
 class InvalidBody(ValueError):
@@ -27,22 +46,24 @@ def claim(store, worker, lease_seconds=600):
     if not worker.strip() or lease_seconds < 1:
         raise ValueError('Expected worker and positive lease')
     # Wait for the index writer to publish both texts and their complete neighbourhood.
-    with transaction(store):
-        for status, due in (('running_cpu', 'lease_until'), ('queued_cpu', 'next_run_at')):
-            rows = store.query(
-                f"SELECT * FROM data_pair_review_task WHERE status=%s AND {due}<=NOW(6) "
-                "AND NOT EXISTS (SELECT 1 FROM data_text t WHERE t.text_id IN (text_id_a,text_id_b) "
-                "AND t.dedup_state='pending') "
-                f"ORDER BY {due},task_id LIMIT 1 FOR UPDATE SKIP LOCKED", (status,))
-            if rows:
-                break
-        if not rows:
-            return None
-        task = rows[0]
-        store.execute("UPDATE data_pair_review_task SET status=%s,worker=%s,attempt_no=attempt_no+1,"
-                      "lease_until=TIMESTAMPADD(SECOND,%s,NOW(6)) WHERE task_id=%s",
-                      ('running_cpu', worker, lease_seconds, task['task_id']))
-        return store.query('SELECT * FROM data_pair_review_task WHERE task_id=%s', (task['task_id'],))[0]
+    def _claim():
+        with transaction(store):
+            for status, due in (('running_cpu', 'lease_until'), ('queued_cpu', 'next_run_at')):
+                rows = store.query(
+                    f"SELECT * FROM data_pair_review_task WHERE status=%s AND {due}<=NOW(6) "
+                    "AND NOT EXISTS (SELECT 1 FROM data_text t WHERE t.text_id IN (text_id_a,text_id_b) "
+                    "AND t.dedup_state='pending') "
+                    f"ORDER BY {due},task_id LIMIT 1 FOR UPDATE SKIP LOCKED", (status,))
+                if rows:
+                    break
+            if not rows:
+                return None
+            task = rows[0]
+            store.execute("UPDATE data_pair_review_task SET status=%s,worker=%s,attempt_no=attempt_no+1,"
+                          "lease_until=TIMESTAMPADD(SECOND,%s,NOW(6)) WHERE task_id=%s",
+                          ('running_cpu', worker, lease_seconds, task['task_id']))
+            return store.query('SELECT * FROM data_pair_review_task WHERE task_id=%s', (task['task_id'],))[0]
+    return _with_deadlock_retry(_claim)
 
 
 def evidence(store, task):
@@ -105,11 +126,13 @@ def open_pair(store, number):
 def retry(store, task, error):
     delay = min(3600, 30 * 2 ** min(task['attempt_no'] - 1, 7))
     message = f'{type(error).__name__}: {str(error)[:500]}'
-    with transaction(store):
-        require_current(store, task)
-        store.execute("UPDATE data_pair_review_task SET status=%s,lease_until=NULL,last_error=%s,"
-                      "next_run_at=TIMESTAMPADD(SECOND,%s,NOW(6)) WHERE task_id=%s",
-                      ('queued_cpu', message, delay, task['task_id']))
+    def _retry():
+        with transaction(store):
+            require_current(store, task)
+            store.execute("UPDATE data_pair_review_task SET status=%s,lease_until=NULL,last_error=%s,"
+                          "next_run_at=TIMESTAMPADD(SECOND,%s,NOW(6)) WHERE task_id=%s",
+                          ('queued_cpu', message, delay, task['task_id']))
+    _with_deadlock_retry(_retry)
 
 
 def original(store, task, side):
@@ -234,27 +257,30 @@ def _whole_pair(store, task, left, right):
     digest = sha256(raw).digest()
     require_current(store, task, lock=False)
     key = store.objects.put(pair_key(a, b, digest), raw)
-    with transaction(store):
-        check_hashes(store, task, lock=True)
-        require_current(store, task)
-        from .dedup import _sources
-        aliases = _sources(store, (a, b))
-        exempt = exempt_group((aliases[a], aliases[b]))
-        status = 'verified' if metrics['duplicate'] and not exempt else 'done'
-        store.execute('UPDATE data_pair_review_task SET evidence_key=%s,evidence_sha256=%s,status=%s,'
-                      'lease_until=NULL WHERE task_id=%s', (key, digest, status, task['task_id']))
-        decision = 'same_project_pr' if exempt else 'duplicate' if metrics['duplicate'] else 'independent'
-        reason = dict(task_id=task['task_id'], evidence_key=key, whole_text=metrics)
-        review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
-                               "VALUES(%s,%s,'pair_overlap',%s,%s)", (a, b, decision, json.dumps(reason)))
-        if status == 'done':
-            finish(store, task, review, hold=False)
-            # Independent edges do not connect two sets of duplicate decisions.
-            rejected = _settle(store, [a]) | _settle(store, [b])
-        else:
-            rejected = _settle(store, [a, b])
-            status = store.query('SELECT status FROM data_pair_review_task WHERE task_id=%s',
-                                 (task['task_id'],))[0]['status']
+    def _commit():
+        with transaction(store):
+            check_hashes(store, task, lock=True)
+            require_current(store, task)
+            from .dedup import _sources
+            aliases = _sources(store, (a, b))
+            exempt = exempt_group((aliases[a], aliases[b]))
+            status = 'verified' if metrics['duplicate'] and not exempt else 'done'
+            store.execute('UPDATE data_pair_review_task SET evidence_key=%s,evidence_sha256=%s,status=%s,'
+                          'lease_until=NULL WHERE task_id=%s', (key, digest, status, task['task_id']))
+            decision = 'same_project_pr' if exempt else 'duplicate' if metrics['duplicate'] else 'independent'
+            reason = dict(task_id=task['task_id'], evidence_key=key, whole_text=metrics)
+            review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
+                                   "VALUES(%s,%s,'pair_overlap',%s,%s)", (a, b, decision, json.dumps(reason)))
+            if status == 'done':
+                finish(store, task, review, hold=False)
+                # Independent edges do not connect two sets of duplicate decisions.
+                rejected = _settle(store, [a]) | _settle(store, [b])
+            else:
+                rejected = _settle(store, [a, b])
+                status = store.query('SELECT status FROM data_pair_review_task WHERE task_id=%s',
+                                     (task['task_id'],))[0]['status']
+            return status, decision, rejected
+    status, decision, rejected = _with_deadlock_retry(_commit)
     return dict(status=status, decision=decision, whole_text=metrics, rejected=rejected)
 
 
@@ -271,15 +297,18 @@ def verify_one(store, worker, lease_seconds=600):
             raise
         except InvalidBody as exc:
             ids = (task['text_id_a'], task['text_id_b'])
-            with transaction(store):
-                store.query("SELECT text_id FROM data_text WHERE text_id IN (%s,%s) ORDER BY text_id FOR UPDATE", ids)
-                require_current(store, task)
-                review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
-                                       "VALUES(%s,%s,'pair_alignment','hold',%s)", (*ids, str(exc)))
-                finish(store, task, review, hold=True)
-                # This can be the last outstanding comparison on either side.
-                for number in ids:
-                    _settle(store, [number])
+            def _hold():
+                with transaction(store):
+                    store.query("SELECT text_id FROM data_text WHERE text_id IN (%s,%s) ORDER BY text_id FOR UPDATE", ids)
+                    require_current(store, task)
+                    review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
+                                           "VALUES(%s,%s,'pair_alignment','hold',%s)", (*ids, str(exc)))
+                    finish(store, task, review, hold=True)
+                    # This can be the last outstanding comparison on either side.
+                    for number in ids:
+                        _settle(store, [number])
+                    return review
+            review = _with_deadlock_retry(_hold)
             return dict(result, status='done', decision='hold', review_id=review)
         except Exception as exc:
             retry(store, task, exc)

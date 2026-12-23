@@ -36,7 +36,20 @@ def main():
         processed = 0
         while not stop.is_set() and (args.continuous or processed < (args.max_tasks or 1)):
             start = time.perf_counter()
-            result = verify_one(store, args.worker, args.lease_seconds)
+            try:
+                result = verify_one(store, args.worker, args.lease_seconds)
+            except Exception as exc:
+                if not args.continuous:
+                    raise
+                print(json.dumps(dict(error=type(exc).__name__, message=str(exc)[:200])), flush=True)
+                conn = getattr(store, 'conn', None)
+                if conn is not None:
+                    try:
+                        conn.ping(reconnect=True)
+                    except Exception:
+                        pass
+                stop.wait(args.interval)
+                continue
             if result:
                 processed += 1
                 result['elapsed_ms'] = round((time.perf_counter() - start) * 1000, 3)

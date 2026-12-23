@@ -3,6 +3,7 @@
 The reference commit locates the inspected root and accompanying notices. Reuse is
 conditional on the same Git blob contents and paths in the candidate's own tree.
 """
+from collections import OrderedDict
 from hashlib import sha256
 import atexit
 import json
@@ -343,9 +344,32 @@ def license_hint(spdx):
     return 'allow' if _spdx_key(key) in OPEN_SPDX else 'block'
 
 
-_SCANCODE_MEMORY = {}
+_SCANCODE_MEMORY = OrderedDict()
+_SCANCODE_MEMORY_LOCK = threading.Lock()
+_SCANCODE_MEMORY_MAX = 4096
 _SCANCODE_WORKER = None
 _SCANCODE_LOCK = threading.Lock()
+
+
+def clear_scan_cache():
+    with _SCANCODE_MEMORY_LOCK:
+        _SCANCODE_MEMORY.clear()
+
+
+def _mem_cache_get(key):
+    with _SCANCODE_MEMORY_LOCK:
+        value = _SCANCODE_MEMORY.get(key)
+        if value is not None:
+            _SCANCODE_MEMORY.move_to_end(key)
+        return value
+
+
+def _mem_cache_put(key, value):
+    with _SCANCODE_MEMORY_LOCK:
+        _SCANCODE_MEMORY[key] = value
+        _SCANCODE_MEMORY.move_to_end(key)
+        while len(_SCANCODE_MEMORY) > _SCANCODE_MEMORY_MAX:
+            _SCANCODE_MEMORY.popitem(last=False)
 
 
 def _close_scancode_worker():
@@ -365,13 +389,14 @@ atexit.register(_close_scancode_worker)
 
 
 def _reset_scancode_after_fork():
-    global _SCANCODE_WORKER, _SCANCODE_LOCK
+    global _SCANCODE_WORKER, _SCANCODE_LOCK, _SCANCODE_MEMORY_LOCK
     # A forked collector must never use or terminate its parent's scanner.
     if _SCANCODE_WORKER is not None:
         _SCANCODE_WORKER[2].stdin.close()
         _SCANCODE_WORKER[2].stdout.close()
     _SCANCODE_WORKER = None
     _SCANCODE_LOCK = threading.Lock()
+    _SCANCODE_MEMORY_LOCK = threading.Lock()
 
 
 if hasattr(os, 'register_at_fork'):
@@ -684,13 +709,14 @@ def scan_license(rights_bytes, *, cache_dir=None, runner=None, timeout=60):
             cache_dir = os.getenv('DATACOLLECT_SCANCODE_CACHE')
         if cache_dir is not None:
             cache_path = Path(cache_dir) / (digest + '.json')
-        cache_key = (digest, str(binary_path), scanner['size'], scanner['mtime_ns'])
-        cached = None
-        if cache_path is None:
-            cached = _SCANCODE_MEMORY.get(cache_key)
-        else:
+        cache_key = (digest, str(binary_path), scanner['size'], scanner['mtime_ns'],
+                     str(cache_dir) if cache_dir else '')
+        cached = _mem_cache_get(cache_key)
+        from_disk = False
+        if cached is None and cache_path is not None:
             try:
                 cached = json.loads(cache_path.read_text(encoding='utf-8'))
+                from_disk = True
             except (OSError, ValueError):
                 pass
         # Old decision-only caches cannot certify match completeness.
@@ -698,6 +724,8 @@ def scan_license(rights_bytes, *, cache_dir=None, runner=None, timeout=60):
                 and cached.get('scanner') == scanner and isinstance(cached.get('payload'), dict)
                 and 'license_rule_references' in cached['payload']
                 and 'license_references' in cached['payload']):
+            if from_disk:
+                _mem_cache_put(cache_key, cached)
             return _scancode_result(cached['payload'], digest, rights_bytes)
         with TemporaryDirectory() as tmp:
             target = Path(tmp) / 'LICENSE'
@@ -712,11 +740,8 @@ def scan_license(rights_bytes, *, cache_dir=None, runner=None, timeout=60):
     result = _scancode_result(payload, digest, rights_bytes)
     if runner is None and result['status'] != 'error':
         evidence = dict(sha256=digest, scanner=scanner, payload=payload)
-        if cache_path is None:
-            if len(_SCANCODE_MEMORY) >= 256:
-                _SCANCODE_MEMORY.pop(next(iter(_SCANCODE_MEMORY)))
-            _SCANCODE_MEMORY[cache_key] = evidence
-        else:
+        _mem_cache_put(cache_key, evidence)
+        if cache_path is not None:
             # A cache write failure must not change this object's assessment.
             try:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)

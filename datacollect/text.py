@@ -266,6 +266,10 @@ _LOCAL_PHONE = re.compile(r'(?<![\w.])(?:\(\d{3}\)\s?|\d{3}[-.])\d{3}[-.]\d{4}(?
 _INTL_PHONE = re.compile(r'(?<![\w+])\+\d{1,3}[\s.\-]?(?:\(\d{1,4}\)[\s.\-]?)?\d{2,4}(?:[\s.\-]?\d{2,4}){1,3}(?!\w)')
 _DIGSEQ = re.compile(r'(?<![0-9A-Za-z_.])\d{13,19}(?![0-9A-Za-z_])')
 _CN_ID = re.compile(r'(?<![\dA-Za-z])\d{17}[\dXx](?![\dA-Za-z])')
+_CN_ID_FAST = re.compile(r'\d{17}[\dXx]')
+_CN_ID_EDGE = re.compile(r'[\dA-Za-z]')
+_UUID_FAST = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+_PII_LINE_THRESHOLD = 4096
 _CARD_IIN = re.compile(r'^(?:4|5[1-5]|2[2-7]|3[47]|6011|65|62|35)')
 _PII_CONTEXT = re.compile(
     r'(?i)(?:\b(?:card|visa|master[-_ ]?card|amex|american express|discover|unionpay|jcb|'
@@ -360,17 +364,100 @@ def _secret_guard(guard, value, lowered=None):
     return bool(guard.search(value))
 
 
+def _line_bounds(text, pos):
+    ls = text.rfind('\n', 0, pos) + 1
+    le = text.find('\n', pos)
+    return ls, len(text) if le < 0 else le
+
+
+def _iter_email_matches(src, use_lines):
+    if '@' not in src:
+        return
+    if not use_lines:
+        yield from EMAIL.finditer(src)
+        return
+    pos = 0
+    while True:
+        idx = src.find('@', pos)
+        if idx < 0:
+            break
+        ls, le = _line_bounds(src, idx)
+        yield from EMAIL.finditer(src, ls, le)
+        pos = le + 1
+
+
+def _collect_literal_lines(text, lowered, literals):
+    """Collect sorted unique (line_start, line_end) pairs containing any literal in lowered."""
+    seen = set()
+    spans = []
+    for lit in literals:
+        pos = 0
+        while True:
+            idx = lowered.find(lit, pos)
+            if idx < 0:
+                break
+            ls, le = _line_bounds(text, idx)
+            if ls not in seen:
+                seen.add(ls)
+                spans.append((ls, le))
+            pos = le + 1
+    if len(spans) > 1:
+        spans.sort()
+    return spans
+
+
+def _iter_literal_line_matches(rx, text, literal):
+    pos = 0
+    while True:
+        idx = text.find(literal, pos)
+        if idx < 0:
+            break
+        ls, le = _line_bounds(text, idx)
+        yield from rx.finditer(text, ls, le)
+        pos = le + 1
+
+
+def _iter_secret_matches(index, rx, decoded, use_lines):
+    if not use_lines or index == 0:
+        yield from rx.finditer(decoded)
+        return
+    if index == 1:
+        yield from _iter_literal_line_matches(rx, decoded, 'AKIA')
+    elif index == 2:
+        yield from _iter_literal_line_matches(rx, decoded, 'ASIA')
+    elif index == 3:
+        for ls, le in _collect_literal_lines(decoded, decoded, ('ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_')):
+            yield from rx.finditer(decoded, ls, le)
+    elif index == 4:
+        yield from _iter_literal_line_matches(rx, decoded, 'github_pat_')
+    elif index == 5:
+        yield from _iter_literal_line_matches(rx, decoded, 'xox')
+    elif index == 6:
+        yield from _iter_literal_line_matches(rx, decoded, 'hooks.slack.com')
+    elif index == 7:
+        yield from _iter_literal_line_matches(rx, decoded, 'sk-')
+    elif index == 8:
+        yield from _iter_literal_line_matches(rx, decoded, 'AIza')
+    else:
+        for m in _UUID_FAST.finditer(decoded):
+            full = rx.match(decoded, m.start())
+            if full is not None:
+                yield full
+
+
 def _pii_spans(value):
     decoded, original = _decoded_view(value)
     found = []
     lowered = decoded.lower()
+    use_dec_lines = len(decoded) > _PII_LINE_THRESHOLD and len(lowered) == len(decoded)
+    use_val_lines = len(value) > _PII_LINE_THRESHOLD
     for pattern, category in ((LABELLED, 'labelled_identifier'), (SOCIAL_LITERAL, 'labelled_identifier'),
                               (CONTACT, 'email'), (SPACED_CONTACT, 'email'), (DOTTED_CONTACT, 'email'),
                               (EMAIL, 'email')):
         if pattern is EMAIL:
             # Recognizable original addresses take precedence over decoded suffixes.
             # Consume connected @ components so one pass cannot leave another address.
-            for raw_match in (EMAIL.finditer(value) if '@' in value else ()):
+            for raw_match in _iter_email_matches(value, use_val_lines):
                 if _artifact_path(value, raw_match) or _MASKED_EMAIL.fullmatch(raw_match.group()):
                     continue
                 left, right = raw_match.span()
@@ -386,7 +473,39 @@ def _pii_spans(value):
         active = _contact_pattern(pattern, decoded, lowered)
         if active is None:
             continue
-        for match in active.finditer(decoded):
+        if pattern is EMAIL:
+            matches = _iter_email_matches(decoded, use_dec_lines)
+        elif not use_dec_lines or active is DOTTED_CONTACT:
+            matches = active.finditer(decoded)
+        elif pattern is LABELLED:
+            keys = _LABELLED_EN if decoded.isascii() else _LABELLED_EN + _LABELLED_CN
+            spans = _collect_literal_lines(decoded, lowered, keys)
+            matches = (m for ls, le in spans
+                       if (':' in (line := decoded[ls:le]) or '=' in line or '：' in line)
+                       for m in active.finditer(decoded, ls, le))
+        elif pattern is SOCIAL_LITERAL:
+            keys = _SOCIAL_EN if decoded.isascii() else _SOCIAL_EN + _SOCIAL_CN
+            spans = _collect_literal_lines(decoded, lowered, keys)
+            matches = (m for ls, le in spans
+                       if (':' in (line := decoded[ls:le]) or '=' in line or '：' in line)
+                       for m in active.finditer(decoded, ls, le))
+        elif pattern is CONTACT:
+            spans = _collect_literal_lines(decoded, lowered, ('_at_',))
+            matches = (m for ls, le in spans
+                       if '_dot_' in lowered[ls:le]
+                       for m in active.finditer(decoded, ls, le))
+        elif pattern is SPACED_CONTACT:
+            spans = _collect_literal_lines(decoded, lowered, ('dot',))
+            matches = (m for ls, le in spans
+                       if (' ' in (line := decoded[ls:le]) or '\t' in line) and 'at' in lowered[ls:le]
+                       for m in active.finditer(decoded, ls, le))
+        else:  # DOTTED_LOCAL_CONTACT
+            spans = _collect_literal_lines(decoded, lowered, (' at ', ' at\t', '\tat ', '\tat\t', 'dot'))
+            matches = (m for ls, le in spans
+                       if '.' in (line := decoded[ls:le]) and ('<' in line or '(' in line)
+                       and ('at' in lowered[ls:le] or ('@' in line and 'dot' in lowered[ls:le]))
+                       for m in active.finditer(decoded, ls, le))
+        for match in matches:
             if pattern is EMAIL and (_artifact_path(decoded, match) or _MASKED_EMAIL.fullmatch(match.group())):
                 continue
             if 'value' in match.groupdict():
@@ -421,7 +540,7 @@ def _pii_spans(value):
             encoded = '%' in value[left:right]
             found.append((left, right, category, identity, encoded))
     # Core sensitive credential and unlabelled PII coverage shared by default and reference modes.
-    for guard, rx in _SECRET_PATTERNS:
+    for index, (guard, rx) in enumerate(_SECRET_PATTERNS):
         if isinstance(guard, str):
             if guard not in decoded:
                 continue
@@ -435,34 +554,97 @@ def _pii_spans(value):
                 continue
         elif not guard.search(decoded):
             continue
-        for match in rx.finditer(decoded):
+        for match in _iter_secret_matches(index, rx, decoded, use_dec_lines):
             a, b = match.span()
             left, right = _original_offset(a, original), _original_offset(b, original)
             if not any(left < y and right > x for x, y, *_ in found):
                 found.append((left, right, 'secret', match.group(), '%' in value[left:right]))
     if _HAS_DIGIT.search(decoded):
         if _has_any_pii_context_word(decoded, lowered):
-            for rx in (_CN_PHONE, _INTL_PHONE, _LOCAL_PHONE):
-                for match in rx.finditer(decoded):
+            if not use_dec_lines:
+                for rx in (_CN_PHONE, _INTL_PHONE, _LOCAL_PHONE):
+                    for match in rx.finditer(decoded):
+                        raw = match.group()
+                        if not _has_pii_context(decoded, match.start(), match.end()) or _is_placeholder_phone(raw):
+                            continue
+                        left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
+                        if not any(left < y and right > x for x, y, *_ in found):
+                            found.append((left, right, 'phone', raw, '%' in value[left:right]))
+                for match in _DIGSEQ.finditer(decoded):
                     raw = match.group()
-                    if not _has_pii_context(decoded, match.start(), match.end()) or _is_placeholder_phone(raw):
+                    if (not _CARD_IIN.match(raw) or _is_degenerate_digits(raw) or not _luhn(raw)
+                            or not _has_pii_context(decoded, match.start(), match.end())):
                         continue
                     left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
                     if not any(left < y and right > x for x, y, *_ in found):
-                        found.append((left, right, 'phone', raw, '%' in value[left:right]))
-            for match in _DIGSEQ.finditer(decoded):
-                raw = match.group()
-                if (not _CARD_IIN.match(raw) or _is_degenerate_digits(raw) or not _luhn(raw)
-                        or not _has_pii_context(decoded, match.start(), match.end())):
-                    continue
-                left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
-                if not any(left < y and right > x for x, y, *_ in found):
-                    found.append((left, right, 'bank_card', raw, '%' in value[left:right]))
-        for match in _CN_ID.finditer(decoded):
+                        found.append((left, right, 'bank_card', raw, '%' in value[left:right]))
+            else:
+                ctx_keys = _PII_CONTEXT_EN if decoded.isascii() else _PII_CONTEXT_EN + _PII_CONTEXT_CN
+                ctx_lines = [
+                    (ls, le, line)
+                    for ls, le in _collect_literal_lines(decoded, lowered, ctx_keys)
+                    if _HAS_DIGIT.search(line := decoded[ls:le])
+                ]
+                for ls, le, line in ctx_lines:
+                    for match in _CN_PHONE.finditer(decoded, ls, le):
+                        raw = match.group()
+                        if not _has_pii_context(decoded, match.start(), match.end()) or _is_placeholder_phone(raw):
+                            continue
+                        left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
+                        if not any(left < y and right > x for x, y, *_ in found):
+                            found.append((left, right, 'phone', raw, '%' in value[left:right]))
+                dec_len = len(decoded)
+                for ls, le, line in ctx_lines:
+                    prev_start = max(0, ls - 32)
+                    has_prev_plus = '+' in decoded[prev_start:ls]
+                    if '+' not in line and not has_prev_plus:
+                        continue
+                    start = prev_start if has_prev_plus else ls
+                    end = min(dec_len, le + 32) if '+' in line[-25:] else le
+                    for match in _INTL_PHONE.finditer(decoded, start, end):
+                        if match.start() >= le:
+                            break
+                        raw = match.group()
+                        if not _has_pii_context(decoded, match.start(), match.end()) or _is_placeholder_phone(raw):
+                            continue
+                        left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
+                        if not any(left < y and right > x for x, y, *_ in found):
+                            found.append((left, right, 'phone', raw, '%' in value[left:right]))
+                for ls, le, line in ctx_lines:
+                    prev_start = max(0, ls - 10)
+                    start = prev_start if ')' in decoded[prev_start:ls] else ls
+                    end = min(dec_len, le + 12) if ')' in line[-6:] else le
+                    window = decoded[start:end]
+                    if '-' not in window and '.' not in window:
+                        continue
+                    for match in _LOCAL_PHONE.finditer(decoded, start, end):
+                        if match.start() >= le:
+                            break
+                        raw = match.group()
+                        if not _has_pii_context(decoded, match.start(), match.end()) or _is_placeholder_phone(raw):
+                            continue
+                        left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
+                        if not any(left < y and right > x for x, y, *_ in found):
+                            found.append((left, right, 'phone', raw, '%' in value[left:right]))
+                for ls, le, line in ctx_lines:
+                    for match in _DIGSEQ.finditer(decoded, ls, le):
+                        raw = match.group()
+                        if (not _CARD_IIN.match(raw) or _is_degenerate_digits(raw) or not _luhn(raw)
+                                or not _has_pii_context(decoded, match.start(), match.end())):
+                            continue
+                        left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
+                        if not any(left < y and right > x for x, y, *_ in found):
+                            found.append((left, right, 'bank_card', raw, '%' in value[left:right]))
+        dec_len = len(decoded)
+        for match in _CN_ID_FAST.finditer(decoded):
+            a, b = match.span()
+            if ((a > 0 and _CN_ID_EDGE.match(decoded[a - 1]))
+                    or (b < dec_len and _CN_ID_EDGE.match(decoded[b]))):
+                continue
             raw = match.group()
             if not _valid_cn_id(raw):
                 continue
-            left, right = _original_offset(match.start(), original), _original_offset(match.end(), original)
+            left, right = _original_offset(a, original), _original_offset(b, original)
             if not any(left < y and right > x for x, y, *_ in found):
                 found.append((left, right, 'cn_id', raw, '%' in value[left:right]))
     return found

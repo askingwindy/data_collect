@@ -293,7 +293,7 @@ def process(store, row, counter, fetcher=None, *, pending=(), prime=False):
 
 
 def _process(store, row, counter, fetcher, batch_tail):
-    from .assembly import AssemblyRejected, DOMAINS, MissingPRFile, build
+    from .assembly import AssemblyRejected, DOMAINS, MissingPRFile, build, build_parsed
     start = time.perf_counter()
     if (row['kind'] == 'pr' and not row.get('raw_location') and row.get('source_id')
             and row.get('domain') not in DOMAINS):
@@ -336,18 +336,28 @@ def _process(store, row, counter, fetcher, batch_tail):
             store.retain_pr(row, **row['_retained'])
     row.update(row['_retained'])
     check_bytes(len(raw))
+    parsed_raw = None
     try:
         try:
-            text, note = build(row, raw)
+            if pre_screen_enabled and getattr(build, '__module__', None) == 'datacollect.assembly':
+                parsed_raw = json.loads(raw.decode('utf-8'))
+                text, note = build_parsed(row, parsed_raw)
+            else:
+                text, note = build(row, raw)
         except MissingPRFile:
             from .git_material import GitObjects
             if 'upstream_restore' in boundary:
                 raise
-            boundary['upstream_restore'] = GitObjects(store.work, row['project']).restore_evidence(json.loads(raw))
+            if parsed_raw is None:
+                parsed_raw = json.loads(raw)
+            boundary['upstream_restore'] = GitObjects(store.work, row['project']).restore_evidence(parsed_raw)
             row['_retained']['boundary_note'] = row['boundary_note'] = json.dumps(boundary, ensure_ascii=False)
-            text, note = build(row, raw)
+            if pre_screen_enabled and getattr(build, '__module__', None) == 'datacollect.assembly':
+                text, note = build_parsed(row, parsed_raw)
+            else:
+                text, note = build(row, raw)
     except AssemblyRejected as exc:
-        del raw
+        del raw, parsed_raw
         message = str(exc)
         extra_fields = dict(row['_retained'])
         if 'record_too_big' in message:
@@ -357,7 +367,7 @@ def _process(store, row, counter, fetcher, batch_tail):
         store.finish(row, 'rejected', message, **extra_fields)
         return
     if not pre_screen_enabled:
-        del raw  # Already retained. Release the original before allocating token IDs.
+        del raw, parsed_raw  # Already retained. Release the original before allocating token IDs.
     cleaned = time.perf_counter()
     metadata = {key: note[key] for key in ('domain', 'primary_language', 'type', 'author', 'public_date')}
     row.update(metadata)
@@ -369,7 +379,11 @@ def _process(store, row, counter, fetcher, batch_tail):
         pre_started = time.perf_counter()
         assess_row = dict(row, token_count=plan['token_count'], **metadata,
                           boundary_note=row['_retained']['boundary_note'])
-        proof = assess(assess_row, text, rights, note, raw)
+        if parsed_raw is not None and getattr(assess, '__module__', None) == 'datacollect.machine_checks':
+            proof = assess(assess_row, text, rights, note, raw, parsed=parsed_raw)
+        else:
+            proof = assess(assess_row, text, rights, note, raw)
+        del parsed_raw
         stats['stage_metrics']['pre_screen_s'] = time.perf_counter() - pre_started
         proof['rights_sha256'] = boundary.get('rights_sha256')
         if plan.get('text_sha256'):
@@ -402,6 +416,8 @@ def _process(store, row, counter, fetcher, batch_tail):
                 plan = None
             else:
                 plan.pop('sig_blob', None)
+    elif pre_screen_enabled:
+        del parsed_raw
     before = time.perf_counter()
     if pre_screen_enabled:
         if retain_objects and not had_retained:

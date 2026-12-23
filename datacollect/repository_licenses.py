@@ -434,9 +434,13 @@ sys.exit(scancode())'''
     return None
 
 
-def _run_scancode_socket(sock_path, binary, args, timeout):
+def _run_scancode_socket(sock_path, binary, args, timeout, *, digest=None, output=None):
     """Send one independent single-file scan request to a shared local Unix socket server."""
-    payload = (json.dumps(dict(args=args, timeout=timeout)) + '\n').encode()
+    request = dict(args=args, timeout=timeout)
+    if digest and output is not None:
+        request['digest'] = digest
+        request['output'] = str(output)
+    payload = (json.dumps(request) + '\n').encode()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout + 5)
         client.connect(sock_path)
@@ -457,14 +461,14 @@ def _run_scancode_socket(sock_path, binary, args, timeout):
             raise subprocess.CalledProcessError(1, str(binary))
 
 
-def _run_scancode(binary, output, target, timeout):
+def _run_scancode(binary, output, target, timeout, *, digest=None):
     """Run complete, independent one-file CLI scans, retaining warm initialization."""
     global _SCANCODE_WORKER
     args = ['--license', '--license-text', '--license-references', '--quiet',
             '--json-pp', str(output), str(target)]
     sock_path = os.getenv('DATACOLLECT_SCANCODE_SOCKET')
     if sock_path:
-        _run_scancode_socket(sock_path, binary, args, timeout)
+        _run_scancode_socket(sock_path, binary, args, timeout, digest=digest, output=output)
         return
     python = _scancode_python(binary)
     if python is None:
@@ -732,7 +736,7 @@ def scan_license(rights_bytes, *, cache_dir=None, runner=None, timeout=60):
             output = Path(tmp) / 'scancode.json'
             target.write_bytes(rights_bytes)
             try:
-                _run_scancode(binary_path, output, target, timeout)
+                _run_scancode(binary_path, output, target, timeout, digest=digest)
                 payload = json.loads(output.read_text(encoding='utf-8'))
             except (OSError, subprocess.SubprocessError, ValueError) as exc:
                 return dict(status='error', expression=None, evaluation=None,
@@ -782,6 +786,8 @@ def _scancode_server_main(socket_path, workers=1, python_bin=None):
     pool = queue.Queue()
     live = set()
     live_lock = threading.Lock()
+    inflight = {}
+    inflight_lock = threading.Lock()
     stop_event = threading.Event()
 
     def spawn_worker():
@@ -830,27 +836,68 @@ def _scancode_server_main(socket_path, workers=1, python_bin=None):
             timeout = float(req.get('timeout', 60))
             if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
                 return
-            proc = pool.get()
-            try:
-                if proc is None or proc.poll() is not None:
-                    kill_worker(proc)
-                    proc = spawn_worker()
-                proc.stdin.write((json.dumps(args) + '\n').encode())
-                proc.stdin.flush()
-                if select.select([proc.stdout], [], [], timeout)[0]:
-                    response = proc.stdout.readline()
-                    ok = response == b'0\n'
-                    if not response:
+            req_digest = req.get('digest')
+            req_output = req.get('output')
+            use_sf = isinstance(req_digest, str) and bool(req_digest) and isinstance(req_output, str) and bool(req_output)
+            while True:
+                entry = None
+                is_leader = True
+                if use_sf:
+                    with inflight_lock:
+                        existing = inflight.get(req_digest)
+                        if existing is not None:
+                            entry = existing
+                            is_leader = False
+                        else:
+                            entry = {'event': threading.Event(), 'ok': False, 'payload': None}
+                            inflight[req_digest] = entry
+                if not is_leader:
+                    entry['event'].wait(timeout)
+                    if entry['ok'] and entry['payload'] is not None:
+                        try:
+                            Path(req_output).write_bytes(entry['payload'])
+                            ok = True
+                            return
+                        except OSError:
+                            pass
+                    # Leader failed or timed out; fall through to run an independent scan.
+                    use_sf = False
+                    continue
+                try:
+                    proc = pool.get()
+                    try:
+                        if proc is None or proc.poll() is not None:
+                            kill_worker(proc)
+                            proc = spawn_worker()
+                        proc.stdin.write((json.dumps(args) + '\n').encode())
+                        proc.stdin.flush()
+                        if select.select([proc.stdout], [], [], timeout)[0]:
+                            response = proc.stdout.readline()
+                            ok = response == b'0\n'
+                            if not response:
+                                kill_worker(proc)
+                                proc = None
+                        else:
+                            kill_worker(proc)
+                            proc = None
+                    except (OSError, subprocess.SubprocessError, ValueError):
                         kill_worker(proc)
                         proc = None
-                else:
-                    kill_worker(proc)
-                    proc = None
-            except (OSError, subprocess.SubprocessError, ValueError):
-                kill_worker(proc)
-                proc = None
-            finally:
-                pool.put(proc)
+                    finally:
+                        pool.put(proc)
+                    if entry is not None and ok:
+                        try:
+                            entry['payload'] = Path(req_output).read_bytes()
+                            entry['ok'] = True
+                        except OSError:
+                            pass
+                finally:
+                    if entry is not None:
+                        with inflight_lock:
+                            if inflight.get(req_digest) is entry:
+                                inflight.pop(req_digest, None)
+                        entry['event'].set()
+                break
         except (OSError, ValueError, KeyError, TypeError):
             ok = False
         finally:

@@ -2,10 +2,22 @@
 import re
 import bisect
 import io
+import json
 import os
 from pathlib import Path
 import tokenize
 from collections import Counter
+
+try:
+    import _tokenize
+except ImportError:
+    _tokenize = None
+
+
+_QWEN_CHUNK_REGEX = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 
 
 class CounterTokens:
@@ -19,9 +31,40 @@ class CounterTokens:
         self.tokenizer = Tokenizer.from_file(str(path))
         self.tokenizer.no_truncation()
         self.tokenizer.no_padding()
+        self._chunk_bytes = 262144
+        self._chunk_safe = False
+        try:
+            spec = json.loads(Path(path).read_text(encoding='utf-8'))
+            pre = spec.get('pre_tokenizer') or {}
+            parts = pre.get('pretokenizers') if pre.get('type') == 'Sequence' else None
+            if (isinstance(parts, list) and len(parts) == 2
+                    and parts[0].get('type') == 'Split'
+                    and parts[0].get('behavior') == 'Isolated'
+                    and not parts[0].get('invert')
+                    and (parts[0].get('pattern') or {}).get('Regex') == _QWEN_CHUNK_REGEX
+                    and parts[1].get('type') == 'ByteLevel'
+                    and not any('\n' in (t.get('content') or '') for t in spec.get('added_tokens') or ())):
+                self._chunk_safe = True
+        except (OSError, ValueError, AttributeError, TypeError):
+            self._chunk_safe = False
 
     def count(self, text):
-        return len(self.tokenizer.encode(text, add_special_tokens=False).ids)
+        if not self._chunk_safe or len(text) <= self._chunk_bytes:
+            return len(self.tokenizer.encode(text, add_special_tokens=False))
+        pos, step, nlen, total = 0, self._chunk_bytes, len(text), 0
+        while pos < nlen:
+            if pos + step >= nlen:
+                total += len(self.tokenizer.encode(text[pos:], add_special_tokens=False))
+                break
+            cut = text.find('\n', pos + step)
+            while cut != -1 and cut + 1 < nlen and text[cut + 1].isspace():
+                cut = text.find('\n', cut + 1)
+            if cut == -1 or cut + 1 >= nlen:
+                total += len(self.tokenizer.encode(text[pos:], add_special_tokens=False))
+                break
+            total += len(self.tokenizer.encode(text[pos:cut + 1], add_special_tokens=False))
+            pos = cut + 1
+        return total
 
 
 def length_status(count):
@@ -674,7 +717,7 @@ def anonymize(text, language=None, *, aliases=None, plain_prose=False, equal_len
     counts = Counter(category for category, _ in replacements)
     matches = _pii_spans(text)
     social_values = {m.span('value') for m in SOCIAL_LITERAL.finditer(text)} if equal_length and matches else set()
-    masked, regions, error = context_scan(text, language) if matches and not plain_prose else ('', [], None)
+    masked, regions, error = context_scan(text, language, include_masked=False) if matches and not plain_prose else ('', [], None)
     starts = offsets(text) if matches else ()
     supported = language in {'Python', 'C', 'C++', 'Java', 'JavaScript', 'TypeScript', 'Go', 'Rust', 'Scala', 'C#', 'Diff', 'JSON'}
     pieces, previous, semantic = [], 0, False
@@ -753,19 +796,27 @@ def offsets(text):
 def line_at(starts, position):
     return bisect.bisect_right(starts, position)
 
-def context_scan(text, language):
+def context_scan(text, language, *, include_masked=True):
     """Mask comments/strings, preserve every LF and code offset; never evaluate tokens."""
     starts = offsets(text)
-    regions, pieces, previous = [], [], 0
+    regions, pieces, previous = [], [] if include_masked else None, 0
     error = None
     if language == 'Python':
         tokens = []
         try:
-            for token in tokenize.generate_tokens(io.StringIO(text).readline):
-                if token.type in (tokenize.COMMENT, tokenize.STRING):
-                    a = starts[token.start[0] - 1] + token.start[1]
-                    b = starts[token.end[0] - 1] + token.end[1]
-                    tokens.append((a, b, 'comment' if token.type == tokenize.COMMENT else 'string'))
+            readline = io.StringIO(text).readline
+            if _tokenize is not None and hasattr(_tokenize, 'TokenizerIter'):
+                for tok_type, _, start_pos, end_pos, _ in _tokenize.TokenizerIter(readline, extra_tokens=True):
+                    if tok_type in (tokenize.COMMENT, tokenize.STRING):
+                        a = starts[start_pos[0] - 1] + start_pos[1]
+                        b = starts[end_pos[0] - 1] + end_pos[1]
+                        tokens.append((a, b, 'comment' if tok_type == tokenize.COMMENT else 'string'))
+            else:
+                for token in tokenize.generate_tokens(readline):
+                    if token.type in (tokenize.COMMENT, tokenize.STRING):
+                        a = starts[token.start[0] - 1] + token.start[1]
+                        b = starts[token.end[0] - 1] + token.end[1]
+                        tokens.append((a, b, 'comment' if token.type == tokenize.COMMENT else 'string'))
         except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
             error = type(exc).__name__
     else:
@@ -780,9 +831,10 @@ def context_scan(text, language):
                 break
             tokens.append((match.start(), match.end(), 'string' if kind == 'raw' else kind))
     for a, b, kind in tokens:
-        chunk = text[a:b]
-        blank = ' ' * len(chunk) if '\n' not in chunk else '\n'.join(' ' * len(s) for s in chunk.split('\n'))
-        pieces.extend((text[previous:a], blank))
+        if include_masked:
+            chunk = text[a:b]
+            blank = ' ' * len(chunk) if '\n' not in chunk else '\n'.join(' ' * len(s) for s in chunk.split('\n'))
+            pieces.extend((text[previous:a], blank))
         region = dict(start=line_at(starts, a), end=line_at(starts, max(a, b - 1)), kind=kind,
                       start_offset=a, end_offset=b)
         if regions and kind == 'comment' and regions[-1]['kind'] == kind and region['start'] <= regions[-1]['end'] + 1 and not text[previous:a].strip():
@@ -791,5 +843,7 @@ def context_scan(text, language):
         else:
             regions.append(region)
         previous = b
+    if not include_masked:
+        return '', regions, error
     pieces.append(text[previous:])
     return ''.join(pieces), regions, error

@@ -816,9 +816,14 @@ def _build(row, data):
     return text, note
 
 
-def build(row, raw: bytes):
-    """Return final text and reproducible processing evidence. Count tokens on this text only."""
+def build_parsed(row, data):
+    """Build from an already-decoded GitHub material dict to avoid duplicate JSON parsing."""
     try:
-        return _build(row, json.loads(raw.decode('utf-8')))
+        return _build(row, data)
     except (KeyError, TypeError, AttributeError, IndexError) as exc:
         raise ValueError(f'Incomplete or malformed GitHub material ({type(exc).__name__})') from exc
+
+
+def build(row, raw: bytes):
+    """Return final text and reproducible processing evidence. Count tokens on this text only."""
+    return build_parsed(row, json.loads(raw.decode('utf-8')))

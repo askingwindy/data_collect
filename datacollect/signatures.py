@@ -49,7 +49,7 @@ IMPORT = re.compile(r'(?m)^[ \t]*(?:(?:import|from|using|package)\b|#\s*include\
 
 def signature(text, language):
     # Preserve the established logic and fragment keys, including SQL in strings.
-    _, regions, _ = context_scan(text, language)
+    _, regions, _ = context_scan(text, language, include_masked=False)
     pieces, start = [], 0
     for region in regions:
         if region['kind'] == 'comment':

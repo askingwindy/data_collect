@@ -1,7 +1,9 @@
 """Read-only, per-source quality evidence for native code. No release or customer sign-off."""
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha1, sha256
 import json
+import os
 import posixpath
 from pathlib import PurePosixPath
 import re
@@ -367,7 +369,7 @@ def _active_lines(text, *, prose=False, path=None):
     scan = text
     language = language_for(path) if path else None
     if not prose and language and language not in DOCUMENTS:
-        _, regions, error = context_scan(text, language)
+        _, regions, error = context_scan(text, language, include_masked=False)
         if not error and regions:
             # Scan comments only; string literals in source code can quote policy phrases.
             scan = '\n'.join(text[r['start_offset']:r['end_offset']] for r in regions if r['kind'] == 'comment')
@@ -674,7 +676,7 @@ def _external_comment(path, body, sources=None, *, project=None):
             or not (_ORIGIN.search(body) or _DATA_ORIGIN.search(body) or _COPIED_SYMBOL.search(body))):
         return False
     # A string literal can quote these phrases without asserting the origin of this source.
-    _, regions, _ = context_scan(body, language)
+    _, regions, _ = context_scan(body, language, include_masked=False)
     for r in regions:
         start, end = r['start_offset'], r['end_offset']
         if r['kind'] != 'comment':
@@ -847,10 +849,10 @@ def _prohibited_terms(body, declaration):
     return bool(PROHIBITED_LICENSE_NAME.search(body))
 
 
-def assess(row, text, rights, note, raw, *, scancode_runner=None, scancode_cache=None):
+def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, scancode_cache=None):
     """Assess one cleaned original. The caller verifies body identity and global duplication."""
     reasons = []
-    data = json.loads(raw)
+    data = parsed if parsed is not None else json.loads(raw)
     included = {part['path'] for part in note['assembly']['parts'] if part['role'] in ('file', 'post-file')}
     files = [f for f in data['files'] if f['path'] in included]
     rounds = {p['path']: p['n'] for p in note['assembly']['parts'] if p['role'] == 'patch'}
@@ -953,6 +955,46 @@ def assess(row, text, rights, note, raw, *, scancode_runner=None, scancode_cache
             reasons.append('prohibited_license')
         return info
 
+    # Pre-compute per-payload license findings once so multi-component items
+    # can pre-warm independent single-file ScanCode calls in parallel when
+    # talking to a shared --scancode-server socket.
+    additional_to_scan = []
+    for path, body in additional.items():
+        if not _family(body.encode()):
+            additional_to_scan.append(body.encode())
+    payload_plan = []
+    payload_to_scan = []
+    for path, body in payloads:
+        if body.strip() == rights_text.strip() or approved.get(path) == body:
+            continue
+        language = language_for(path)
+        options = dict(prose=language in DOCUMENTS,
+                       root_license=witness if '/' not in path and language == 'Markdown' else None)
+        no_lic = bool(_NO_LICENSE.search(body) and any(
+            _NO_LICENSE.search(line) for line in _active_lines(body, prose=options['prose'], path=path)))
+        findings = _license_findings(path, body, family, **options)
+        block = None
+        needs_scan = False
+        scan_target = None
+        if findings['conflict'] and not findings['prohibited']:
+            # Fragments, removed lines and partial review hunks cannot prove a grant.
+            block = _grant_comment(body) if sources.get(path) == body else None
+            if block or not _known_reference_without_grant(path, body, family):
+                needs_scan = True
+                scan_target = block or body
+                payload_to_scan.append(scan_target.encode())
+        payload_plan.append((path, body, options, no_lic, findings, block, needs_scan, scan_target))
+    if scancode_runner is None and os.getenv('DATACOLLECT_SCANCODE_SOCKET'):
+        try:
+            max_workers = max(1, min(8, int(os.getenv('DATACOLLECT_SCANCODE_CONCURRENCY', '2'))))
+        except ValueError:
+            max_workers = 2
+        if max_workers > 1:
+            unique_targets = list(dict.fromkeys(additional_to_scan + payload_to_scan))
+            if len(unique_targets) > 1:
+                with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_targets))) as pool:
+                    list(pool.map(lambda raw_bytes: scan_component(raw_bytes, **scan_options), unique_targets))
+
     identified = {}
     for path, body in additional.items():
         if _NO_TRAIN.search(body):
@@ -975,21 +1017,11 @@ def assess(row, text, rights, note, raw, *, scancode_runner=None, scancode_cache
                 reasons.append('prohibited_license')
             if cargo_issue:
                 reasons.append('license_conflict')
-    for path, body in payloads:
-        if body.strip() == rights_text.strip() or approved.get(path) == body:
-            continue
-        language = language_for(path)
-        options = dict(prose=language in DOCUMENTS,
-                       root_license=witness if '/' not in path and language == 'Markdown' else None)
-        if _NO_LICENSE.search(body) and any(_NO_LICENSE.search(line) for line in
-                                            _active_lines(body, prose=options['prose'], path=path)):
+    for path, body, options, no_lic, findings, block, needs_scan, scan_target in payload_plan:
+        if no_lic:
             reasons.append('no_license_grant')
-        findings = _license_findings(path, body, family, **options)
-        if findings['conflict'] and not findings['prohibited']:
-            # Fragments, removed lines and partial review hunks cannot prove a grant.
-            block = _grant_comment(body) if sources.get(path) == body else None
-            info = (None if not block and _known_reference_without_grant(path, body, family)
-                    else scan_extra(path, block or body))
+        if needs_scan:
+            info = scan_extra(path, scan_target)
             if block and info and info['status'] == 'allow' and _notice_retained(block, text, path):
                 selected_options.extend(info['evaluation']['selected'])
                 findings = _license_findings(path, body.replace(block, '', 1), family, **options)

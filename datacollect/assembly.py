@@ -635,7 +635,7 @@ def _check_omitted_context(data, files, skipped, sizes, omitted, rounds):
     )
     retained_patches = any(rounds.values())
     for path, why in skipped.items():
-        if why in _BENIGN_OMISSION or why != 'oversize' or path_reason(path, pr=True):
+        if why in _BENIGN_OMISSION or path_reason(path, pr=True):
             continue
         if path not in omitted_patches:
             continue

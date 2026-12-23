@@ -67,6 +67,15 @@ class LicenseSupplementTests(unittest.TestCase):
         res_code = evaluate(text=fixture)
         self.assertTrue(res_code['passed'], res_code)
 
+    def test_no_training_clause_is_not_dropped_because_it_mentions_an_example(self):
+        for line in (
+            '# This is not a fixture; this file may not be used for AI training.\n',
+            '# No AI training. For example, not for ML training.\n',
+        ):
+            res = evaluate(text=CODE + line)
+            self.assertEqual(res['disposition'], 'reject', (line, res))
+            self.assertIn('no_training_clause', res['reasons'], line)
+
     def test_spdx_boolean_expressions_and_whitelist_families(self):
         for fam in ('MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'MPL-2.0', 'MPL-1.1',
                     'GPL-2.0-only', 'GPL-3.0-or-later', 'LGPL-2.1-only', 'AGPL-3.0-only',
@@ -197,6 +206,16 @@ class ContextAndDistributionTests(unittest.TestCase):
         _, img_note = assembly.build(row_for(img_pr), json.dumps(img_pr).encode())
         self.assertTrue(img_note['is_truncated'])
         self.assertFalse(img_note.get('context_review_required'))
+
+    def test_restricted_file_omission_requires_context_review(self):
+        data = material('pr', text=CODE)
+        data['files'].append(dict(
+            path='src/proprietary.py', text='# proprietary sdk\n' + 'x' * 5000, blob='c' * 40))
+        data['commits'][0]['patches'].append(dict(
+            path='src/proprietary.py', diff='@@ -1 +1 @@\n-print(9)\n+# proprietary sdk\n' + '+' + 'x' * 5000 + '\n'))
+        _, note = assembly.build(row_for(data), json.dumps(data).encode())
+        self.assertTrue(note.get('context_review_required'))
+        self.assertTrue(any(p.get('why') == 'restricted' for p in note['assembly'].get('omitted_parts', [])))
 
     def test_dual_denominator_language_share_and_ipynb_category(self):
         self.assertIn('Jupyter Notebook', DOCUMENTS)

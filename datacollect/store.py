@@ -51,6 +51,15 @@ def runtime_work():
     return path
 
 
+def engine_test_roots():
+    """Roots allowed for the synthetic regression database, including an explicit fast disk."""
+    roots = [WORK / 'engine-test']
+    configured = os.getenv('DATACOLLECT_ENGINE_TEST_ROOT', '').strip()
+    if configured:
+        roots.append(Path(configured).expanduser().resolve())
+    return roots
+
+
 def decode(row):
     return {k: v.decode('utf-8') if isinstance(v, bytes) and k not in BINARY else v for k, v in row.items()}
 
@@ -75,7 +84,8 @@ class Store:
         self.node_id = node_id()
         self._last_source = 0
         if self.database == 'datacollect_engine_test' and (
-                not self.simulation or not self.work.is_relative_to(WORK / 'engine-test')):
+                not self.simulation
+                or not any(self.work.is_relative_to(root) for root in engine_test_roots())):
             raise ValueError('Use an isolated local engine test directory')
         self.objects = Objects.configured(self.mode, self.work)
         self.conn = pymysql.connect(

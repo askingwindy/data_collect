@@ -269,9 +269,15 @@ def _export_and_verify(store: Store, args, counter, work: Path) -> dict:
         script = ROOT / 'scripts' / 'verify_delivery_datatrove.py'
         if verify_py.is_file() and script.is_file():
             checks_dir = work / 'checks' / args.batch
+            argv = [str(verify_py), str(script), str(out_dir), str(checks_dir),
+                    '--tokenizer', str(args.tokenizer)]
+            if getattr(args, 'verify_all_pairs', False):
+                # Exhaustive word-index comparison is quadratic and documented
+                # for small independent audits only. Large production batches
+                # use the default MinHash nomination path instead.
+                argv.append('--all-pairs')
             proc = subprocess.run(
-                [str(verify_py), str(script), str(out_dir), str(checks_dir),
-                 '--tokenizer', str(args.tokenizer), '--all-pairs'],
+                argv,
                 capture_output=True, text=True, timeout=600,
             )
             result['datatrove'] = dict(rc=proc.returncode, stdout=proc.stdout[-2000:], stderr=proc.stderr[-1000:])
@@ -412,6 +418,8 @@ def build_parser():
     parser.add_argument('--rows-per-part', type=int, default=1000)
     parser.add_argument('--allow-internal-imbalance', action='store_true')
     parser.add_argument('--verify-datatrove', action='store_true')
+    parser.add_argument('--verify-all-pairs', action='store_true',
+                        help='With --verify-datatrove: exhaustive O(n^2) small-batch audit; not for large batches')
     return parser
 
 
@@ -436,6 +444,8 @@ def main(argv=None):
         parser.error('--pr-per-project requires 1..100, PR input, --pages 1 --prioritize and no --state')
     if args.zero_api and (not args.repo_projects_file if separate else args.line != 'repo'):
         parser.error('--zero-api requires --line repo or a Repo project list')
+    if args.verify_all_pairs and not args.verify_datatrove:
+        parser.error('--verify-all-pairs requires --verify-datatrove')
     if args.pages is not None and args.pages < 1:
         parser.error('--pages must be positive')
     if args.fill_sizes and not args.prioritize:

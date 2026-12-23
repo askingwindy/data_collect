@@ -12,7 +12,7 @@ from datacollect import __main__ as cli
 from tests.release_fixtures import register_material
 from datacollect.selection import (QualityHoldError, eligible, record_quality, record_semantic_review,
                                    parse_review_state, resolve_hold, review_state)
-from datacollect.store import Store, WORK
+from datacollect.store import Store, runtime_work
 
 
 class ReviewScopeTests(unittest.TestCase):
@@ -54,7 +54,7 @@ class ConstantCounter:
                      'Requires explicit synthetic MySQL database')
 class SelectionHoldTests(unittest.TestCase):
     def setUp(self):
-        self.folder = Path(tempfile.mkdtemp(prefix='selection-holds-', dir=WORK/'engine-test'))
+        self.folder = Path(tempfile.mkdtemp(prefix='selection-holds-', dir=runtime_work()))
         env = patch.dict(os.environ, {'DATACOLLECT_WORK_ROOT': str(self.folder)})
         env.start(); self.addCleanup(env.stop)
         self.store = Store(); self.store.init(); self.addCleanup(self.store.close)

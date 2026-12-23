@@ -381,7 +381,11 @@ def _active_lines(text, *, prose=False, path=None):
             continue
         if in_fence:
             continue
-        if _EXAMPLE_LINE.search(raw):
+        # Skip a line only when an example marker introduces the line itself.
+        # "No AI training. For example, ..." and "This is not a fixture; ..."
+        # still carry an operative restriction before the marker.
+        example = _EXAMPLE_LINE.search(raw)
+        if example and not re.search(r'[A-Za-z0-9\u4e00-\u9fff]', raw[:example.start()]):
             continue
         cleaned = _INLINE_CODE.sub('', raw) if prose else raw
         yield cleaned.strip().lstrip('#/*- ').rstrip(' */')

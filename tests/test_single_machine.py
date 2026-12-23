@@ -175,6 +175,25 @@ class SingleMachineOfflineTests(unittest.TestCase):
         self.assertEqual(result['verified'], {'rows': 2})
         self.assertEqual(result['datatrove']['rc'], 1)
 
+    def test_datatrove_default_is_not_quadratic_and_all_pairs_is_opt_in(self):
+        for extra, expected in (([], None), (['--verify-all-pairs'], '--all-pairs')):
+            args = single_machine.build_parser().parse_args([
+                '--once', '--batch', 'trial', '--verify-datatrove', *extra,
+            ])
+            store = Mock()
+            store.query.return_value = [{'requested_ids': '[4]'}]
+            with (patch.object(single_machine.delivery, 'export_delivery', return_value={'rows': 1}),
+                  patch.object(single_machine.delivery, 'verify_delivery', return_value={'rows': 1}),
+                  patch.object(Path, 'is_file', return_value=True),
+                  patch.object(single_machine.subprocess, 'run',
+                               return_value=subprocess.CompletedProcess([], 0, '{}', '')) as run):
+                single_machine._export_and_verify(store, args, Mock(), self.work)
+            command = run.call_args.args[0]
+            if expected is None:
+                self.assertNotIn('--all-pairs', command)
+            else:
+                self.assertIn(expected, command)
+
     def test_new_delivery_queries_unassigned_items_only_for_new_batch(self):
         args = single_machine.build_parser().parse_args(['--once', '--batch', 'new'])
         store = Mock()

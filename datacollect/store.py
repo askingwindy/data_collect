@@ -226,6 +226,30 @@ class Store:
             root = root.lower()
         return repo, root
 
+    def _meta_set(self, source_id, key, value):
+        rows = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s', (source_id,))
+        current = json.loads(rows[0]['repo_meta'] or '{}') if rows else {}
+        if not isinstance(current, dict):
+            current = {}
+        if current.get(key) != value:
+            current[key] = value
+            self.execute('UPDATE data_source_registry SET repo_meta=%s WHERE source_id=%s',
+                         (json.dumps(current, ensure_ascii=False), source_id))
+
+    def set_source_identity(self, source_id, *, github_repo_id=None, root_commit_sha=None):
+        """Fill immutable repository identity after Git/GraphQL evidence is available."""
+        if github_repo_id is not None:
+            github_repo_id = str(github_repo_id)
+            if not github_repo_id or len(github_repo_id) > 64:
+                raise ValueError('github_repo_id must contain 1 to 64 characters')
+        if root_commit_sha is not None:
+            root_commit_sha = str(root_commit_sha).lower()
+            if len(root_commit_sha) != 40 or any(c not in '0123456789abcdef' for c in root_commit_sha):
+                raise ValueError('root_commit_sha must be a 40-character hexadecimal Git commit')
+        self.execute('UPDATE data_source_registry SET github_repo_id=COALESCE(github_repo_id,%s), '
+                     'root_commit_sha=COALESCE(root_commit_sha,%s) WHERE source_id=%s',
+                     (github_repo_id, root_commit_sha, source_id))
+
     def _alias_add(self, source_id, project):
         rows = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s', (source_id,))
         current = json.loads(rows[0]['repo_meta'] or '{}') if rows else {}
@@ -354,6 +378,9 @@ class Store:
                     key = row['source_id'], row['kind'].encode(), row['native_key_sha256']
                     ids[key] = row['item_id']
             result = [ids[key] for key in ordered]
+            for row in rows:
+                if row.get('_fork_unverified'):
+                    self._meta_set(source_ids[row['channel'], row['project']], 'fork_unverified', True)
             self.conn.commit()
             return result
         except BaseException:

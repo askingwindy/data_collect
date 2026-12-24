@@ -366,7 +366,7 @@ class StructuredAnonymization(unittest.TestCase):
         self.assertEqual(data['commits'][0]['message'], message)
         for private in ('Example Person', 'Helper Name', 'helper@example.org', 'users.noreply.github.com'):
             self.assertNotIn(private, text + str(note))
-        self.assertIn('Fix test\n\n\nKeep this explanation.\n\n'
+        self.assertIn('Fix test\n\nKeep this explanation.\n\n'
                       'Signed-off-by: ANON_USER_1 <ANON_EMAIL_2>\n'
                       'Co-authored-by: ANON_USER_2 <ANON_EMAIL_1>\n'
                       'Reviewed-by: ANON_USER_2 <ANON_EMAIL_1>\n\n', text)
@@ -385,7 +385,7 @@ class StructuredAnonymization(unittest.TestCase):
         signature = 'Signed-off-by: Helper Name <helper@example.org>'
         data['commits'][0]['message'] = 'Fix test\n\n' + signature
         text, note = render(data)
-        self.assertIn('Fix test\n\n\nSigned-off-by: ANON_USER_2 <ANON_EMAIL_1>', text)
+        self.assertIn('Fix test\n\nSigned-off-by: ANON_USER_2 <ANON_EMAIL_1>', text)
         self.assertFalse(note['semantic_change_review_required'])
         data['commits'][0]['patches'][0]['diff'] += '+' + signature + '\n'
         _, note = render(data)
@@ -457,7 +457,7 @@ class StructuredAnonymization(unittest.TestCase):
         docs = [text[start:end] for start, end in note['document_spans']]
         self.assertEqual(docs, [
             'For design coordination see @ANON_USER_1 in the review thread.\n'
-            'Email ANON_EMAIL_1.\n```py\n@example_decorator\n```\n',
+            'Email ANON_EMAIL_1.\n```py\n@example_decorator\n```',
             'Discuss this with @ANON_USER_1.',
         ])
         self.assertEqual(note['retained_patches'], [])
@@ -535,7 +535,7 @@ class StructuredAnonymization(unittest.TestCase):
         self.assertEqual(text.count('@ANON_USER_1'), 7)
         self.assertEqual(note['retained_patches'], [[data['sha'], 'README.md']])
         begin, end = note['document_spans'][0]
-        self.assertEqual(text[begin:end], 'See @ANON_USER_1 for details.\n')
+        self.assertEqual(text[begin:end], 'See @ANON_USER_1 for details.')
 
     def test_only_retained_rounds_reported_and_source_decorators_preserved(self):
         data = material('pr')

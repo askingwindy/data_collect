@@ -1105,6 +1105,10 @@ def verify_directory(
                     primary_ids.difference_update(_REPORT_ID_RE.findall(line))
             g.hard("内部 质检抽检报告.md 非空且关联实算条数与全部样本 ID", has_count and not primary_ids,
                    f"row_count={has_count}, 缺样本ID={len(primary_ids)}")
+            with open(qp, encoding="utf-8") as fh:
+                report_text = fh.read()
+            g.hard("内部报告含 §8 批次监测栏位（观察披露）", "## 批次监测（文档二 §8" in report_text,
+                   "含 §8 观察项" if "## 批次监测（文档二 §8" in report_text else "缺 §8 批次监测")
 
     # 6. Summary Reports
     g.report("核验范围", "仅核输入目录。精确重复率不含近重，许可、原件、抽检与采购验收须另核。")

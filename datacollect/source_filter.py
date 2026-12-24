@@ -1,10 +1,12 @@
 """Shared per-path and per-text decisions for GitHub trees and PR diffs."""
 import ast
+import html
 import re
 from pathlib import PurePosixPath
 from urllib.parse import parse_qsl, quote
 
 from . import reference
+from .cleaning import normalize_chars
 from .generated import generated_header
 from .text import EMAIL, context_scan, find_pii_candidates, unexplained_replacement
 
@@ -142,12 +144,9 @@ def content_reason(path, text, *, patch=False):
 
 
 def normalize(text):
-    # Strip the same invisible characters as the final cleaner before it can
-    # join a split login after mention masking. Keep diff and mail whitespace.
-    if not text.isascii() and (gate := reference.checks()):
-        for char in gate.C._EXOTIC_DROP:
-            text = text.replace(char, '')
-    return text.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
+    # The default path applies the same invisible/separator normalization as the
+    # reference cleaner. Trailing-whitespace formatting is applied later.
+    return normalize_chars(text)
 
 
 _FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
@@ -158,6 +157,26 @@ _WEB = re.compile(r'<(?:nav|footer|header)\b[^>]*>.*?</(?:nav|footer|header)>|'
                   r'<(?:div|span)\b[^>]*(?:class|id)=["\'][^"\']*(?:navigation|footer|cookie-banner|'
                   r'breadcrumbs)[^"\']*["\'][^>]*>.*?</(?:div|span)>', re.I | re.S)
 _WEB_TAG = re.compile(r'</?(?:html|head|body|div|span|p|article|main|section|br|nav|footer|header)\b[^>]*>', re.I)
+_HTML_ENTITY_SAFE = re.compile(r'&(?:#\d+|#x[0-9a-fA-F]+|quot|apos|nbsp|mdash|ndash|hellip|'
+                                  r'rsquo|lsquo|ldquo|rdquo|middot|bull|copy|reg|times);')
+_OUTLOOK_SEP = re.compile(r'^-{2,}\s*Original Message\s*-{2,}$', re.I)
+_OUTLOOK_FROM = re.compile(r'^From:\s*\S.*$')
+_OUTLOOK_FIELD = re.compile(r'^(?:Sent|Date|To|Cc|Subject):\s*', re.I)
+
+
+def _prose_entities(line):
+    """Decode web entities only outside inline code; leave &amp;/&lt;/&gt; examples intact."""
+    parts = line.split('`')
+    def decode(part):
+        return _HTML_ENTITY_SAFE.sub(lambda m: html.unescape(m.group(0)), part).replace('\xa0', ' ')
+    return '`'.join(decode(part) if i % 2 == 0 else part for i, part in enumerate(parts))
+
+
+def _unquote_probe(line):
+    value = line
+    while value.lstrip().startswith('>'):
+        value = value.lstrip()[1:].lstrip()
+    return value
 
 
 def clean_prose(value, *, discussion=False, language=None):
@@ -187,12 +206,33 @@ def clean_prose(value, *, discussion=False, language=None):
         if block:
             template = '</' + block[1].lower() + '>'
             continue
-        if line.startswith(('On ', '在')):
-            # Mail clients fold attribution over several lines.
+        probe = _unquote_probe(line)
+        if probe.startswith(('On ', '在')):
+            # Mail clients fold attribution over several lines, optionally quoted with >.
             end = next((j for j in range(i, min(len(lines), i + 4) + 1)
-                        if _REPLY.fullmatch(' '.join(s.strip() for s in lines[i-1:j]))), None)
+                        if _REPLY.fullmatch(' '.join(_unquote_probe(s).strip()
+                                                       for s in lines[i-1:j]))), None)
             if end:
                 reply, i = True, end
+                continue
+        if _OUTLOOK_SEP.fullmatch(probe):
+            reply = True
+            continue
+        if _OUTLOOK_FROM.fullmatch(probe):
+            j = i
+            fields = 0
+            while j < len(lines) and j < i + 8:
+                candidate = _unquote_probe(lines[j])
+                if not candidate.strip():
+                    j += 1
+                    continue
+                if _OUTLOOK_FIELD.match(candidate):
+                    fields += 1
+                    j += 1
+                    continue
+                break
+            if fields:
+                reply, i = True, j
                 continue
         if reply and (not line.strip() or line.lstrip().startswith('>')):
             continue
@@ -205,6 +245,8 @@ def clean_prose(value, *, discussion=False, language=None):
             line = _WEB.sub('', line)
             if discussion or re.match(r'^\s*</?(?:html|body|nav|header|footer|div|span|p)\b', line, re.I):
                 line = _WEB_TAG.sub('', line)
+        if discussion:
+            line = _prose_entities(line)
         kept.append(line)
     if template:
         raise ValueError('Incomplete web template')

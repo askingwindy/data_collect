@@ -955,6 +955,7 @@ def collect(store, row):
         reconstruct_state = counts.pop('_git_reconstruct', None)
         reconstruct_reason = counts.pop('_git_reconstruct_reason', None)
         codeload_bytes = None
+        root_commit = None
         if kind == 'repo' and os.getenv('DATACOLLECT_REPO_TRANSPORT', 'git') == 'codeload':
             loaded = fetch_codeload_repo(store.work, project, source['sha'])
             codeload_bytes = loaded['compressed_bytes']
@@ -962,6 +963,15 @@ def collect(store, row):
                           first_date_basis=loaded['first_date_basis'])
         else:
             git.read(source, commits, files)
+            if kind == 'repo':
+                candidate_root = git.root_commit(source['sha'])
+                if (isinstance(candidate_root, str) and len(candidate_root) == 40
+                        and all(c in '0123456789abcdef' for c in candidate_root.lower())):
+                    root_commit = candidate_root.lower()
+                    source['root_commit_sha'] = root_commit
+        if row.get('source_id') and (repo.get('id') or root_commit):
+            store.set_source_identity(row['source_id'], github_repo_id=repo.get('id'),
+                                      root_commit_sha=root_commit)
         witness = source['licenses'][0]
         rights = witness['text'].encode()
         raw = json.dumps(source, ensure_ascii=False, separators=(',', ':')).encode()
@@ -982,6 +992,8 @@ def collect(store, row):
         elif reconstruct_state == 'fallback':
             proof['git_reconstruct_fallback'] = True
             proof['git_reconstruct_reason'] = reconstruct_reason
+        if root_commit:
+            proof['root_commit_sha'] = root_commit
         if checked_at is not None:
             proof.update(retrieval=retrieval.replace('GitHub GraphQL', 'GitHub inventory'),
                          repository_id=repo['id'], inventory_checked_at=checked_at)

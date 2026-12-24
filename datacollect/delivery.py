@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import os
+import re
 import tempfile
 from collections import Counter, defaultdict
 from contextlib import nullcontext
@@ -14,6 +15,7 @@ from .sample import FILE_CATEGORIES, decode, file_counts, sample, validate_sampl
 from .source_filter import language_category
 from .pair_review import open_pair
 from .selection import checked_source, rebuild, verify_proof
+from .cleaning import measure_cleaning_status
 
 
 def language_share_report(counts):
@@ -85,7 +87,7 @@ def formal_sample(row, text):
     if reference.checks():
         obj['meta']['cleaning_status'] = reference.measured(obj['meta'], text, deduplicated=True)
     else:
-        obj['meta']['cleaning_status'] = dict(deduplicated=True, denoised=True, format_normalized=True)
+        obj['meta']['cleaning_status'] = measure_cleaning_status(obj['meta'], text, deduplicated=True)
     return obj
 
 
@@ -180,6 +182,79 @@ def _part_inventory(store, batch_id):
         'FROM data_text WHERE batch_id=%s GROUP BY part_no ORDER BY part_no', (batch_id,))
 
 
+
+
+_GEN_SUSPECT = re.compile(r'(?i)(?:generated\s+by|code\s+generated|do\s+not\s+edit|auto[- ]?generated|@generated)')
+_LOG_SUSPECT = re.compile(r'(?im)^\s*(?:\[?\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{2}'
+                          r'|(?:DEBUG|INFO|WARN|WARNING|ERROR|FATAL|TRACE)\b)')
+_NEWS_SUSPECT = re.compile(r'(?i)\b(?:breaking\s+news|press\s+release|reuters|associated\s+press|news\s+wire)\b')
+
+
+def monitor_text(text):
+    """Lightweight, explicitly heuristic §8 observations over delivered final text.
+
+    These are disclosure statistics, not acceptance gates; question 7 remains pending.
+    """
+    generated = news_log = lines = 0
+    for line in text.split('\n'):
+        lines += 1
+        if _GEN_SUSPECT.search(line) or (len(line) > 1000 and
+                (line.count(';') + line.count('{') + line.count('=>')) > 15):
+            generated += len(line)
+        if _LOG_SUSPECT.match(line) or _NEWS_SUSPECT.search(line):
+            news_log += len(line)
+    return dict(chars=len(text), lines=lines, generated_chars=generated, news_log_chars=news_log,
+                news_log_lines=int(bool(news_log)))
+
+
+def monitor_summary(monitor, rows, store=None, batch_id=None):
+    chars = monitor.get('chars', 0) or 0
+    gen = monitor.get('generated_chars', 0)
+    news = monitor.get('news_log_chars', 0)
+    summary = dict(
+        basis='batch machine observation over delivered final text; not human sampling, not a hard gate',
+        threshold_question='question_7_pending_observation_only',
+        total_text_chars=chars, generated_suspect_chars=gen,
+        generated_suspect_ratio=(gen / chars if chars else 0.0),
+        generated_suspect_ratio_exceeds_2pct=bool(chars and gen * 100 > chars * 2),
+        news_log_suspect_chars=news,
+        news_log_suspect_ratio_chars=(news / chars if chars else 0.0),
+        news_log_suspect_records=monitor.get('news_log_lines', 0),
+        news_log_suspect_ratio_records=(monitor.get('news_log_lines', 0) / rows if rows else 0.0),
+        news_log_suspect_ratio_exceeds_1pct=bool(rows and monitor.get('news_log_lines', 0) * 100 > rows),
+        external_public_corpus_overlap='not_measured: no approved external corpus provided',
+        finished_prompt_dataset_ingest='none: this batch does not collect published prompt datasets',
+    )
+    if store is not None and batch_id is not None:
+        rows_p = store.query(
+            "SELECT p.decision,COUNT(*) AS n FROM data_pair_review_task p "
+            "JOIN data_text t ON t.text_id=p.text_id_a WHERE t.batch_id=%s GROUP BY p.decision",
+            (batch_id,))
+        summary['pair_decisions'] = {r['decision'] or 'pending': int(r['n']) for r in rows_p}
+    return summary
+
+
+def monitoring_markdown(stats):
+    m = stats.get('monitoring') or {}
+    if not m:
+        return '## 批次监测（文档二 §8，观察项）\n\n未生成监测数据。\n'
+    return (
+        '## 批次监测（文档二 §8，观察项，不作硬判退）\n\n'
+        f'- 范围：全批回读的最终正文机器观察，非人工抽检；总字符 {m.get("total_text_chars", 0)}。\n'
+        f'- 疑似生成物/压缩库/发行包残留字符：{m.get("generated_suspect_chars", 0)} / '
+        f'{m.get("total_text_chars", 0)} = {m.get("generated_suspect_ratio", 0):.4%}'
+        f'（观察阈 2%：{"超过" if m.get("generated_suspect_ratio_exceeds_2pct") else "未超过"}）。\n'
+        f'- 疑似无关新闻/流水日志：条 {m.get("news_log_suspect_records", 0)} / {stats.get("rows", 0)} = '
+        f'{m.get("news_log_suspect_ratio_records", 0):.4%}；'
+        f'字符 {m.get("news_log_suspect_chars", 0)} / {m.get("total_text_chars", 0)} = '
+        f'{m.get("news_log_suspect_ratio_chars", 0):.4%}（两种分母分列，未定硬门槛）。\n'
+        f'- 外部公共语料重合：{m.get("external_public_corpus_overlap", "未测量")}。\n'
+        f'- 成品提示词集：{m.get("finished_prompt_dataset_ingest", "未采入")}。\n'
+        f'- 重复/近重摘要：精确重复率 {stats.get("exact_duplicate_rate", 0):.4%}；'
+        f'配对决定 {m.get("pair_decisions", {})}。\n'
+        '- 题 7 口径未确认：本节仅作观察披露，不以阈值自动拒收或判退。\n')
+
+
 def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=None):
     """Validate every physical JSONL row and count its tokens exactly once."""
     inventory = _part_inventory(store, batch['batch_id'])
@@ -203,6 +278,8 @@ def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=Non
         raise ValueError('Unexpected file in the delivery directory')
     stats = {'rows': 0, 'file_bytes': 0, 'total_tokens': 0, 'min_tokens': None,
              'exact_duplicate_excess': 0, 'scope': batch['scope']}
+    monitor = Counter()
+    monitor_lines = 0
     if names & partials:
         stats['excluded_temporary_files'] = sorted(names & partials)
     stats['file_counts'] = {kind: Counter(dict.fromkeys(FILE_CATEGORIES, 0)) for kind in ('repo', 'pr')}
@@ -243,6 +320,11 @@ def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=Non
                     extra.bind(obj, row['item_id'])
                 if copy is not None:
                     copy.write(line)
+                observed = monitor_text(text)
+                for field in ('chars', 'generated_chars', 'news_log_chars'):
+                    monitor[field] += observed[field]
+                if observed['news_log_lines']:
+                    monitor_lines += 1
                 count += 1
                 tokens += actual
                 stats['min_tokens'] = actual if stats['min_tokens'] is None else min(stats['min_tokens'], actual)
@@ -282,6 +364,8 @@ def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=Non
             stats['supplemental_sampling'] = result
         stats['sampling_errors'] = extra.errors
     stats['quality'] = dict(machine_quality=stats['rows'], independent_quality=0)
+    monitor['news_log_lines'] = monitor_lines
+    stats['monitoring'] = monitor_summary(monitor, stats['rows'], store, batch['batch_id'])
     return stats, dimensions
 
 
@@ -361,7 +445,7 @@ def quality_report(store, batch, stats, method=DIGEST_CHECK):
              '合成模拟不能计入真实入选、交付或人工抽检量。逐条列出机器证据标识。\n',
              method[1] + '\n',
              f'抽样总体 {stats["rows"]} 条。第三方 SDK 许可及跨线局部重合需另行专项核实。\n',
-             sampling.report(stats['sampling']), '\n## 逐件记录\n',
+             sampling.report(stats['sampling']), '\n', monitoring_markdown(stats), '\n## 逐件记录\n',
              '| 编号 | 分片 | 行号 | 入选依据 |\n| --- | --- | --- | --- |\n']
     rows = store.query(
         'SELECT t.winner_item_id AS item_id,t.text_id,t.part_no,t.line_no,LOWER(HEX(t.text_sha256)) AS sample_id,'

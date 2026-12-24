@@ -238,7 +238,7 @@ def _write_internal_package(root: str, records: list[dict]) -> str:
     with open(os.path.join(pkg_dir, "README.md"), "w", encoding="utf-8") as fh:
         fh.write("# 内部核验包\n\n来源为 GitHub，经过清洗和脱敏。\n")
     with open(os.path.join(pkg_dir, "质检抽检报告.md"), "w", encoding="utf-8") as fh:
-        fh.write(f"# 分片内部质检记录\n\n逐行实读 {n} 条。\n\n| 编号 |\n|---|\n")
+        fh.write(f"# 分片内部质检记录\n\n逐行实读 {n} 条。\n\n## 批次监测（文档二 §8，观察项）\n\n| 编号 |\n|---|\n")
         for r in records:
             fh.write(f"| {r['id']} |\n")
     return pkg_dir

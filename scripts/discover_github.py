@@ -183,19 +183,49 @@ def discover_repos_zero_api(pending, args, store, labels, state, seen, totals, e
     """Zero-GraphQL repo discovery via git ls-remote --symref."""
     from datacollect.git_material import resolve_default_head
     progress, cursors = state['progress'], state['cursors']
+    verified = {}
+    if getattr(args, 'verify_original', False):
+        for cursor in range(0, len(pending), REPO_BATCH):
+            group = pending[cursor:cursor + REPO_BATCH]
+            try:
+                pages = repository_page(group)
+            except Exception as exc:
+                for name in group:
+                    errors.append(dict(project=name, error=f'verify-original: {str(exc)[:500]}', cursor=None))
+                continue
+            for name in group:
+                repo = pages.get(name)
+                try:
+                    public_project(repo)
+                    verified[name] = repo
+                except (TypeError, KeyError, ValueError) as exc:
+                    errors.append(dict(project=name, error=f'verify-original: {str(exc)[:500]}', cursor=None))
     for index, name in enumerate(pending):
         if stop is not None and stop.is_set():
             return pending[index:]
         cursors[name] = ''
+        if getattr(args, 'verify_original', False) and name not in verified:
+            progress[name] = dict(project=name, repo_id=None, sha=None, mode='ls-remote', total=0, distinct=0,
+                                  complete=False, fork_verified=False)
+            save(args.state, state)
+            continue
         try:
             info = resolve_default_head(name)
             checked_at = time.time()
             row = candidate(info['project'], sha=info['sha'])
             row['domain'] = labels.get(name)
+            page = verified.get(name)
             row['_repo_inventory'] = dict(
                 mode='ls-remote', project=info['project'], sha=info['sha'],
                 default_branch=info['default_branch'], checked_at=checked_at,
             )
+            if page:
+                row['github_repo_id'] = page['id']
+                row['_repo_inventory']['github_repo_id'] = page['id']
+                row['_repo_inventory']['fork_verified'] = True
+            else:
+                row['_fork_unverified'] = True
+                row['_repo_inventory']['fork_unverified'] = True
             saved = register_page(store, [row], errors)
             complete = bool(saved)
             totals['repo'] += len(saved)
@@ -245,7 +275,9 @@ def discover_repos(pending, args, store, labels, state, seen, totals, errors, de
                     raise ValueError(f"GitHub repository identity changed from {prior} to {page['repo_id']}")
                 row, = rows
                 row['domain'] = labels.get(name)
-                row['_repo_inventory'] = dict(repository=page['repository'], checked_at=checked_at)
+                row['github_repo_id'] = page['repo_id']
+                row['_repo_inventory'] = dict(repository=page['repository'], checked_at=checked_at,
+                                              github_repo_id=page['repo_id'])
                 project = row['project']
                 first = unique.setdefault(project, row)
                 if (first['url'] != row['url'] or
@@ -293,6 +325,7 @@ def main(argv=None, *, stop=None):
     parser.add_argument('--register', action='store_true', help='Publish pages directly to the configured MySQL queue')
     parser.add_argument('--refresh', action='store_true', help='Restart inventory for previously completed repositories')
     parser.add_argument('--zero-api', action='store_true', help='Use git ls-remote --symref for --line repo (0 GraphQL cost)')
+    parser.add_argument('--verify-original', action='store_true', help='With --zero-api, verify public original identity via batched repository_page (1 point per 20)')
     parser.add_argument('--workers', type=int, default=1, help='Concurrent repository inventory workers (default 1; shares DATACOLLECT_HTTP_PACE_DIR)')
     parser.add_argument('--shard-ids', default='', help='Comma-separated collection shard ids assigned to new sources (default 1)')
     parser.add_argument('--state', type=Path, help='Resume unfinished PR pages using this local cursor file')
@@ -517,6 +550,7 @@ def main(argv=None, *, stop=None):
                     for row in rows:
                         if name in labels:
                             row['domain'] = labels[name]
+                        row['github_repo_id'] = page['repo_id']
                         if worker_store is None:
                             continue
                         if row['kind'] == 'repo' and page.get('repository'):

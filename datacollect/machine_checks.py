@@ -822,6 +822,10 @@ def _known_reference_without_grant(path, body, family):
 def _notice_retained(block, text, path):
     if block in text:
         return True
+    from .cleaning import clean_text
+    block = clean_text(block).rstrip('\n')
+    if block in text:
+        return True
     # Use the same contact masks as the delivered code. Alias numbers are
     # local to a sample; do not discard names, years or any operative terms.
     masked = anonymize(block, language_for(path), equal_length=True)[0]

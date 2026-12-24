@@ -213,6 +213,14 @@ class GitObjects:
             raise ValueError(f'Git {args[0]} failed: {result.stderr.decode(errors="replace")[:240]}')
         return result.stdout
 
+    def root_commit(self, sha):
+        """Return the unique root commit reachable from the pinned commit, when known."""
+        try:
+            values = self.git('rev-list', '--max-parents=0', sha).decode().split()
+        except (ValueError, OSError):
+            return None
+        return values[0] if len(values) == 1 and len(values[0]) == 40 else None
+
     @contextmanager
     def _locked_cache(self):
         self.root.mkdir(parents=True, exist_ok=True)

@@ -196,13 +196,55 @@ def cross_line_pairs(store, rows, bits, pairs):
                         pairs.setdefault(pair, dict(logic=0, skel=0, frag=0))['cross_line'] = True
 
 
+ROOT_PAIR_LIMIT = 4000
+
+
 def root_commit_pairs(store, rows, bits, pairs):
     """Nominate cross-source texts sharing a Git root commit for full-text comparison.
 
-    The hook deliberately only adds comparison pairs: a shared root is a clue, never a rejection.
-    The current single-source ledger has no cross-repository roots to nominate; the hook is the
-    stable extension point used when immutable repository identity is present.
+    This hook only adds comparison pairs. A shared root is a clue, never a rejection; the
+    normal 88% Jaccard / 70% containment decision still governs any elimination.
     """
+    fresh = {number for number, _ in rows}
+    if not fresh:
+        return pairs
+    fresh_list = sorted(fresh)
+    by_root = defaultdict(lambda: defaultdict(set))
+    for offset in range(0, len(fresh_list), 1000):
+        ids = fresh_list[offset:offset + 1000]
+        for row in store.query(
+                'SELECT t.text_id,t.source_id,s.root_commit_sha FROM data_text t '
+                'JOIN data_source_registry s USING(source_id) WHERE t.text_id IN %s '
+                'AND s.root_commit_sha IS NOT NULL', (ids,)):
+            by_root[row['root_commit_sha']][row['source_id']].add(row['text_id'])
+    added = 0
+    for root, fresh_by_source in sorted(by_root.items()):
+        if len(fresh_by_source) < 1:
+            continue
+        sources = sorted(fresh_by_source)
+        peers = {}
+        for offset in range(0, len(sources), 500):
+            for row in store.query(
+                    'SELECT t.text_id,t.source_id FROM data_text t '
+                    'JOIN data_source_registry s USING(source_id) '
+                    "WHERE s.root_commit_sha=%s AND t.content_status IN "
+                    "('pending_dedup','pending_review','eligible','selected') "
+                    'ORDER BY t.text_id LIMIT 2000', (root,)):
+                peers[row['text_id']] = row['source_id']
+        for source in sources:
+            for a in sorted(fresh_by_source[source]):
+                if not active(bits, a):
+                    continue
+                for b, peer_source in peers.items():
+                    if b == a or peer_source == source or not active(bits, b):
+                        continue
+                    pair = (a, b) if a < b else (b, a)
+                    if pair in pairs:
+                        continue
+                    if added >= ROOT_PAIR_LIMIT:
+                        return pairs
+                    pairs.setdefault(pair, dict(logic=0, skel=0, frag=0))['root_commit'] = True
+                    added += 1
     return pairs
 
 
@@ -358,6 +400,7 @@ def merge_pending(store, *, limit=100000, workers=2, after_rename=None, min_pend
         state, pairs, hot = stage(folder, rows, bits, workers,
                                  resolve_groups=lambda groups, fresh: source_groups(store, groups, fresh))
         cross_line_pairs(store, rows, bits, pairs)
+        root_commit_pairs(store, rows, bits, pairs)
         state['pairs'] = len(pairs)
         state['malformed'] = malformed
         state['new_hot_holds'] = hold_hot_buckets(store, hot)

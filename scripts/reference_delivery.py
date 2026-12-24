@@ -148,6 +148,10 @@ def export(store, batch, parent, first_part=1):
                 if compat and compat['non_programming_exceeds_80'] and compat['procurement_dual_denom_passed']:
                     detail += '; ' + compat['external_lang_gate_note']
                 raise RuntimeError(detail + ': ' + ((proc.stdout or '') + (proc.stderr or ''))[-1000:])
+        for report_name in [n for n in names if n.startswith('qc_report')]:
+            report_path = folder / report_name
+            if report_path.is_file():
+                report_path.open('a', encoding='utf-8').write('\n' + delivery.monitoring_markdown(stats))
         if set(names) != {p.name for p in folder.iterdir()}:
             raise ValueError('Finalized package differs from file list')
         # The external checks can take minutes. A hold or a new comparison

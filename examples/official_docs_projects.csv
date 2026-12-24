@@ -1,0 +1,25 @@
+project,domain,line_hint
+kubernetes/website,Distributed System,both
+vuejs/docs,Web Framework,both
+reactjs/react.dev,Web Framework,both
+rust-lang/book,Programming Language Design,both
+rust-lang/reference,Programming Language Design,both
+rust-lang/rust-by-example,Programming Language Design,both
+golang/website,Programming Language Design,both
+python/devguide,Programming Language Design,both
+python/peps,Programming Language Design,both
+mkerrisk/man-pages,OS Kernel,both
+mdn/content,Other,both
+github/docs,Other,both
+nodejs/nodejs.org,Programming Language Design,both
+microsoft/TypeScript-Website,Programming Language Design,both
+sveltejs/svelte.dev,Web Framework,both
+docker/docs,Build & DevOps,both
+microsoft/vscode-docs,Developer Tooling,both
+pytorch/tutorials,AI Framework,both
+tensorflow/docs,AI Framework,both
+torvalds/linux,OS Kernel,pr
+postgres/postgres,Database,pr
+angular/angular,Web Framework,pr
+python/cpython,Programming Language Design,pr
+golang/go,Programming Language Design,pr

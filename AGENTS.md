@@ -16,10 +16,10 @@
 
 ## 数据库命名
 
-- 持久化表用小写下划线。样本与审核业务表用 `data_`（现行 8 张，包含 `data_text`、`data_text_signature`、`data_pair_review_task`）；出包内部账用 `output_delivery_batch`、`output_delivery_part`、`output_delivery_sample`（共 11 张）。内部出包表不直接作为客户交付物。业务账只在 MySQL。[完整表名与目标设计](docs/archive/antigravity/newPlan/候选准正式正式三层数据流.md)。
+- **2026-12-24 起现行持久化表为 5 张 InnoDB 表**：`data_source_registry`、`data_candidate`、`data_text`、`data_pair_review_task`、`output_delivery_batch`（详见[五表改造 SDD](docs/量产分布式部署与五表改造设计.md) 与[Step 0 契约](docs/五表改造契约冻结.md)）。原 11 表/8 表仅是历史口径，不再新建或迁移；生产新环境只按五表初始化。业务账只在 MySQL，内部表不直接作为客户交付物。
 - **全表不建 `FOREIGN KEY`（外键），环境物理隔离。** 面向千万～亿级并发，全部新表与改造后的业务表均不声明外键约束，引用一致性由应用层短事务维护。本机 MySQL + 本地目录即 `dev` 环境，共享 MySQL（可自建）+ OSS 即 `prod` 环境，取消 `pilot`/`test` 与 `sample_group` 逻辑隔离。
-- **生产业务禁止建 SQLite 表。** 采集队列、候选与正文状态、待归并签名缓冲、去重权威判定、审核、入选及交付账统一由 MySQL 承载；全量近重复主签名库采用本地 NVMe SSD 固定名定长二进制有序文件（`signatures/base/*.bin`，OSS 存备份），不引入 Elasticsearch、NAS 或生产 SQLite。独立、只读的离线研究对照可使用可丢弃临时文件，不得进入生产调度或回写业务状态。
-- 改物理表名或列结构时同步 DDL、查询、脚本、测试、运行手册。保留业务 ID、列名、CLI 参数及交付字段。历史 8 表旧库已直接废弃，不保留表名迁移或旧库转换逻辑，新环境统一按 11 表无外键结构初始化。
+- **生产业务禁止建 SQLite 表。** 采集队列、候选与正文状态、待归并签名缓冲（`data_text.sig_blob`）、去重权威判定、入选及交付账统一由五张 MySQL 表承载；审核证据在 OSS `proof/`（通过件）与结构化 JSONL 日志，绝不再建 `data_review`/`data_collection_attempt` 等逐条流水表。全量近重复主签名库采用本地 NVMe SSD 固定名定长二进制有序文件（`signatures/base/*.bin`，OSS 存备份），不引入 Elasticsearch、NAS 或生产 SQLite。独立、只读的离线研究对照可使用可丢弃临时文件，不得进入生产调度或回写业务状态。
+- 改物理表名或列结构时同步 DDL、查询、脚本、测试、运行手册。保留业务 ID、列名、CLI 参数及交付字段。历史 8 表/11 表旧库已直接废弃，不保留表名迁移或旧库转换逻辑；新环境统一按 5 表无外键结构初始化（原 `dev` 库不动）。
 
 ## 开发和验收
 

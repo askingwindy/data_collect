@@ -197,7 +197,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
 
 <main class="wrap">
 <header id="summary">
-  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-23">2026 年 12 月 23 日 · GH Archive 七日供给摸底与小批真网验证</time></div>
+  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-23">2026 年 12 月 24 日 · 五表改造与需求对齐研发完成（隔离回归通过）</time></div>
   <p><a href="#gh-archive-1223">GH Archive 供给摸底 ↓</a>　30 个完整 UTC 日（720 小时）有 3,788,362 个事件、207,130 个有 merged PR 的仓库、335,115 条去重 merged PR lead。按同速 20 天仅约 22.3 万条，是 1,600 万条所需候选的 0.335%～0.559%，供给缺口远大于机器缺口。</p>
   <p>T7 隔离 MySQL 全量回归 <b>625 项通过</b>；修复两条禁训/受限上下文误放行，补上 V 语言与 npm patch 路径误判。两批真网小样共 77 个候选得 22 条入选、2,603,066 Token；第二批 23 个候选只入 4 条、2/5 仓产出，尚未稳定到可启动常驻采集。仅为内部试跑，无独立人审或抽检。</p>
   <p><a href="#cluster-roles">1+5 分布式分工与零 ScanCode 终审 ↓</a>　单件 <code>machine_checks</code>（含本机共享 ScanCode）已前置至 2～6 号采集机（达长后、签名入队前），1 号机 <code>--finalize-only</code> 彻底零 ScanCode 运行。全量隔离 MySQL 回归 <b>596 项通过</b>；本机 30 分钟隔离多进程试跑累计处理 <b>6,410 件（3.50 件/秒）</b>、零内存泄漏（<a href="项目进度.md#三十分钟多进程后端试跑">试跑数据与优化方向 ↗</a>）。</p>
@@ -1178,6 +1178,14 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
     </div>
   </details>
   <p class="refs"><a href="项目进度.md">项目进度 ↗</a><a href="需求方确认单.md">需求方确认单 ↗</a><a href="../README.md">工程入口 ↗</a></p>
+</section>
+
+<section id="five-table-1224">
+  <h2><span>06</span>2026-12-24 五表改造与需求对齐</h2>
+  <p><strong>现行存储改为 5 张 InnoDB 表、零外键</strong>：<code>data_source_registry</code>、<code>data_candidate</code>、<code>data_text</code>、<code>data_pair_review_task</code>、<code>output_delivery_batch</code>。签名合并入 <code>data_text.sig_blob</code>，入选与出包用 <code>winner_item_id/content_status/batch_id/part_no/line_no</code>；审核不再建逐条账，前置机审通过证据存 OSS <code>proof/</code>，流量/事件写结构化 JSONL。</p>
+  <p>会话 A 完成静态分片、<code>claim_batch</code> 按 <code>by_shard_queue</code> 领仓、<code>finalize_text</code> 零 ScanCode 终选、出包/回读与 CLI 分片参数；会话 B 完成默认路径清洗与实测 <code>cleaning_status</code>、讨论区 HTML 实体与 Outlook/引用邮件头清理、<code>github_repo_id/root_commit_sha</code> 与改名复用、软 Fork 跨仓提名钩子、质检报告 §8 观察栏位以及 <code>examples/official_docs_projects.csv</code>。</p>
+  <p>隔离 MySQL 8.4 全量回归 <b>0 失败</b>；schema 读回 5 张 InnoDB 表、零外键。旧 11 表专项用例已随表和审核账移除，测试数从 625 降为 524（旧 11 表/审核账专项已删，新增五表主链路与 B 线专项）。<strong>未新增采集、未改原 dev，未开展独立人审/抽检、对外提交或采购验收；20 天/1,600 万条产能与三类机真实云端联调仍未验证。</strong></p>
+  <p><a href="五表改造契约冻结.md">Step 0 契约冻结 ↗</a>　<a href="量产分布式部署与五表改造设计.md">五表 SDD ↗</a>　<a href="需求对齐与待改造研发清单.md">需求对齐清单 ↗</a></p>
 </section>
 </main>
 <footer class="wrap"><span>DataCollect · 原生代码长文采集与交付当前方案</span><a href="#summary">回到顶部 ↑</a></footer>

@@ -181,6 +181,8 @@ def _discover_one(args, work: Path, stop=None) -> dict:
         argv += ['--manifest', str(args.manifest)]
     if args.zero_api:
         argv.append('--zero-api')
+        if getattr(args, 'verify_original', False):
+            argv.append('--verify-original')
     if args.pages:
         argv += ['--pages', str(args.pages)]
     if args.newest_first:
@@ -399,6 +401,7 @@ def build_parser():
     parser.add_argument('--state', type=Path, help='Cursor path; separate lists add -repo/-pr before the suffix')
     parser.add_argument('--line', choices=['repo', 'pr', 'both'], default='both')
     parser.add_argument('--zero-api', action='store_true')
+    parser.add_argument('--verify-original', action='store_true', help='Zero-API repo discovery: verify public non-fork identity via GraphQL')
     parser.add_argument('--pages', type=int)
     parser.add_argument('--pr-per-project', type=int, help='Bounded PR trial; requires --pages 1 --prioritize')
     parser.add_argument('--pr-trial-page', type=int, help='Positive PR trial page; use with --pr-per-project')

@@ -14,7 +14,7 @@ except ImportError:
     _zstd = None
 
 MULTIPART_BYTES = 64 * 1024 * 1024
-COMPRESS_PREFIXES = ('raw/', 'rights/', 'text/', 'pairs/')
+COMPRESS_PREFIXES = ('raw/', 'rights/', 'text/', 'pairs/', 'proof/')
 COMPRESS_MIN_BYTES = 256
 ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 GZIP_MAGIC = b'\x1f\x8b'
@@ -49,6 +49,11 @@ def content_md5(data):
 def text_key(digest):
     name = digest.hex()
     return f'text/{name[:2]}/{name}.txt'
+
+
+def proof_key(digest):
+    name = digest.hex() if isinstance(digest, (bytes, bytearray)) else str(digest)
+    return f'proof/{name[:2]}/{name}.json'
 
 
 def pair_key(a, b, digest):
@@ -197,10 +202,12 @@ class Objects:
         if self.bucket is None:
             return
         from .signature_index import BASE
+        from concurrent.futures import ThreadPoolExecutor
         prior = {}
         if self.exists(BASE + '/state.json'):
             prior = json.loads(self.read(BASE + '/state.json'))['checksums']
-        for name in [*checksums, 'state.json']:
+        todo = []
+        for name in checksums:
             path = folder / name
             key = BASE + '/' + checked(name)
             with path.open('rb') as stream:
@@ -212,4 +219,12 @@ class Objects:
                 if (head.headers.get('x-oss-meta-sha256') == digest
                         and int(head.headers.get('Content-Length', '-1')) == path.stat().st_size):
                     continue
-            self._upload_file(key, path, {'x-oss-meta-sha256': digest})
+            todo.append((key, path, digest))
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(todo)))) as pool:
+            list(pool.map(lambda item: self._upload_file(item[0], item[1],
+                                                         {'x-oss-meta-sha256': item[2]}), todo))
+        path = folder / 'state.json'
+        key = BASE + '/state.json'
+        with path.open('rb') as stream:
+            digest = file_digest(stream, 'sha256').hexdigest()
+        self._upload_file(key, path, {'x-oss-meta-sha256': digest})

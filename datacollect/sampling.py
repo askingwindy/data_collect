@@ -32,6 +32,7 @@ def _validate(row, batch):
 
 class Sampling:
     def __init__(self, batch, rows):
+        self.batch = batch
         self.pending, self.accepted, self.errors = {}, {}, {}
         for number, row in rows:
             try:
@@ -51,15 +52,11 @@ class Sampling:
 
     @classmethod
     def from_ledger(cls, store, batch):
-        rows = store.query(
-            "SELECT r.review_id,r.reason,LOWER(HEX(t.text_sha256)) AS sample_id "
-            "FROM output_delivery_sample d JOIN data_text t USING(text_id) "
-            "JOIN data_review r ON r.item_id=d.item_id AND r.text_id=d.text_id "
-            "WHERE d.batch_id=%s AND r.check_name='delivery_sampling'", (batch['batch_id'],))
-        records = [(r['review_id'], json.loads(r['reason'])) for r in rows]
-        audit = cls(batch['name'], records)
-        if audit.errors or any(r['sample_id'] != record['id'] for r, (_, record) in zip(rows, records)):
-            raise ValueError('Sampling evidence differs from the registered batch')
+        raw = batch.get('sampling_records') if isinstance(batch, dict) else None
+        records = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) and raw else (raw or [])
+        if not isinstance(records, list):
+            raise ValueError('Batch sampling records must be a JSON list')
+        audit = cls(batch['name'] if isinstance(batch, dict) else batch, enumerate(records, 2))
         return audit
 
     def bind(self, obj, item):
@@ -97,11 +94,13 @@ class Sampling:
         return result
 
     def save(self, store):
-        # The batch writer owns the batch lock. Commit the independent observations together for resume.
+        """Persist the validated records on the batch row (the old per-row review ledger is gone)."""
+        name = self.batch if isinstance(self.batch, str) else self.batch.get('name')
+        rows = [row for _, row, _, _ in self.accepted.values()]
         store.conn.begin()
         try:
-            for item, row, _, _ in self.accepted.values():
-                store.event(item, 'delivery_sampling', row['result'], json.dumps(row, ensure_ascii=False))
+            store.execute('UPDATE output_delivery_batch SET sampling_records=%s WHERE name=%s',
+                          (json.dumps(rows, ensure_ascii=False), name.encode()))
             store.conn.commit()
         except BaseException:
             store.conn.rollback()

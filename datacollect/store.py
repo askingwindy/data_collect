@@ -1,4 +1,4 @@
-"""InnoDB task store for a single physical environment."""
+"""InnoDB task store for a single physical environment (five-table layout)."""
 import json
 import os
 from socket import gethostname
@@ -16,21 +16,16 @@ from .github_native import INVENTORY_TTL, MAX_PR_BATCH, normalize, pr_batch_size
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / 'work'
 
-# Fixed set of 11 InnoDB tables (zero foreign keys, no legacy migration).
+# Fixed set of five InnoDB tables (zero foreign keys, no legacy migration).
 TABLES = frozenset({
     'data_source_registry',
     'data_candidate',
-    'data_collection_attempt',
     'data_text',
-    'data_text_signature',
     'data_pair_review_task',
-    'data_review',
-    'data_selection',
     'output_delivery_batch',
-    'output_delivery_sample',
-    'output_delivery_part',
 })
-BINARY = {'text_sha256', 'native_key_sha256', 'sha_a', 'sha_b', 'evidence_sha256', 'sig_blob'}
+BINARY = {'text_sha256', 'native_key_sha256', 'sha_a', 'sha_b', 'evidence_sha256', 'sig_blob',
+          'proof_sha256', 'text_sig_blob', 'proof'}
 
 
 class TaskOwnershipError(ValueError):
@@ -82,7 +77,11 @@ class Store:
         self.work = runtime_work()
         self.simulation = self.mode == 'dev'
         self.node_id = node_id()
-        self._last_source = 0
+        self.shard_id = int(os.getenv('DATACOLLECT_SHARD_ID', '1'))
+        self.worker_index = int(os.getenv('DATACOLLECT_WORKER_INDEX', '0'))
+        if self.shard_id < 1 or self.worker_index < 0:
+            raise ValueError('DATACOLLECT_SHARD_ID must be positive and DATACOLLECT_WORKER_INDEX nonnegative')
+        self._last_source = self.worker_index
         if self.database == 'datacollect_engine_test' and (
                 not self.simulation
                 or not any(self.work.is_relative_to(root) for root in engine_test_roots())):
@@ -127,15 +126,14 @@ class Store:
             cur.execute(sql, args)
             return cur.lastrowid
 
+    def executemany(self, sql, args):
+        with self.conn.cursor() as cur:
+            cur.executemany(sql, args)
+
     def named_tables(self, *, initializing=False):
         names = tuple(sorted(TABLES))
         rows = self.query(
-            'SELECT TABLE_NAME,TABLE_TYPE,ENGINE, EXISTS(SELECT 1 FROM information_schema.COLUMNS '
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='data_candidate' AND COLUMN_NAME='next_run_at') "
-            "AS queue_ready, (SELECT COUNT(*) FROM information_schema.COLUMNS "
-            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='data_candidate' AND IS_NULLABLE='YES' "
-            "AND COLUMN_NAME IN ('expected_bytes','domain','type','primary_language','rights_url')) "
-            "AS nullable_fields FROM information_schema.TABLES "
+            'SELECT TABLE_NAME,TABLE_TYPE,ENGINE FROM information_schema.TABLES '
             'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (' + ','.join(['%s'] * len(names)) + ')',
             names)
         tables = set()
@@ -143,27 +141,14 @@ class Store:
             name = row['TABLE_NAME']
             if row['TABLE_TYPE'] != 'BASE TABLE' or row['ENGINE'] != 'InnoDB':
                 raise ValueError(f'{name} must be an InnoDB base table')
-            if name == 'data_candidate' and row.get('queue_ready') == 0:
-                raise ValueError('Existing data_candidate lacks next_run_at. Initialize a fresh database. '
-                                 'Existing data has not been modified.')
-            if name == 'data_candidate' and row.get('nullable_fields', 5) != 5:
-                raise ValueError('Candidate table requires nullable source and label fields')
             tables.add(name)
         if not initializing and tables == TABLES and self._queue_ddl():
             raise ValueError('Run datacollect init once before starting collection nodes')
         return tables
 
     def _queue_ddl(self):
-        columns = {r['COLUMN_NAME'] for r in self.query(
-            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
-            "AND TABLE_NAME='data_source_registry'")}
-        missing = [f'ADD COLUMN {name} {kind}' for name, kind in
-                   [('owner_node', 'VARBINARY(255)'), ('owner_until', 'DATETIME(6)')] if name not in columns]
-        statements = ['ALTER TABLE data_source_registry ' + ','.join(missing)] if missing else []
-        if not self.query("SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() "
-                          "AND TABLE_NAME='data_candidate' AND INDEX_NAME='source_queue' LIMIT 1"):
-            statements.append('ALTER TABLE data_candidate ADD KEY source_queue (source_id, status, item_id)')
-        return statements
+        """The five-table schema is fixed; existing installations are not migrated in place."""
+        return []
 
     def init(self):
         present = self.named_tables(initializing=True)
@@ -172,15 +157,19 @@ class Store:
         for statement in Path(__file__).with_name('schema.sql').read_text().split(';'):
             if statement.strip():
                 self.execute(statement)
-        if present:
-            for statement in self._queue_ddl():
-                self.execute(statement)
-            columns = self.query("SELECT COLUMN_NAME FROM information_schema.STATISTICS "
-                                 "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='data_review' "
-                                 "AND INDEX_NAME='by_item' ORDER BY SEQ_IN_INDEX")
-            if [r['COLUMN_NAME'] for r in columns] != ['item_id', 'text_id', 'check_name']:
-                drop = 'DROP INDEX by_item, ' if columns else ''
-                self.execute('ALTER TABLE data_review ' + drop + 'ADD KEY by_item (item_id,text_id,check_name)')
+
+    def schema_report(self):
+        """Read the actual table inventory needed by the five-table acceptance gate."""
+        rows = self.query(
+            "SELECT TABLE_NAME,TABLE_TYPE,ENGINE FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME")
+        fks = self.query(
+            "SELECT COUNT(*) AS n FROM information_schema.TABLE_CONSTRAINTS "
+            "WHERE TABLE_SCHEMA=DATABASE() AND CONSTRAINT_TYPE='FOREIGN KEY'")
+        return dict(tables=[r['TABLE_NAME'] for r in rows if r['TABLE_TYPE'] == 'BASE TABLE'],
+                    engines={r['TABLE_NAME']: r['ENGINE'] for r in rows if r['TABLE_TYPE'] == 'BASE TABLE'},
+                    views=[r['TABLE_NAME'] for r in rows if r['TABLE_TYPE'] != 'BASE TABLE'],
+                    foreign_keys=int(fks[0]['n']))
 
     def set_metadata(self, item_id, *, public_date=None, author=None, vuln_related=None, reviewer, basis):
         """Record explicitly verified optional facts; never change assigned metadata."""
@@ -199,7 +188,8 @@ class Store:
             rows = self.query('SELECT * FROM data_candidate WHERE item_id=%s FOR UPDATE', (item_id,))
             if not rows:
                 raise ValueError('Unknown metadata object')
-            if self.query('SELECT item_id FROM output_delivery_sample WHERE item_id=%s', (item_id,)):
+            if self.query('SELECT 1 FROM data_text WHERE text_id=%s AND batch_id IS NOT NULL',
+                          (rows[0]['text_id'],)):
                 raise ValueError('Assigned object metadata cannot be changed; correction required')
             current = rows[0]
             if current['kind'] in ('repo', 'pr'):
@@ -207,12 +197,12 @@ class Store:
                         or (author is not None and author != current['author'])):
                     raise ValueError('Source author and date must match the assembled record')
                 public_date, author = current['public_date'], current['author']
-            # Validate optional values and their privacy without requiring a processed body.
             from . import text as text_rules
             for value in (author,):
                 if value and text_rules.find_pii_candidates(value):
                     raise ValueError('Residual personal information in metadata')
-            self.execute('UPDATE data_candidate SET public_date=%s,author=%s,vuln_related=%s,metadata_note=%s WHERE item_id=%s',
+            self.execute('UPDATE data_candidate SET public_date=%s,author=%s,vuln_related=%s,metadata_note=%s '
+                         'WHERE item_id=%s',
                          (public_date, author, vuln_related, json.dumps(note, ensure_ascii=False), item_id))
             self.event(item_id, 'metadata', 'verified', json.dumps(note, ensure_ascii=False))
             self.conn.commit()
@@ -220,11 +210,93 @@ class Store:
             self.conn.rollback()
             raise
 
-    def register(self, row):
-        return self.register_group([row])[0]
+    # ------------------------------------------------------------------ registration
 
-    def register_group(self, rows):
+    def _repo_identity(self, row):
+        repo = row.get('github_repo_id') or row.get('_github_repo_id') or row.get('_repository_id')
+        root = row.get('root_commit_sha') or row.get('_root_commit_sha')
+        if repo is not None:
+            repo = str(repo)
+            if not repo or len(repo) > 64:
+                raise ValueError('github_repo_id must contain 1 to 64 characters')
+        if root is not None:
+            root = str(root)
+            if len(root) != 40 or any(c not in '0123456789abcdefABCDEF' for c in root):
+                raise ValueError('root_commit_sha must be a 40-character hexadecimal Git commit')
+            root = root.lower()
+        return repo, root
+
+    def _alias_add(self, source_id, project):
+        rows = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s', (source_id,))
+        current = json.loads(rows[0]['repo_meta'] or '{}') if rows else {}
+        aliases = current.get('aliases') if isinstance(current, dict) else None
+        aliases = list(aliases) if isinstance(aliases, list) else []
+        if project not in aliases:
+            aliases.append(project)
+            current['aliases'] = aliases
+            self.execute('UPDATE data_source_registry SET repo_meta=%s WHERE source_id=%s',
+                         (json.dumps(current, ensure_ascii=False), source_id))
+
+    def _resolve_sources(self, rows, shard_ids):
+        """Resolve source ids for one page, keeping one id for renamed repositories."""
+        keys = sorted({(row['channel'], row['project']) for row in rows})
+        identities = {}
+        for row in rows:
+            repo, root = self._repo_identity(row)
+            old = identities.setdefault((row['channel'], row['project']), [repo, root])
+            if old[0] is None and repo is not None:
+                old[0] = repo
+            if old[1] is None and root is not None:
+                old[1] = root
+        result = {}
+        unused = list(range(len(shard_ids))) if shard_ids else [0]
+        for cursor, (channel, project) in enumerate(keys):
+            repo, root = identities[(channel, project)]
+            existing = self.query(
+                'SELECT source_id FROM data_source_registry WHERE channel=%s AND project=%s', (channel, project))
+            if existing:
+                source_id = existing[0]['source_id']
+                result[(channel, project)] = source_id
+                self.execute(
+                    'UPDATE data_source_registry SET github_repo_id=COALESCE(github_repo_id,%s),'
+                    ' root_commit_sha=COALESCE(root_commit_sha,%s), queue_state=\'active\','
+                    ' queue_ready_at=NOW(6) WHERE source_id=%s',
+                    (repo, root, source_id))
+                continue
+            alias = None
+            if repo is not None:
+                rows_alias = self.query(
+                    'SELECT source_id FROM data_source_registry WHERE channel=%s AND github_repo_id=%s',
+                    (channel, repo))
+                if rows_alias:
+                    alias = rows_alias[0]['source_id']
+            if alias is not None:
+                result[(channel, project)] = alias
+                self._alias_add(alias, project)
+                self.execute("UPDATE data_source_registry SET queue_state='active', queue_ready_at=NOW(6),"
+                             " root_commit_sha=COALESCE(root_commit_sha,%s) WHERE source_id=%s", (root, alias))
+                continue
+            shard = shard_ids[cursor % len(shard_ids)]
+            source_id = self.execute(
+                'INSERT INTO data_source_registry(channel,project,github_repo_id,root_commit_sha,shard_id,'
+                "queue_state,queue_ready_at) VALUES(%s,%s,%s,%s,%s,'active',NOW(6))",
+                (channel, project, repo, root, shard))
+            result[(channel, project)] = source_id
+        return result
+
+    def register(self, row, shard_ids=(1,)):
+        return self.register_group([row], shard_ids=shard_ids)[0]
+
+    def register_group(self, rows, shard_ids=(1,)):
         """Publish a page under its source locks. A replay always keeps the first registration."""
+        rows = list(rows)
+        if shard_ids is None:
+            shard_ids = (1,)
+        if isinstance(shard_ids, int):
+            shard_ids = (shard_ids,)
+        shard_ids = tuple(int(x) for x in shard_ids)
+        if not shard_ids or any(x < 1 or x > 65535 for x in shard_ids):
+            raise ValueError('shard_ids must be a nonempty list of positive SMALLINT values')
         entries = []
         for row in rows:
             if not (self.simulation and row.get('channel') == 'Test'):
@@ -237,46 +309,50 @@ class Store:
             return []
         self.conn.begin()
         try:
-            sources = sorted({key[:2] for key, _ in entries})
-            with self.conn.cursor() as cur:
-                cur.executemany('INSERT INTO data_source_registry(channel,project) VALUES(%s,%s) '
-                                'ON DUPLICATE KEY UPDATE source_id=source_id', sources)
-                cur.execute('SELECT channel,project,source_id FROM data_source_registry '
-                            'WHERE (channel,project) IN %s', (sources,))
-                source_ids = {(r['channel'], r['project']): r['source_id'] for r in cur.fetchall()}
-                ordered, unique = [], {}
-                for (channel, project, kind, native), row in entries:
-                    key = (source_ids[channel, project], kind, sha256(native).digest())
-                    if unique.setdefault(key, row)['native_key'] != row['native_key']:
+            source_ids = self._resolve_sources(rows, shard_ids)
+            ordered, unique = [], {}
+            for identity, row in entries:
+                key = (source_ids[row['channel'], row['project']], row['kind'].encode(),
+                       sha256(row['native_key'].encode()).digest())
+                if unique.setdefault(key, row)['native_key'] != row['native_key']:
+                    raise ValueError('Source digest conflicts with original key')
+                ordered.append(key)
+            keys, ids = list(unique), {}
+            for offset in range(0, len(keys), 250):
+                group = keys[offset:offset + 250]
+                for row in self.query(
+                        'SELECT source_id,kind,native_key_sha256,native_key,item_id FROM data_candidate '
+                        'WHERE (source_id,kind,native_key_sha256) IN %s', (group,)):
+                    key = row['source_id'], row['kind'].encode(), row['native_key_sha256']
+                    if row['native_key'] != unique[key]['native_key']:
                         raise ValueError('Source digest conflicts with original key')
-                    ordered.append(key)
-                # Bound tuple predicates even for a large import. Keep the original
-                # transaction and read actual IDs, never infer an auto-increment range.
-                keys, ids = list(unique), {}
-                for offset in range(0, len(keys), 250):
-                    group = keys[offset:offset + 250]
-                    self._registered(cur, group, unique, ids)
-                    missing = [key for key in group if key not in ids]
-                    if not missing:
-                        continue
-                    values = []
-                    for source, kind, digest in missing:
-                        row = unique[source, kind, digest]
-                        note = None
-                        if kind == b'repo' and row.get('_repo_inventory'):
-                            note = json.dumps({'inventory': row['_repo_inventory']})
-                        elif kind == b'pr':
-                            evidence = {k: row['_' + k] for k in ('repository_id', 'pull_counts') if row.get('_' + k)}
-                            if evidence:
-                                note = json.dumps(evidence)
-                        values.append((source, kind, row['native_key'].encode(), row['url'], row.get('rights_url'),
-                                       row.get('domain'), row.get('primary_language'), row.get('type'),
-                                       row.get('expected_bytes'), digest, note))
-                    cur.executemany(
-                        'INSERT INTO data_candidate(source_id,kind,native_key,url,rights_url,domain,primary_language,'
-                        'type,expected_bytes,native_key_sha256,boundary_note) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
-                        values)
-                    self._registered(cur, missing, unique, ids)
+                    ids[key] = row['item_id']
+                missing = [key for key in group if key not in ids]
+                if not missing:
+                    continue
+                values = []
+                for source, kind, digest in missing:
+                    row = unique[source, kind, digest]
+                    note = None
+                    if kind == b'repo' and row.get('_repo_inventory'):
+                        note = json.dumps({'inventory': row['_repo_inventory']})
+                    elif kind == b'pr':
+                        evidence = {k: row['_' + k] for k in ('repository_id', 'pull_counts')
+                                    if row.get('_' + k)}
+                        if evidence:
+                            note = json.dumps(evidence)
+                    values.append((source, kind, row['native_key'].encode(), row['url'], row.get('rights_url'),
+                                   row.get('domain'), row.get('primary_language'), row.get('type'),
+                                   row.get('expected_bytes'), digest, note))
+                self.executemany(
+                    'INSERT INTO data_candidate(source_id,kind,native_key,url,rights_url,domain,primary_language,'
+                    'type,expected_bytes,native_key_sha256,boundary_note) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                    values)
+                for row in self.query(
+                        'SELECT source_id,kind,native_key_sha256,native_key,item_id FROM data_candidate '
+                        'WHERE (source_id,kind,native_key_sha256) IN %s', (group,)):
+                    key = row['source_id'], row['kind'].encode(), row['native_key_sha256']
+                    ids[key] = row['item_id']
             result = [ids[key] for key in ordered]
             self.conn.commit()
             return result
@@ -284,18 +360,7 @@ class Store:
             self.conn.rollback()
             raise
 
-    @staticmethod
-    def _registered(cur, keys, unique, ids):
-        cur.execute('SELECT source_id,kind,native_key_sha256,native_key,item_id FROM data_candidate '
-                    'WHERE (source_id,kind,native_key_sha256) IN %s', (keys,))
-        for row in cur.fetchall():
-            key = row['source_id'], row['kind'], row['native_key_sha256']
-            if row['native_key'] != unique[key]['native_key'].encode():
-                raise ValueError('Source digest conflicts with original key')
-            ids[key] = row['item_id']
-
     def repo_label(self, source_id):
-        # Exact native_object lookup. Do not scan the PR inventory of large repositories.
         rows = self.query('SELECT item_id,domain FROM data_candidate '
                           'WHERE source_id=%s AND kind=%s AND native_key_sha256=%s AND native_key=%s',
                           (source_id, b'repo', sha256(b'repo').digest(), b'repo'))
@@ -304,10 +369,31 @@ class Store:
     def lookup(self, row):
         if not (self.simulation and row.get('channel') == 'Test'):
             row = normalize(row)
-        keys = ('channel', 'project', 'kind', 'native_key')
-        result = self.query('SELECT item_id,native_key FROM data_candidate JOIN data_source_registry USING (source_id) '
-                            'WHERE channel=%s AND project=%s AND kind=%s AND native_key_sha256=%s',
-                            (*(row[k].encode() for k in keys[:3]), sha256(row['native_key'].encode()).digest()))
+        digest = sha256(row['native_key'].encode()).digest()
+        result = self.query(
+            'SELECT item_id,native_key FROM data_candidate c JOIN data_source_registry s USING (source_id) '
+            'WHERE s.channel=%s AND s.project=%s AND c.kind=%s AND c.native_key_sha256=%s',
+            (row['channel'], row['project'], row['kind'], digest))
+        if not result:
+            # A renamed repository is reachable through its immutable platform id.
+            repo = row.get('github_repo_id') or row.get('_repository_id')
+            if repo is not None:
+                result = self.query(
+                    'SELECT item_id,native_key FROM data_candidate c JOIN data_source_registry s USING (source_id) '
+                    'WHERE s.channel=%s AND s.github_repo_id=%s AND c.kind=%s AND c.native_key_sha256=%s',
+                    (row['channel'], str(repo), row['kind'], digest))
+            if not result:
+                alias = self.query(
+                    'SELECT 1 FROM data_source_registry WHERE channel=%s AND JSON_VALID(repo_meta) '
+                    "AND JSON_CONTAINS(COALESCE(JSON_EXTRACT(repo_meta,'$.aliases'),JSON_ARRAY()), "
+                    'JSON_QUOTE(%s)) LIMIT 1', (row['channel'], row['project']))
+                if alias:
+                    result = self.query(
+                        'SELECT item_id,native_key FROM data_candidate c JOIN data_source_registry s '
+                        'USING (source_id) WHERE s.channel=%s AND JSON_VALID(s.repo_meta) '
+                        "AND JSON_CONTAINS(COALESCE(JSON_EXTRACT(s.repo_meta,'$.aliases'),JSON_ARRAY()), "
+                        'JSON_QUOTE(%s)) AND c.kind=%s AND c.native_key_sha256=%s',
+                        (row['channel'], row['project'], row['kind'], digest))
         if result and result[0]['native_key'] != row['native_key']:
             raise ValueError('Source digest conflicts with original path')
         if not result:
@@ -320,26 +406,20 @@ class Store:
             if not ids:
                 return []
         where = '' if ids is None else ' WHERE c.item_id IN (' + ','.join(['%s'] * len(ids)) + ')'
-        # A single repository's JSON evidence can exceed sort_buffer_size.
-        # Sort references to the already materialized rows, never the JSON in MySQL.
-        rows = self.query('SELECT c.*,channel,project,t.text_location,t.text_bytes,t.line_breaks,t.token_count,'
-                          't.text_sha256,t.dedup_state,t.content_status FROM data_candidate c '
-                          'JOIN data_source_registry USING(source_id) LEFT JOIN data_text t USING(text_id)' +
-                          where, ids or ())
+        rows = self.query(
+            'SELECT c.*,s.channel,s.project,t.text_location,t.text_bytes,t.line_breaks,t.token_count,'
+            't.text_sha256,t.dedup_state,t.content_status,t.proof_location,t.proof_sha256,'
+            't.batch_id,t.part_no,t.line_no,t.winner_item_id,t.sig_blob AS text_sig_blob '
+            'FROM data_candidate c JOIN data_source_registry s USING(source_id) '
+            'LEFT JOIN data_text t ON t.text_id=c.text_id' + where, ids or ())
         rows.sort(key=lambda r: r['item_id'])
         for row in rows:
-            if row['text_id'] is None and row['processing_note']:
+            if row['text_id'] is None and row.get('processing_note'):
                 row.update(json.loads(row['processing_note']).get('screened_out', {}))
         return rows
 
-    def claim(self, ids, worker):
-        rows = self.claim_batch(ids, worker, bundle=False)
-        return rows[0] if rows else None
+    # ------------------------------------------------------------------ queue + ownership
 
-    # A source is common to the pinned repository and all of its PRs.
-    _available = "(owner_node=%s OR owner_until IS NULL OR owner_until<=NOW(6))"
-    # Fresh inventory binds a canonical public repository to its pinned commit.
-    # This path still needs Git, but does not consume the GraphQL quota.
     _without_graphql = (" AND ((raw_location IS NOT NULL AND rights_location IS NOT NULL) OR "
                         "(kind='repo' AND raw_location IS NULL AND rights_location IS NULL AND "
                         "UNIX_TIMESTAMP(NOW(6))-JSON_EXTRACT(boundary_note,'$.inventory.checked_at') "
@@ -348,39 +428,56 @@ class Store:
     def queued_delay(self, ids, *, local_only=False):
         if not ids:
             return None
-        row = self.query("SELECT TIMESTAMPDIFF(MICROSECOND,NOW(6),MIN(next_run_at)) AS remaining "
-                         "FROM data_candidate JOIN data_source_registry USING(source_id) "
-                         "WHERE status='queued' AND item_id IN %s AND " + self._available +
-                         (self._without_graphql if local_only else ''),
-                         (tuple(ids), self.node_id))[0]
+        row = self.query(
+            "SELECT TIMESTAMPDIFF(MICROSECOND,NOW(6),MIN(next_run_at)) AS remaining "
+            "FROM data_candidate WHERE status='queued' AND item_id IN %s" +
+            (self._without_graphql if local_only else ''), (tuple(ids),))[0]
         return None if row['remaining'] is None else row['remaining'] / 1_000_000
 
-    def _sources(self, conditions, args, rotate):
-        """Page through eligible sources once, wrapping at the last successful claim."""
-        start = self._last_source if rotate else 0
-        if args:
-            available = 'EXISTS (SELECT 1 FROM data_candidate WHERE source_id=s.source_id AND (' + (
-                ' OR '.join(f'({condition})' for condition in conditions)) + ') AND item_id IN %s)'
-        else:
-            # Scalar probes prevent MySQL from materializing the entire queue for EXISTS.
-            available = '(' + ' OR '.join(
-                '(SELECT 1 FROM data_candidate FORCE INDEX (source_queue) WHERE source_id=s.source_id '
-                f'AND {condition} LIMIT 1)' for condition in conditions) + ')'
+    def claim(self, ids, worker):
+        rows = self.claim_batch(ids, worker, bundle=False)
+        return rows[0] if rows else None
+
+    def _ready_sources(self):
+        """Yield sources by the (shard, queue state, readiness, source id) index."""
+        start = self._last_source
         for lower, upper in ((start, None), (0, start)):
             if upper == 0:
                 break
             while True:
-                # Hints only. A locking join could lock unrelated repositories during a sort.
-                hints = self.query(
-                    'SELECT s.source_id FROM data_source_registry s WHERE s.source_id>%s AND ' +
-                    ('s.source_id<=%s AND ' if upper else '') + self._available +
-                    ' AND ' + available + ' ORDER BY s.source_id LIMIT 16',
-                    (lower, *((upper,) if upper else ()), self.node_id, *args))
+                sql = ('SELECT source_id FROM data_source_registry FORCE INDEX (by_shard_queue) '
+                       'WHERE shard_id=%s AND queue_state=\'active\' AND queue_ready_at<=NOW(6) '
+                       'AND source_id>%s ')
+                args = [self.shard_id, lower]
+                if upper:
+                    sql += 'AND source_id<=%s '
+                    args.append(upper)
+                sql += 'ORDER BY queue_ready_at,source_id LIMIT 16'
+                hints = self.query(sql, tuple(args))
+                if not hints:
+                    break
                 for hint in hints:
                     lower = hint['source_id']
                     yield lower
                 if len(hints) < 16:
                     break
+
+    def _refresh_source(self, source):
+        """Recompute the active flag and the earliest next due time under the source row lock."""
+        row = self.query("SELECT COUNT(*) AS n, "
+                         "SUM(status='queued') AS queued, SUM(status='working') AS working, "
+                         "MIN(CASE WHEN status='queued' THEN next_run_at "
+                         "WHEN status='working' THEN lease_until END) AS ready_at "
+                         "FROM data_candidate WHERE source_id=%s AND status IN ('queued','working')",
+                         (source,))[0]
+        n = int(row['n'] or 0)
+        if not n:
+            self.execute("UPDATE data_source_registry SET queue_state='idle',queue_ready_at=NULL "
+                         'WHERE source_id=%s', (source,))
+        else:
+            ready = row.get('ready_at')
+            self.execute("UPDATE data_source_registry SET queue_state='active',"
+                         "queue_ready_at=COALESCE(%s,NOW(6)) WHERE source_id=%s", (ready, source))
 
     def claim_batch(self, ids, worker, bundle=True, *, local_only=False, pr_limit=1):
         if ids is not None and not ids:
@@ -393,57 +490,55 @@ class Store:
         saved = self._without_graphql if local_only else ''
         conditions = ("status='working' AND lease_until<=NOW(6)" + saved,
                       "status='queued' AND next_run_at<=NOW(6)" + saved)
-        args = (tuple(ids),) if ids is not None else ()
-        rotate = ids is None and bundle
-        for source in self._sources(conditions, args, rotate):
+        explicit = ids is not None
+        if explicit:
+            sources = [r['source_id'] for r in self.query(
+                'SELECT DISTINCT source_id FROM data_candidate WHERE item_id IN %s', (tuple(ids),))]
+            source_iter = iter(sources)
+        else:
+            source_iter = self._ready_sources()
+        for source in source_iter:
             self.conn.begin()
             try:
-                locked = self.query('SELECT owner_node FROM data_source_registry WHERE source_id=%s AND ' +
-                                    self._available + ' FOR UPDATE SKIP LOCKED', (source, self.node_id))
+                locked = self.query(
+                    'SELECT source_id FROM data_source_registry WHERE source_id=%s FOR UPDATE SKIP LOCKED',
+                    (source,))
                 if not locked:
                     self.conn.rollback()
                     continue
-                # Before the first claim on a populated database there can be active
-                # items with no node binding. Never take these away from a live worker.
-                if locked[0]['owner_node'] != self.node_id and self.query(
-                        "SELECT 1 FROM data_candidate WHERE source_id=%s AND status='working' "
-                        "AND lease_until>NOW(6) LIMIT 1", (source,)):
-                    self.conn.rollback()
-                    continue
-                # Fix both leading index columns so LIMIT stops at this source's first ready IDs.
+                rows = []
                 for condition in conditions:
-                    rows = self.query('SELECT item_id,status,kind,raw_location,boundary_note FROM data_candidate ' +
-                                      ('' if args else 'FORCE INDEX (source_queue) ') +
-                                      'WHERE source_id=%s AND ' + condition + (' AND item_id IN %s' if args else '') +
-                                      ' ORDER BY item_id LIMIT %s FOR UPDATE SKIP LOCKED', (source, *args, pr_limit))
+                    sql = ('SELECT item_id,status,kind,raw_location,boundary_note FROM data_candidate ' +
+                           ('' if explicit else 'FORCE INDEX (source_queue) ') +
+                           'WHERE source_id=%s AND ' + condition +
+                           (' AND item_id IN %s' if explicit else '') +
+                           ' ORDER BY item_id LIMIT %s FOR UPDATE SKIP LOCKED')
+                    args = (source, *((tuple(ids),) if explicit else ()), pr_limit)
+                    rows = self.query(sql, args)
                     if rows:
                         break
                 if not rows:
-                    self.conn.rollback()
+                    self._refresh_source(source)
+                    self.conn.commit()
                     continue
                 if rows[0]['kind'] != 'pr' or rows[0]['raw_location'] is not None:
                     rows = rows[:1]
                 elif adaptive:
-                    # Decide before creating attempts or extending item leases.
                     rows = rows[:pr_batch_size(rows)]
                 items = tuple(r['item_id'] for i, r in enumerate(rows)
                               if i == 0 or (r['kind'] == 'pr' and r['raw_location'] is None))
-                if rows[0]['status'] == 'working':
-                    self.execute("UPDATE data_collection_attempt SET outcome='interrupted',reason='Lease expired',"
-                                 "ended_at=NOW(6) WHERE item_id IN %s AND outcome='working'", (items,))
-                self.execute("UPDATE data_candidate SET status='working',worker=%s,attempts=attempts+1,"
-                             "lease_until=NOW(6)+INTERVAL 10 MINUTE,reason=NULL WHERE item_id IN %s", (worker, items))
-                self.executemany('INSERT INTO data_collection_attempt(item_id,worker) VALUES(%s,%s)',
-                                 [(item, worker) for item in items])
-                attempts = {r['item_id']: r['attempt_id'] for r in self.query(
-                    "SELECT item_id,MAX(attempt_id) attempt_id FROM data_collection_attempt "
-                    "WHERE item_id IN %s GROUP BY item_id", (items,))}
-                self._extend_source(source)
+                self.execute(
+                    "UPDATE data_candidate SET status='working',worker=%s,attempts=attempts+1,"
+                    "lease_until=NOW(6)+INTERVAL 10 MINUTE,reason=NULL WHERE item_id IN %s",
+                    (worker, items))
+                attempts = {r['item_id']: r['attempts'] for r in self.query(
+                    'SELECT item_id,attempts FROM data_candidate WHERE item_id IN %s', (items,))}
+                self._refresh_source(source)
                 claimed = self.items(items)
                 for row in claimed:
                     row['attempt_id'] = attempts[row['item_id']]
                 self.conn.commit()
-                if rotate:
+                if not explicit:
                     self._last_source = source
                 return claimed
             except BaseException:
@@ -451,11 +546,27 @@ class Store:
                 raise
         return []
 
-    def _extend_source(self, source):
-        # Called last under the source lock so no item outlives its node lease.
-        self.execute('UPDATE data_source_registry SET owner_node=%s,'
-                     'owner_until=GREATEST(COALESCE(owner_until,NOW(6)),NOW(6)+INTERVAL 10 MINUTE) '
-                     'WHERE source_id=%s', (self.node_id, source))
+    def _owned(self, row):
+        current = self.query(
+            'SELECT item_id,status,worker,attempts,lease_until>NOW(6) AS live '
+            'FROM data_candidate WHERE item_id=%s FOR UPDATE', (row['item_id'],))
+        if (not current or current[0]['status'] != 'working'
+                or current[0]['worker'] != row['worker']
+                or current[0]['attempts'] != row['attempts'] or not current[0]['live']):
+            raise TaskOwnershipError('Task no longer owned by this attempt')
+
+    def require_owner(self, row):
+        self._owned(row)
+
+    def check_fetch_owner(self, row):
+        """A fresh nonlocking read before I/O. Writes also acquire the candidate row first."""
+        current = self.query(
+            'SELECT item_id,status,worker,attempts,lease_until>NOW(6) AS live '
+            'FROM data_candidate WHERE item_id=%s', (row['item_id'],))
+        if (not current or current[0]['status'] != 'working'
+                or current[0]['worker'] != row['worker']
+                or current[0]['attempts'] != row['attempts'] or not current[0]['live']):
+            raise TaskOwnershipError('Task no longer owned by this attempt')
 
     def renew(self, rows):
         self.conn.begin()
@@ -463,53 +574,24 @@ class Store:
             sources = set()
             for row in rows:
                 try:
-                    self.require_owner(row)
+                    self._owned(row)
                 except TaskOwnershipError:
                     continue
                 self.execute('UPDATE data_candidate SET lease_until=NOW(6)+INTERVAL 10 MINUTE WHERE item_id=%s',
                              (row['item_id'],))
                 sources.add(row['source_id'])
             for source in sources:
-                self._extend_source(source)
+                self._refresh_source(source)
             self.conn.commit()
         except BaseException:
             self.conn.rollback()
             raise
 
-    def executemany(self, sql, args):
-        with self.conn.cursor() as cur:
-            cur.executemany(sql, args)
-
-    def event(self, item_id, check, result, reason, related=None):
-        return self.execute('INSERT INTO data_review(item_id,text_id,check_name,result,reason,related_item_id) '
-                            'SELECT item_id,text_id,%s,%s,%s,%s FROM data_candidate WHERE item_id=%s',
-                            (check, result, reason, related, item_id))
-
-    def require_owner(self, row):
-        self.query('SELECT source_id FROM data_source_registry WHERE source_id=%s FOR UPDATE',
-                   (row['source_id'],))
-        self.query('SELECT i.item_id FROM data_candidate i JOIN data_collection_attempt a USING(item_id) '
-                   'WHERE i.item_id=%s AND a.attempt_id=%s FOR UPDATE', (row['item_id'], row['attempt_id']))
-        # NOW() is fixed at statement start, even when FOR UPDATE has to wait.
-        self.check_fetch_owner(row)
-
-    def check_fetch_owner(self, row):
-        """A fresh nonlocking read before I/O. Writes also acquire all three row locks first."""
-        current = self.query("SELECT i.status,i.worker,i.attempts,a.outcome,a.worker AS attempt_worker "
-                             "FROM data_candidate i JOIN data_collection_attempt a USING(item_id) "
-                             "JOIN data_source_registry s USING(source_id) "
-                             "WHERE i.source_id=%s AND i.item_id=%s AND a.attempt_id=%s AND s.owner_node=%s "
-                             "AND i.lease_until>NOW(6) AND s.owner_until>NOW(6)",
-                             (row['source_id'], row['item_id'], row['attempt_id'], self.node_id))
-        if not current or current[0] != dict(status='working', worker=row['worker'], attempts=row['attempts'],
-                                             outcome='working', attempt_worker=row['worker']):
-            raise TaskOwnershipError('Task no longer owned by this attempt')
-
     def prefetch_prs(self, row, ids, limit=99):
         """Only peek at queued PRs. Git I/O takes place after releasing the source lock."""
         self.conn.begin()
         try:
-            self.require_owner(row)
+            self._owned(row)
             if ids is not None and not ids:
                 return []
             return self.query(
@@ -522,66 +604,109 @@ class Store:
             self.conn.rollback()
 
     def record_traffic(self, row, requests, bytes_in, *, usage=None):
+        """Write metering to structured JSONL logs; the queue table keeps no attempt history."""
+        record = dict(at=time.time(), item_id=row['item_id'], worker=row.get('worker'),
+                      attempts=row.get('attempts'), requests=int(requests), bytes_in=int(bytes_in),
+                      usage=usage or {})
+        directory = self.work / 'logs'
+        directory.mkdir(parents=True, exist_ok=True)
+        line = (json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
+        fd = os.open(directory / 'traffic.jsonl', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+
+    def retain_pr(self, row, *, raw_location, rights_location, expected_bytes, rights_url, boundary_note):
+        """Bind both uploads before assembly. Keep the lease and text state intact."""
         self.conn.begin()
         try:
-            self.require_owner(row)
-            self.execute('UPDATE data_collection_attempt SET requests=%s,bytes_in=%s,'
-                         'boundary_note=COALESCE(%s,boundary_note) WHERE attempt_id=%s',
-                         (requests, bytes_in, json.dumps(usage) if usage else None, row['attempt_id']))
+            self._owned(row)
+            self.execute('UPDATE data_candidate SET raw_location=%s,rights_location=%s,expected_bytes=%s,'
+                         'rights_url=%s,boundary_note=%s WHERE item_id=%s',
+                         (raw_location, rights_location, expected_bytes, rights_url, boundary_note, row['item_id']))
             self.conn.commit()
         except BaseException:
             self.conn.rollback()
             raise
 
-    def retain_pr(self, row, *, raw_location, rights_location, expected_bytes, rights_url, boundary_note):
-        """Bind both uploads before assembly. Keep the lease, traffic and text state intact."""
-        self.conn.begin()
-        try:
-            self.require_owner(row)
-            self.execute('UPDATE data_candidate SET raw_location=%s,rights_location=%s,expected_bytes=%s,'
-                         'rights_url=%s,boundary_note=%s WHERE item_id=%s',
-                         (raw_location, rights_location, expected_bytes, rights_url, boundary_note, row['item_id']))
-            self.execute('UPDATE data_collection_attempt SET raw_key=%s,rights_key=%s,boundary_note=%s '
-                         'WHERE attempt_id=%s', (raw_location, rights_location, boundary_note, row['attempt_id']))
-            self.conn.commit()
-        except BaseException:
-            self.conn.rollback()
-            raise
+    # ------------------------------------------------------------------ text publication
 
     def find_text(self, digest):
         rows = self.query('SELECT * FROM data_text WHERE text_sha256=%s', (digest,))
         return rows[0] if rows else None
 
-    def bind_text(self, plan, *, buffer_signature=True):
-        """Called inside the source transaction. Buffers a signature when pending."""
+    def bind_text(self, plan, *, buffer_signature=True, row=None, proof=None, content_status='pending_dedup'):
+        """Publish one text row (signature included) or bind a duplicate to its winner."""
         if not plan:
             return None
         if plan.get('text_id'):
-            if buffer_signature and plan.get('sig_blob'):
-                row = self.query('SELECT dedup_state FROM data_text WHERE text_id=%s FOR SHARE', (plan['text_id'],))
-                if row and row[0].get('dedup_state') == 'pending':
-                    self.execute('INSERT IGNORE INTO data_text_signature(text_id,sig_blob) VALUES(%s,%s)',
-                                 (plan['text_id'], plan['sig_blob']))
+            existing = self.query('SELECT * FROM data_text WHERE text_id=%s FOR SHARE', (plan['text_id'],))
+            if not existing:
+                raise ValueError('Stale text id')
+            if buffer_signature and plan.get('sig_blob') and existing[0]['dedup_state'] == 'pending' \
+                    and existing[0].get('sig_blob') is None:
+                self.execute('UPDATE data_text SET sig_blob=%s WHERE text_id=%s AND dedup_state=%s',
+                             (plan['sig_blob'], plan['text_id'], 'pending'))
             return plan['text_id']
+        payload = dict(plan)
+        info = row or {}
+        sha = bytes(payload['text_sha256']) if not isinstance(payload['text_sha256'], bytes) \
+            else payload['text_sha256']
+        winner = info.get('item_id') or payload.get('winner_item_id')
+        if not winner:
+            # Direct bind_text callers without a candidate use a reserved, hashed item range.
+            winner = int.from_bytes(sha[:8], 'big') | (1 << 63)
+        values = (
+            sha,
+            winner,
+            info.get('source_id') or payload.get('source_id') or 0,
+            info.get('kind') or payload.get('kind') or b'repo',
+            info.get('primary_language') or payload.get('primary_language') or 'Unknown',
+            info.get('domain') or payload.get('domain') or 'Unknown',
+            payload['text_bytes'], payload['line_breaks'], payload['token_count'],
+            info.get('raw_location') or payload.get('raw_location'),
+            info.get('rights_location') or payload.get('rights_location'),
+            payload['text_location'],
+            (proof or {}).get('location'), (proof or {}).get('sha256'),
+            'pending',
+            payload.get('sig_blob') if buffer_signature else None,
+            content_status,
+        )
         try:
-            text_id = self.execute('INSERT INTO data_text(text_sha256,text_bytes,line_breaks,token_count,text_location) '
-                                   'VALUES(%s,%s,%s,%s,%s)', tuple(plan[k] for k in
-                                   ('text_sha256','text_bytes','line_breaks','token_count','text_location')))
+            text_id = self.execute(
+                'INSERT INTO data_text(text_sha256,winner_item_id,source_id,kind,primary_language,domain,'
+                'text_bytes,line_breaks,token_count,raw_location,rights_location,text_location,'
+                'proof_location,proof_sha256,dedup_state,sig_blob,content_status) '
+                'VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', values)
+            return text_id
         except pymysql.err.IntegrityError as exc:
             if exc.args[0] != 1062:
                 raise
-            # Current read sees a concurrent winner even under REPEATABLE READ.
-            row = self.query('SELECT * FROM data_text WHERE text_sha256=%s FOR SHARE', (plan['text_sha256'],))[0]
-            if any(row[k] != plan[k] for k in ('text_bytes','token_count','line_breaks','text_location')):
-                raise ValueError('Concurrent final text metadata differs')
-            if buffer_signature and plan.get('sig_blob') and row.get('dedup_state') == 'pending':
-                self.execute('INSERT IGNORE INTO data_text_signature(text_id,sig_blob) VALUES(%s,%s)',
-                             (row['text_id'], plan['sig_blob']))
-            return row['text_id']
-        if buffer_signature and plan.get('sig_blob'):
-            self.execute('INSERT INTO data_text_signature(text_id,sig_blob) VALUES(%s,%s)',
-                         (text_id, plan['sig_blob']))
-        return text_id
+            row_existing = self.query(
+                'SELECT * FROM data_text WHERE text_sha256=%s FOR SHARE', (sha,))[0]
+            for key in ('text_bytes', 'token_count', 'line_breaks', 'text_location'):
+                if row_existing[key] != payload[key]:
+                    raise ValueError('Concurrent final text metadata differs')
+            if buffer_signature and payload.get('sig_blob') and row_existing['dedup_state'] == 'pending' \
+                    and row_existing.get('sig_blob') is None:
+                self.execute('UPDATE data_text SET sig_blob=%s WHERE text_id=%s AND dedup_state=%s',
+                             (payload['sig_blob'], row_existing['text_id'], 'pending'))
+            return row_existing['text_id']
+
+    def _proof(self, plan, pre_review, item_id, text_id):
+        """Store the passed pre-screen proof next to the body; the returned sha is the proof hash."""
+        if not pre_review or pre_review[1] != 'passed' or not isinstance(pre_review[2], dict):
+            return None
+        proof = dict(pre_review[2], item_id=item_id, text_id=text_id)
+        sha = plan.get('text_sha256')
+        if isinstance(sha, str):
+            sha = bytes.fromhex(sha)
+        digest = sha.hex() if sha else sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
+        key = f'proof/{digest[:2]}/{digest}.json'
+        raw = json.dumps(proof, ensure_ascii=False, sort_keys=True).encode()
+        self.objects.put(key, raw)
+        return dict(location=key, sha256=sha256(raw).digest(), proof=proof)
 
     def finish(self, row, status, reason, *, plan=None, pre_review=None, **fields):
         if fields.keys() - {'raw_location', 'rights_location', 'boundary_note', 'processing_note',
@@ -590,52 +715,74 @@ class Store:
             raise ValueError('Unknown item fields')
         self.conn.begin()
         try:
-            self.require_owner(row)
+            self._owned(row)
+            current = self.query('SELECT * FROM data_candidate WHERE item_id=%s', (row['item_id'],))[0]
+            # Apply the freshly assembled metadata before it is copied to data_text.
+            merged = dict(current)
+            merged.update({k: v for k, v in fields.items() if k in merged})
+            outcome = pre_review[1] if pre_review else None
+            if pre_review is not None:
+                check_name = pre_review[0]
+                proof = pre_review[2]
+                if outcome == 'passed' and plan:
+                    status = 'passed'
+                elif outcome == 'rejected':
+                    status = 'rejected'
+                elif outcome == 'needs_review':
+                    status = 'needs_review'
+            duplicate = False
+            text_id = None
             if plan:
-                fields['text_id'] = self.bind_text(plan, buffer_signature=bool(plan.get('sig_blob')))
-                self.check_fetch_owner(row)
+                if plan.get('text_id'):
+                    existing = self.query('SELECT text_id,winner_item_id FROM data_text WHERE text_id=%s',
+                                          (plan['text_id'],))
+                    duplicate = bool(existing and existing[0]['winner_item_id'] != row['item_id'])
+                if status in ('pending_review', 'passed', 'pending_dedup', 'queued_for_dedup'):
+                    content_status = 'pending_dedup' if status in ('passed', 'pending_dedup',
+                                                                   'queued_for_dedup') else 'pending_review'
+                else:
+                    content_status = 'pending_review'
+                # Prefer fields newly passed to finish over the older DB row values.
+                info = dict(merged)
+                info['item_id'] = row['item_id']
+                text_id = self.bind_text(plan, buffer_signature=bool(plan.get('sig_blob')), row=info,
+                                         proof=None,
+                                         content_status=content_status)
+                winner = self.query('SELECT winner_item_id FROM data_text WHERE text_id=%s',
+                                    (text_id,))[0]['winner_item_id']
+                duplicate = duplicate or winner != row['item_id']
+                if (pre_review is not None and pre_review[1] == 'passed'
+                        and winner == row['item_id']):
+                    proof_info = self._proof(plan, pre_review, row['item_id'], text_id)
+                    self.execute('UPDATE data_text SET proof_location=%s,proof_sha256=%s WHERE text_id=%s',
+                                 (proof_info['location'], proof_info['sha256'], text_id))
+                if duplicate:
+                    status = 'duplicate'
+                    reason = 'Exact duplicate of text ' + str(text_id)
+                fields['text_id'] = text_id
             assignments = ''.join(f',{key}=%s' for key in fields)
             self.execute('UPDATE data_candidate SET status=%s,reason=%s,lease_until=NULL' + assignments +
                          ' WHERE item_id=%s', (status, reason, *fields.values(), row['item_id']))
-            self.execute('UPDATE data_collection_attempt SET outcome=%s,reason=%s,ended_at=NOW(6),'
-                         'raw_key=%s,rights_key=%s,boundary_note=COALESCE(%s,boundary_note) WHERE attempt_id=%s',
-                         (status, reason, fields.get('raw_location'), fields.get('rights_location'),
-                          fields.get('boundary_note'), row['attempt_id']))
-            self.event(row['item_id'], 'processing', status, reason)
-            if pre_review is not None:
-                check_name, outcome, proof = pre_review
-                if isinstance(proof, dict):
-                    proof = dict(proof, item_id=row['item_id'], text_id=fields.get('text_id'))
-                    if plan and plan.get('text_sha256') and not proof.get('text_sha256'):
-                        proof['text_sha256'] = plan['text_sha256'].hex()
-                    proof_text = json.dumps(proof, ensure_ascii=False)
-                else:
-                    proof_text = proof
-                self.event(row['item_id'], check_name, outcome, proof_text)
+            self._refresh_source(row['source_id'])
             self.conn.commit()
+            return text_id
         except BaseException:
             self.conn.rollback()
             raise
 
     def failed_download_counts(self, rows):
-        ids = [r['item_id'] for r in rows if r['attempts'] > 1]
-        if not ids:
-            return {}
-        counts = self.query("SELECT item_id,COUNT(*) AS failures FROM data_collection_attempt "
-                            "WHERE outcome='failed' AND item_id IN (" + ','.join(['%s'] * len(ids)) +
-                            ") GROUP BY item_id", ids)
-        return {r['item_id']: r['failures'] for r in counts}
+        return {r['item_id']: max(0, r['attempts'] - 1) for r in rows if r['attempts'] > 1}
 
     def fail_downloads(self, rows, reason, delays, *, deferred=False):
         """Preserve failure evidence when scheduling another attempt."""
         stale = set()
-        outcome = 'deferred' if deferred else 'failed'
         self.conn.begin()
         try:
+            sources = set()
             for row in rows:
                 item = row['item_id']
                 try:
-                    self.require_owner(row)
+                    self._owned(row)
                 except TaskOwnershipError:
                     stale.add(item)
                     continue
@@ -643,9 +790,9 @@ class Store:
                 self.execute("UPDATE data_candidate SET status=%s,reason=%s,lease_until=NULL,worker=NULL,"
                              "next_run_at=TIMESTAMPADD(SECOND,%s,NOW(6)) WHERE item_id=%s",
                              (status, reason, delays[item] or 0, item))
-                self.execute("UPDATE data_collection_attempt SET outcome=%s,reason=%s,ended_at=NOW(6) "
-                             "WHERE attempt_id=%s", (outcome, reason, row['attempt_id']))
-                self.event(item, 'processing', outcome, reason)
+                sources.add(row['source_id'])
+            for source in sources:
+                self._refresh_source(source)
             self.conn.commit()
             return stale
         except BaseException:
@@ -655,23 +802,40 @@ class Store:
     def retry(self, item_id, reason, worker=None, *, attempt=None):
         self.conn.begin()
         try:
+            rows = self.query('SELECT item_id,source_id,status,worker,attempts FROM data_candidate '
+                              'WHERE item_id=%s FOR UPDATE', (item_id,))
+            if not rows:
+                raise ValueError('Unknown recovery item')
             if worker is not None or attempt is not None:
                 if not worker or type(attempt) is not int or attempt < 1:
-                    raise ValueError('Recovery requires the stopped worker and its attempt ID')
-                rows = self.query('SELECT item_id,source_id,attempts FROM data_candidate WHERE item_id=%s',
-                                  (item_id,))
-                if not rows:
-                    raise ValueError('Unknown recovery item')
-                self.require_owner(dict(rows[0], worker=worker, attempt_id=attempt))
-                self.execute("UPDATE data_collection_attempt SET outcome='interrupted',reason=%s,ended_at=NOW(6) "
-                             "WHERE attempt_id=%s", (reason, attempt))
-            elif not self.query("SELECT item_id FROM data_candidate WHERE item_id=%s "
-                                "AND status IN ('failed','interrupted') FOR UPDATE", (item_id,)):
+                    raise ValueError('Recovery requires the stopped worker and its attempt number')
+                current = rows[0]
+                if not (current['status'] == 'working' and current['worker'] == worker
+                        and current['attempts'] == attempt):
+                    raise TaskOwnershipError('Task no longer owned by this attempt')
+            elif rows[0]['status'] not in ('failed', 'interrupted'):
                 raise ValueError('Retry only failed/interrupted objects')
-            self.event(item_id, 'retry', 'queued', reason)
-            self.execute("UPDATE data_candidate SET status='queued',worker=NULL,lease_until=NULL,next_run_at=NOW(6),"
-                         "reason=%s WHERE item_id=%s", (reason, item_id))
+            self.execute("UPDATE data_candidate SET status='queued',worker=NULL,lease_until=NULL,"
+                         "next_run_at=NOW(6),reason=%s WHERE item_id=%s", (reason, item_id))
+            self._refresh_source(rows[0]['source_id'])
             self.conn.commit()
         except BaseException:
             self.conn.rollback()
             raise
+
+    # ------------------------------------------------------------------ audit log
+
+    def event(self, item_id, check, result, reason, related=None):
+        """Append a compact JSONL audit event. Returns a time-ordered local identifier."""
+        event_id = time.time_ns()
+        record = dict(review_id=event_id, at=time.time(), item_id=item_id, check_name=check,
+                      result=result, reason=reason, related_item_id=related)
+        directory = self.work / 'logs'
+        directory.mkdir(parents=True, exist_ok=True)
+        line = (json.dumps(record, ensure_ascii=False, separators=(',', ':'), default=str) + '\n').encode()
+        fd = os.open(directory / 'events.jsonl', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+        return event_id

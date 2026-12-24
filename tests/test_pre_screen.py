@@ -63,9 +63,9 @@ class PreScreenTests(unittest.TestCase):
         i_rej, r_rej, _ = self._collect('org/b', 2, rejected_proof, body=self.body + '# rej\n')
         i_def, r_def, _ = self._collect('org/c', 3, deferred_proof, body=self.body + '# def\n')
 
-        self.assertEqual(r_pass['status'], 'pending_review')
-        self.assertEqual(r_rej['status'], 'quality_rejected')
-        self.assertEqual(r_def['status'], 'pending_review')
+        self.assertEqual(r_pass['status'], 'passed')
+        self.assertEqual(r_rej['status'], 'rejected')
+        self.assertEqual(r_def['status'], 'needs_review')
         self.assertEqual(r_def['reason'], 'machine_screen: needs_review')
 
         # Default mode: ONLY passed writes raw/, rights/, text/ and data_text/data_text_signature.
@@ -86,23 +86,20 @@ class PreScreenTests(unittest.TestCase):
         note_pass = json.loads(r_pass['processing_note'])
         self.assertIn('pre_screen_s', note_pass['stage_metrics'])
 
-        sig_ids = {r['text_id'] for r in self.db.query('SELECT text_id FROM data_text_signature')}
+        sig_ids = {r['text_id'] for r in self.db.query('SELECT text_id FROM data_text WHERE sig_blob IS NOT NULL')}
         self.assertEqual(sig_ids, {r_pass['text_id']})
+        passed_text = self.db.query('SELECT proof_location,proof_sha256 FROM data_text WHERE text_id=%s', (r_pass['text_id'],))[0]
+        self.assertTrue(passed_text['proof_location'].startswith('proof/'))
+        self.assertIsNotNone(passed_text['proof_sha256'])
+        self.assertIsNone(r_rej['text_id'])
+        self.assertIsNone(r_def['text_id'])
 
-        reviews = {r['item_id']: (r['check_name'], r['result'])
-                   for r in self.db.query("SELECT item_id,check_name,result FROM data_review WHERE check_name='machine_screen'")}
-        self.assertEqual(reviews[i_pass], ('machine_screen', 'passed'))
-        self.assertEqual(reviews[i_rej], ('machine_screen', 'rejected'))
-        self.assertEqual(reviews[i_def], ('machine_screen', 'needs_review'))
-
-        # Supply report must count deferred/rejected accurately even with text_id IS NULL.
+        # Supply report counts the token-qualified objects and keeps terminal states distinct.
         report = supply_report.supply_report(self.db)
         total = report['total']
-        self.assertEqual(total['qualified'], 3)
-        self.assertEqual(total['machine_deferred'], 1)
-        self.assertEqual(total['machine_rejected'], 1)
-        self.assertEqual(total['machine_excluded'], 1)
-        self.assertEqual(total['pending_merge'], 1)  # only the passed item
+        self.assertEqual(total['statuses']['passed'], 1)
+        self.assertEqual(total['statuses']['rejected'], 1)
+        self.assertEqual(total['statuses']['needs_review'], 1)
 
     def test_shared_text_backfills_signature_when_second_source_passes(self):
         deferred_proof = dict(passed=False, disposition='review', reasons=['license_conflict'],
@@ -110,7 +107,7 @@ class PreScreenTests(unittest.TestCase):
                               license_reference=None, license_attachments=[])
         with patch.dict(os.environ, DATACOLLECT_RETAIN_NEEDS_REVIEW='1'):
             _, r1, _ = self._collect('org/first', 10, deferred_proof, body=self.body)
-        self.assertEqual(self.db.query('SELECT * FROM data_text_signature'), [])
+        self.assertFalse(self.db.query('SELECT text_id FROM data_text WHERE sig_blob IS NOT NULL'))
 
         # Simulate a second source arriving with the exact same text_sha256 that passes pre-screen.
         from datacollect.signatures import signature
@@ -126,7 +123,7 @@ class PreScreenTests(unittest.TestCase):
         )
         tid = self.db.bind_text(plan, buffer_signature=True)
         self.assertEqual(tid, r1['text_id'])
-        sigs = self.db.query('SELECT text_id FROM data_text_signature')
+        sigs = self.db.query('SELECT text_id FROM data_text WHERE sig_blob IS NOT NULL')
         self.assertEqual([s['text_id'] for s in sigs], [r1['text_id']])
 
     def test_bind_text_skips_orphan_signature_when_db_already_checked(self):
@@ -134,7 +131,7 @@ class PreScreenTests(unittest.TestCase):
                             license_scope='root', metrics={}, license_reference=None, license_attachments=[])
         _, r1, _ = self._collect('org/checked', 11, passed_proof, body=self.body)
         dedup.merge_pending(self.db, workers=1)
-        self.assertEqual(self.db.query('SELECT * FROM data_text_signature WHERE text_id=%s', (r1['text_id'],)), [])
+        self.assertEqual(self.db.query('SELECT sig_blob FROM data_text WHERE text_id=%s AND sig_blob IS NOT NULL', (r1['text_id'],)), [])
         # Stale in-memory plan still claims dedup_state='pending', but DB is now 'checked'.
         from datacollect.signatures import signature
         stale_plan = dict(
@@ -149,7 +146,7 @@ class PreScreenTests(unittest.TestCase):
         )
         tid = self.db.bind_text(stale_plan, buffer_signature=True)
         self.assertEqual(tid, r1['text_id'])
-        self.assertEqual(self.db.query('SELECT * FROM data_text_signature WHERE text_id=%s', (r1['text_id'],)), [])
+        self.assertEqual(self.db.query('SELECT sig_blob FROM data_text WHERE text_id=%s AND sig_blob IS NOT NULL', (r1['text_id'],)), [])
 
     def test_finalize_only_uses_zero_scancode_and_zero_raw_reads(self):
         passed_proof = dict(passed=True, disposition='pass', reasons=[], license_family='MIT',
@@ -202,31 +199,6 @@ class PreScreenTests(unittest.TestCase):
         dedup.merge_pending(self.db, workers=1)
         self.assertEqual(machine_review.candidates(self.db, 1, finalize_only=True), [i_ok])
         self.assertEqual(machine_review.candidates(self.db, 1, finalize_only=False), [i_un])
-
-    def test_recheck_enqueues_signature_before_selection(self):
-        deferred_proof = dict(passed=False, disposition='review', reasons=['additional_license_review'],
-                              license_family='MIT', license_scope='multiple', metrics={},
-                              license_reference=None, license_attachments=[])
-        passed_proof = dict(passed=True, disposition='pass', reasons=[], license_family='MIT',
-                            license_scope='root', metrics={}, license_reference=None, license_attachments=[])
-        with patch.dict(os.environ, DATACOLLECT_RETAIN_NEEDS_REVIEW='1'):
-            item, row, _ = self._collect('org/recheck', 33, deferred_proof, body=self.body + '# recheck\n')
-        self.assertEqual(self.db.query('SELECT * FROM data_text_signature'), [])
-        self.assertIsNotNone(row['raw_location'])
-
-        history = machine_review.History([])
-        with patch('datacollect.machine_checks.assess', return_value=passed_proof):
-            res = machine_review.review_one(self.db, item, history, self.counter, apply=True, recheck=True)
-        self.assertEqual(res['status'], 'queued_for_dedup')
-        self.assertEqual(self.db.query('SELECT * FROM data_selection WHERE item_id=%s', (item,)), [])
-        self.assertEqual([s['text_id'] for s in self.db.query('SELECT text_id FROM data_text_signature')],
-                         [row['text_id']])
-
-        # Once merged, finalize-only selects it with zero assess().
-        dedup.merge_pending(self.db, workers=1)
-        with patch('datacollect.machine_checks.assess', side_effect=AssertionError('assess must not run')):
-            fin = machine_review.review_one(self.db, item, history, self.counter, apply=True, finalize_only=True)
-        self.assertEqual(fin['status'], 'selected')
 
     def test_deferred_upload_retryable_error_queues_retry_instead_of_failing(self):
         data = material('pr', 'org/retryable', 77, self.body + '# retry\n')

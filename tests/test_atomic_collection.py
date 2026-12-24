@@ -100,7 +100,7 @@ class AtomicTests(unittest.TestCase):
         a, b = self.db.items([row['item_id'] for row in rows])
         self.assertEqual(a['text_id'], b['text_id'])
         self.assertIsNotNone(a['text_id'])
-        self.assertEqual(len(self.db.query('SELECT text_id FROM data_text_signature WHERE text_id=%s',
+        self.assertEqual(len(self.db.query('SELECT text_id FROM data_text WHERE text_id=%s AND sig_blob IS NOT NULL',
                                            (a['text_id'],))), 1)
 
     def test_interrupted_claim_releases_lease(self):
@@ -111,22 +111,6 @@ class AtomicTests(unittest.TestCase):
         self.assertEqual(row['status'], 'interrupted')
         self.assertIsNone(row['lease_until'])
         self.assertIsNone(row['raw_location'])
-
-    def test_rollback_between_text_and_signature(self):
-        row = self.take('rollback.py')
-        execute = self.db.execute
-        def fail(sql, args=()):
-            if sql.startswith('INSERT INTO data_text_signature'):
-                raise RuntimeError('signature unavailable')
-            return execute(sql,args)
-        with patch.object(self.db,'execute',side_effect=fail), self.assertRaises(RuntimeError):
-            self.collect(row)
-        self.assertIsNone(self.db.find_text(sha256(self.body).digest()))
-        current = self.db.items([row['item_id']])[0]
-        self.assertEqual((current['status'],current['text_id'],current['raw_location']), ('working',None,None))
-        self.assertEqual(self.db.query('SELECT outcome FROM data_collection_attempt WHERE attempt_id=%s',
-                                       (row['attempt_id'],))[0]['outcome'],'working')
-        self.assertIsNotNone(self.collect(row)['text_id'])
 
     def test_unreadable_upload_leaves_no_body(self):
         row = self.take('failed.py')

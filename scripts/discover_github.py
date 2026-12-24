@@ -294,10 +294,19 @@ def main(argv=None, *, stop=None):
     parser.add_argument('--refresh', action='store_true', help='Restart inventory for previously completed repositories')
     parser.add_argument('--zero-api', action='store_true', help='Use git ls-remote --symref for --line repo (0 GraphQL cost)')
     parser.add_argument('--workers', type=int, default=1, help='Concurrent repository inventory workers (default 1; shares DATACOLLECT_HTTP_PACE_DIR)')
+    parser.add_argument('--shard-ids', default='', help='Comma-separated collection shard ids assigned to new sources (default 1)')
     parser.add_argument('--state', type=Path, help='Resume unfinished PR pages using this local cursor file')
     args = parser.parse_args(argv)
     if args.workers < 1:
         parser.error('--workers must be >= 1')
+    if args.shard_ids:
+        try:
+            shard_values = [int(x) for x in args.shard_ids.split(',') if x.strip()]
+        except ValueError:
+            parser.error('--shard-ids must be comma-separated positive integers')
+        if not shard_values or any(x < 1 or x > 65535 for x in shard_values):
+            parser.error('--shard-ids must be comma-separated positive integers')
+        os.environ['DATACOLLECT_SHARD_IDS'] = ','.join(str(x) for x in shard_values)
     if not (args.register or args.manifest):
         parser.error('Use --register or --manifest')
     if not 1 <= args.search_pages <= 10 or (args.pages is not None and args.pages <= 0):

@@ -108,7 +108,7 @@ def _db_summary(store: Store) -> dict:
         texts=counts('SELECT content_status AS k, COUNT(*) AS n FROM data_text GROUP BY content_status'),
         dedup_state=counts('SELECT dedup_state AS k, COUNT(*) AS n FROM data_text GROUP BY dedup_state'),
         pair_tasks=counts('SELECT status AS k, COUNT(*) AS n FROM data_pair_review_task GROUP BY status'),
-        selections=store.query('SELECT COUNT(*) AS n FROM data_selection')[0]['n'],
+        selections=store.query("SELECT COUNT(*) AS n FROM data_text WHERE content_status='selected'")[0]['n'],
         batches=[
             dict(name=r['name'], status=r['status'], external_status=r['external_status'])
             for r in store.query('SELECT name, status, external_status FROM output_delivery_batch ORDER BY batch_id')
@@ -251,9 +251,8 @@ def _export_and_verify(store: Store, args, counter, work: Path) -> dict:
         ids = json.loads(existing[0]['requested_ids'])
     else:
         ids = [r['item_id'] for r in store.query(
-            'SELECT item_id FROM data_selection '
-            'WHERE item_id NOT IN (SELECT item_id FROM output_delivery_sample) '
-            'ORDER BY item_id'
+            "SELECT winner_item_id AS item_id FROM data_text "
+            "WHERE content_status='selected' AND batch_id IS NULL ORDER BY text_id"
         )]
     if not ids:
         return dict(skipped=True, reason='no_new_selected_items')

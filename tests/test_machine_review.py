@@ -8,24 +8,6 @@ from scripts import machine_review
 
 
 class MachineReviewTests(unittest.TestCase):
-    def test_machine_rejection_is_excluded_from_pending_quality_and_rights(self):
-        from datacollect.supply_report import _candidate, _stats
-        row = dict(status='quality_rejected', token_count=32000, _note={}, raw_location='raw',
-                   rights_location='rights', expected_bytes=12, text_id=1, content_status='pending_review',
-                   _blocked=True, _machine_rejected=True, _machine_deferred=False,
-                   dedup_state='checked', _issues=[])
-        stats = _stats()
-        _candidate(stats, row, [], True, [], [dict(review_id=1)], None, None)
-        self.assertEqual({k: stats[k] for k in ('quality_rejected', 'machine_rejected', 'pending_quality',
-                                              'pending_rights', 'ready_for_quality')},
-                         dict(quality_rejected=1, machine_rejected=1, pending_quality=0,
-                              pending_rights=0, ready_for_quality=0))
-        missing = dict(row, status='failed', token_count=None, _note=dict(missing_root_license=True),
-                       raw_location=None, rights_location=None, _machine_rejected=False)
-        stats = _stats()
-        _candidate(stats, missing, [], True, [], [], None, None)
-        self.assertEqual((stats['missing_root_license'], stats['machine_rejected'], stats['quality_rejected']), (1, 0, 0))
-
     def test_sample_union_and_independent_random_draw(self):
         rows = {i: dict(仓库='repo/a' if i < 4 else 'repo/b', 原生键=f'pull/{i}', 分层='1', 原账编号=str(i),
                         定向样本=str(int(i in (1, 3))), 待核内容='', 人工复核人='', 人工结论='', 依据='') for i in range(1, 5)}

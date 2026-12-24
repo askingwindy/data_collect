@@ -13,10 +13,9 @@ from tempfile import TemporaryDirectory
 from .objects import text_key
 from .pair_review import transaction
 from .signature_index import BASE, BUCKETS, active, finish_renames, stage, publish, sync_dir, valid_blob
-from .text_review import parse_text_issues
 from .signatures import exempt_group, signature
 
-ACTIVE = ('pending_review', 'pending_dedup', 'pending_human', 'eligible', 'selected')
+ACTIVE = ('pending_review', 'pending_dedup', 'eligible', 'selected')
 
 
 @contextmanager
@@ -55,9 +54,9 @@ def bitmap(store, page=10000):
 def pending(store, limit, page=1000):
     rows, malformed, last, oldest = [], [], 0, 0
     while len(rows) < limit:
-        batch = store.query("SELECT s.text_id,s.sig_blob,TIMESTAMPDIFF(SECOND,s.created_at,NOW(6)) AS age "
-                            "FROM data_text_signature s JOIN data_text t USING(text_id) "
-                            "WHERE s.text_id>%s AND t.dedup_state='pending' ORDER BY s.text_id LIMIT %s",
+        batch = store.query("SELECT text_id,sig_blob,TIMESTAMPDIFF(SECOND,created_at,NOW(6)) AS age "
+                            "FROM data_text WHERE text_id>%s AND dedup_state='pending' "
+                            "AND sig_blob IS NOT NULL ORDER BY text_id LIMIT %s",
                             (last, min(limit-len(rows), page)))
         if not batch:
             break
@@ -88,13 +87,9 @@ def hold(store, a, b, check, reason):
         _record_hot(store, {a: {key: reason}})
         return
     with transaction(store):
-        store.execute("UPDATE data_text SET content_status='pending_human' WHERE text_id IN (%s,%s) "
-                      "AND content_status IN ('pending_dedup','pending_review','eligible','selected')",
-                      (a, b))
-        if not store.query('SELECT review_id FROM data_review WHERE text_id=%s AND related_text_id <=> %s '
-                           'AND check_name=%s AND reason=%s LIMIT 1', (a, b, check, reason)):
-            store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
-                          "VALUES(%s,%s,%s,'hold',%s)", (a, b, check, reason))
+        store.execute("UPDATE data_text SET content_status='held' WHERE text_id IN (%s,%s) "
+                      "AND content_status<>'selected'", (a, b))
+        store.event(a, check, 'hold', reason, b)
 
 
 def _sources(store, numbers):
@@ -157,42 +152,22 @@ def source_groups(store, groups, fresh):
 
 
 def _record_hot(store, by_text):
+    """Mark unresolved hot-bucket texts as held. Selected winners are never rewound."""
     numbers = sorted(by_text)
-    added = 0
-    for start in range(0, len(numbers), 128):
-        batch = numbers[start:start + 128]
-        with transaction(store):
-            # Serialize with text resolutions, using the same row order as pair dispatch.
-            texts = store.query("SELECT text_id,content_status FROM data_text WHERE text_id IN %s "
-                                "ORDER BY text_id FOR UPDATE", (batch,))
-            ledger = store.query(
-                "SELECT review_id,text_id,related_text_id,check_name,result,reason "
-                "FROM data_review FORCE INDEX (by_text) WHERE text_id IN %s "
-                "AND item_id IS NULL AND related_text_id IS NULL "
-                "AND ((check_name='hot_bucket' AND result='hold') OR check_name='text_resolution') "
-                "ORDER BY review_id", (batch,))
-            # Previously resolved keys also count as seen. Keep every earlier receipt,
-            # including multiple still-open findings for the same key.
-            for row in ledger:
-                if row['check_name'] == 'hot_bucket':
-                    by_text[row['text_id']].pop(_hot_key(row['reason']), None)
-            pending = {r['text_id'] for r in parse_text_issues(ledger)[0]}
-            changed, values = [], []
-            for text in texts:
-                number, status = text['text_id'], text['content_status']
-                if status not in ACTIVE:
-                    continue
-                if status != 'pending_human' and (by_text[number] or number in pending):
-                    changed.append(number)
-                values.extend((number, 'hot_bucket', 'hold', reason) for reason in by_text[number].values())
-            if changed:
-                store.execute("UPDATE data_text SET content_status='pending_human' WHERE text_id IN %s",
-                              (changed,))
-            if values:
-                store.executemany("INSERT INTO data_review(text_id,check_name,result,reason) "
-                                  "VALUES(%s,%s,%s,%s)", values)
-                added += len(values)
-    return added
+    changed = []
+    for number in numbers:
+        row = store.query('SELECT content_status FROM data_text WHERE text_id=%s', (number,))
+        if row and row[0]['content_status'] not in ACTIVE:
+            continue
+        if row and row[0]['content_status'] != 'selected':
+            changed.append(number)
+        for reason in by_text[number].values():
+            store.event(number, 'hot_bucket', 'hold', reason)
+    if changed:
+        store.execute("UPDATE data_text SET content_status='held' WHERE text_id IN ("
+                      + ','.join(['%s'] * len(changed)) +
+                      ") AND content_status<>'selected'", changed)
+    return sum(len(v) for v in by_text.values())
 
 
 def cross_line_pairs(store, rows, bits, pairs):
@@ -221,6 +196,16 @@ def cross_line_pairs(store, rows, bits, pairs):
                         pairs.setdefault(pair, dict(logic=0, skel=0, frag=0))['cross_line'] = True
 
 
+def root_commit_pairs(store, rows, bits, pairs):
+    """Nominate cross-source texts sharing a Git root commit for full-text comparison.
+
+    The hook deliberately only adds comparison pairs: a shared root is a clue, never a rejection.
+    The current single-source ledger has no cross-repository roots to nominate; the hook is the
+    stable extension point used when immutable repository identity is present.
+    """
+    return pairs
+
+
 def dispatch(store, pairs):
     """The merge lock serializes producers. Lock texts in the same order as reviewers."""
     ordered = sorted(pairs)
@@ -238,9 +223,8 @@ def dispatch(store, pairs):
             if not batch:
                 continue
             existing = store.query(
-                "SELECT text_id_a,text_id_b FROM data_pair_review_task WHERE (text_id_a,text_id_b) IN %s "
-                "UNION ALL SELECT text_id,related_text_id FROM data_review WHERE (text_id,related_text_id) IN %s "
-                "AND check_name='pair_cpu' AND result='shared_context'", (batch, batch))
+                "SELECT text_id_a,text_id_b FROM data_pair_review_task WHERE (text_id_a,text_id_b) IN %s",
+                (batch,))
             seen = {(r['text_id_a'], r['text_id_b']) for r in existing}
             fresh = [pair for pair in batch if pair not in seen]
             if not fresh:
@@ -253,9 +237,6 @@ def dispatch(store, pairs):
             store.execute("INSERT INTO data_pair_review_task(text_id_a,text_id_b,sha_a,sha_b,hit_summary,status) "
                           "VALUES " + ','.join(['(%s,%s,%s,%s,%s,%s)'] * len(values)),
                           [v for row in values for v in row])
-            store.execute("UPDATE data_text SET content_status='pending_dedup' WHERE text_id IN %s "
-                          "AND content_status IN ('pending_review','pending_dedup','eligible')",
-                          (sorted({n for pair in fresh for n in pair}),))
             queued += len(fresh)
     return queued
 
@@ -265,8 +246,8 @@ def acknowledge(store, rows):
         ids = [number for number, blob in rows[i:i+500]]
         placeholders = ','.join(['%s'] * len(ids))
         with transaction(store):
-            store.execute("UPDATE data_text SET dedup_state='checked' WHERE text_id IN (" + placeholders + ')', ids)
-            store.execute('DELETE FROM data_text_signature WHERE text_id IN (' + placeholders + ')', ids)
+            store.execute("UPDATE data_text SET dedup_state='checked',sig_blob=NULL "
+                          "WHERE text_id IN (" + placeholders + ')', ids)
 
 
 def restore(store, folder):
@@ -299,35 +280,22 @@ def restore(store, folder):
 def _checked_signatures(store, state='checked'):
     last = 0
     while True:
-        texts = store.query("SELECT text_id,text_sha256,text_location,text_bytes,line_breaks FROM data_text "
-                            "WHERE text_id>%s AND dedup_state=%s ORDER BY text_id LIMIT 1000", (last, state))
+        texts = store.query("SELECT text_id,text_sha256,text_location,text_bytes,line_breaks,primary_language "
+                            "FROM data_text WHERE text_id>%s AND dedup_state=%s ORDER BY text_id LIMIT 1000",
+                            (last, state))
         if not texts:
             return
-        ids = [text['text_id'] for text in texts]
-        languages = defaultdict(set)
-        for row in store.query('SELECT text_id,primary_language FROM data_candidate WHERE text_id IN %s', (ids,)):
-            if row['primary_language']:
-                languages[row['text_id']].add(row['primary_language'])
-        # A reprocessed item keeps its language and original processing receipt.
-        # Inactive IDs remain in the postings. The regular bitmap controls eligibility.
-        detached = sorted(set(ids) - languages.keys())
-        if detached:
-            for row in store.query("SELECT r.text_id,c.primary_language FROM data_review r "
-                                   "JOIN data_candidate c USING(item_id) WHERE r.text_id IN %s "
-                                   "AND r.check_name IN ('processing','reprocess')", (detached,)):
-                if row['primary_language']:
-                    languages[row['text_id']].add(row['primary_language'])
         for text in texts:
             last, digest = text['text_id'], text['text_sha256']
-            if len(languages[last]) != 1:
-                raise ValueError(f'Missing or ambiguous signature language for text {last}')
+            if not text.get('primary_language'):
+                raise ValueError(f'Missing signature language for text {last}')
             if text['text_location'] != text_key(digest):
                 raise ValueError(f'Incorrect location for text {last}')
             raw = store.objects.read(text['text_location'])
             if (len(raw) != text['text_bytes'] or raw.count(b'\n') != text['line_breaks']
                     or sha256(raw).digest() != digest):
                 raise ValueError(f'Invalid body for text {last}')
-            yield last, signature(raw.decode('utf-8'), languages[last].pop())
+            yield last, signature(raw.decode('utf-8'), text['primary_language'])
 
 
 def rebuild_index(store, *, limit=100000, workers=2):
@@ -351,7 +319,7 @@ def rebuild_index(store, *, limit=100000, workers=2):
             refreshed = 0
             for number, blob in _checked_signatures(store, 'pending'):
                 with transaction(store):
-                    store.execute('UPDATE data_text_signature SET sig_blob=%s WHERE text_id=%s', (blob, number))
+                    store.execute("UPDATE data_text SET sig_blob=%s WHERE text_id=%s AND dedup_state='pending'", (blob, number))
                 refreshed += 1
             if not total:
                 if not refreshed:

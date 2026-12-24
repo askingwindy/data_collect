@@ -108,10 +108,19 @@ def main(argv=None):
     parser.add_argument('--to', dest='end', help='Last UTC date or hour, YYYY-MM-DD[-H], inclusive')
     parser.add_argument('--output-dir', type=Path, help='Write one .pr.csv and .projects.csv per UTC hour')
     parser.add_argument('--register', action='store_true', help='Register PR leads only, using MySQL business keys')
+    parser.add_argument('--shard-ids', default='', help='Comma-separated collection shard ids assigned to new sources (default 1)')
     parser.add_argument('--state', type=Path, help='JSON checkpoint of successfully published hours')
     args = parser.parse_args(argv)
     if not (args.output_dir or args.register):
         parser.error('Use --output-dir or --register')
+    if args.shard_ids:
+        try:
+            shard_values = [int(x) for x in args.shard_ids.split(',') if x.strip()]
+        except ValueError:
+            parser.error('--shard-ids must be comma-separated positive integers')
+        if not shard_values or any(x < 1 or x > 65535 for x in shard_values):
+            parser.error('--shard-ids must be comma-separated positive integers')
+        os.environ['DATACOLLECT_SHARD_IDS'] = ','.join(str(x) for x in shard_values)
     try:
         inputs = hours(args)
     except ValueError as exc:

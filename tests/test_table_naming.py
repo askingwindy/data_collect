@@ -30,21 +30,21 @@ class SchemaStore(Store):
 
 
 class TableNamingTest(unittest.TestCase):
-    def test_schema_defines_exact_eleven_zero_fk_tables(self):
+    def test_schema_defines_exact_five_zero_fk_tables(self):
         sql = (Path(__file__).resolve().parent.parent / 'datacollect/schema.sql').read_text()
         names = set(re.findall(r'CREATE TABLE IF NOT EXISTS (\w+) ', sql))
         self.assertEqual(names, set(TABLES))
-        self.assertEqual(len(names), 11)
+        self.assertEqual(len(names), 5)
         self.assertNotRegex(sql, r'(?i)foreign\s+key|sample_group|dedup_scope')
 
     def test_init_accepts_empty_or_complete_set_and_refuses_partial(self):
         empty = SchemaStore(set())
         empty.init()
-        self.assertEqual(len(empty.ddl), 11)
+        self.assertEqual(len(empty.ddl), 5)
 
         complete = SchemaStore(TABLES)
         complete.init()
-        self.assertEqual(len(complete.ddl), 11)
+        self.assertEqual(len(complete.ddl), 5)
 
         partial = SchemaStore({'data_candidate'})
         with self.assertRaisesRegex(ValueError, 'Incomplete'):

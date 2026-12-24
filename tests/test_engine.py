@@ -50,7 +50,7 @@ class EngineTests(unittest.TestCase):
             self.quality(short)
         with self.assertRaisesRegex(ValueError, 'No qualified'):
             export_delivery(self.db, self.name, [short, undecided], self.db.work / 'delivery' / self.name, 1, self.counter, enforce_language_share=False)
-        self.assertFalse(self.db.query('SELECT * FROM output_delivery_sample WHERE item_id IN (%s,%s)', (short, undecided)))
+        self.assertFalse(self.db.query('SELECT t.text_id FROM data_candidate c JOIN data_text t USING(text_id) WHERE c.item_id IN (%s,%s) AND t.batch_id IS NOT NULL', (short, undecided)))
 
     def test_threshold_and_failed_record(self):
         boundary = self.fixture(2, body='alpha ' * 32000)
@@ -91,7 +91,7 @@ class EngineTests(unittest.TestCase):
         rows = self.db.items(ids)
         self.assertEqual(sorted(r['status'] for r in rows), ['pending_review'] * 2)
         self.assertNotEqual(rows[0]['text_id'], rows[1]['text_id'])
-        self.assertEqual(len(self.db.query('SELECT sig_blob FROM data_text_signature WHERE text_id=%s', (rows[0]['text_id'],))), 1)
+        self.assertEqual(len(self.db.query('SELECT sig_blob FROM data_text WHERE text_id=%s AND sig_blob IS NOT NULL', (rows[0]['text_id'],))), 1)
 
     def test_bad_scope_and_occupied_directory_leave_no_assignment(self):
         item_id = self.fixture(1)
@@ -103,7 +103,7 @@ class EngineTests(unittest.TestCase):
             export_delivery(self.db, self.name, [item_id], folder, 1, self.counter, enforce_language_share=False)
         with self.assertRaises(ValueError):
             export_delivery(self.db, self.name, [item_id, 999999999999], self.folder / 'fresh', 1, self.counter, enforce_language_share=False)
-        self.assertFalse(self.db.query('SELECT * FROM output_delivery_sample WHERE item_id=%s', (item_id,)))
+        self.assertFalse(self.db.query('SELECT t.text_id FROM data_candidate c JOIN data_text t USING(text_id) WHERE c.item_id=%s AND t.batch_id IS NOT NULL', (item_id,)))
 
     def test_post_assignment_rejection_requires_correction_and_keeps_files(self):
         item_id = self.fixture(1)
@@ -159,7 +159,7 @@ class EngineTests(unittest.TestCase):
         self.quality(undecided)
         other = export_delivery(self.db, self.name + '-next', [*ids, undecided], self.db.work / 'delivery' / (self.name+'-next'), 2, self.counter, enforce_language_share=False)
         self.assertEqual(other['rows'], 1)
-        assigned = self.db.query('SELECT * FROM output_delivery_sample WHERE item_id IN (%s,%s,%s,%s)', [*ids, undecided])
+        assigned = self.db.query('SELECT t.text_id FROM data_candidate c JOIN data_text t USING(text_id) WHERE c.item_id IN (%s,%s,%s,%s) AND t.batch_id IS NOT NULL', [*ids, undecided])
         self.assertEqual(len(assigned), 4)
         self.assertEqual(batch_row(self.db, self.name)['external_status'], 'not_submitted')
 

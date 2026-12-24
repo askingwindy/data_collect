@@ -37,31 +37,9 @@ def comment(key, **kwargs):
 
 
 class GitHubTests(unittest.TestCase):
-    def test_adaptive_claim_sizes_before_creating_attempts(self):
+    def test_adaptive_pr_batch_size(self):
         hints = json.dumps(dict(pull_counts=dict(commits=2, reviewThreads=0, closingIssuesReferences=0)))
-        cases = [(hints, None, 10), ('{}', None, 5), ('broken', None, 5),
-                 (json.dumps(dict(pull_counts=dict(commits=2))), None, 5),
-                 ('{}', 10, 10), ('{}', 20, 20)]
         with patch.dict(os.environ, {}, clear=True):
-            for note, limit, expected in cases:
-                with self.subTest(note=note, limit=limit):
-                    rows = [dict(item_id=n, status='queued', kind='pr', raw_location=None,
-                                 boundary_note=note) for n in range(1, 21)]
-                    db = Store.__new__(Store)
-                    db.node_id, db.conn = 'fixture', Mock()
-                    db._sources = Mock(return_value=[7])
-                    db.query = Mock(side_effect=[
-                        [dict(owner_node='fixture')], rows[:limit or 10],
-                        [dict(item_id=n, attempt_id=n+100) for n in range(1, expected+1)]])
-                    db.execute, db.executemany, db._extend_source = Mock(), Mock(), Mock()
-                    db.items = Mock(side_effect=lambda ids: [dict(rows[n-1]) for n in ids])
-                    claimed = db.claim_batch(None, 'worker', pr_limit=limit)
-                    self.assertEqual([r['item_id'] for r in claimed], list(range(1, expected+1)))
-                    self.assertEqual(db.executemany.call_args.args[1],
-                                     [(n, 'worker') for n in range(1, expected+1)])
-                    self.assertEqual([r['attempt_id'] for r in claimed],
-                                     list(range(101, 101+expected)))
-                    db.conn.commit.assert_called_once()
             self.assertEqual(gh.pr_batch_size([dict(boundary_note=hints)] * 9 + [{}]), 5)
             for value in ('1', '5', '10', '20'):
                 with patch.dict(os.environ, DATACOLLECT_PR_BATCH=value):
@@ -812,7 +790,7 @@ class GitHubTests(unittest.TestCase):
         for name in names:
             args.extend(['--project', name])
         db = Mock()
-        db.register_group.side_effect = lambda rows: list(range(1, len(rows)+1))
+        db.register_group.side_effect = lambda rows, **kwargs: list(range(1, len(rows)+1))
         found = {n: dict(repo(id='r'+str(i)), nameWithOwner=n) for i,n in enumerate(names)}
         pause = http_client.HostDeferred('https://api.github.com/graphql', 600)
         with (patch.object(discover_github, 'repository_page', side_effect=[found, pause, found, found]) as pages,

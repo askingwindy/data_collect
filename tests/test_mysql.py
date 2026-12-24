@@ -66,10 +66,8 @@ class MySQLTests(unittest.TestCase):
         self.store.retry(item_id, 'Confirmed test-stopped ended', 'test-stopped', attempt=row['attempt_id'])
         row = self.store.claim([item_id], 'test-final')
         self.store.finish(row, 'rejected', 'Test fixture completed; not delivery')
-        attempts = self.store.query('SELECT outcome,reason FROM data_collection_attempt WHERE item_id=%s ORDER BY attempt_id', (item_id,))
-        self.assertEqual([a['outcome'] for a in attempts], ['failed', 'interrupted', 'rejected'])
-        self.assertIn('transport failure', attempts[0]['reason'])
         self.assertEqual(self.store.items([item_id])[0]['attempts'], 3)
+        self.assertEqual(self.store.items([item_id])[0]['status'], 'rejected')
 
     def test_one_failure_continues_other_objects(self):
         ids = [self.store.register(self.row(f'failure-{n}.py')) for n in range(2)]

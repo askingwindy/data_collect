@@ -251,24 +251,6 @@ class ContextAndDistributionTests(unittest.TestCase):
         self.assertTrue(compat['non_programming_exceeds_80'])
         self.assertTrue(compat['procurement_dual_denom_passed'])
 
-    def test_supply_report_splits_limit_kinds(self):
-        stats = supply_report._stats()
-        base = dict(status='rejected', token_count=None, raw_location='r', rights_location='l',
-                    expected_bytes=10, text_id=None, reason='Reference quality: record_too_big',
-                    _note={'limit_kind': 'record_too_big'})
-        self.assertEqual(supply_report._candidate(stats, base, [], False, [], [], None, None), 'over_limit')
-        self.assertEqual(stats['record_too_big'], 1)
-        stats2 = supply_report._stats()
-        bud = dict(base, status='failed', reason='ResourceLimitError: x', _note={'limit_kind': 'process_budget'})
-        supply_report._candidate(stats2, bud, [], False, [], [], None, None)
-        self.assertEqual(stats2['process_budget'], 1)
-        stats3 = supply_report._stats()
-        miss = dict(base, status='failed', raw_location=None, rights_location=None,
-                    _note={'missing_root_license': True})
-        supply_report._candidate(stats3, miss, [], False, [], [], None, None)
-        self.assertEqual(stats3['missing_root_license'], 1)
-        self.assertIsNone(limit_reason('repo', 100, 32000))
-
     def test_all_pairs_same_project_pr_overlap_breakdown(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / 'part-1.jsonl'

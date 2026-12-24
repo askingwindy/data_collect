@@ -104,20 +104,6 @@ def check_rejection_scope(store, task):
         raise ValueError('Different numbered PRs in one repository are not duplicates')
 
 
-def finish(store, task, review, *, hold):
-    a, b = task['text_id_a'], task['text_id_b']
-    store.execute("UPDATE data_pair_review_task SET status='done',result_review_id=%s,lease_until=NULL "
-                  "WHERE task_id=%s", (review, task['task_id']))
-    if hold:
-        store.execute("UPDATE data_text SET content_status='pending_human' WHERE text_id IN (%s,%s) "
-                      "AND content_status IN ('pending_review','pending_dedup','eligible','selected')", (a, b))
-    else:
-        for number in (a, b):
-            if not open_pair(store, number):
-                store.execute("UPDATE data_text SET content_status='pending_review' "
-                              "WHERE text_id=%s AND content_status='pending_dedup'", (number,))
-
-
 def open_pair(store, number):
     return bool(store.query("SELECT task_id FROM data_pair_review_task WHERE (text_id_a=%s OR text_id_b=%s) "
                             "AND status<>'done' LIMIT 1", (number, number)))
@@ -178,24 +164,27 @@ def context_snippets(left, right):
     return result
 
 
-def _settle(store, seeds):
-    """Resolve direct verified edges only when all neighbouring CPU work is known.
+def _mark_held(store, numbers, reason):
+    store.execute("UPDATE data_text SET content_status='held' WHERE text_id IN %s "
+                  "AND content_status<>'selected'", (numbers,))
+    for number in numbers:
+        store.event(number, 'pair_alignment', 'hold', reason)
 
-    A path through another repository never constitutes a rejection. New neighbours
-    added after the locks are released compare against the already checked history.
-    """
+
+def _settle(store, seeds):
+    """Resolve verified direct edges only when all neighbouring CPU work is known."""
     if store.query("SELECT task_id FROM data_pair_review_task WHERE (text_id_a IN %s OR text_id_b IN %s) "
                    "AND status IN ('queued_cpu','running_cpu') LIMIT 1 FOR UPDATE", (seeds, seeds)):
         return {}
-    frontier = set(seeds)
-    visited, edges, history = set(), {}, set()
+    frontier, visited, edges, history = set(seeds), set(), {}, set()
     while frontier:
         batch = sorted(frontier)
         visited.update(batch)
         frontier.clear()
         tasks = store.query(
             "SELECT * FROM data_pair_review_task WHERE (text_id_a IN %s OR text_id_b IN %s) "
-            "AND status IN ('verified','queued_cpu','running_cpu') ORDER BY task_id FOR UPDATE", (batch, batch))
+            "AND status IN ('verified','queued_cpu','running_cpu') ORDER BY task_id FOR UPDATE",
+            (batch, batch))
         for task in tasks:
             if task['status'] != 'verified':
                 return {}
@@ -206,44 +195,39 @@ def _settle(store, seeds):
     if not edges:
         return {}
     numbers = sorted({n for pair in edges for n in pair})
-    rows = store.query('SELECT text_id,text_sha256,content_status FROM data_text WHERE text_id IN %s '
+    rows = store.query('SELECT text_id,text_sha256,content_status,batch_id FROM data_text WHERE text_id IN %s '
                        'ORDER BY text_id FOR UPDATE', (numbers,))
     digests = {r['text_id']: r['text_sha256'] for r in rows}
-    protected = {r['text_id'] for r in rows if r['content_status'] == 'selected'}
-    protected.update(r['text_id'] for r in store.query(
-        'SELECT text_id FROM data_selection WHERE text_id IN %s UNION SELECT text_id FROM output_delivery_sample '
-        'WHERE text_id IN %s', (numbers, numbers)))
-    excluded = {r['text_id'] for r in rows if r['content_status'] == 'rejected'}
+    protected = {r['text_id'] for r in rows if r['content_status'] == 'selected' or r['batch_id'] is not None}
+    excluded = {r['text_id'] for r in rows if r['content_status'] in ('rejected', 'dup_rejected')}
     for (a, b), task in list(edges.items()):
         digest = task.get('evidence_sha256')
-        if (digests[a] != task['sha_a'] or digests[b] != task['sha_b'] or not digest
+        if (digests.get(a) != task['sha_a'] or digests.get(b) != task['sha_b'] or not digest
                 or task.get('evidence_key') != pair_key(a, b, digest)):
-            review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
-                                   "VALUES(%s,%s,'pair_alignment','hold',%s)",
-                                   (a, b, 'Whole text evidence or body binding changed'))
-            finish(store, task, review, hold=True)
+            store.execute("UPDATE data_pair_review_task SET status='done',decision='hold',"
+                          "last_error=%s,lease_until=NULL WHERE task_id=%s",
+                          ('Whole text evidence or body binding changed', task['task_id']))
+            _mark_held(store, (a, b), 'Whole text evidence or body binding changed')
             edges.pop((a, b))
     usable = {p for p in edges if excluded.isdisjoint(p)}
     from .dedup import _sources
     sources = _sources(store, numbers)
     rejected = direct_decisions(usable, digests, history, protected, sources)
     for (a, b), task in edges.items():
-        if a in protected and b in protected:
-            # Neither an earlier selection nor an assigned delivery may be overwritten.
-            store.execute("UPDATE data_pair_review_task SET status='queued',attempt_no=0,worker=NULL "
-                          "WHERE task_id=%s", (task['task_id'],))
-            continue
         loser = a if rejected.get(a) == b else b if rejected.get(b) == a else None
-        proof = dict(task_id=task['task_id'], evidence_key=task['evidence_key'],
-                     rejected_text_id=loser, kept_text_id=rejected.get(loser),
-                     priority='selected, history, distinct same-repo PRs with a common neighbour, first 16 hexadecimal SHA-256 digits',
-                     history=sorted(history.intersection((a,b))))
-        result = 'duplicate' if loser else 'superseded'
-        review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
-                               "VALUES(%s,%s,'pair_cpu',%s,%s)", (a, b, result, json.dumps(proof)))
-        finish(store, task, review, hold=False)
-    if rejected:
-        store.execute("UPDATE data_text SET content_status='rejected' WHERE text_id IN %s", (sorted(rejected),))
+        if loser is not None:
+            store.execute("UPDATE data_pair_review_task SET status='done',decision='duplicate',"
+                          "loser_text_id=%s,lease_until=NULL WHERE task_id=%s",
+                          (loser, task['task_id']))
+            store.execute("UPDATE data_text SET content_status='dup_rejected' WHERE text_id=%s "
+                          "AND content_status<>'selected' AND batch_id IS NULL", (loser,))
+        elif a in protected and b in protected:
+            store.execute("UPDATE data_pair_review_task SET status='done',decision='independent',"
+                          "lease_until=NULL WHERE task_id=%s", (task['task_id'],))
+        else:
+            decision = task.get('decision') or 'independent'
+            store.execute("UPDATE data_pair_review_task SET status='done',decision=%s,"
+                          "lease_until=NULL WHERE task_id=%s", (decision, task['task_id']))
     return rejected
 
 
@@ -257,6 +241,7 @@ def _whole_pair(store, task, left, right):
     digest = sha256(raw).digest()
     require_current(store, task, lock=False)
     key = store.objects.put(pair_key(a, b, digest), raw)
+
     def _commit():
         with transaction(store):
             check_hashes(store, task, lock=True)
@@ -264,22 +249,20 @@ def _whole_pair(store, task, left, right):
             from .dedup import _sources
             aliases = _sources(store, (a, b))
             exempt = exempt_group((aliases[a], aliases[b]))
-            status = 'verified' if metrics['duplicate'] and not exempt else 'done'
-            store.execute('UPDATE data_pair_review_task SET evidence_key=%s,evidence_sha256=%s,status=%s,'
-                          'lease_until=NULL WHERE task_id=%s', (key, digest, status, task['task_id']))
-            decision = 'same_project_pr' if exempt else 'duplicate' if metrics['duplicate'] else 'independent'
-            reason = dict(task_id=task['task_id'], evidence_key=key, whole_text=metrics)
-            review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
-                                   "VALUES(%s,%s,'pair_overlap',%s,%s)", (a, b, decision, json.dumps(reason)))
+            duplicate = bool(metrics['duplicate'] and not exempt)
+            status = 'verified' if duplicate else 'done'
+            decision = ('same_project_pr' if exempt else 'independent') if not duplicate else None
+            store.execute(
+                'UPDATE data_pair_review_task SET evidence_key=%s,evidence_sha256=%s,status=%s,'
+                'decision=%s,jaccard=%s,containment=%s,lease_until=NULL WHERE task_id=%s',
+                (key, digest, status, decision, metrics['jaccard'], metrics['containment'], task['task_id']))
             if status == 'done':
-                finish(store, task, review, hold=False)
-                # Independent edges do not connect two sets of duplicate decisions.
                 rejected = _settle(store, [a]) | _settle(store, [b])
             else:
                 rejected = _settle(store, [a, b])
                 status = store.query('SELECT status FROM data_pair_review_task WHERE task_id=%s',
                                      (task['task_id'],))[0]['status']
-            return status, decision, rejected
+            return status, decision or 'duplicate', rejected
     status, decision, rejected = _with_deadlock_retry(_commit)
     return dict(status=status, decision=decision, whole_text=metrics, rejected=rejected)
 
@@ -297,19 +280,20 @@ def verify_one(store, worker, lease_seconds=600):
             raise
         except InvalidBody as exc:
             ids = (task['text_id_a'], task['text_id_b'])
+
             def _hold():
                 with transaction(store):
                     store.query("SELECT text_id FROM data_text WHERE text_id IN (%s,%s) ORDER BY text_id FOR UPDATE", ids)
                     require_current(store, task)
-                    review = store.execute("INSERT INTO data_review(text_id,related_text_id,check_name,result,reason) "
-                                           "VALUES(%s,%s,'pair_alignment','hold',%s)", (*ids, str(exc)))
-                    finish(store, task, review, hold=True)
-                    # This can be the last outstanding comparison on either side.
+                    store.execute("UPDATE data_pair_review_task SET status='done',decision='hold',"
+                                  "last_error=%s,lease_until=NULL WHERE task_id=%s",
+                                  (str(exc)[:512], task['task_id']))
+                    _mark_held(store, ids, str(exc))
                     for number in ids:
                         _settle(store, [number])
-                    return review
+                    return task['task_id']
             review = _with_deadlock_retry(_hold)
-            return dict(result, status='done', decision='hold', review_id=review)
+            return dict(result, status='done', decision='hold', task=review)
         except Exception as exc:
             retry(store, task, exc)
             return dict(result, status='queued_cpu', error=type(exc).__name__)

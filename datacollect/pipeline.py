@@ -6,8 +6,7 @@ import tempfile
 import time
 from hashlib import sha256
 from itertools import islice
-from threading import Event, Thread
-from contextlib import closing, contextmanager
+from threading import Event
 from pathlib import Path
 from pymysql import err
 from pymysql.constants import ER
@@ -77,8 +76,23 @@ def manifest(path):
     return [row for _, row in _manifest_rows(path)]
 
 
-def register_rows(store, rows):
+def _shard_ids():
+    raw = os.getenv('DATACOLLECT_SHARD_IDS', '').strip()
+    if not raw:
+        return (1,)
+    try:
+        values = tuple(int(part) for part in raw.split(',') if part.strip())
+    except ValueError as exc:
+        raise ValueError('DATACOLLECT_SHARD_IDS must be comma-separated positive integers') from exc
+    if not values or any(value < 1 or value > 65535 for value in values):
+        raise ValueError('DATACOLLECT_SHARD_IDS must be comma-separated positive integers')
+    return values
+
+
+def register_rows(store, rows, shard_ids=None):
     """Isolate page-local failures without retrying a broken connection or a partial commit."""
+    if shard_ids is None:
+        shard_ids = _shard_ids()
     recoverable = (ValueError, err.DataError, err.IntegrityError, err.OperationalError)
 
     def check_error(exc):
@@ -87,14 +101,17 @@ def register_rows(store, rows):
             raise exc
 
     try:
-        return store.register_group(rows), {}
+        result = (store.register_group(rows) if tuple(shard_ids) == (1,)
+                  else store.register_group(rows, shard_ids=shard_ids))
+        return result, {}
     except recoverable as exc:
         check_error(exc)
     # The page was rolled back. Keep the exact input positions, including failures.
     ids, failed = [], {}
     for index, row in enumerate(rows):
         try:
-            ids.append(store.register(row))
+            ids.append(store.register(row) if tuple(shard_ids) == (1,)
+                       else store.register(row, shard_ids=shard_ids))
         except recoverable as exc:
             check_error(exc)
             failed[index] = str(exc)[:500]
@@ -102,11 +119,11 @@ def register_rows(store, rows):
     return ids, failed
 
 
-def register_manifest(store, path):
+def register_manifest(store, path, shard_ids=None):
     ids, errors = [], []
     remaining = _manifest_rows(path, errors)
     while page := list(islice(remaining, 100)):
-        registered, failed = register_rows(store, [r for _, r in page])
+        registered, failed = register_rows(store, [r for _, r in page], shard_ids=shard_ids)
         ids.extend(i for i in registered if i is not None)
         for index, reason in failed.items():
             errors.append(_manifest_error(*page[index], 'register', reason))
@@ -136,29 +153,6 @@ def write_once(path, data):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-
-
-@contextmanager
-def heartbeat(*rows):
-    """Keep long git transfers and tokenization leased without sharing a DB connection."""
-    done = Event()
-
-    def renew():
-        while not done.wait(90):
-            try:
-                with closing(Store()) as other:
-                    other.renew(rows)
-            except err.MySQLError:
-                # A transient reconnect can recover. Final publication always rechecks ownership.
-                continue
-
-    thread = Thread(target=renew, daemon=True)
-    thread.start()
-    try:
-        yield
-    finally:
-        done.set()
-        thread.join()
 
 
 def fetch(store, row):
@@ -288,8 +282,7 @@ def retain(store, row, raw, rights, boundary):
 
 
 def process(store, row, counter, fetcher=None, *, pending=(), prime=False):
-    with heartbeat(row, *pending):
-        _process(store, row, counter, fetcher, pending if prime else ())
+    _process(store, row, counter, fetcher, pending if prime else ())
 
 
 def _process(store, row, counter, fetcher, batch_tail):

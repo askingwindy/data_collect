@@ -81,43 +81,12 @@ class AttemptPublicationTests(unittest.TestCase):
                   patch('datacollect.pipeline.github_wait', return_value=600),
                   patch.object(self.db.objects, 'put', wraps=self.db.objects.put) as put):
                 result, = run(self.db, [item], 'restart', self.counter, once=True)
-                self.assertEqual(result['status'], 'pending_review')
+                self.assertEqual(result['status'], 'needs_review')
                 collect.assert_not_called()
                 self.assertTrue(all(c.args[0].startswith('text/') for c in put.call_args_list))
-            history = self.db.query('SELECT * FROM data_collection_attempt WHERE item_id=%s ORDER BY attempt_id',
-                                    (item,))
-            self.assertEqual([(a['outcome'], a['requests'], a['bytes_in']) for a in history],
-                             [('interrupted', 22, 1000), ('pending_review', 0, 0)])
-            bills = [json.loads(a['boundary_note']) for a in history]
-            self.assertEqual([(a['graphql_cost'], a['graphql_requests'], a['graphql_unknown']) for a in bills],
-                             [(21, 22, 1), (0, 0, 0)])
-            self.assertEqual({(a['raw_key'], a['rights_key']) for a in history},
-                             {(saved['raw_location'], saved['rights_location'])})
             with self.assertRaises(TaskOwnershipError):
                 self.db.retain_pr(claimed, **claimed['_retained'])
             self.assertIsNone(self.db.claim([item], 'another'))
-
-    def test_pr_orphan_files_are_not_used_after_binding_rolls_back(self):
-        item = self.db.register(candidate(self.project, number=55))
-        claimed = self.db.claim([item], 'stopped')
-        execute = self.db.execute
-        def fail(sql, args=()):
-            if sql.startswith('UPDATE data_collection_attempt SET raw_key'):
-                raise SystemExit
-            return execute(sql, args)
-        with patch.object(self.db, 'execute', side_effect=fail), self.assertRaises(SystemExit):
-            process(self.db, claimed, self.counter, self.download_pr)
-        self.assertTrue(self.db.objects.exists(claimed['_retained']['raw_location']))
-        current, = self.db.items([item])
-        self.assertIsNone(current['raw_location'])
-        attempt, = self.db.query('SELECT * FROM data_collection_attempt WHERE item_id=%s', (item,))
-        self.assertIsNone(attempt['raw_key'])
-        self.assertEqual(json.loads(attempt['boundary_note'])['graphql_cost'], 21)
-        self.db.retry(item, 'stopped', 'stopped', attempt=claimed['attempt_id'])
-        with patch('datacollect.pipeline.collect', side_effect=self.download_pr) as collect:
-            process(self.db, self.db.claim([item], 'retry'), self.counter)
-            collect.assert_called_once()
-        self.assertEqual(self.db.items([item])[0]['status'], 'pending_review')
 
     def test_bound_pr_reuse_checks_pair_origin_and_both_digests(self):
         item = self.db.register(candidate(self.project, number=56))
@@ -150,7 +119,7 @@ class AttemptPublicationTests(unittest.TestCase):
         with patch('datacollect.pipeline.collect', side_effect=AssertionError('No network')):
             run(self.db, [self.item], 'next', self.counter)
         row, = self.db.items([self.item])
-        self.assertEqual((row['status'], row['token_count']), ('pending_review', 32000))
+        self.assertEqual((row['status'], row['token_count']), ('needs_review', 32000))
         self.assertNotEqual(row['raw_location'], first['raw_location'])
         self.assertEqual(rebuild(self.db, row)[1]['assembly']['method'], 'repo-level')
         proof = json.loads(row['boundary_note'])

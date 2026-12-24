@@ -21,8 +21,9 @@ def main():
     parser.add_argument('--tokenizer', default=str(WORK / 'models/qwen2.5.json'))
     parser.add_argument('--directory', help='Preview directory, or a separate directory for a delivery batch')
     parser.add_argument('--worker')
-    parser.add_argument('--attempt', type=int, help='recover only: exact data_collection_attempt.attempt_id '
-                        'of the stopped worker on this node, not the attempt count')
+    parser.add_argument('--shard-id', type=int, help='Collection shard owned by this worker (default from DATACOLLECT_SHARD_ID or 1)')
+    parser.add_argument('--worker-index', type=int, help='Zero-based index of this process on the machine')
+    parser.add_argument('--attempt', type=int, help='recover only: exact attempt number of the stopped worker on this node')
     parser.add_argument('--continuous', action='store_true', help='Poll registered tasks until stopped')
     parser.add_argument('--max-batches', type=int, help='Run up to N registered queue claims, stopping when idle')
     parser.add_argument('--item', type=int)
@@ -37,6 +38,14 @@ def main():
     parser.add_argument('--allow-internal-imbalance', action='store_true',
                         help='delivery only: permit internal trial batches exceeding the 80%% programming language cap')
     args = parser.parse_args()
+    if args.shard_id is not None:
+        if args.shard_id < 1 or args.shard_id > 65535:
+            parser.error('--shard-id must be between 1 and 65535')
+        os.environ['DATACOLLECT_SHARD_ID'] = str(args.shard_id)
+    if args.worker_index is not None:
+        if args.worker_index < 0:
+            parser.error('--worker-index must be nonnegative')
+        os.environ['DATACOLLECT_WORKER_INDEX'] = str(args.worker_index)
     if args.command in ('retry', 'recover') and (
             args.item is None or args.item < 1 or not (args.reason or '').strip()):
         parser.error('retry/recover requires a positive --item and a nonempty --reason')

@@ -62,7 +62,8 @@ def main():
         else:
             batch = batch_row(store, args.batch)
             ids = [r['item_id'] for r in store.query(
-                'SELECT item_id FROM output_delivery_sample WHERE batch_id=%s', (batch['batch_id'],))]
+                'SELECT winner_item_id AS item_id FROM data_text WHERE batch_id=%s',
+                (batch['batch_id'],))]
         result = audit(store, ids, CounterTokens(args.tokenizer), args.rate, args.seed)
     print(json.dumps(result))
     return int(bool(result['failures']))

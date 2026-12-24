@@ -160,5 +160,5 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             db.finish(old, 'failed', 'late write')
         db.finish(current, 'rejected', 'test only')
-        attempts = db.query('SELECT outcome FROM data_collection_attempt WHERE item_id=%s ORDER BY attempt_id', (item,))
-        self.assertEqual([r['outcome'] for r in attempts], ['interrupted', 'rejected'])
+        self.assertEqual(db.items([item])[0]['attempts'], 2)
+        self.assertEqual(db.items([item])[0]['status'], 'rejected')

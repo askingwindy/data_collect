@@ -91,21 +91,61 @@ def formal_sample(row, text):
     return obj
 
 
+def _open_pair_ids(store, text_ids):
+    if not text_ids:
+        return set()
+    blocked = set()
+    ordered = sorted(set(text_ids))
+    for offset in range(0, len(ordered), 500):
+        chunk = ordered[offset:offset + 500]
+        for row in store.query(
+                "SELECT text_id_a,text_id_b FROM data_pair_review_task "
+                "WHERE status<>'done' AND (text_id_a IN %s OR text_id_b IN %s)",
+                (chunk, chunk)):
+            blocked.add(row['text_id_a'])
+            blocked.add(row['text_id_b'])
+    return blocked
+
+
 def qualified_sources(store, planned):
-    """Yield (row, checked source) after re-reading the current selection state."""
-    for mapping in planned:
-        rows = store.items([mapping['item_id']])
-        if not rows:
-            raise ValueError('Assigned object disappeared')
-        row = rows[0]
-        if (row.get('text_id') != mapping['text_id'] or row.get('status') != 'selected'
-                or row.get('content_status') != 'selected'):
-            raise ValueError(f'Selection changed for assigned object {mapping["item_id"]}')
-        if row.get('batch_id') != mapping.get('batch_id') or row.get('part_no') != mapping.get('part_no'):
-            raise ValueError('Delivery assignment changed')
-        if open_pair(store, row['text_id']):
-            raise ValueError('Open pair affects an assigned object')
-        yield row, checked_source(store, row, None)
+    """Yield (row, checked source) after re-reading the current selection state in batches."""
+    for offset in range(0, len(planned), 500):
+        chunk = planned[offset:offset + 500]
+        by_item = {r['item_id']: r for r in store.items([m['item_id'] for m in chunk])}
+        blocked = _open_pair_ids(store, [m['text_id'] for m in chunk])
+        for mapping in chunk:
+            row = by_item.get(mapping['item_id'])
+            if not row:
+                raise ValueError('Assigned object disappeared')
+            if (row.get('text_id') != mapping['text_id'] or row.get('status') != 'selected'
+                    or row.get('content_status') != 'selected'):
+                raise ValueError(f'Selection changed for assigned object {mapping["item_id"]}')
+            if row.get('batch_id') != mapping.get('batch_id') or row.get('part_no') != mapping.get('part_no'):
+                raise ValueError('Delivery assignment changed')
+            if row['text_id'] in blocked:
+                raise ValueError('Open pair affects an assigned object')
+            yield row, checked_source(store, row, None)
+
+
+def _verify_assigned_state(store, planned):
+    """Fast batched DB-only check that selection, assignment and open pairs held during scan."""
+    for offset in range(0, len(planned), 500):
+        chunk = planned[offset:offset + 500]
+        by_item = {r['item_id']: r for r in store.items([m['item_id'] for m in chunk])}
+        blocked = _open_pair_ids(store, [m['text_id'] for m in chunk])
+        for mapping in chunk:
+            row = by_item.get(mapping['item_id'])
+            if not row:
+                raise ValueError('Assigned object disappeared')
+            if (row.get('text_id') != mapping['text_id'] or row.get('status') != 'selected'
+                    or row.get('content_status') != 'selected'):
+                raise ValueError(f'Selection changed for assigned object {mapping["item_id"]}')
+            if (row.get('batch_id') != mapping.get('batch_id')
+                    or row.get('part_no') != mapping.get('part_no')
+                    or row.get('line_no') != mapping.get('line_no')):
+                raise ValueError('Delivery assignment changed')
+            if row['text_id'] in blocked:
+                raise ValueError('Open pair affects an assigned object')
 
 
 def qualified_rows(store, planned, *, verify_original=False):
@@ -127,53 +167,90 @@ def unassigned_failure(store, item_id, stage, error):
 
 
 def reserve(store, batch, ids, counter, *, enforce_language_share=True):
-    """Reserve one batch of selected texts; bulk-assign batch_id/part_no by qualified order."""
+    """Reserve one batch of selected texts in batched short transactions using SKIP LOCKED."""
     batch_id = batch['batch_id']
-    existing = store.query('SELECT COUNT(*) AS n FROM data_text WHERE batch_id=%s', (batch_id,))[0]['n']
-    seen = {r['text_id'] for r in store.query('SELECT text_id FROM data_text WHERE batch_id=%s', (batch_id,))}
-    lang_counts = Counter(r['primary_language'] for r in store.query(
-        'SELECT primary_language FROM data_text WHERE batch_id=%s', (batch_id,)))
-    eligible, languages = [], []
-    for row in store.iter_items(ids):
-        text_id = row.get('text_id')
-        if not text_id or text_id in seen:
-            continue
-        if row.get('status') != 'selected' or row.get('content_status') != 'selected':
-            continue
-        if row.get('batch_id') is not None or row.get('dedup_state') != 'checked':
-            continue
-        try:
-            source = checked_source(store, row, None)
-            if open_pair(store, text_id):
+    existing_rows = store.query('SELECT text_id,primary_language FROM data_text WHERE batch_id=%s', (batch_id,))
+    existing = len(existing_rows)
+    seen = {r['text_id'] for r in existing_rows}
+    base_lang_counts = Counter(r['primary_language'] for r in existing_rows)
+    eligible = []
+    ordered_ids = sorted(set(ids))
+    for offset in range(0, len(ordered_ids), 500):
+        chunk_ids = ordered_ids[offset:offset + 500]
+        rows = store.items(chunk_ids)
+        if len(rows) != len(chunk_ids):
+            missing = set(chunk_ids) - {r['item_id'] for r in rows}
+            raise ValueError(f'Unknown object {min(missing)}')
+        candidate_texts = [
+            r['text_id'] for r in rows
+            if r.get('text_id') and r['text_id'] not in seen
+            and r.get('status') == 'selected' and r.get('content_status') == 'selected'
+            and r.get('batch_id') is None and r.get('dedup_state') == 'checked'
+        ]
+        blocked = _open_pair_ids(store, candidate_texts)
+        for row in rows:
+            text_id = row.get('text_id')
+            if not text_id or text_id in seen or text_id in blocked:
                 continue
-            validate_sample(formal_sample(row, source.text), formal=True)
-        except (ValueError, OSError):
-            continue
-        seen.add(text_id)
-        eligible.append(row)
-        languages.append(row['primary_language'])
-        lang_counts[row['primary_language']] += 1
-    if enforce_language_share:
-        require_language_share(language_share_report(lang_counts))
+            if row.get('status') != 'selected' or row.get('content_status') != 'selected':
+                continue
+            if row.get('batch_id') is not None or row.get('dedup_state') != 'checked':
+                continue
+            try:
+                source = checked_source(store, row, None)
+                validate_sample(formal_sample(row, source.text), formal=True)
+            except (ValueError, OSError):
+                continue
+            seen.add(text_id)
+            eligible.append(row)
     if not eligible:
         if existing:
             return
         raise ValueError('No qualified unassigned objects in the limited list')
-    number = int(existing)
-    store.conn.begin()
-    try:
+    if enforce_language_share:
+        preview = Counter(base_lang_counts)
         for row in eligible:
-            part_no, line_no = number // batch['rows_per_part'] + 1, number % batch['rows_per_part'] + 1
-            store.execute("UPDATE data_text SET batch_id=%s,part_no=%s,line_no=%s "
-                          "WHERE text_id=%s AND batch_id IS NULL AND content_status='selected'",
-                          (batch_id, part_no, line_no, row['text_id']))
-            number += 1
-        store.execute("UPDATE output_delivery_batch SET status='writing' "
-                      "WHERE batch_id=%s AND status='planning'", (batch_id,))
-        store.conn.commit()
-    except BaseException:
-        store.conn.rollback()
-        raise
+            preview[row['primary_language']] += 1
+        require_language_share(language_share_report(preview))
+    number = int(existing)
+    assigned_lang = Counter(base_lang_counts)
+    by_text = {row['text_id']: row for row in eligible}
+    # Assign in bounded 1,000-row short transactions using FOR UPDATE SKIP LOCKED so
+    # concurrent delivery workers never collide or create gaps in (part_no, line_no).
+    for offset in range(0, len(eligible), 1000):
+        chunk = eligible[offset:offset + 1000]
+        chunk_tids = [row['text_id'] for row in chunk]
+        store.conn.begin()
+        try:
+            locked = store.query(
+                "SELECT text_id FROM data_text WHERE text_id IN %s AND batch_id IS NULL "
+                "AND content_status='selected' ORDER BY text_id FOR UPDATE SKIP LOCKED",
+                (chunk_tids,))
+            locked_set = {r['text_id'] for r in locked}
+            to_assign = [row for row in chunk if row['text_id'] in locked_set]
+            if to_assign:
+                updates = []
+                for row in to_assign:
+                    part_no, line_no = number // batch['rows_per_part'] + 1, number % batch['rows_per_part'] + 1
+                    updates.append((batch_id, part_no, line_no, row['text_id']))
+                    assigned_lang[row['primary_language']] += 1
+                    number += 1
+                store.executemany(
+                    "UPDATE data_text SET batch_id=%s,part_no=%s,line_no=%s "
+                    "WHERE text_id=%s AND batch_id IS NULL AND content_status='selected'",
+                    updates)
+            store.conn.commit()
+        except BaseException:
+            store.conn.rollback()
+            raise
+    if number == existing:
+        if existing:
+            return
+        raise ValueError('No qualified unassigned objects in the limited list')
+    if enforce_language_share:
+        require_language_share(language_share_report(assigned_lang))
+    store.execute("UPDATE output_delivery_batch SET status='writing' "
+                  "WHERE batch_id=%s AND status='planning'", (batch_id,))
 
 
 def _part_inventory(store, batch_id):
@@ -227,8 +304,9 @@ def monitor_summary(monitor, rows, store=None, batch_id=None):
     )
     if store is not None and batch_id is not None:
         rows_p = store.query(
-            "SELECT p.decision,COUNT(*) AS n FROM data_pair_review_task p "
-            "JOIN data_text t ON t.text_id=p.text_id_a WHERE t.batch_id=%s GROUP BY p.decision",
+            "SELECT p.decision,COUNT(DISTINCT p.task_id) AS n FROM data_pair_review_task p "
+            "JOIN data_text t ON (t.text_id=p.text_id_a OR t.text_id=p.text_id_b) "
+            "WHERE t.batch_id=%s GROUP BY p.decision",
             (batch_id,))
         summary['pair_decisions'] = {r['decision'] or 'pending': int(r['n']) for r in rows_p}
     return summary
@@ -343,8 +421,7 @@ def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=Non
     current = mappings(store, batch['batch_id'])
     if current != scanned:
         raise ValueError('Delivery positions changed during scan')
-    for _ in qualified_sources(store, current):
-        pass
+    _verify_assigned_state(store, current)
     stats['mean_tokens'] = stats['total_tokens'] / stats['rows']
     stats['parts'] = len(parts)
     stats['exact_duplicate_rate'] = 0

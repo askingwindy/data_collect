@@ -91,6 +91,80 @@ class FiveTableFlowTests(unittest.TestCase):
             self.assertTrue(remaining)
         self.assertIsNotNone(pair_review_result)
 
+    def test_single_repo_registration_distributes_across_shards_and_does_not_wake_idle(self):
+        shards = (1, 2, 3, 4)
+        items = []
+        for idx in range(24):
+            item = self.db.register(candidate(f'fixtures/{self.name}-dist-{idx}', number=1), shard_ids=shards)
+            items.append(item)
+        assigned = {r['shard_id'] for r in self.db.query('SELECT DISTINCT shard_id FROM data_source_registry')}
+        self.assertGreaterEqual(len(assigned), 3)
+        # Complete one source so it goes idle, then re-register the same candidate: must remain idle.
+        row = self.db.claim([items[0]], 'worker')
+        self.db.finish(row, 'rejected', 'too short')
+        src = row['source_id']
+        self.assertEqual(self.db.query('SELECT queue_state FROM data_source_registry WHERE source_id=%s',
+                                       (src,))[0]['queue_state'], 'idle')
+        self.assertEqual(self.db.items([items[0]])[0]['reason_code'], 'too_short')
+        self.db.register(candidate(f'fixtures/{self.name}-dist-0', number=1), shard_ids=shards)
+        self.assertEqual(self.db.query('SELECT queue_state FROM data_source_registry WHERE source_id=%s',
+                                       (src,))[0]['queue_state'], 'idle')
+
+    def test_ready_sources_keyset_pagination_handles_out_of_order_timestamps(self):
+        # Create 40 active sources on shard 1 with queue_ready_at inversely ordered vs source_id.
+        sids = []
+        for idx in range(40):
+            item = self.db.register(candidate(f'fixtures/{self.name}-ks-{idx}', number=1), shard_ids=(1,))
+            sids.append(self.db.items([item])[0]['source_id'])
+        for idx, sid in enumerate(sids):
+            self.db.execute(
+                'UPDATE data_source_registry SET queue_ready_at=TIMESTAMPADD(SECOND,%s,NOW(6)) '
+                'WHERE source_id=%s', (-(idx + 1), sid))
+        yielded = list(self.db._ready_sources())
+        self.assertEqual(len(yielded), 40)
+        self.assertEqual(set(yielded), set(sids))
+
+    def test_concurrent_delivery_reserve_preserves_contiguous_lines(self):
+        words = ('alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot')
+        items = []
+        for idx, word in enumerate(words):
+            body = ''.join(f'{word}_{j}_sym = {word}_fn_{j}({word}_a_{j}, {word}_b_{j + idx})\n'
+                           for j in range(120))
+            items.append(self.collect(f'fixtures/{self.name}-del-{idx}', body))
+        dedup.merge_pending(self.db, workers=1)
+        from datacollect import pair_review
+        while pair_review.verify_one(self.db, 'cpu'):
+            pass
+        for item in items:
+            outcome = machine_review.review_one(self.db, item, apply=True, finalize_only=True)
+            self.assertEqual(outcome['status'], 'selected')
+        # Pre-assign two items to batch-a, then reserve overlapping full list into batch-b.
+        delivery.export_delivery(self.db, f'{self.name}-a', items[:2], None, 2, self.counter,
+                                 enforce_language_share=False)
+        stats_b = delivery.export_delivery(self.db, f'{self.name}-b', items, None, 2, self.counter,
+                                           enforce_language_share=False)
+        self.assertEqual(stats_b['rows'], 4)
+        self.assertEqual(delivery.verify_delivery(self.db, f'{self.name}-b', self.counter)['rows'], 4)
+
+    def test_project_yield_matches_daily_status_csv_columns(self):
+        import csv, io
+        from datacollect.throughput import project_yield
+        item = self.collect(f'fixtures/{self.name}-py', self.body('py'))
+        dedup.merge_pending(self.db, workers=1)
+        machine_review.review_one(self.db, item, apply=True, finalize_only=True)
+        rows = project_yield(self.db, 'pr')
+        self.assertEqual(len(rows), 1)
+        cols = ['project', 'kind', 'scope', 'registered', 'finished', 'failed',
+                'pending_review', 'reached_min', 'reached_min_pct', 'machine_selected',
+                'internal_verified', 'internal_verified_pct', 'graphql_cost',
+                'graphql_unknown', 'unmetered_attempts', 'status_counts',
+                'reason_counts', 'machine_reason_counts', 'machine_selected_languages']
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, cols, lineterminator='\n')
+        writer.writeheader()
+        writer.writerows(rows)
+        self.assertIn(f'fixtures/{self.name}-py', buf.getvalue())
+
 
 if __name__ == '__main__':
     unittest.main()

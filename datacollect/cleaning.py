@@ -5,6 +5,9 @@ content remains byte-faithful except for format normalization; platform/prose
 entities are decoded only by clean_prose() in the discussion path.
 """
 import html
+import json
+import os
+from pathlib import Path
 import re
 
 _EXOTIC_DROP = ("\ufeff", "\u200b", "\u200c", "\u200d", "\u2060")
@@ -107,6 +110,63 @@ def format_issues(text, profile='code'):
     if profile == 'platform' and '\xa0' in text:
         bad['nbsp'] = text.count('\xa0')
     return bad
+
+
+NEUT_MARK = "#NEUTRALIZED"
+_CTRL_TOKENS = None
+_FALLBACK_CTRL_TOKENS = (
+    "<|object_ref_start|>", "<|object_ref_end|>", "<|box_start|>", "<|box_end|>",
+    "<|quad_start|>", "<|quad_end|>", "<|vision_start|>", "<|vision_end|>",
+    "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>", "<|fim_prefix|>",
+    "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>", "<|repo_name|>",
+    "<|file_sep|>", "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+)
+
+
+def ctrl_tokens():
+    """Return literal added_tokens from the configured Qwen2.5 tokenizer (longest first)."""
+    global _CTRL_TOKENS
+    if _CTRL_TOKENS is not None:
+        return _CTRL_TOKENS
+    candidates = []
+    env_tok = os.getenv("QWEN_TOKENIZER", "").strip()
+    if env_tok:
+        candidates.append(Path(env_tok))
+    candidates.append(Path(__file__).resolve().parent.parent / "work/models/qwen2.5.json")
+    for path in candidates:
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                tokens = [t.get("content") for t in (data.get("added_tokens") or []) if t.get("content")]
+                if tokens:
+                    _CTRL_TOKENS = tuple(sorted(set(tokens), key=len, reverse=True))
+                    return _CTRL_TOKENS
+            except (OSError, ValueError):
+                pass
+    _CTRL_TOKENS = tuple(sorted(set(_FALLBACK_CTRL_TOKENS), key=len, reverse=True))
+    return _CTRL_TOKENS
+
+
+def neutralize_ctrl(text):
+    """Neutralize literal Qwen2.5 special control tokens (idempotent, reversible)."""
+    if "<" not in text:
+        return text
+    for token in ctrl_tokens():
+        if token not in text:
+            continue
+        rep = (token[:-1] + NEUT_MARK + ">") if token.endswith(">") else (token + NEUT_MARK)
+        text = text.replace(token, rep)
+    return text
+
+
+def neutralize_all(obj):
+    if isinstance(obj, str):
+        return neutralize_ctrl(obj)
+    if isinstance(obj, list):
+        return [neutralize_all(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: neutralize_all(v) for k, v in obj.items()}
+    return obj
 
 
 def measure_cleaning_status(meta, text, *, deduplicated):

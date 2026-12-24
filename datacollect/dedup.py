@@ -223,14 +223,15 @@ def root_commit_pairs(store, rows, bits, pairs):
             continue
         sources = sorted(fresh_by_source)
         peers = {}
-        for offset in range(0, len(sources), 500):
-            for row in store.query(
-                    'SELECT t.text_id,t.source_id FROM data_text t '
-                    'JOIN data_source_registry s USING(source_id) '
-                    "WHERE s.root_commit_sha=%s AND t.content_status IN "
-                    "('pending_dedup','pending_review','eligible','selected') "
-                    'ORDER BY t.text_id LIMIT 2000', (root,)):
-                peers[row['text_id']] = row['source_id']
+        for row in store.query(
+                'SELECT t.text_id,t.source_id,t.dedup_state FROM data_text t '
+                'JOIN data_source_registry s USING(source_id) '
+                "WHERE s.root_commit_sha=%s AND t.content_status IN "
+                "('pending_dedup','pending_review','eligible','selected') "
+                'ORDER BY t.text_id LIMIT 2000', (root,)):
+            b = row['text_id']
+            if b in fresh or row['dedup_state'] == 'checked':
+                peers[b] = row['source_id']
         for source in sources:
             for a in sorted(fresh_by_source[source]):
                 if not active(bits, a):

@@ -51,9 +51,9 @@ _EXOTIC_RE = re.compile(
 
 # PII & secrets (aligned with request/pr_pack/pipeline/clean.py & lt_verify.py)
 _REAL_EMAIL_RE = re.compile(
-    r"[A-Za-z0-9._%+\-]*[a-wyzA-WYZ][A-Za-z0-9._%+\-]*@"
-    r"[A-Za-z0-9.\-]*[a-wyzA-WYZ][A-Za-z0-9.\-]*\.[A-Za-z]{2,}"
+    r"(?<![A-Za-z0-9._%+\-])([A-Za-z0-9._%+\-]+)@([A-Za-z0-9.\-]+)\.([A-Za-z]{2,})"
 )
+_NON_X_LETTER_RE = re.compile(r"[a-wyzA-WYZ]")
 _ASSET_AT_RE = re.compile(r"@[1-9]\d?x\.(?:png|jpe?g|gif|webp|svg|ico|bmp|avif|tiff?)$", re.I)
 
 _PII_CONTEXT_RE = re.compile(
@@ -772,12 +772,15 @@ def verify_directory(
 
         # PII & secrets across text + meta
         blob = text + "\n" + json.dumps(meta, ensure_ascii=False)
-        for m in _REAL_EMAIL_RE.finditer(blob):
-            ev = m.group(0)
-            if _ASSET_AT_RE.search(ev):
-                continue
-            pii["邮箱"] += 1
-            break
+        if "@" in blob:
+            for m in _REAL_EMAIL_RE.finditer(blob):
+                if not (_NON_X_LETTER_RE.search(m.group(1)) and _NON_X_LETTER_RE.search(m.group(2))):
+                    continue
+                ev = m.group(0)
+                if _ASSET_AT_RE.search(ev):
+                    continue
+                pii["邮箱"] += 1
+                break
         for m in _CN_PHONE_RE.finditer(blob):
             if _has_pii_context(blob, m.start(), m.end()):
                 pii["手机号"] += 1

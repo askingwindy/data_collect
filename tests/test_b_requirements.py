@@ -4,7 +4,7 @@ import os
 import unittest
 from hashlib import sha256
 
-from datacollect.cleaning import clean_text, measure_cleaning_status
+from datacollect.cleaning import clean_text, measure_cleaning_status, neutralize_all, neutralize_ctrl
 from datacollect.source_filter import clean_prose, normalize
 from datacollect import dedup, delivery
 from datacollect.github_native import candidate
@@ -43,6 +43,16 @@ class DefaultCleaningTests(unittest.TestCase):
         self.assertFalse(measure_cleaning_status(meta, 'bad  \n', deduplicated=False)['format_normalized'])
         platform = dict(source='GitHub Issue: a/b#1', primary_language='Markdown')
         self.assertFalse(measure_cleaning_status(platform, 'x&nbsp;y\n', deduplicated=False)['denoised'])
+
+    def test_neutralize_ctrl_is_idempotent_and_covers_qwen_tokens(self):
+        raw = 'prompt = "<|im_start|>system\\n<|endoftext|><|im_end|>"\n'
+        cleaned = neutralize_ctrl(raw)
+        self.assertNotIn('<|endoftext|>', cleaned)
+        self.assertNotIn('<|im_start|>', cleaned)
+        self.assertIn('<|endoftext|#NEUTRALIZED>', cleaned)
+        self.assertEqual(neutralize_ctrl(cleaned), cleaned)
+        nested = neutralize_all({'parts': [{'desc': 'fix <|im_start|> handling'}]})
+        self.assertEqual(nested['parts'][0]['desc'], 'fix <|im_start|#NEUTRALIZED> handling')
 
 
 class MonitoringTests(unittest.TestCase):

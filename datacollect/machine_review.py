@@ -117,6 +117,41 @@ def review_one(store, item, history=None, counter=None, *, apply=False, recheck=
     if finalize_only and source.get('content_status') != 'pending_dedup':
         return dict(item_id=item, text_id=text_id, status='blocked', reasons=['pre_screen_required'])
     result = dict(item_id=item, text_id=text_id)
+    if history is not None and history.counts:
+        checked = selection.checked_source(store, source, None)
+        if hits := history.matches(source, checked.text):
+            return dict(result, status='blocked', reasons=['historical_match:' + hits[0]])
+    if not finalize_only and source.get('content_status') == 'pending_review':
+        from . import machine_checks
+        from .objects import proof_key
+        checked = selection.checked_source(store, source, None)
+        raw = store.objects.read(source['raw_location'])
+        proof = machine_checks.assess(source, checked.text, checked.rights, checked.note, raw)
+        proof['rights_sha256'] = checked.boundary.get('rights_sha256')
+        proof['text_sha256'] = source['text_sha256'].hex()
+        if proof['passed'] is not True:
+            disposition = proof.get('disposition') or 'needs_review'
+            if apply:
+                new_status = 'rejected' if disposition == 'reject' else 'held'
+                with transaction(store):
+                    store.execute('UPDATE data_text SET content_status=%s WHERE text_id=%s '
+                                  "AND content_status='pending_review'", (new_status, text_id))
+                    store.execute('UPDATE data_candidate SET status=%s WHERE item_id=%s',
+                                  ('rejected' if disposition == 'reject' else 'needs_review', item))
+            return dict(result, status='rejected' if disposition == 'reject' else 'needs_review',
+                        reasons=list(proof.get('reasons') or []))
+        if not apply:
+            return dict(result, status='would_select')
+        payload = json.dumps(dict(proof, item_id=item), ensure_ascii=False, sort_keys=True).encode()
+        digest = sha256(payload).digest()
+        key = proof_key(digest)
+        store.objects.put(key, payload)
+        with transaction(store):
+            store.execute("UPDATE data_text SET content_status='pending_dedup',proof_location=%s,"
+                          "proof_sha256=%s WHERE text_id=%s AND content_status='pending_review'",
+                          (key, digest, text_id))
+            store.execute("UPDATE data_candidate SET status='passed' WHERE item_id=%s "
+                          "AND status='pending_review'", (item,))
     if not apply:
         eligible = (source.get('content_status') == 'pending_dedup'
                     and source.get('dedup_state') == 'checked' and bool(source.get('proof_location')))

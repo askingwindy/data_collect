@@ -9,7 +9,7 @@ import re
 from urllib.parse import quote
 
 from . import reference
-from .cleaning import clean_text, measure_cleaning_status
+from .cleaning import clean_text, measure_cleaning_status, neutralize_all, neutralize_ctrl
 from .source_filter import (DOCUMENTS, PR_FILE_LIMIT, Mentions, clean_prose, content_reason,
                             language_for, normalize, path_reason, translation)
 from .text import anonymize, find_pii_candidates, unexplained_replacement
@@ -178,7 +178,7 @@ def _anonymize_parts(lines, aliases):
         if gate:
             original = gate.C.neutralize_ctrl(gate.C.clean(original).rstrip('\n'))
         else:
-            original = clean_text(original).rstrip('\n')
+            original = neutralize_ctrl(clean_text(original).rstrip('\n'))
         value, note = anonymize(original, language, aliases=aliases, plain_prose=part.prose,
                                 equal_length=bool(gate))
         if gate:
@@ -820,6 +820,7 @@ def _build(row, data):
         if not note['cleaning_status']['format_normalized'] or not note['cleaning_status']['denoised']:
             raise AssemblyRejected('Reference noise or format')
     else:
+        fields = neutralize_all(fields)
         note['cleaning_status'] = measure_cleaning_status(fields, text, deduplicated=False)
         if not note['cleaning_status']['format_normalized'] or not note['cleaning_status']['denoised']:
             raise AssemblyRejected('Cleaning status after normalization is not clean')

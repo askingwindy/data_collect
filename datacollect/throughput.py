@@ -31,14 +31,14 @@ def project_yield(store, kind):
             SELECT r.project, COUNT(*) AS registered,
                    SUM(c.status NOT IN ('queued','working')) AS finished,
                    SUM(c.status='failed') AS failed,
-                   SUM(c.status='pending_review') AS pending_review,
-                   SUM(c.status='selected') AS selected,
-                   SUM(c.status NOT IN ('queued','working') AND t.token_count IS NOT NULL
-                       AND t.token_count>=32000) AS reached_min,
+                   SUM(c.status IN ('pending_review','needs_review')) AS pending_review,
+                   SUM(c.status NOT IN ('queued','working') AND (
+                       (t.token_count IS NOT NULL AND t.token_count>=32000)
+                       OR CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(c.processing_note,'$.screened_out.token_count')),'0')
+                               AS UNSIGNED)>=32000
+                   )) AS reached_min,
                    SUM(c.status='selected' AND t.proof_location IS NOT NULL) AS machine_selected,
                    SUM(c.status='selected' AND b.status='internal_verified' AND b.scope=%s) AS internal_verified,
-                   SUM(c.status='selected' AND b.status='internal_verified' AND b.scope=%s
-                       AND t.primary_language IS NOT NULL) AS machine_number,
                    JSON_ARRAYAGG(IF(c.status='selected' AND t.proof_location IS NOT NULL, t.primary_language, NULL))
                        AS languages
             FROM data_candidate c JOIN data_source_registry r USING(source_id)
@@ -48,13 +48,11 @@ def project_yield(store, kind):
             GROUP BY r.source_id,r.project
             ORDER BY internal_verified/NULLIF(finished,0) DESC, reached_min/NULLIF(finished,0) DESC,
                      finished DESC, r.project
-        """, (scope, scope, kind))
-        # Per-project candidate state and safe reason categories are produced in Python to
-        # avoid returning free-form exception evidence from MySQL.
+        """, (scope, kind))
         detail = store.query("""
-            SELECT r.project, c.status, COUNT(*) AS n, c.reason
+            SELECT r.project, c.status, c.reason_code, COUNT(*) AS n
             FROM data_candidate c JOIN data_source_registry r USING(source_id)
-            WHERE r.channel='GitHub' AND c.kind=%s GROUP BY r.source_id,r.project,c.status,c.reason
+            WHERE r.channel='GitHub' AND c.kind=%s GROUP BY r.source_id,r.project,c.status,c.reason_code
         """, (kind,))
         by_project = {}
         for row in rows:
@@ -71,8 +69,10 @@ def project_yield(store, kind):
             row['graphql_cost'] = 0
             row['graphql_unknown'] = 0
             row['unmetered_attempts'] = 0
-            for key in ('reached_min', 'internal_verified'):
+            for key in ('registered', 'finished', 'failed', 'pending_review',
+                        'reached_min', 'machine_selected', 'internal_verified'):
                 row[key] = int(row[key] or 0)
+            for key in ('reached_min', 'internal_verified'):
                 row[key + '_pct'] = (round(100 * row[key] / row['finished'], 3)
                                      if row['finished'] else None)
             row.update(kind=kind, scope=scope)
@@ -84,11 +84,15 @@ def project_yield(store, kind):
             row = by_project[project]
             status, n = item['status'], int(item['n'])
             row['status_counts'][status] = row['status_counts'].get(status, 0) + n
+            code = item.get('reason_code')
+            if code and status not in ('queued', 'working', 'passed', 'selected'):
+                target_map = row['machine_reason_counts'] if status == 'needs_review' else row['reason_counts']
+                target_map[code] = target_map.get(code, 0) + n
         for row in rows:
             if 'project' in row:
                 row['status_counts'] = json.dumps(row['status_counts'], ensure_ascii=False, sort_keys=True)
-                row['reason_counts'] = json.dumps({}, ensure_ascii=False)
-                row['machine_reason_counts'] = json.dumps({}, ensure_ascii=False)
+                row['reason_counts'] = json.dumps(row['reason_counts'], ensure_ascii=False, sort_keys=True)
+                row['machine_reason_counts'] = json.dumps(row['machine_reason_counts'], ensure_ascii=False, sort_keys=True)
         return rows
     finally:
         store.conn.rollback()

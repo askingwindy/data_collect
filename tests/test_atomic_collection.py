@@ -120,9 +120,11 @@ class AtomicTests(unittest.TestCase):
         self.assertIsNone(self.db.items([row['item_id']])[0]['raw_location'])
         self.db.finish(row,'failed','Synthetic unreadable object')
 
-    def test_expired_lease_rejects_late_owner(self):
+    def test_explicit_recovery_rejects_late_owner_and_blocks_auto_reclaim(self):
         row = self.take('lease.py')
         self.db.execute("UPDATE data_candidate SET lease_until=NOW(6)-INTERVAL 1 SECOND WHERE item_id=%s",(row['item_id'],))
+        self.assertIsNone(self.db.claim([row['item_id']], 'other'))
+        self.db.retry(row['item_id'], 'confirmed stopped', worker='worker', attempt=row['attempts'])
         current = self.db.claim([row['item_id']], 'worker')
         self.assertEqual(current['attempts'], 2)
         with self.assertRaises(TaskOwnershipError):

@@ -64,10 +64,21 @@ class RepositoryClaimTests(unittest.TestCase):
         self.a.finish(first[0], 'rejected', 'fixture')
         self.b.finish(second[0], 'rejected', 'fixture')
 
-    def test_expired_lease_reclaims_and_old_attempt_cannot_write(self):
+    def test_working_is_strictly_exclusive_until_explicit_recovery(self):
         item = self.prs(count=1)[0]
         old = self.a.claim([item], 'worker')
+        self.assertIsNone(old['lease_until'])
+        self.assertEqual(self.a.query('SELECT queue_state FROM data_source_registry WHERE source_id=%s',
+                                      (old['source_id'],))[0]['queue_state'], 'idle')
+        # Past lease_until must NOT trigger auto-reclaim or invalidate the active owner.
         self.a.execute('UPDATE data_candidate SET lease_until=NOW(6)-INTERVAL 1 SECOND WHERE item_id=%s', (item,))
+        self.assertIsNone(self.a.claim([item], 'other'))
+        self.assertEqual(self.a.claim_batch(None, 'other'), [])
+        self.a.check_fetch_owner(old)
+        # Explicit operator recovery re-queues the stopped attempt; old attempt is then blocked.
+        self.a.retry(item, 'confirmed stopped', worker='worker', attempt=old['attempts'])
+        self.assertEqual(self.a.query('SELECT queue_state FROM data_source_registry WHERE source_id=%s',
+                                      (old['source_id'],))[0]['queue_state'], 'active')
         fresh = self.a.claim([item], 'worker')
         self.assertEqual(fresh['attempts'], 2)
         with self.assertRaises(TaskOwnershipError):

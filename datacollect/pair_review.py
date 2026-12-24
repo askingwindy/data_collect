@@ -1,4 +1,4 @@
-"""Compare complete rendered texts, retaining pair evidence and CPU leases."""
+"""Compare complete rendered texts with strict exclusive CPU claims and explicit recovery."""
 from contextlib import contextmanager
 from hashlib import sha256
 import json
@@ -43,27 +43,45 @@ def transaction(store):
 
 
 def claim(store, worker, lease_seconds=600):
-    if not worker.strip() or lease_seconds < 1:
+    if not worker.strip() or (lease_seconds is not None and lease_seconds < 1):
         raise ValueError('Expected worker and positive lease')
     # Wait for the index writer to publish both texts and their complete neighbourhood.
+    # Strict exclusivity: only claim queued_cpu rows; never auto-reclaim running_cpu rows.
     def _claim():
         with transaction(store):
-            for status, due in (('running_cpu', 'lease_until'), ('queued_cpu', 'next_run_at')):
-                rows = store.query(
-                    f"SELECT * FROM data_pair_review_task WHERE status=%s AND {due}<=NOW(6) "
-                    "AND NOT EXISTS (SELECT 1 FROM data_text t WHERE t.text_id IN (text_id_a,text_id_b) "
-                    "AND t.dedup_state='pending') "
-                    f"ORDER BY {due},task_id LIMIT 1 FOR UPDATE SKIP LOCKED", (status,))
-                if rows:
-                    break
+            rows = store.query(
+                "SELECT * FROM data_pair_review_task WHERE status='queued_cpu' AND next_run_at<=NOW(6) "
+                "AND NOT EXISTS (SELECT 1 FROM data_text t WHERE t.text_id IN (text_id_a,text_id_b) "
+                "AND t.dedup_state='pending') "
+                "ORDER BY next_run_at,task_id LIMIT 1 FOR UPDATE SKIP LOCKED")
             if not rows:
                 return None
             task = rows[0]
             store.execute("UPDATE data_pair_review_task SET status=%s,worker=%s,attempt_no=attempt_no+1,"
-                          "lease_until=TIMESTAMPADD(SECOND,%s,NOW(6)) WHERE task_id=%s",
-                          ('running_cpu', worker, lease_seconds, task['task_id']))
+                          "lease_until=NULL WHERE task_id=%s",
+                          ('running_cpu', worker, task['task_id']))
             return store.query('SELECT * FROM data_pair_review_task WHERE task_id=%s', (task['task_id'],))[0]
     return _with_deadlock_retry(_claim)
+
+
+def recover(store, task_id, reason, worker, attempt_no):
+    """Explicit operator recovery for a stuck running_cpu pair task after verifying the worker stopped."""
+    if not (worker or '').strip() or type(attempt_no) is not int or attempt_no < 1 or not (reason or '').strip():
+        raise ValueError('Recovery requires a nonempty reason, stopped worker and exact attempt_no')
+    def _recover():
+        with transaction(store):
+            rows = store.query('SELECT * FROM data_pair_review_task WHERE task_id=%s FOR UPDATE', (task_id,))
+            if not rows:
+                raise ValueError(f'Unknown pair task {task_id}')
+            current = rows[0]
+            if not (current['status'] == 'running_cpu' and current['worker'] == worker
+                    and current['attempt_no'] == attempt_no):
+                raise TaskOwnershipError('Pair task no longer owned by this attempt')
+            store.execute("UPDATE data_pair_review_task SET status='queued_cpu',worker=NULL,lease_until=NULL,"
+                          "next_run_at=NOW(6),last_error=%s WHERE task_id=%s",
+                          (f'operator_recover: {reason.strip()}'[:512], task_id))
+            return store.query('SELECT * FROM data_pair_review_task WHERE task_id=%s', (task_id,))[0]
+    return _with_deadlock_retry(_recover)
 
 
 def evidence(store, task):
@@ -81,11 +99,11 @@ def evidence(store, task):
 
 def require_current(store, task, *, lock=True):
     rows = store.query("SELECT * FROM data_pair_review_task WHERE task_id=%s AND status=%s "
-                       "AND worker=%s AND attempt_no=%s AND lease_until>NOW(6)" + (" FOR UPDATE" if lock else ""),
+                       "AND worker=%s AND attempt_no=%s" + (" FOR UPDATE" if lock else ""),
                        (task['task_id'], task['status'], task['worker'], task['attempt_no']))
     if not rows or any(rows[0][k] != task[k] for k in
                        ('text_id_a', 'text_id_b', 'sha_a', 'sha_b', 'evidence_key', 'evidence_sha256', 'hit_summary')):
-        raise TaskOwnershipError('Expired or superseded pair attempt')
+        raise TaskOwnershipError('Superseded pair attempt')
 
 
 def check_hashes(store, task, *, lock=False):

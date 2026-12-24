@@ -3,9 +3,15 @@ from collections import Counter, defaultdict
 import gzip
 import json
 
-from .github_native import candidate, project_name
+from .assembly import _BOT_BUMP_TITLE, _is_bot_author
+from .github_native import SHA, candidate, project_name
 from .http_client import get_stream
 from .search_plan import NON_ENGINEERING, PROHIBITED
+
+_DEP_CI_BOTS = frozenset({
+    'dependabot[bot]', 'dependabot-preview[bot]', 'renovate[bot]', 'renovate-bot',
+    'pre-commit-ci[bot]', 'snyk-bot', 'pyup-bot', 'greenkeeper[bot]',
+})
 
 
 def _object(value):
@@ -14,7 +20,7 @@ def _object(value):
     raise ValueError('Expected an event object')
 
 
-def _lead(event, counts):
+def _lead(event, counts, whitelist=None, filter_invalid=False, pr_meta=None):
     kind = event.get('type')
     if kind not in ('PullRequestEvent', 'PushEvent', 'CreateEvent', 'ReleaseEvent'):
         return
@@ -25,6 +31,9 @@ def _lead(event, counts):
     if not isinstance(repo.get('name'), str):
         raise ValueError('Missing repository name')
     project = project_name(repo['name'])
+    if whitelist is not None and project not in whitelist:
+        counts['not_in_whitelist'] += 1
+        return
     if (PROHIBITED.search(project) or NON_ENGINEERING.search(project)
             or repo.get('private') or repo.get('fork') or repo.get('mirror_url')):
         counts['excluded'] += 1
@@ -50,23 +59,49 @@ def _lead(event, counts):
     if base.get('private') or base.get('fork') or base.get('mirror_url'):
         counts['excluded'] += 1
         return
+    if filter_invalid and any(k in pr for k in ('commits', 'changed_files', 'user', 'title')):
+        # Only filter full historical payloads (2015-2025H1). Never reject slim
+        # 2025H2-2026 payloads where pr only has base/head/id/number/url.
+        if ((type(pr.get('commits')) is int and pr['commits'] > 250)
+                or (type(pr.get('changed_files')) is int and pr['changed_files'] > 3000)):
+            counts['over_limit'] += 1
+            return
+        # Inspect pr.user.login only (NEVER event.actor, because merge-bots merge human PRs).
+        user = pr.get('user')
+        author_raw = user.get('login') if isinstance(user, dict) else None
+        author_low = author_raw.strip().lower() if isinstance(author_raw, str) else ''
+        title = pr.get('title') if isinstance(pr.get('title'), str) else ''
+        if author_low and _is_bot_author(author_low) and (
+                author_low in _DEP_CI_BOTS or bool(_BOT_BUMP_TITLE.match(title))):
+            counts['bot_pr'] += 1
+            return
+    # NEVER filter on small additions + deletions alone: a 1-line edit to a
+    # 150 KB file is still a valid >=32K token long-text PR.
     number = payload.get('number') if payload.get('number') is not None else pr.get('number')
     if (type(number) is not int or number <= 0 or
             (pr.get('number') is not None and pr['number'] != number)):
         raise ValueError('Missing or conflicting pull request number')
+    if pr_meta is not None:
+        base_sha = base_ref.get('sha')
+        head_ref = pr.get('head')
+        head_sha = head_ref.get('sha') if isinstance(head_ref, dict) else None
+        if (isinstance(base_sha, str) and SHA.fullmatch(base_sha)
+                and isinstance(head_sha, str) and SHA.fullmatch(head_sha)):
+            pr_meta[(project, number)] = {'base_sha': base_sha, 'head_sha': head_sha}
     # Even a one-line edit can include a long post-file. Size, bot status and
     # issue evidence are incomplete here, so leave eligibility to native collection.
     return project, number
 
 
-def scan_hour(stream, on_error):
+def scan_hour(stream, on_error, whitelist=None, filter_invalid=False, pr_meta=None):
     """Finish gzip/CRC validation before publishing any candidates for this hour."""
     projects, pulls, counts = set(), defaultdict(set), Counter()
     with gzip.GzipFile(fileobj=stream, mode='rb') as source:
         for line, raw in enumerate(source, 1):
             counts['events'] += 1
             try:
-                lead = _lead(_object(json.loads(raw)), counts)
+                lead = _lead(_object(json.loads(raw)), counts,
+                             whitelist=whitelist, filter_invalid=filter_invalid, pr_meta=pr_meta)
             except (ValueError, RecursionError) as exc:
                 counts['invalid'] += 1
                 on_error(line, str(exc))
@@ -85,16 +120,26 @@ def scan_hour(stream, on_error):
     return projects, pulls, counts
 
 
-def read_hour(hour, path, on_error):
+def read_hour(hour, path, on_error, whitelist=None, filter_invalid=False, pr_meta=None):
     if path is None:
-        return get_stream(f'https://data.gharchive.org/{hour}.json.gz',
-                          lambda response: scan_hour(response, on_error))
+        return get_stream(
+            f'https://data.gharchive.org/{hour}.json.gz',
+            lambda response: scan_hour(response, on_error,
+                                       whitelist=whitelist, filter_invalid=filter_invalid, pr_meta=pr_meta))
     with path.open('rb') as stream:
-        return scan_hour(stream, on_error)
+        return scan_hour(stream, on_error, whitelist=whitelist, filter_invalid=filter_invalid, pr_meta=pr_meta)
 
 
-def pr_rows(pulls):
+def pr_rows(pulls, meta=None):
     """Keep adjacent same-repository IDs together for batched collection."""
     for project in sorted(pulls):
         for number in sorted(pulls[project]):
-            yield candidate(project, number=number)
+            row = candidate(project, number=number)
+            if meta is not None:
+                info = meta.get((project, number))
+                if info:
+                    if info.get('base_sha'):
+                        row['_base_sha'] = info['base_sha']
+                    if info.get('head_sha'):
+                        row['_head_sha'] = info['head_sha']
+            yield row

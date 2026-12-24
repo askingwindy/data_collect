@@ -63,30 +63,29 @@ class AttemptPublicationTests(unittest.TestCase):
         proof = dict(sha=source['sha'], license_path='LICENSE', **usage)
         return json.dumps(source).encode(), b'Fixture permission', proof
 
-    def test_pr_hard_stop_reuses_bound_pair_after_recovery_or_expiry(self):
-        for number, manual in enumerate((True, False), 1):
-            item = self.db.register(candidate(self.project, number=number))
-            claimed = self.db.claim([item], 'stopped')
-            with patch('datacollect.assembly.build', side_effect=SystemExit), self.assertRaises(SystemExit):
-                process(self.db, claimed, self.counter, self.download_pr)
-            saved, = self.db.items([item])
-            self.assertEqual((saved['status'], saved['text_id']), ('working', None))
-            self.assertEqual(saved['raw_location'], f"raw/{item}/{claimed['attempt_id']}.bin")
-            if manual:
-                self.db.retry(item, 'confirmed stopped', 'stopped', attempt=claimed['attempt_id'])
-            else:
-                self.db.execute('UPDATE data_candidate SET lease_until=NOW(6)-INTERVAL 1 SECOND '
-                                'WHERE item_id=%s', (item,))
-            with (patch('datacollect.pipeline.collect') as collect,
-                  patch('datacollect.pipeline.github_wait', return_value=600),
-                  patch.object(self.db.objects, 'put', wraps=self.db.objects.put) as put):
-                result, = run(self.db, [item], 'restart', self.counter, once=True)
-                self.assertEqual(result['status'], 'needs_review')
-                collect.assert_not_called()
-                self.assertTrue(all(c.args[0].startswith('text/') for c in put.call_args_list))
-            with self.assertRaises(TaskOwnershipError):
-                self.db.retain_pr(claimed, **claimed['_retained'])
-            self.assertIsNone(self.db.claim([item], 'another'))
+    def test_pr_hard_stop_stays_exclusive_and_reuses_bound_pair_after_explicit_recovery(self):
+        item = self.db.register(candidate(self.project, number=1))
+        claimed = self.db.claim([item], 'stopped')
+        with patch('datacollect.assembly.build', side_effect=SystemExit), self.assertRaises(SystemExit):
+            process(self.db, claimed, self.counter, self.download_pr)
+        saved, = self.db.items([item])
+        self.assertEqual((saved['status'], saved['text_id']), ('working', None))
+        self.assertEqual(saved['raw_location'], f"raw/{item}/{claimed['attempt_id']}.bin")
+        # Even if a past lease_until exists in DB, workers never auto-reclaim working tasks.
+        self.db.execute('UPDATE data_candidate SET lease_until=NOW(6)-INTERVAL 1 SECOND WHERE item_id=%s', (item,))
+        self.assertIsNone(self.db.claim([item], 'other'))
+        # Only explicit operator recovery returns the stopped item to queued.
+        self.db.retry(item, 'confirmed stopped', 'stopped', attempt=claimed['attempt_id'])
+        with (patch('datacollect.pipeline.collect') as collect,
+              patch('datacollect.pipeline.github_wait', return_value=600),
+              patch.object(self.db.objects, 'put', wraps=self.db.objects.put) as put):
+            result, = run(self.db, [item], 'restart', self.counter, once=True)
+            self.assertEqual(result['status'], 'needs_review')
+            collect.assert_not_called()
+            self.assertTrue(all(c.args[0].startswith('text/') for c in put.call_args_list))
+        with self.assertRaises(TaskOwnershipError):
+            self.db.retain_pr(claimed, **claimed['_retained'])
+        self.assertIsNone(self.db.claim([item], 'another'))
 
     def test_bound_pr_reuse_checks_pair_origin_and_both_digests(self):
         item = self.db.register(candidate(self.project, number=56))

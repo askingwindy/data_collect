@@ -135,6 +135,10 @@ def validate_origin(row):
     return normalize(row)['kind']
 
 
+def local_git_prescreen_enabled():
+    return os.getenv('DATACOLLECT_LOCAL_GIT_PRESCREEN', '0') == '1'
+
+
 def write_once(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     # Publish only a fully flushed file; interruption cannot leave a final half-file.
@@ -458,6 +462,55 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
                 break
             stop.wait(min(2, delay) if cooldown else delay)
             continue
+        if fetcher is None and local_git_prescreen_enabled() and rows:
+            unretained_prs = [
+                r for r in rows
+                if r.get('kind') == 'pr' and not r.get('raw_location') and not r.get('rights_location')
+            ]
+            if unretained_prs and len({r['project'] for r in unretained_prs}) == 1:
+                from .git_material import GitObjects
+                try:
+                    git = GitObjects(store.work, unretained_prs[0]['project'])
+                    verdicts = git.prescreen_pr_batch(unretained_prs)
+                except KeyboardInterrupt:
+                    interrupt_batch(store, rows)
+                    if once:
+                        raise
+                    return results
+                except Exception:
+                    verdicts = {}
+                    git = None
+                if git is not None and git.fetches:
+                    store.record_traffic(
+                        unretained_prs[0], git.fetches, 0,
+                        usage={'graphql_cost': 0, 'graphql_requests': 0, 'graphql_unknown': 0},
+                    )
+                if verdicts:
+                    unretained_ids = {r['item_id'] for r in unretained_prs}
+                    remaining_rows = []
+                    for row in rows:
+                        match = re.fullmatch(r'pull/([1-9][0-9]*)', str(row.get('native_key') or ''))
+                        verdict = verdicts.get(int(match[1])) if match and row['item_id'] in unretained_ids else None
+                        if verdict and verdict.get('reject') is True:
+                            superseded = False
+                            try:
+                                store.finish(
+                                    row, 'rejected', verdict['reason'],
+                                    reason_code=verdict['reason_code'],
+                                    processing_note=json.dumps({'local_git_prescreen': verdict}, ensure_ascii=False),
+                                )
+                            except TaskOwnershipError:
+                                superseded = True
+                            result = store.items([row['item_id']])[0]
+                            results.append({
+                                'item_id': row['item_id'],
+                                'status': 'superseded' if superseded else result['status'],
+                                'token_count': None if superseded else result['token_count'],
+                            })
+                            print(json.dumps(results[-1], ensure_ascii=False), flush=True)
+                        else:
+                            remaining_rows.append(row)
+                    rows = remaining_rows
         for index, row in enumerate(rows):
             superseded = False
             try:

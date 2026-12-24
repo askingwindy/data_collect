@@ -405,3 +405,94 @@ class PullRequestTests(unittest.TestCase):
             [('render/render_test.go', '@@ -1 +1 @@\n-// Hook MarshalYAML\n+// MarshalYAML returns an error.\n')],
             {'tiny': 1},
         ), 'trivial_typo_or_comment')
+
+    def test_trivial_pr_extended_edge_cases_and_guards(self):
+        # 1. Generalized [bot] / *-bot accounts touching housekeeping/deps or auto-format -> reject
+        self.assertEqual(trivial_pr_reason(
+            '[pre-commit.ci] auto fixes from pre-commit.com hooks',
+            'pre-commit-ci[bot]',
+            [('src/app.py', '@@ -1 +1 @@\n-x=1\n+x = 1\n')],
+            {'tiny': 1},
+        ), 'bot_dependency_or_release')
+        self.assertEqual(trivial_pr_reason(
+            'chore: update dependencies',
+            'custom-org-bot',
+            [('Cargo.toml', '@@ -1 +1 @@\n-a = "1"\n+a = "2"\n')],
+            {'tiny': 1},
+        ), 'bot_dependency_or_release')
+        # Bot touching real source code with substantive fix -> KEEP
+        self.assertIsNone(trivial_pr_reason(
+            'fix: guard null pointer in parser',
+            'custom-org-bot',
+            [('src/parser.c', '@@ -1 +1 @@\n-return p->x;\n+return p ? p->x : 0;\n')],
+            {'tiny': 1},
+        ))
+
+        # 2. Pure CI / .github / .gitignore / badge-only PRs -> reject
+        self.assertEqual(trivial_pr_reason(
+            'ci: update github action cache key',
+            'maintainer',
+            [('.github/workflows/ci.yml', '@@ -1 +1 @@\n-key: v1\n+key: v2\n')],
+            {'tiny': 1},
+        ), 'ci_or_housekeeping_only')
+        self.assertEqual(trivial_pr_reason(
+            'chore: ignore build artifacts',
+            'maintainer',
+            [('.gitignore', '@@ -1 +1 @@\n+dist/\n')],
+            {'one_sided': 1},
+        ), 'ci_or_housekeeping_only')
+        self.assertEqual(trivial_pr_reason(
+            'docs: update readme badges',
+            'maintainer',
+            [('README.md', '@@ -1 +1 @@\n-[![CI](https://img.shields.io/badge/a-b)](https://x)\n'
+                           '+[![CI](https://img.shields.io/badge/a-c)](https://x)\n')],
+            {'tiny': 1},
+        ), 'ci_or_housekeeping_only')
+        # Workflow change accompanied by real code change -> KEEP
+        self.assertIsNone(trivial_pr_reason(
+            'ci: add integration test runner',
+            'maintainer',
+            [('.github/workflows/ci.yml', '@@ -1 +1 @@\n+run: pytest\n'),
+             ('tests/test_runner.py', '@@ -1 +1 @@\n+def test_ok(): assert True\n')],
+            {'substantive': 2},
+        ))
+
+        # 3. Non-English (Chinese) typo/version/format PRs and quote/semicolon format-only PRs -> reject
+        self.assertEqual(trivial_pr_reason(
+            '更新版本号 v2.1.0',
+            'maintainer',
+            [('pyproject.toml', '@@ -1 +1 @@\n-version = "2.0.0"\n+version = "2.1.0"\n')],
+            {'tiny': 1},
+        ), 'release_or_bump_only')
+        self.assertEqual(trivial_pr_reason(
+            '修复文档错别字',
+            'contributor',
+            [('docs/guide.md', '@@ -1 +1 @@\n-配制文件\n+配置文件\n')],
+            {'tiny': 1},
+        ), 'trivial_typo_or_comment')
+        self.assertEqual(trivial_pr_reason(
+            'style: run prettier',
+            'dev',
+            [('src/index.ts', "@@ -1 +1 @@\n-const a = 'hello'\n+const a = \"hello\";\n")],
+            {'tiny': 1},
+        ), 'trivial_format_only')
+        self.assertEqual(trivial_pr_reason(
+            '代码格式化',
+            'dev',
+            [('src/a.js', "@@ -1,2 +1,4 @@\n-foo('a', 'b')\n+foo(\n+  \"a\",\n+  \"b\",\n+);\n")],
+            {'substantive': 1},
+        ), 'trivial_format_only')
+        # Format title but actual logic changed -> KEEP
+        self.assertIsNone(trivial_pr_reason(
+            'style: run prettier',
+            'dev',
+            [('src/index.ts', '@@ -1 +1 @@\n-return a + 1;\n+return a + 2;\n')],
+            {'tiny': 1},
+        ))
+        # Chinese mixed PR (typo + bugfix/feature) -> KEEP
+        self.assertIsNone(trivial_pr_reason(
+            '修复错别字与崩溃问题',
+            'dev',
+            [('docs/guide.md', '@@ -1 +1 @@\n-a\n+b\n')],
+            {'tiny': 1},
+        ))

@@ -126,13 +126,12 @@ class RetryTests(unittest.TestCase):
     def history(self, item):
         return self.db.query('SELECT * FROM data_collection_attempt WHERE item_id=%s ORDER BY attempt_id', (item,))
 
-    def test_single_attempt_reclaimed_on_same_node_keeps_valid_siblings(self):
+    def test_single_attempt_recovered_on_same_node_keeps_valid_siblings(self):
         ids = self.db.register_group([candidate(self.project, number=n) for n in range(1, 4)])
         fresh = []
         def collect(store, row):
             if row['item_id'] == ids[0]:
-                store.execute('UPDATE data_candidate SET lease_until=NOW(6)-INTERVAL 1 SECOND WHERE item_id=%s',
-                              (ids[1],))
+                store.retry(ids[1], 'confirmed stopped', worker='worker', attempt=1)
                 fresh.append(store.claim([ids[1]], 'worker'))
             raise ValueError('fixture')
         with (patch('datacollect.pipeline.github_wait', return_value=0),

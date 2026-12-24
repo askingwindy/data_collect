@@ -15,7 +15,7 @@ import sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from datacollect.github_native import FIELDS, MAX_PR_BATCH, PR_BATCH, candidate, project_name
+from datacollect.github_native import FIELDS, PR_BATCH, candidate, max_pr_batch, project_name
 from datacollect.pipeline import _manifest_rows
 from datacollect.search_plan import NON_ENGINEERING, PROHIBITED
 from scripts.catalog_projects import ASSETS, load_catalogs
@@ -190,8 +190,9 @@ def main(argv=None):
     parser.add_argument('--seed', default='0')
     parser.add_argument('--output-dir', type=Path, required=True)
     args = parser.parse_args(argv)
-    if not args.leads_dir.is_dir() or min(args.projects, args.pr_limit) < 1 or not 1 <= args.batch_size <= MAX_PR_BATCH:
-        parser.error(f'Expected a leads directory, positive budgets and batch size 1..{MAX_PR_BATCH}')
+    cap = max_pr_batch()
+    if not args.leads_dir.is_dir() or min(args.projects, args.pr_limit) < 1 or not 1 <= args.batch_size <= cap:
+        parser.error(f'Expected a leads directory, positive budgets and batch size 1..{cap}')
     try:
         print(json.dumps(prioritize(args)))
     except (OSError, KeyError, ValueError, csv.Error) as exc:

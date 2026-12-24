@@ -41,12 +41,19 @@ class GitHubTests(unittest.TestCase):
         hints = json.dumps(dict(pull_counts=dict(commits=2, reviewThreads=0, closingIssuesReferences=0)))
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(gh.pr_batch_size([dict(boundary_note=hints)] * 9 + [{}]), 5)
-            for value in ('1', '5', '10', '20'):
+            for value in ('1', '5', '10'):
                 with patch.dict(os.environ, DATACOLLECT_PR_BATCH=value):
                     self.assertEqual(gh.pr_batch_size([{}]), int(value))
-            for value in ('0', '21', 'bad'):
+            for value in ('0', '11', '20', 'bad'):
                 with patch.dict(os.environ, DATACOLLECT_PR_BATCH=value), self.assertRaises(ValueError):
                     gh.pr_batch_size()
+            with patch.dict(os.environ, DATACOLLECT_PR_SLIM='1'):
+                for value in ('1', '10', '15', '20'):
+                    with patch.dict(os.environ, DATACOLLECT_PR_BATCH=value):
+                        self.assertEqual(gh.pr_batch_size([{}]), int(value))
+                for value in ('0', '21', 'bad'):
+                    with patch.dict(os.environ, DATACOLLECT_PR_BATCH=value), self.assertRaises(ValueError):
+                        gh.pr_batch_size()
 
     def test_hinted_forty_prs_share_four_priced_detail_requests(self):
         def run(hinted, explicit=None):

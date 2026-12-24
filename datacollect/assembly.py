@@ -375,7 +375,26 @@ _BOT_AUTHORS = frozenset({
     'renovate', 'renovate[bot]', 'github-actions', 'github-actions[bot]',
     'pyup-bot', 'depfu', 'depfu[bot]', 'snyk-bot', 'greenkeeper', 'greenkeeper[bot]',
     'mergify', 'mergify[bot]', 'release-please', 'release-please[bot]',
+    'pre-commit-ci', 'pre-commit-ci[bot]', 'allcontributors', 'allcontributors[bot]',
+    'crowdin-bot', 'codecov', 'codecov[bot]',
 })
+_BOT_AUTHOR_RE = re.compile(r'(?:\[bot\]$|(?:^|[-_])(?:ro)?bot$)', re.I)
+_HOUSEKEEPING_BASENAMES = frozenset({
+    '.gitignore', '.gitattributes', '.dockerignore', '.npmignore', '.eslintignore',
+    '.prettierignore', '.editorconfig', '.mailmap', '.all-contributorsrc',
+    '.pre-commit-config.yaml', '.pre-commit-config.yml', '.codespellrc',
+    '.typos.toml', '_typos.toml', 'codeowners',
+})
+_HOUSEKEEPING_PREFIXES = ('.github/', '.circleci/')
+_HOUSEKEEPING_EXACT = frozenset({
+    '.gitlab-ci.yml', '.travis.yml', '.markdownlint.json', '.markdownlint.yaml',
+    '.markdownlint.yml', '.yamllint', '.yamllint.yml', '.yamllint.yaml',
+})
+_BADGE_LINE = re.compile(
+    r'^\s*(?:\[!\[[^\]]*\]\([^)]+\)\]\([^)]+\)|!\[[^\]]*\]\([^)]*shields\.io[^)]*\)|'
+    r'<a\b[^>]*>\s*<img\b[^>]*shields\.io[^>]*>\s*</a>|<img\b[^>]*shields\.io[^>]*>)\s*$',
+    re.I,
+)
 _RELEASE_BASENAMES = frozenset({
     'pyproject.toml', 'cargo.toml', 'cargo.lock', 'package.json', 'package-lock.json',
     'yarn.lock', 'pnpm-lock.yaml', 'go.mod', 'go.sum', 'setup.py', 'setup.cfg',
@@ -396,37 +415,63 @@ _RELEASE_TITLE = re.compile(
     r'|v?\d+\.\d+\.\d+(?:[-+][\w.]+)?'
     r'|(?:build|chore)\(deps(?:-dev)?\):\s*bump\s+.+\s+from\s+\S+\s+to\s+\S+(?:\s+in\s+.+)?'
     r'|bump\s+\S+\s+from\s+\S+\s+to\s+\S+(?:\s+in\s+.+)?'
+    r'|(?:更新|升级|修改|发布)\s*版本(?:号)?(?:\s*(?:至|到|为)?\s*v?\d[\w.+-]*)?'
+    r'|版本(?:号)?\s*(?:更新|升级|发布)(?:\s*v?\d[\w.+-]*)?'
     r')$',
     re.I,
 )
 _BOT_BUMP_TITLE = re.compile(
-    r'^(?:(?:build|chore)\(deps(?:-dev)?\):\s*)?bump\s+.+\s+from\s+\S+\s+to\s+\S+(?:\s+in\s+.+)?$',
+    r'^(?:(?:(?:build|chore|ci)\(deps(?:-dev)?\):\s*)?bump\s+.+\s+from\s+\S+\s+to\s+\S+(?:\s+in\s+.+)?'
+    r'|\[pre-commit\.ci\]\s+auto\s+fixes.*'
+    r'|(?:chore|style|ci)(?:\([^)]+\))?:\s*(?:auto[- ]?format|pre-commit\s+autoupdate).*)$',
     re.I,
 )
 _TRIVIAL_MIXED_GUARD = re.compile(
     r'\+|\b(?:regression|bugfix|feature|impl|support|completions?|refactor|perf|crash|panic|'
-    r'security|cve|vulnerability|memory|leak|race|deadlock)\b',
+    r'security|cve|vulnerability|memory|leak|race|deadlock)\b'
+    r'|(?:重构|新功能|新增功能|特性|性能优化|修复\s*bug|崩溃|死锁|内存泄漏|安全漏洞)',
     re.I,
 )
 _TRIVIAL_COMMENT_TITLE = re.compile(
-    r'^(?:[^\w\s]+\s*)*(?:(?:docs|chore|style|cleanup)(?:\([^)]+\))?:\s*)?'
+    r'^(?:[^\w\s]+\s*)*(?:'
+    r'(?:(?:docs|chore|style|cleanup)(?:\([^)]+\))?:\s*)?'
     r'(?:fix|correct|remove|clean(?:\s*up)?|update|resolve|address|align)\s+'
     r'(?:a\s+|some\s+|few\s+|minor\s+|various\s+|the\s+|more\s+)?'
     r'(?:(?:function|method|doc)\s+)?(?:comments?|formatting|whitespace)'
-    r'(?:\s+(?:in|to|across|for|from|of|with)\s+[\w./ -]+)?\s*$',
+    r'(?:\s+(?:in|to|across|for|from|of|with)\s+[\w./ -]+)?'
+    r'|(?:修复|修正|更新|清理|整理|对齐|修改)(?:部分|一些|若干)?(?:代码|函数|文档)?(?:注释|格式|空白|缩进)'
+    r')\s*$',
     re.I,
 )
 _TRIVIAL_TYPO_TITLE = re.compile(
-    r'^(?:[^\w\s]+\s*)*(?:(?:docs|chore|style|cleanup)(?:\([^)]+\))?:\s*)?(?:'
+    r'^(?:[^\w\s]+\s*)*(?:'
+    r'(?:(?:docs|chore|style|cleanup)(?:\([^)]+\))?:\s*)?(?:'
     r'(?:fix|correct|remove|clean(?:\s*up)?|update|resolve|address)\s+'
     r'(?:a\s+|some\s+|few\s+|minor\s+|various\s+|the\s+|more\s+)?'
     r'(?:typos?|spelling(?:\s+(?:errors?|mistakes?|issues?))?|misspellings?|'
     r'dead\s+links?|broken\s+links?|comment\s+typos?|doc(?:s|umentation)?\s+typos?|grammars?)'
     r'(?:\s+(?:in|to|across|for|from|of)\s+[\w./ -]+)?'
-    r'|(?:typos?|dead\s+links?|broken\s+links?)(?:\s+(?:fix|fixes|cleanup))?'
+    r'|(?:typos?|dead\s+links?|broken\s+links?)(?:\s+(?:fix|fixes|cleanup))?)'
+    r'|(?:修复|修正|更正|修改|清理|删除)(?:部分|一些|若干)?(?:文档|注释|代码)?(?:错别字|拼写错误|笔误|死链|失效链接|无效链接)'
     r')\s*$',
     re.I,
 )
+_TRIVIAL_FORMAT_TITLE = re.compile(
+    r'^(?:[^\w\s]+\s*)*(?:'
+    r'(?:(?:style|chore|format|lint)(?:\([^)]+\))?:\s*)?(?:'
+    r'(?:run|apply|fix|auto[- ]?)?\s*(?:prettier|gofmt|goimports|rustfmt|cargo\s+fmt|clang-format|black|isort|ruff\s+format|eslint\s+--fix|yapf|autopep8|ktlint|spotless)'
+    r'|(?:re)?format(?:\s+(?:code|files?|sources?|with\s+[\w.-]+))?'
+    r'|(?:code\s+)?(?:formatting|style\s+(?:fix|cleanup)|lint\s+fix(?:es)?))'
+    r'|(?:代码格式化|格式化代码|统一代码风格|格式整理)'
+    r')\s*$',
+    re.I,
+)
+_TRIVIAL_BADGE_TITLE = re.compile(
+    r'^(?:[^\w\s]+\s*)*(?:(?:docs|chore|ci)(?:\([^)]+\))?:\s*)?'
+    r'(?:(?:add|update|fix|remove|replace)\s+(?:readme\s+)?badges?|(?:更新|修复|添加|删除)\s*(?:readme\s*)?徽章)\s*$',
+    re.I,
+)
+_FORMAT_PUNCT_RE = re.compile(r'[\s;,"\'`]+')
 _COMMENT_LINE = re.compile(
     r'^\s*(?:///?!?|#(?![\[!]|(?:include|define|undef|ifdef|ifndef|if|elif|else|endif|'
     r'pragma|error|warning|line|region|endregion)\b)|/\*|\*|\*/|--|<!--|"""|\'\'\'|;;|%|REM\b)',
@@ -434,9 +479,20 @@ _COMMENT_LINE = re.compile(
 )
 
 
-def _is_release_or_dep_file(path):
+def _is_bot_author(author_key):
+    return bool(author_key) and (author_key in _BOT_AUTHORS or bool(_BOT_AUTHOR_RE.search(author_key)))
+
+
+def _is_housekeeping_file(path):
     lower = path.lower()
-    if lower.startswith('.github/'):
+    if lower.startswith(_HOUSEKEEPING_PREFIXES) or lower in _HOUSEKEEPING_EXACT:
+        return True
+    name = PurePosixPath(lower).name
+    return name in _HOUSEKEEPING_BASENAMES
+
+
+def _is_release_or_dep_file(path):
+    if _is_housekeeping_file(path):
         return True
     name = PurePosixPath(path).name.lower()
     return (name in _RELEASE_BASENAMES
@@ -468,6 +524,20 @@ def _is_comment_only_diff(diff):
     plus, minus = _diff_changed_lines(diff)
     changed = [line for line in plus + minus if line.strip()]
     return all(_COMMENT_LINE.match(line) for line in changed)
+
+
+def _is_format_only_diff(diff):
+    """True when the diff only changes whitespace, quotes, trailing commas or semicolons."""
+    plus, minus = _diff_changed_lines(diff)
+    if not plus and not minus:
+        return True
+    return _FORMAT_PUNCT_RE.sub('', ''.join(plus)) == _FORMAT_PUNCT_RE.sub('', ''.join(minus))
+
+
+def _is_badge_only_diff(diff):
+    plus, minus = _diff_changed_lines(diff)
+    changed = [line for line in plus + minus if line.strip()]
+    return bool(changed) and all(_BADGE_LINE.match(line) for line in changed)
 
 
 def _is_minor_typo_diff(diff):
@@ -505,14 +575,23 @@ def trivial_pr_reason(title, author, patches, changes):
     author_key = (author or '').strip().lower()
     paths = [path for path, _ in patch_list]
 
-    if author_key in _BOT_AUTHORS:
+    if _is_bot_author(author_key):
         if (paths and all(_is_release_or_dep_file(p) for p in paths)) or _BOT_BUMP_TITLE.match(title_text):
             return 'bot_dependency_or_release'
+
+    if paths and all(_is_housekeeping_file(p) for p in paths):
+        return 'ci_or_housekeeping_only'
 
     if _RELEASE_TITLE.match(title_text) and paths and all(_is_release_or_dep_file(p) for p in paths):
         return 'release_or_bump_only'
 
     if title_text and not _TRIVIAL_MIXED_GUARD.search(title_text):
+        if _TRIVIAL_BADGE_TITLE.match(title_text) and patch_list and all(
+                _is_housekeeping_file(p) or _is_badge_only_diff(d) for p, d in patch_list):
+            return 'ci_or_housekeeping_only'
+        if _TRIVIAL_FORMAT_TITLE.match(title_text) and patch_list and all(
+                _is_format_only_diff(d) for _, d in patch_list):
+            return 'trivial_format_only'
         if _TRIVIAL_COMMENT_TITLE.match(title_text):
             if patch_list and all(_is_doc_or_typo_config(p) or _is_comment_only_diff(d) for p, d in patch_list):
                 return 'trivial_typo_or_comment'

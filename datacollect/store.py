@@ -11,7 +11,7 @@ from pathlib import Path
 import pymysql
 
 from .objects import Objects, proof_key
-from .github_native import INVENTORY_TTL, MAX_PR_BATCH, normalize, pr_batch_size
+from .github_native import INVENTORY_TTL, max_pr_batch, normalize, pr_batch_size
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / 'work'
@@ -388,7 +388,7 @@ class Store:
                     if kind == b'repo' and row.get('_repo_inventory'):
                         note = json.dumps({'inventory': row['_repo_inventory']})
                     elif kind == b'pr':
-                        evidence = {k: row['_' + k] for k in ('repository_id', 'pull_counts')
+                        evidence = {k: row['_' + k] for k in ('repository_id', 'pull_counts', 'base_sha', 'head_sha')
                                     if row.get('_' + k)}
                         if evidence:
                             note = json.dumps(evidence)
@@ -529,15 +529,15 @@ class Store:
                 break
 
     def _refresh_source(self, source):
-        """Recompute the active flag and the earliest next due time under the source row lock."""
-        row = self.query("SELECT COUNT(*) AS n, "
-                         "SUM(status='queued') AS queued, SUM(status='working') AS working, "
-                         "MIN(CASE WHEN status='queued' THEN next_run_at "
-                         "WHEN status='working' THEN lease_until END) AS ready_at "
-                         "FROM data_candidate WHERE source_id=%s AND status IN ('queued','working')",
+        """Recompute the active flag and earliest queued due time under the source row lock.
+
+        In-flight ``working`` items are strictly exclusive and never auto-reclaimed, so
+        only ``queued`` items keep the repository active in ``by_shard_queue``.
+        """
+        row = self.query("SELECT COUNT(*) AS queued, MIN(next_run_at) AS ready_at "
+                         "FROM data_candidate WHERE source_id=%s AND status='queued'",
                          (source,))[0]
-        n = int(row['n'] or 0)
-        if not n:
+        if not int(row['queued'] or 0):
             self.execute("UPDATE data_source_registry SET queue_state='idle',queue_ready_at=NULL "
                          'WHERE source_id=%s', (source,))
         else:
@@ -551,11 +551,13 @@ class Store:
         adaptive = pr_limit is None
         if adaptive:
             pr_limit = pr_batch_size()
-        if type(pr_limit) is not int or not 1 <= pr_limit <= MAX_PR_BATCH:
-            raise ValueError(f'Expected a PR batch size from 1 to {MAX_PR_BATCH}')
+        cap = max_pr_batch()
+        if type(pr_limit) is not int or not 1 <= pr_limit <= cap:
+            raise ValueError(f'Expected a PR batch size from 1 to {cap}')
         saved = self._without_graphql if local_only else ''
-        conditions = ("status='working' AND lease_until<=NOW(6)" + saved,
-                      "status='queued' AND next_run_at<=NOW(6)" + saved)
+        # Strict working exclusivity: never auto-reclaim in-flight working rows.
+        # Stuck working rows stay locked until explicitly audited and recovered via retry/recover.
+        condition = "status='queued' AND next_run_at<=NOW(6)" + saved
         explicit = ids is not None
         if explicit:
             sources = [r['source_id'] for r in self.query(
@@ -572,17 +574,13 @@ class Store:
                 if not locked:
                     self.conn.rollback()
                     continue
-                rows = []
-                for condition in conditions:
-                    sql = ('SELECT item_id,status,kind,raw_location,boundary_note FROM data_candidate ' +
-                           ('' if explicit else 'FORCE INDEX (source_queue) ') +
-                           'WHERE source_id=%s AND ' + condition +
-                           (' AND item_id IN %s' if explicit else '') +
-                           ' ORDER BY item_id LIMIT %s FOR UPDATE SKIP LOCKED')
-                    args = (source, *((tuple(ids),) if explicit else ()), pr_limit)
-                    rows = self.query(sql, args)
-                    if rows:
-                        break
+                sql = ('SELECT item_id,status,kind,raw_location,boundary_note FROM data_candidate ' +
+                       ('' if explicit else 'FORCE INDEX (source_queue) ') +
+                       'WHERE source_id=%s AND ' + condition +
+                       (' AND item_id IN %s' if explicit else '') +
+                       ' ORDER BY item_id LIMIT %s FOR UPDATE SKIP LOCKED')
+                args = (source, *((tuple(ids),) if explicit else ()), pr_limit)
+                rows = self.query(sql, args)
                 if not rows:
                     self._refresh_source(source)
                     self.conn.commit()
@@ -595,7 +593,7 @@ class Store:
                               if i == 0 or (r['kind'] == 'pr' and r['raw_location'] is None))
                 self.execute(
                     "UPDATE data_candidate SET status='working',worker=%s,attempts=attempts+1,"
-                    "lease_until=NOW(6)+INTERVAL 10 MINUTE,reason=NULL WHERE item_id IN %s",
+                    "lease_until=NULL,reason=NULL WHERE item_id IN %s",
                     (worker, items))
                 attempts = {r['item_id']: r['attempts'] for r in self.query(
                     'SELECT item_id,attempts FROM data_candidate WHERE item_id IN %s', (items,))}
@@ -614,11 +612,11 @@ class Store:
 
     def _owned(self, row):
         current = self.query(
-            'SELECT item_id,status,worker,attempts,lease_until>NOW(6) AS live '
+            'SELECT item_id,status,worker,attempts '
             'FROM data_candidate WHERE item_id=%s FOR UPDATE', (row['item_id'],))
         if (not current or current[0]['status'] != 'working'
                 or current[0]['worker'] != row['worker']
-                or current[0]['attempts'] != row['attempts'] or not current[0]['live']):
+                or current[0]['attempts'] != row['attempts']):
             raise TaskOwnershipError('Task no longer owned by this attempt')
 
     def require_owner(self, row):
@@ -627,32 +625,23 @@ class Store:
     def check_fetch_owner(self, row):
         """A fresh nonlocking read before I/O. Writes also acquire the candidate row first."""
         current = self.query(
-            'SELECT item_id,status,worker,attempts,lease_until>NOW(6) AS live '
+            'SELECT item_id,status,worker,attempts '
             'FROM data_candidate WHERE item_id=%s', (row['item_id'],))
         if (not current or current[0]['status'] != 'working'
                 or current[0]['worker'] != row['worker']
-                or current[0]['attempts'] != row['attempts'] or not current[0]['live']):
+                or current[0]['attempts'] != row['attempts']):
             raise TaskOwnershipError('Task no longer owned by this attempt')
 
     def renew(self, rows):
-        sources = sorted({r['source_id'] for r in rows})
+        """Retained for API compatibility; strict working ownership does not time out."""
         ordered_rows = sorted(rows, key=lambda r: r['item_id'])
         self.conn.begin()
         try:
-            if sources:
-                self.query('SELECT source_id FROM data_source_registry WHERE source_id IN %s '
-                           'ORDER BY source_id FOR UPDATE', (sources,))
-            touched = set()
             for row in ordered_rows:
                 try:
                     self._owned(row)
                 except TaskOwnershipError:
                     continue
-                self.execute('UPDATE data_candidate SET lease_until=NOW(6)+INTERVAL 10 MINUTE WHERE item_id=%s',
-                             (row['item_id'],))
-                touched.add(row['source_id'])
-            for source in sorted(touched):
-                self._refresh_source(source)
             self.conn.commit()
         except BaseException:
             self.conn.rollback()

@@ -18,6 +18,7 @@ class GraphQLLimits(unittest.TestCase):
                             (b'{"message":"Resource not accessible by integration"}', None),
                             (b'Forbidden', None)):
             with (self.subTest(body=body), patch.object(http_client, '_next', {}),
+                  patch.object(http_client, '_host_secondary_strikes', {}),
                   patch.object(http_client.os, 'getenv', side_effect=lambda key, default=None: default),
                   patch.object(http_client, 'proxy_bypass', return_value=True),
                   patch.object(http_client, '_pool') as pool):

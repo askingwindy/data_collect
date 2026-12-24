@@ -87,7 +87,7 @@ class PairReviewDeadlockTests(unittest.TestCase):
         store = FakeStore()
         with patch('datacollect.pair_review.time.sleep'):
             self.assertIsNone(pair_review.claim(store, 'w1'))
-        self.assertEqual(store.calls, 3)
+        self.assertEqual(store.calls, 2)
         self.assertEqual(store.conn.rollbacks, 1)
         self.assertEqual(store.conn.commits, 1)
 

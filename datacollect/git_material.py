@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import fcntl
 import gzip
 import io
+import json
 import os
 import posixpath
 import re
@@ -11,7 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from hashlib import sha1
+from hashlib import sha1, sha256
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from urllib.request import Request
@@ -24,6 +25,7 @@ from .resources import check_bytes
 
 
 LICENSE = re.compile(r'(?:licen[cs]es?|copying|copyright|notice)(?:[-._].*)?$', re.I)
+LOCAL_GIT_SHORT_BYTE_LIMIT = 56_000
 
 
 class MissingRootLicense(ValueError):
@@ -169,6 +171,7 @@ def _directory_groups(ancestors):
 class GitObjects:
     def __init__(self, work, project):
         project = project_name(project)
+        self.project = project
         self.root = work / 'git' / (project + '.git')
         self.remote = f'https://github.com/{project}.git'
         self.fetches = 0
@@ -719,3 +722,239 @@ class GitObjects:
             raise MissingRootLicense('Missing root license at fixed Git commit')
         source.update(files=list(files.values()), licenses=licenses)
         self.license_evidence(source, manifest_entries=manifest_entries)
+
+    def _local_commits(self, refs_or_oids):
+        """Return mapping ref/oid -> resolved 40-hex commit SHA for locally present commits."""
+        if not refs_or_oids or not (self.root / 'HEAD').exists():
+            return {}
+        unique = list(dict.fromkeys(refs_or_oids))
+        try:
+            out = self.git('cat-file', '--batch-check', data=('\n'.join(unique) + '\n').encode())
+        except (ValueError, OSError):
+            return {}
+        found = {}
+        for key, line in zip(unique, out.decode('utf-8', errors='replace').splitlines()):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == 'commit' and SHA.fullmatch(parts[0]):
+                found[key] = parts[0]
+        return found
+
+    def prescreen_pr_batch(self, rows, *, byte_limit=LOCAL_GIT_SHORT_BYTE_LIMIT):
+        """Screen clearly short or housekeeping-only PRs using local Git before GraphQL."""
+        from .assembly import _is_housekeeping_file
+
+        entries = []
+        for row in rows:
+            match = re.fullmatch(r'pull/([1-9][0-9]*)', str(row.get('native_key') or ''))
+            if not match:
+                continue
+            number = int(match[1])
+            note = row.get('boundary_note') or {}
+            if isinstance(note, str):
+                try:
+                    note = json.loads(note)
+                except (ValueError, TypeError):
+                    note = {}
+            if not isinstance(note, dict):
+                note = {}
+            base_sha = note.get('base_sha') or note.get('baseRefOid')
+            head_sha = note.get('head_sha') or note.get('headRefOid') or note.get('head')
+            if not (isinstance(base_sha, str) and SHA.fullmatch(base_sha)):
+                base_sha = None
+            if not (isinstance(head_sha, str) and SHA.fullmatch(head_sha)):
+                head_sha = None
+            counts = note.get('pull_counts') if isinstance(note.get('pull_counts'), dict) else {}
+            entries.append((number, row, base_sha, head_sha, counts))
+        if not entries:
+            return {}
+
+        # Step A: Warm missing PR refs/commits (0 GraphQL points); fail open on any error.
+        probe_refs = [f'refs/cache/pull/{n}' for n, *_ in entries]
+        for _, _, base_sha, head_sha, _ in entries:
+            if base_sha:
+                probe_refs.append(base_sha)
+            if head_sha:
+                probe_refs.append(head_sha)
+        local = self._local_commits(probe_refs)
+
+        need_prefetch = [
+            n for n, _, base_sha, head_sha, counts in entries
+            if not (base_sha and head_sha)
+            and type(counts.get('commits')) is int and counts['commits'] == 1
+            and f'refs/cache/pull/{n}' not in local
+        ]
+        for i in range(0, len(need_prefetch), 100):
+            try:
+                self.prefetch(need_prefetch[i:i + 100])
+            except (ConnectionError, TimeoutError, _MissingPullRef, ValueError, OSError):
+                pass
+
+        need_ensure = []
+        for _, _, base_sha, head_sha, _ in entries:
+            if base_sha and head_sha:
+                if base_sha not in local:
+                    need_ensure.append(base_sha)
+                if head_sha not in local:
+                    need_ensure.append(head_sha)
+        need_ensure = list(dict.fromkeys(need_ensure))
+        for i in range(0, len(need_ensure), 100):
+            try:
+                self.ensure(need_ensure[i:i + 100])
+            except (ConnectionError, TimeoutError, ValueError, OSError):
+                pass
+
+        if need_prefetch or need_ensure:
+            local = self._local_commits(probe_refs)
+        if not local:
+            return {}
+
+        # Step B: Pure local SSD checks (fail open on any unknown/incomplete case).
+        gate = reference.checks()
+        verdicts = {}
+        for n, _, base_sha, head_sha, counts in entries:
+            base_oid = head_oid = mode = None
+            if base_sha and head_sha and base_sha in local and head_sha in local:
+                base_oid, head_oid, mode = local[base_sha], local[head_sha], 'base_head'
+            elif type(counts.get('commits')) is int and counts['commits'] == 1:
+                candidate_head = local.get(head_sha) if head_sha else None
+                if not candidate_head:
+                    candidate_head = local.get(f'refs/cache/pull/{n}')
+                if candidate_head:
+                    try:
+                        (raw_commit,) = self._contents([candidate_head], 'commit')
+                    except (ValueError, OSError):
+                        continue
+                    header = raw_commit.split(b'\n\n', 1)[0]
+                    parents = [
+                        line[7:].decode() for line in header.splitlines()
+                        if line.startswith(b'parent ')
+                    ]
+                    if len(parents) == 1 and SHA.fullmatch(parents[0]):
+                        parent_check = self._local_commits([parents[0]])
+                        if parents[0] in parent_check:
+                            base_oid, head_oid, mode = parent_check[parents[0]], candidate_head, 'single_commit'
+            if not base_oid or not head_oid:
+                continue
+
+            try:
+                diff_raw = self.git(
+                    'diff', '--name-status', '-z', '--no-renames', '--ignore-submodules=none',
+                    base_oid, head_oid,
+                )
+            except (ValueError, OSError):
+                continue
+            fields = [f.decode('utf-8', errors='replace') for f in diff_raw.split(b'\0') if f]
+            if len(fields) % 2:
+                continue
+            changed = list(zip(fields[::2], fields[1::2]))
+            if len(changed) > 3000:
+                verdicts[n] = dict(
+                    reject=True,
+                    reason_code='over_limit',
+                    reason='over_limit: files > 3000 (local_git_prescreen)',
+                    file_count=len(changed),
+                    mode=mode,
+                )
+                continue
+
+            c_commits = counts.get('commits')
+            c_issues = counts.get('closingIssuesReferences')
+            discussion = sum(
+                counts[k] for k in ('comments', 'reviews', 'reviewThreads')
+                if type(counts.get(k)) is int and counts[k] >= 0
+            )
+            if (type(c_issues) is int and c_issues > 0) or discussion > 16:
+                continue
+
+            sampled = int(sha256(f'{self.project}#{n}'.encode()).hexdigest(), 16) % 100 == 0
+            if changed and all(_is_housekeeping_file(path) for _, path in changed):
+                if sampled:
+                    verdicts[n] = dict(
+                        reject=False, audit=True, reason_code='audit',
+                        file_count=len(changed), mode=mode,
+                    )
+                else:
+                    verdicts[n] = dict(
+                        reject=True,
+                        reason_code='trivial_pr_change',
+                        reason='Trivial PR change (ci_or_housekeeping_only, local_git_prescreen)',
+                        file_count=len(changed),
+                        mode=mode,
+                    )
+                continue
+
+            if type(c_commits) is int and c_commits > 4:
+                continue
+
+            eligible = [
+                path for code, path in changed
+                if not code.startswith('D')
+                and not path_reason(path, pr=True)
+                and not (gate and gate.file_reject(path))
+            ]
+            seen_paths = {}
+            failed = False
+            i = 0
+            while i < len(eligible):
+                chunk, size = [], 0
+                while i < len(eligible):
+                    p = eligible[i]
+                    cost = len(p.encode('utf-8')) + 1
+                    if chunk and size + cost > 65536:
+                        break
+                    chunk.append(p)
+                    size += cost
+                    i += 1
+                try:
+                    tree_raw = self.git('ls-tree', '-z', head_oid, '--', *chunk)
+                except (ValueError, OSError):
+                    failed = True
+                    break
+                for entry in tree_raw.split(b'\0'):
+                    if not entry:
+                        continue
+                    meta, name = entry.split(b'\t', 1)
+                    fmode, kind, oid = meta.decode().split()
+                    seen_paths[name.decode('utf-8', errors='replace')] = (fmode, kind, oid)
+            if failed or any(p not in seen_paths for p in eligible):
+                continue
+
+            blob_oids = sorted({
+                oid for fmode, kind, oid in seen_paths.values()
+                if kind == 'blob' and fmode != '120000'
+            })
+            try:
+                blob_sizes = self.sizes(blob_oids)
+            except (ValueError, OSError):
+                continue
+            post_bytes = 0
+            for path in eligible:
+                fmode, kind, oid = seen_paths[path]
+                if kind != 'blob' or fmode == '120000':
+                    continue
+                bsize = blob_sizes.get(oid)
+                if bsize is None:
+                    failed = True
+                    break
+                if bsize <= PR_FILE_LIMIT:
+                    post_bytes += bsize
+            if failed:
+                continue
+
+            if post_bytes <= byte_limit:
+                if sampled:
+                    verdicts[n] = dict(
+                        reject=False, audit=True, reason_code='audit',
+                        post_bytes=post_bytes, mode=mode,
+                    )
+                else:
+                    verdicts[n] = dict(
+                        reject=True,
+                        reason_code='too_short',
+                        reason=f'local_git_prescreen: post_bytes={post_bytes} <= {byte_limit}',
+                        post_bytes=post_bytes,
+                        mode=mode,
+                    )
+            else:
+                verdicts[n] = dict(reject=False, post_bytes=post_bytes, mode=mode)
+        return verdicts

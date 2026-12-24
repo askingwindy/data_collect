@@ -174,7 +174,7 @@ def main(argv=None):
     parser.add_argument('--fixed-baseline', action='store_true', help='Also measure a fixed first page at batch 5')
     parser.add_argument('--live', action='store_true', help='Explicitly enable read-only GitHub GraphQL requests')
     args = parser.parse_args(argv)
-    if any(not 1 <= n <= gh.MAX_PR_BATCH for n in args.batches) or args.limit is not None and args.limit < 1:
+    if any(not 1 <= n <= gh.SLIM_MAX_PR_BATCH for n in args.batches) or args.limit is not None and args.limit < 1:
         parser.error('Expected positive limit and batch sizes from 1 to 20')
     if args.live and not os.getenv('DATACOLLECT_GITHUB_TOKEN'):
         parser.error('--live requires DATACOLLECT_GITHUB_TOKEN')

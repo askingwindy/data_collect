@@ -266,6 +266,29 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(self.statuses(), ['pending_review', 'pending_review'])
         self.assertFalse(pair_review.open_pair(self.db, a))
 
+    def test_pair_task_running_cpu_is_strictly_exclusive_until_explicit_recover(self):
+        from datacollect.store import TaskOwnershipError
+        a, b = self.native('example/demo', 10), self.native('elsewhere/demo', 10,
+            ''.join(f'const number_{i} = {i*i};\n' for i in range(500)))
+        self.assertEqual(dedup.dispatch(self.db, {(a, b): dict(skel=1)}), 1)
+        self.db.execute("UPDATE data_text SET dedup_state='checked'")
+        first = pair_review.claim(self.db, 'cpu-1')
+        self.assertEqual((first['status'], first['attempt_no'], first['lease_until']), ('running_cpu', 1, None))
+        # Past lease_until must NOT trigger auto-reclaim or invalidate the active worker.
+        self.db.execute('UPDATE data_pair_review_task SET lease_until=NOW(6)-INTERVAL 1 SECOND WHERE task_id=%s',
+                        (first['task_id'],))
+        self.assertIsNone(pair_review.claim(self.db, 'cpu-2'))
+        pair_review.require_current(self.db, first, lock=False)
+        # Explicit operator recovery resets to queued_cpu; old worker is then blocked.
+        recovered = pair_review.recover(self.db, first['task_id'], 'confirmed stopped', 'cpu-1', 1)
+        self.assertEqual(recovered['status'], 'queued_cpu')
+        second = pair_review.claim(self.db, 'cpu-2')
+        self.assertEqual((second['status'], second['worker'], second['attempt_no']), ('running_cpu', 'cpu-2', 2))
+        with self.assertRaises(TaskOwnershipError):
+            pair_review.require_current(self.db, first, lock=False)
+        with self.assertRaises(TaskOwnershipError):
+            pair_review.recover(self.db, first['task_id'], 'wrong worker', 'cpu-1', 1)
+
     def test_bitmap_excludes_and_recovers_without_rebuilding(self):
         a = self.add('a')
         self.merge()

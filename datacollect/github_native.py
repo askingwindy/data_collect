@@ -80,7 +80,7 @@ def graphql(query, *, partial_aliases=(), repo_aliases=(), **variables):
         if (headers.get('Retry-After')
                 or any(e.get('type') == 'RATE_LIMITED' or
                        'rate limit' in str(e.get('message', '')).lower() for e in errors)):
-            raise graphql_throttled(request.full_url, headers)
+            raise graphql_throttled(request.full_url, headers, primary_exhausted=exhausted)
         # Trust siblings only if every error is scoped to a known repo or PR. Discard
         # the entire affected alias, even when GitHub returned partial fields.
         for error in errors:
@@ -91,7 +91,7 @@ def graphql(query, *, partial_aliases=(), repo_aliases=(), **variables):
             if (len(path) < 2 or path[0] != 'repository' or path[1] not in partial_aliases
                     or not isinstance(result.get('repository'), dict)):
                 if exhausted:
-                    raise graphql_throttled(request.full_url, headers)
+                    raise graphql_throttled(request.full_url, headers, primary_exhausted=True)
                 raise ValueError('GitHub GraphQL partial response: ' + str(error.get('message'))[:300])
             result['repository'].pop(path[1], None)
     if not result:
@@ -172,8 +172,8 @@ def _write_repo_meta(project, repo, cache_dir=None):
             pass
 
 
-def public_project(repo):
-    if not repo or repo['isPrivate'] or repo['isFork'] or repo['isMirror'] or not repo['defaultBranchRef']:
+def public_project(repo, *, require_default_branch=True):
+    if not repo or repo['isPrivate'] or repo['isFork'] or repo['isMirror'] or (require_default_branch and not repo.get('defaultBranchRef')):
         raise ValueError('Need original public GitHub repository with a default branch')
     name = project_name(repo['nameWithOwner'])
     if PROHIBITED.search(name):
@@ -412,9 +412,11 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
               repositories=None, prioritize=False, fill_sizes=False):
     """Enumerate one merged-PR page. The caller reconciles distinct numbers across pages."""
     owner, name = project_name(project).split('/')
+    repo_fields = REPO if cursor is None else REPO_LIGHT
+    page_size = 100
     query = '''query($o:String!, $n:String!, $after:String) {
-      repository(owner:$o,name:$n){''' + REPO + '''
-        pullRequests(states:[MERGED],first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){
+      repository(owner:$o,name:$n){''' + repo_fields + '''
+        pullRequests(states:[MERGED],first:''' + str(page_size) + ''',after:$after,orderBy:{field:CREATED_AT,direction:ASC}){
           ''' + PAGE + ''' nodes{number mergedAt headRefOid additions deletions changedFiles body
             comments{totalCount} reviews{totalCount} reviewThreads{totalCount} closingIssuesReferences{totalCount}
             commits{totalCount} files(first:4){totalCount nodes{path changeType}}}
@@ -440,16 +442,23 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
                 if delay is None or delay > http_client.MAX_WAIT:
                     raise
                 if isinstance(error, HTTPError) and error.code in (502, 504):
-                    # Drop the expensive file diff, but keep counts for sizing the
-                    # batched detail query. A second timeout falls back to IDs only.
+                    # Drop the expensive file diff and halve page size (100 -> 50 -> 25),
+                    # while keeping counts for sizing the batched detail query.
+                    # A second timeout falls back to IDs only.
+                    page_size = max(25, page_size // 2)
                     counts = '' if lightweight_used else ' '.join(key + '{totalCount}' for key in FIRST)
-                    query = (query[:query.index('nodes{number mergedAt')] +
-                             'nodes{number mergedAt headRefOid ' + counts + '}}}}')
+                    head = re.sub(
+                        r'(pullRequests\([^)]*?first:)\d+',
+                        rf'\g<1>{page_size}',
+                        query[:query.index('nodes{number mergedAt')],
+                        count=1,
+                    )
+                    query = head + 'nodes{number mergedAt headRefOid ' + counts + '}}}}'
                     lightweight_used = True
                 http_client._wait(delay)
         if lightweight_used and page_info is not None:
             page_info['lightweight_page'] = True
-    project = public_project(repo)
+    project = public_project(repo, require_default_branch=(cursor is None))
     if not isinstance(repo.get('id'), str) or not repo['id'].strip():
         raise ValueError('Missing GitHub repository identity')
     rows = []
@@ -560,13 +569,19 @@ def connection(field, body, after=False, *, first=100):
 
 
 PR_BATCH = 10
-MAX_PR_BATCH = 20
+MAX_PR_BATCH = 10
+SLIM_MAX_PR_BATCH = 20
+
+
+def max_pr_batch():
+    return SLIM_MAX_PR_BATCH if pr_slim_mode() else MAX_PR_BATCH
 
 
 def pr_batch_size(rows=None):
+    cap = max_pr_batch()
     value = os.getenv('DATACOLLECT_PR_BATCH', str(PR_BATCH))
-    if not value.isdecimal() or not 1 <= int(value) <= MAX_PR_BATCH:
-        raise ValueError(f'DATACOLLECT_PR_BATCH must be 1..{MAX_PR_BATCH}')
+    if not value.isdecimal() or not 1 <= int(value) <= cap:
+        raise ValueError(f'DATACOLLECT_PR_BATCH must be 1..{cap}')
     if rows is not None and 'DATACOLLECT_PR_BATCH' not in os.environ:
         # The fixed-PR comparison saved points at ten only with inventory
         # counts. Missing counts retain the smaller five-PR detail request.
@@ -699,7 +714,7 @@ def prefetch_details(rows):
         except (ValueError, TypeError):
             return  # Leave malformed rows to individual source validation.
         numbers.append(int(row['native_key'][5:]))
-    if len(numbers) > MAX_PR_BATCH or len(set(numbers)) != len(numbers):
+    if len(numbers) > max_pr_batch() or len(set(numbers)) != len(numbers):
         return
     before = stats(local=True)
     cache_dir = os.getenv('DATACOLLECT_REPO_META_DIR') or (

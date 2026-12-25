@@ -12,6 +12,7 @@ from pymysql import err
 from pymysql.constants import ER
 
 from . import reference
+from .git_material import RepoOverLimit
 from .github_native import FIELDS, PullLimit, collect, normalize, license_url, prefetch_details, pr_batch_size
 from .generated import generated_header
 from .http_client import MAX_WAIT, HostDeferred, github_wait, retry_delay
@@ -309,6 +310,13 @@ def _process(store, row, counter, fetcher, batch_tail):
         store.finish(row, 'rejected', str(exc),
                      processing_note=json.dumps({exc.reason: True, 'limit_kind': limit_kind}))
         return
+    except RepoOverLimit:
+        store.finish(
+            row, 'rejected', 'Reference quality: record_too_big',
+            reason_code='reference_quality',
+            processing_note=json.dumps({'over_limit': True, 'limit_kind': 'record_too_big', 'early_skip': True}),
+        )
+        return
     if row.get('_repo_label'):
         boundary['repo_label'] = row['_repo_label']
     fetched = time.perf_counter()
@@ -385,6 +393,20 @@ def _process(store, row, counter, fetcher, batch_tail):
         proof['rights_sha256'] = boundary.get('rights_sha256')
         if plan.get('text_sha256'):
             proof['text_sha256'] = plan['text_sha256'].hex()
+        if proof['passed'] is not True:
+            summary = {
+                'disposition': proof.get('disposition'),
+                'reasons': proof.get('reasons'),
+                'license_family': proof.get('license_family'),
+                'license_scope': proof.get('license_scope'),
+                'repository_spdx': (proof.get('metrics') or {}).get('repository_spdx'),
+            }
+            scancode_summary = (proof.get('metrics') or {}).get('scancode')
+            if scancode_summary is not None:
+                summary['scancode'] = scancode_summary
+            if proof.get('diagnostics'):
+                summary['diagnostics'] = proof['diagnostics']
+            stats['machine_screen_summary'] = summary
         if proof['passed'] is True:
             retain_objects = True
             pre_review = ('machine_screen', 'passed', proof)

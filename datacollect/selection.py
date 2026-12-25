@@ -259,7 +259,7 @@ def finalize_text(store, text_id):
             return dict(text_id=text_id, status='ineligible')
         store.execute("UPDATE data_text SET content_status='selected' WHERE text_id=%s "
                       "AND content_status='pending_dedup'", (text_id,))
-        store.execute("UPDATE data_candidate SET status='selected' WHERE item_id=%s", (winner,))
+        store.execute("UPDATE data_candidate SET status='selected', reason='Selected after dedup and machine screen' WHERE item_id=%s", (winner,))
     return dict(text_id=text_id, item_id=winner, status='selected')
 
 

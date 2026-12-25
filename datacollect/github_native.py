@@ -182,7 +182,12 @@ def public_project(repo, *, require_default_branch=True):
 
 
 REPO_BATCH = 20
-INVENTORY_TTL = 3600
+INVENTORY_TTL = 86400
+
+
+def _inventory_ttl():
+    raw = os.getenv('DATACOLLECT_INVENTORY_TTL', '').strip()
+    return int(raw) if raw.isdecimal() else INVENTORY_TTL
 
 
 def repository_page(projects):
@@ -637,12 +642,12 @@ def first_pages(rows):
     return pages
 
 
-SLIM_FIRST = {'comments': 15, 'reviews': 10, 'reviewThreads': 6, 'closingIssuesReferences': 5}
+SLIM_FIRST = {'comments': 30, 'reviews': 25, 'reviewThreads': 15, 'closingIssuesReferences': 5}
 SLIM_CONNECTIONS = {
     'comments': COMMENT,
     'reviews': COMMENT + ' commit{oid} state submittedAt',
-    'closingIssuesReferences': 'id number title body author{login} url repository{nameWithOwner isPrivate}',
-    'reviewThreads': 'id comments(first:5){' + PAGE + ' nodes{' + COMMENT + ' path originalCommit{oid} diffHunk}}',
+    'closingIssuesReferences': 'id number title body author{login} url repository{nameWithOwner isPrivate}' + ISSUE_DISCUSSION,
+    'reviewThreads': 'id comments(first:10){' + PAGE + ' nodes{' + COMMENT + ' path originalCommit{oid} diffHunk}}',
 }
 PULL_HEADER_SLIM = '''{ id number title body author{login} createdAt closedAt
     state merged mergedAt baseRefOid mergeCommit{oid} headRefOid changedFiles commits{totalCount} '''
@@ -668,7 +673,13 @@ def _pull_fields(sizes, *, slim=False):
 def _repository(project, numbers, rows=(), *, cache_dir=None, slim=False):
     owner, name = project.split('/')
     aliases = [f'p{n}' for n in numbers] if len(numbers) > 1 else []
-    expected_ids = {json.loads(r.get('boundary_note') or '{}').get('repository_id') for r in rows} - {None}
+    expected_ids = set()
+    for r in rows:
+        note_id = json.loads(r.get('boundary_note') or '{}').get('repository_id')
+        if note_id:
+            expected_ids.add(note_id)
+        elif r.get('github_repo_id'):
+            expected_ids.add(r['github_repo_id'])
     cached = _read_repo_meta(project, next(iter(expected_ids)), cache_dir) if (numbers and len(expected_ids) == 1) else None
     repo_fields = REPO_LIGHT if cached else REPO
     fields = [repo_fields]
@@ -907,7 +918,7 @@ def _repo_source(row):
         if (not repo.get('id') or public_project(repo) != row['project'] or
                 repo['defaultBranchRef']['target']['oid'] != row['url'].rsplit('/', 1)[-1]):
             raise ValueError('Repository inventory differs from the registered identity or commit')
-        if 0 <= time.time() - saved['checked_at'] < INVENTORY_TTL:
+        if 0 <= time.time() - saved['checked_at'] < _inventory_ttl():
             return repo, saved['checked_at']
     repo = _repository(row['project'], [])
     if saved and repo.get('id') != saved['repository']['id']:

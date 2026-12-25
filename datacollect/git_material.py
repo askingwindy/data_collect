@@ -36,6 +36,42 @@ class ReconstructionMismatch(ValueError):
     """Local Git history cannot uniquely match platform PR commit/file counts."""
 
 
+class RepoOverLimit(ValueError):
+    """Whole repository text exceeds the early byte limit before full assembly."""
+
+
+def repo_early_byte_limit():
+    """Return early UTF-8 text byte cap for whole repos (with 512 KiB safety margin), or None."""
+    raw = os.getenv('DATACOLLECT_REPO_MAX_BYTES', '').strip()
+    if raw:
+        if not raw.isdecimal() or int(raw) < 1:
+            raise ValueError('DATACOLLECT_REPO_MAX_BYTES must be a positive integer')
+        base = int(raw)
+    elif (gate := reference.checks()) is not None:
+        base = int(gate.MAX_RECORD_BYTES)
+    else:
+        return None
+    return base + 512 * 1024
+
+
+def _prescreen_diff_limit(gate):
+    raw = os.getenv('DATACOLLECT_LOCAL_GIT_PRESCREEN_DIFF_LIMIT', '').strip()
+    if raw:
+        return int(raw) if raw.isdecimal() else 0
+    return 64_000 if gate is not None else 0
+
+
+def _prescreen_timeout():
+    raw = os.getenv('DATACOLLECT_LOCAL_GIT_PRESCREEN_TIMEOUT', '').strip()
+    if not raw:
+        return 45.0
+    try:
+        val = float(raw)
+    except ValueError:
+        return 45.0
+    return val if val > 0 else 45.0
+
+
 def resolve_default_head(project, *, timeout=30):
     """Zero-GraphQL default branch HEAD resolution using git ls-remote --symref."""
     name = project_name(project)
@@ -74,6 +110,8 @@ def fetch_codeload_repo(work, project, sha, *, max_compressed_bytes=128 * 1024 *
     gate = reference.checks()
     files, licenses, roots = [], [], set()
     extracted = 0
+    decoded_text_bytes = 0
+    early_limit = repo_early_byte_limit()
     buf = bytearray()
     with (opener or Opener(None)).open(Request(url), timeout=120) as response:
         while chunk := response.read(65536):
@@ -131,6 +169,14 @@ def fetch_codeload_repo(work, project, sha, *, max_compressed_bytes=128 * 1024 *
                         record['text'] = raw.decode('utf-8')
                     except UnicodeDecodeError:
                         record['why'] = 'encoding'
+                    else:
+                        if not is_license and early_limit is not None:
+                            decoded_text_bytes += len(raw)
+                            if decoded_text_bytes > early_limit:
+                                raise RepoOverLimit(
+                                    f'Reference quality: record_too_big '
+                                    f'(early_repo_text_bytes={decoded_text_bytes} > {early_limit})'
+                                )
                 files.append(record)
                 if is_license:
                     licenses.append(record)
@@ -176,7 +222,7 @@ class GitObjects:
         self.remote = f'https://github.com/{project}.git'
         self.fetches = 0
 
-    def git(self, *args, data=None):
+    def git(self, *args, data=None, timeout=1800):
         cmd = ['git', '--literal-pathspecs', *args]
         try:
             # Bound output before materializing a diff or batch of blobs in memory.
@@ -190,16 +236,25 @@ class GitObjects:
                     try:
                         while child.poll() is None:
                             check_bytes(os.fstat(output.fileno()).st_size + os.fstat(errors.fileno()).st_size)
-                            if time.monotonic() - started > 1800:
-                                raise subprocess.TimeoutExpired(cmd, 1800)
+                            if time.monotonic() - started > timeout:
+                                raise subprocess.TimeoutExpired(cmd, timeout)
                             try:
                                 child.wait(timeout=0.02)
                             except subprocess.TimeoutExpired:
                                 pass
                         check_bytes(os.fstat(output.fileno()).st_size + os.fstat(errors.fileno()).st_size)
                     except BaseException:
-                        child.kill()
-                        child.wait()
+                        if child.poll() is None:
+                            try:
+                                child.terminate()
+                                child.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                child.kill()
+                                child.wait()
+                            except OSError:
+                                if child.poll() is None:
+                                    child.kill()
+                                    child.wait()
                         raise
                     output.seek(0)
                     errors.seek(0)
@@ -224,6 +279,14 @@ class GitObjects:
             return None
         return values[0] if len(values) == 1 and len(values[0]) == 40 else None
 
+    def _cleanup_stale_locks(self):
+        for name in ('shallow.lock', 'HEAD.lock', 'packed-refs.lock'):
+            (self.root / name).unlink(missing_ok=True)
+        pack_dir = self.root / 'objects' / 'pack'
+        if pack_dir.is_dir():
+            for tmp in pack_dir.glob('tmp_pack_*'):
+                tmp.unlink(missing_ok=True)
+
     @contextmanager
     def _locked_cache(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -231,9 +294,18 @@ class GitObjects:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not (self.root / 'HEAD').exists():
                 self.git('init', '--bare')
-            yield
+            self._cleanup_stale_locks()
+            failed = False
+            try:
+                yield
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                if failed:
+                    self._cleanup_stale_locks()
 
-    def prefetch(self, numbers, *, head=None):
+    def prefetch(self, numbers, *, head=None, timeout=1800):
         """Warm one repository. Exact commit and parent verification still runs in read()."""
         if not 1 <= len(numbers) <= 100 or any(type(n) is not int or n <= 0 for n in numbers):
             raise ValueError('Expected 1..100 positive PR numbers')
@@ -252,18 +324,18 @@ class GitObjects:
             args = ('fetch', '--no-tags', '--no-auto-gc', '--depth=6', self.remote)
             self.fetches += 1
             try:
-                self.git(*args, *refs)
+                self.git(*args, *refs, timeout=timeout)
             except _MissingPullRef as exc:
                 # One bounded salvage attempt for peers. Preserve the original
                 # failure for the attempt log and normal pinned-object fallback.
                 peers = [ref for ref in refs if ref.partition(':')[0] != '+' + str(exc)]
                 if 0 < len(peers) < len(refs):
                     self.fetches += 1
-                    self.git(*args, *peers)
+                    self.git(*args, *peers, timeout=timeout)
                 raise
             return 1
 
-    def ensure(self, commits):
+    def ensure(self, commits, *, timeout=1800):
         ids = sorted(set(commits))
         if not ids or not all(SHA.fullmatch(oid) for oid in ids):
             raise ValueError('Invalid Git commit id')
@@ -275,7 +347,7 @@ class GitObjects:
                 self.fetches += 1
                 # Advertise local tips during subsequent fetches so the server can omit shared trees.
                 refs = [f'{oid}:refs/cache/{oid}' for oid in missing[i:i + 100]]
-                self.git('fetch', '--no-tags', '--no-auto-gc', '--depth=1', self.remote, *refs)
+                self.git('fetch', '--no-tags', '--no-auto-gc', '--depth=1', self.remote, *refs, timeout=timeout)
 
     def sizes(self, ids):
         if not ids:
@@ -308,8 +380,9 @@ class GitObjects:
             if cursor != len(data):
                 raise ValueError('Unexpected Git batch result')
 
-    def blobs(self, files):
+    def blobs(self, files, *, max_text_bytes=None):
         contents = self._contents([f['blob'] for f in files], 'blob')
+        decoded_bytes = 0
         for entry, raw in zip(files, contents, strict=True):
             if len(raw) != entry['size']:
                 raise ValueError('Git file differs from registered blob or size')
@@ -318,6 +391,13 @@ class GitObjects:
                     entry['why'] = 'binary'
                 else:
                     entry['text'] = raw.decode()
+                    if max_text_bytes is not None and not LICENSE.fullmatch(entry['path'].rsplit('/', 1)[-1]):
+                        decoded_bytes += len(raw)
+                        if decoded_bytes > max_text_bytes:
+                            raise RepoOverLimit(
+                                f'Reference quality: record_too_big '
+                                f'(early_repo_text_bytes={decoded_bytes} > {max_text_bytes})'
+                            )
             except UnicodeDecodeError:
                 entry['why'] = 'encoding'
 
@@ -571,10 +651,10 @@ class GitObjects:
         if type(expected_files) is not int or expected_files < 0 or expected_files > 3000:
             raise ReconstructionMismatch('Unexpected PR changed file count')
         depth = min(expected_commits + 4, 260)
+        need = list(dict.fromkeys((base_oid, head_oid)))
         with self._locked_cache():
             # Reconstruction uses the PR base/head only. The platform's merge
             # commit can be unavailable without affecting either source object.
-            need = list(dict.fromkeys((base_oid, head_oid)))
             known = self.git('cat-file', '--batch-check', data=('\n'.join(need) + '\n').encode())
             missing = [oid for oid, line in zip(need, known.decode().splitlines(), strict=True)
                        if ' commit ' not in line]
@@ -582,11 +662,38 @@ class GitObjects:
                 self.fetches += 1
                 refs = [f'{oid}:refs/cache/{oid}' for oid in missing]
                 self.git('fetch', '--no-tags', '--no-auto-gc', f'--depth={depth}', self.remote, *refs)
+        deepened = len(missing) == len(need)
+
+        def _deepen_once():
+            nonlocal deepened
+            if deepened:
+                return False
+            deepened = True
+            with self._locked_cache():
+                self.fetches += 1
+                refs = [f'{oid}:refs/cache/{oid}' for oid in need]
+                self.git('fetch', '--no-tags', '--no-auto-gc', f'--depth={depth}', self.remote, *refs)
+            return True
+
         try:
             rev_raw = self.git('rev-list', '--reverse', '--topo-order', f'{base_oid}..{head_oid}')
+            shas = [line.decode() for line in rev_raw.splitlines() if line]
         except ValueError as exc:
-            raise ReconstructionMismatch(str(exc)) from exc
-        shas = [line.decode() for line in rev_raw.splitlines() if line]
+            if deepened:
+                raise ReconstructionMismatch(str(exc)) from exc
+            try:
+                _deepen_once()
+                rev_raw = self.git('rev-list', '--reverse', '--topo-order', f'{base_oid}..{head_oid}')
+                shas = [line.decode() for line in rev_raw.splitlines() if line]
+            except (ConnectionError, TimeoutError, ValueError, OSError) as exc2:
+                raise ReconstructionMismatch(str(exc2)) from exc2
+        if (len(shas) != expected_commits or not shas or shas[-1] != head_oid) and not deepened:
+            try:
+                _deepen_once()
+                rev_raw = self.git('rev-list', '--reverse', '--topo-order', f'{base_oid}..{head_oid}')
+                shas = [line.decode() for line in rev_raw.splitlines() if line]
+            except (ConnectionError, TimeoutError, ValueError, OSError):
+                pass
         if len(shas) != expected_commits or not shas or shas[-1] != head_oid:
             raise ReconstructionMismatch(
                 f'Commit chain mismatch: git={len(shas)} expected={expected_commits}')
@@ -600,7 +707,14 @@ class GitObjects:
             diff_raw = self.git('diff', '--name-status', '-z', '--no-renames',
                                 '--ignore-submodules=none', f'{base_oid}...{head_oid}')
         except ValueError as exc:
-            raise ReconstructionMismatch(str(exc)) from exc
+            if deepened:
+                raise ReconstructionMismatch(str(exc)) from exc
+            try:
+                _deepen_once()
+                diff_raw = self.git('diff', '--name-status', '-z', '--no-renames',
+                                    '--ignore-submodules=none', f'{base_oid}...{head_oid}')
+            except (ConnectionError, TimeoutError, ValueError, OSError) as exc2:
+                raise ReconstructionMismatch(str(exc2)) from exc2
         fields = [f.decode('utf-8', errors='replace') for f in diff_raw.split(b'\0') if f]
         if len(fields) % 2:
             raise ReconstructionMismatch('Malformed git diff --name-status output')
@@ -702,7 +816,7 @@ class GitObjects:
                 entry['why'] = 'oversize'
         retained = [e for e in load if 'why' not in e]
         check_bytes(patch_bytes + sum(e['size'] for e in retained))
-        self.blobs(retained)
+        self.blobs(retained, max_text_bytes=repo_early_byte_limit() if targets is None else None)
         if targets is not None:
             for path, status in targets.items():
                 if status == 'deleted':
@@ -777,6 +891,7 @@ class GitObjects:
                 probe_refs.append(head_sha)
         local = self._local_commits(probe_refs)
 
+        prescreen_timeout = _prescreen_timeout()
         need_prefetch = [
             n for n, _, base_sha, head_sha, counts in entries
             if not (base_sha and head_sha)
@@ -785,7 +900,7 @@ class GitObjects:
         ]
         for i in range(0, len(need_prefetch), 100):
             try:
-                self.prefetch(need_prefetch[i:i + 100])
+                self.prefetch(need_prefetch[i:i + 100], timeout=prescreen_timeout)
             except (ConnectionError, TimeoutError, _MissingPullRef, ValueError, OSError):
                 pass
 
@@ -799,7 +914,7 @@ class GitObjects:
         need_ensure = list(dict.fromkeys(need_ensure))
         for i in range(0, len(need_ensure), 100):
             try:
-                self.ensure(need_ensure[i:i + 100])
+                self.ensure(need_ensure[i:i + 100], timeout=prescreen_timeout)
             except (ConnectionError, TimeoutError, ValueError, OSError):
                 pass
 
@@ -956,5 +1071,33 @@ class GitObjects:
                         mode=mode,
                     )
             else:
-                verdicts[n] = dict(reject=False, post_bytes=post_bytes, mode=mode)
+                diff_limit = _prescreen_diff_limit(gate)
+                diff_bytes = None
+                if (diff_limit > 0 and post_bytes <= 72_000 and len(changed) <= 20
+                        and (type(c_issues) is not int or c_issues == 0)):
+                    try:
+                        diff_bytes = len(self.git('diff', '--no-ext-diff', '--no-color', base_oid, head_oid))
+                    except (ValueError, OSError):
+                        diff_bytes = None
+                if diff_bytes is not None and post_bytes + diff_bytes <= diff_limit:
+                    if sampled:
+                        verdicts[n] = dict(
+                            reject=False, audit=True, reason_code='audit',
+                            post_bytes=post_bytes, diff_bytes=diff_bytes, mode=mode,
+                        )
+                    else:
+                        verdicts[n] = dict(
+                            reject=True,
+                            reason_code='too_short',
+                            reason=(f'local_git_prescreen: post_bytes+diff_bytes='
+                                    f'{post_bytes + diff_bytes} <= {diff_limit}'),
+                            post_bytes=post_bytes,
+                            diff_bytes=diff_bytes,
+                            mode=mode,
+                        )
+                else:
+                    verdict = dict(reject=False, post_bytes=post_bytes, mode=mode)
+                    if diff_bytes is not None:
+                        verdict['diff_bytes'] = diff_bytes
+                    verdicts[n] = verdict
         return verdicts

@@ -173,6 +173,8 @@ def _strip_copyright_contact(line):
 def _copyright(line):
     # Do not discard a free-form sentence as part of the holder's name.
     line = _strip_copyright_contact(line)
+    if not _RESTRICTION.search(line):
+        line = re.sub(r'(?:\.?[ \t]+all rights reserved\.?)$', '', line, flags=re.I).strip()
     line = re.sub(r'\b(inc|ltd|corp|co)\.(?=\s+and\b|$)', r'\1', line, flags=re.I)
     if re.search(r'\.\s|\b(?:except|unless|only|under|for|licen[cs]\w*|terms?|conditions?|must|shall|'
                  r'may|not|no|use[sd]?|restrict\w*|grant\w*|permission\w*|(?:re)?distribut\w*|commercial|'
@@ -857,9 +859,18 @@ def _prohibited_terms(body, declaration):
     return bool(PROHIBITED_LICENSE_NAME.search(body))
 
 
+def _short_str(value, limit=120):
+    text = str(value)
+    return text if len(text) <= limit else text[:limit - 3] + '...'
+
+
 def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, scancode_cache=None):
     """Assess one cleaned original. The caller verifies body identity and global duplication."""
     reasons = []
+    diag_conflict_paths = []
+    diag_origin_items = []
+    diag_generated_items = []
+    diag_notice_count = None
     data = parsed if parsed is not None else json.loads(raw)
     included = {part['path'] for part in note['assembly']['parts'] if part['role'] in ('file', 'post-file')}
     files = [f for f in data['files'] if f['path'] in included]
@@ -902,9 +913,13 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     payloads = [(f['path'], f['text']) for f in files if approved.get(f['path']) != f['text']]
     payloads.extend((path, _patch_body(diff, context=True)) for path, diff in patches)
     payloads.extend((path, body) for _, path, body in hunks)
-    if any(LICENSE.fullmatch(PurePosixPath(path).name) for _, path, _ in hunks):
+    review_hunk_lic_paths = sorted({
+        _short_str(path) for _, path, _ in hunks if LICENSE.fullmatch(PurePosixPath(path).name)
+    })[:5]
+    if review_hunk_lic_paths:
         reasons.append('additional_license_review')
-    if _private_key_block(text):
+    private_key_hit = _private_key_block(text)
+    if private_key_hit:
         reasons.append('private_key_block')
     sources = {f['path']: f['text'] for f in files}
     try:
@@ -916,8 +931,14 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             sources[manifest['path']] = manifest['text']
     except (KeyError, TypeError, ValueError):
         reasons.append('source_or_license_boundary')
-    if any(_external_comment(path, body, sources, project=row['project']) for path, body in payloads):
-        reasons.append('unconfirmed_origin_or_third_party')
+    for path, body in payloads:
+        if _external_comment(path, body, sources, project=row['project']):
+            if 'unconfirmed_origin_or_third_party' not in reasons:
+                reasons.append('unconfirmed_origin_or_third_party')
+            if len(diag_origin_items) < 5:
+                diag_origin_items.append({'path': _short_str(path), 'tag': 'external_comment'})
+            else:
+                break
     if any(_no_train_hit(path, body) for path, body in payloads):
         reasons.append('no_training_clause')
     grant_blocks = len(re.findall(rb'(?im)^[ \t]*permission is hereby granted\b', rights))
@@ -1025,6 +1046,9 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
                 reasons.append('prohibited_license')
             if cargo_issue:
                 reasons.append('license_conflict')
+                short_path = _short_str(path)
+                if len(diag_conflict_paths) < 5 and short_path not in diag_conflict_paths:
+                    diag_conflict_paths.append(short_path)
     for path, body, options, no_lic, findings, block, needs_scan, scan_target in payload_plan:
         if no_lic:
             reasons.append('no_license_grant')
@@ -1037,6 +1061,9 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             reasons.append('prohibited_license')
         if findings['conflict']:
             reasons.append('license_conflict')
+            short_path = _short_str(path)
+            if len(diag_conflict_paths) < 5 and short_path not in diag_conflict_paths:
+                diag_conflict_paths.append(short_path)
         selected_options.extend(findings['selected'])
     if family:
         if 'license_conflict' not in reasons and 'prohibited_license' not in reasons and family == 'Apache-2.0':
@@ -1050,6 +1077,7 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             if not any(body.strip() != root_grant and re.search(attribution, body)
                        for body in notices + [body for _, body in payloads]):
                 reasons.append('attribution_missing')
+                diag_notice_count = len(notices)
     if (_restricted_content(text) or _PROHIBITED.search(text)
             or screen(row, text, rights, check_generated=False)):
         reasons.append('restricted_or_prohibited')
@@ -1057,18 +1085,34 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         reasons.append('missing_key_context_review')
     fields = ('project', 'channel', 'native_key', 'url', 'domain', 'type', 'primary_language', 'author')
     documents = [lang for path in sorted(included) if (lang := language_for(path)) in DOCUMENTS]
-    privacy = (find_pii_candidates(text) or _text_contact(text, row['project'])
-               or _residual_mentions(text, note, row['project'], documents)
-               or any(find_pii_candidates(row.get(k)) or _CONTACT.search(row.get(k) or '')
-                      or _ATTRIBUTED.search(row.get(k) or '') for k in fields)
-               or (row.get('author') or '').startswith('@'))
+    text_pii_cats = find_pii_candidates(text)
+    contact_text_hit = bool(_text_contact(text, row['project']))
+    residual_mentions_hit = bool(_residual_mentions(text, note, row['project'], documents))
+    pii_field_names = []
+    field_pii_cats = set()
+    for k in fields:
+        val = row.get(k)
+        cats = find_pii_candidates(val)
+        if cats or _CONTACT.search(val or '') or _ATTRIBUTED.search(val or ''):
+            pii_field_names.append(k)
+            field_pii_cats.update(cats)
+    author_at_hit = bool((row.get('author') or '').startswith('@'))
+    privacy = bool(text_pii_cats or contact_text_hit or residual_mentions_hit or pii_field_names or author_at_hit)
     for file in files:
         path, content = file['path'], file['text']
         reason = path_reason(path)
         if _BUNDLED.search(path.lower()) or reason == 'dependency':
             reasons.append('unconfirmed_origin_or_third_party')
-        if reason or _generated_file(path, content):
+            if len(diag_origin_items) < 5:
+                diag_origin_items.append({'path': _short_str(path), 'tag': 'bundled_or_dependency'})
+        gen_hit = bool(reason) or _generated_file(path, content)
+        if gen_hit:
             reasons.append('generated_or_bundled')
+            if len(diag_generated_items) < 5:
+                diag_generated_items.append({
+                    'path': _short_str(path),
+                    'reason': _short_str(reason or 'generated_header'),
+                })
     if privacy:
         reasons.append('privacy_signal')
     if length_status(row['token_count'] or 0) != 'pending_review':
@@ -1116,7 +1160,55 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     unique_reasons = list(dict.fromkeys(reasons))
     reject_triggers = {'no_training_clause', 'prohibited_license', 'no_license_grant', 'restricted_or_prohibited'}
     disposition = 'pass' if not unique_reasons else ('reject' if reject_triggers.intersection(unique_reasons) else 'review')
-    return dict(passed=not unique_reasons, disposition=disposition, reasons=unique_reasons, license_family=family,
-                license_scope=scope, metrics=metrics,
-                license_reference=reference,
-                license_attachments=sorted(approved) if scope == 'root' else [])
+    result = dict(passed=not unique_reasons, disposition=disposition, reasons=unique_reasons, license_family=family,
+                  license_scope=scope, metrics=metrics,
+                  license_reference=reference,
+                  license_attachments=sorted(approved) if scope == 'root' else [])
+    if unique_reasons:
+        diagnostics = {}
+        if 'additional_license_review' in unique_reasons:
+            entry = {}
+            if additional:
+                entry['additional_paths'] = [_short_str(p) for p in sorted(additional)[:5]]
+            if review_hunk_lic_paths:
+                entry['review_hunk_paths'] = review_hunk_lic_paths[:5]
+            if grant_blocks > 1:
+                entry['grant_blocks'] = grant_blocks
+            if entry:
+                diagnostics['additional_license_review'] = entry
+        if 'license_conflict' in unique_reasons and diag_conflict_paths:
+            diagnostics['license_conflict'] = diag_conflict_paths[:5]
+        if 'license_unconfirmed' in unique_reasons and scancode_info is not None:
+            sc_diag = {}
+            for k in ('status', 'expression', 'reason'):
+                val = scancode_info.get(k)
+                if val is not None:
+                    sc_diag[k] = _short_str(val) if isinstance(val, str) else val
+            if sc_diag:
+                diagnostics['license_unconfirmed'] = sc_diag
+        if 'attribution_missing' in unique_reasons and diag_notice_count is not None:
+            diagnostics['attribution_missing'] = dict(family=family, notice_count=diag_notice_count)
+        if 'unconfirmed_origin_or_third_party' in unique_reasons and diag_origin_items:
+            diagnostics['unconfirmed_origin_or_third_party'] = diag_origin_items[:5]
+        if 'generated_or_bundled' in unique_reasons and diag_generated_items:
+            diagnostics['generated_or_bundled'] = diag_generated_items[:5]
+        if 'privacy_signal' in unique_reasons:
+            p_diag = dict(
+                pii_text=bool(text_pii_cats),
+                contact_text=contact_text_hit,
+                residual_mentions=residual_mentions_hit,
+                pii_fields=bool(pii_field_names),
+                author_at=author_at_hit,
+            )
+            if text_pii_cats:
+                p_diag['pii_categories'] = sorted(_short_str(c) for c in text_pii_cats)[:5]
+            if pii_field_names:
+                p_diag['field_names'] = pii_field_names[:5]
+            if field_pii_cats:
+                p_diag['field_categories'] = sorted(_short_str(c) for c in field_pii_cats)[:5]
+            diagnostics['privacy_signal'] = p_diag
+        if 'private_key_block' in unique_reasons and private_key_hit:
+            diagnostics['private_key_block'] = True
+        if diagnostics:
+            result['diagnostics'] = diagnostics
+    return result

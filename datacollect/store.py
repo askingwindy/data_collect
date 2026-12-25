@@ -528,6 +528,39 @@ class Store:
             if len(hints) < page_size:
                 break
 
+    def _source_pr_yield(self, source_id):
+        row = self.query(
+            "SELECT COUNT(*) AS finished, "
+            "SUM(CASE WHEN status IN ('passed','selected') THEN 1 ELSE 0 END) AS yielded "
+            "FROM data_candidate WHERE source_id=%s AND kind='pr' "
+            "AND status IN ('passed','selected','needs_review','rejected','quality_rejected','duplicate')",
+            (source_id,))[0]
+        return int(row['finished'] or 0), int(row['yielded'] or 0)
+
+    def deprioritize_low_yield_sources(self, *, min_finished=8, delay_seconds=3600):
+        """Push queued 0%-yield PR sources to the back of by_shard_queue without dropping candidates."""
+        if min_finished < 1 or delay_seconds < 1:
+            raise ValueError('min_finished and delay_seconds must be positive integers')
+        rows = self.query(
+            "SELECT c.source_id, COUNT(*) AS finished, "
+            "SUM(CASE WHEN c.status IN ('passed','selected') THEN 1 ELSE 0 END) AS yielded "
+            "FROM data_candidate c JOIN data_source_registry s ON s.source_id=c.source_id "
+            "WHERE c.kind='pr' AND s.queue_state='active' "
+            "AND c.status IN ('passed','selected','needs_review','rejected','quality_rejected','duplicate') "
+            "GROUP BY c.source_id "
+            "HAVING finished >= %s AND yielded = 0",
+            (int(min_finished),))
+        deprioritized = []
+        for row in rows:
+            sid = row['source_id']
+            self.execute(
+                "UPDATE data_source_registry "
+                "SET queue_ready_at=GREATEST(COALESCE(queue_ready_at,NOW(6)),TIMESTAMPADD(SECOND,%s,NOW(6))) "
+                "WHERE source_id=%s AND queue_state='active'",
+                (int(delay_seconds), sid))
+            deprioritized.append(sid)
+        return deprioritized
+
     def _refresh_source(self, source):
         """Recompute the active flag and earliest queued due time under the source row lock.
 
@@ -542,6 +575,14 @@ class Store:
                          'WHERE source_id=%s', (source,))
         else:
             ready = row.get('ready_at')
+            if os.getenv('DATACOLLECT_SOURCE_YIELD_FEEDBACK', '0') == '1':
+                finished, yielded = self._source_pr_yield(source)
+                if finished >= 8 and yielded == 0:
+                    self.execute(
+                        "UPDATE data_source_registry SET queue_state='active',"
+                        "queue_ready_at=GREATEST(COALESCE(%s,NOW(6)),TIMESTAMPADD(SECOND,3600,NOW(6))) "
+                        'WHERE source_id=%s', (ready, source))
+                    return
             self.execute("UPDATE data_source_registry SET queue_state='active',"
                          "queue_ready_at=COALESCE(%s,NOW(6)) WHERE source_id=%s", (ready, source))
 

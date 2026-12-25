@@ -35,8 +35,12 @@ def main():
     parser.add_argument('--sampling-records', help='Human sampling CSV. delivery-verify computes a read-only supplement')
     parser.add_argument('--rows-per-part', type=int, default=1000)
     parser.add_argument('--ids-file', help='JSON array of already registered item IDs; limits delivery scope')
+    parser.add_argument('--auto-mix', type=int,
+                        help='delivery only: auto-select up to N balanced unassigned selected items')
     parser.add_argument('--allow-internal-imbalance', action='store_true',
                         help='delivery only: permit internal trial batches exceeding the 80%% programming language cap')
+    parser.add_argument('--fast', action='store_true',
+                        help='delivery/delivery-verify only: skip redundant Qwen2.5 recount and per-row raw rebuild')
     args = parser.parse_args()
     if args.shard_id is not None:
         if args.shard_id < 1 or args.shard_id > 65535:
@@ -58,12 +62,21 @@ def main():
         parser.error('--sampling-records requires delivery or delivery-verify')
     if args.allow_internal_imbalance and args.command != 'delivery':
         parser.error('--allow-internal-imbalance requires delivery')
+    if args.fast and args.command not in ('delivery', 'delivery-verify'):
+        parser.error('--fast requires delivery or delivery-verify')
+    if args.auto_mix is not None:
+        if args.command != 'delivery':
+            parser.error('--auto-mix requires delivery')
+        if args.auto_mix < 1:
+            parser.error('--auto-mix must be a positive integer')
+        if args.manifest or args.ids_file:
+            parser.error('--auto-mix is mutually exclusive with --manifest and --ids-file')
     if args.continuous and (args.command != 'run' or args.manifest):
         parser.error('--continuous consumes the registered queue only. Register a manifest separately')
     if args.max_batches is not None and (args.command != 'run' or args.manifest or args.continuous or args.max_batches < 1):
         parser.error('run --max-batches requires a positive limit and a previously registered queue, without --manifest or --continuous')
     if not args.manifest and (args.command in ('register', 'export') or
-                              (args.command == 'delivery' and not args.ids_file)):
+                              (args.command == 'delivery' and not args.ids_file and args.auto_mix is None)):
         parser.error('Provide --manifest with registered GitHub repositories or pull requests')
     if args.command in ('export', 'verify') and not args.directory:
         args.directory = str(WORK / 'preview')
@@ -111,9 +124,13 @@ def main():
                 parser.error('delivery/delivery-verify requires --batch')
             counter = CounterTokens(args.tokenizer)
             if args.command == 'delivery-verify':
-                result = verify_delivery(store, args.batch, counter, sampling_records=args.sampling_records)
+                result = verify_delivery(store, args.batch, counter, sampling_records=args.sampling_records,
+                                         fast=True if args.fast else None)
             else:
-                if args.ids_file:
+                if args.auto_mix is not None:
+                    from .delivery import select_balanced_ids
+                    ids = select_balanced_ids(store, args.auto_mix)
+                elif args.ids_file:
                     ids = json.loads(Path(args.ids_file).read_text(encoding='utf-8'))
                     if not isinstance(ids, list) or any(type(i) is not int or i < 1 for i in ids):
                         parser.error('--ids-file must contain a JSON array of positive integer IDs')
@@ -121,7 +138,8 @@ def main():
                     ids = [store.lookup(row) for row in manifest(args.manifest)]
                 result = export_delivery(store, args.batch, ids, args.directory, args.rows_per_part, counter,
                                          sampling_records=args.sampling_records,
-                                         enforce_language_share=not args.allow_internal_imbalance)
+                                         enforce_language_share=not args.allow_internal_imbalance,
+                                         fast=True if args.fast else None)
             print(json.dumps(result, ensure_ascii=False))
             return
         if args.command in ('retry', 'recover'):

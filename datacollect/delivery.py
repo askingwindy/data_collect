@@ -7,6 +7,7 @@ import re
 import tempfile
 from collections import Counter, defaultdict
 from contextlib import nullcontext
+from hashlib import sha256
 from pathlib import Path
 
 from .objects import checked
@@ -60,6 +61,84 @@ def require_language_share(report):
         for lang, detail in sorted(report[key].items()):
             parts.append(f"{label}:{lang}={detail['count']}/{detail['denom']} ({detail['share']:.2%})")
     raise ValueError('Delivery batch exceeds single programming language 80% limit: ' + ', '.join(parts))
+
+
+def select_balanced_ids(store, limit):
+    """Select up to `limit` unassigned, dedup-checked selected item_ids satisfying the 80% cap."""
+    if type(limit) is not int or limit < 1:
+        raise ValueError('Auto-mix limit must be a positive integer')
+    rows = store.query(
+        'SELECT c.item_id, t.text_id, t.primary_language '
+        'FROM data_text t '
+        'JOIN data_candidate c ON c.item_id = t.winner_item_id '
+        "WHERE t.content_status='selected' AND t.batch_id IS NULL "
+        "AND t.dedup_state='checked' AND c.status='selected' "
+        'ORDER BY c.item_id'
+    )
+    blocked = _open_pair_ids(store, [r['text_id'] for r in rows])
+    prog_buckets = defaultdict(list)
+    non_programming = []
+    item_lang = {}
+    for row in rows:
+        if row['text_id'] in blocked:
+            continue
+        item_id = row['item_id']
+        lang = row['primary_language']
+        item_lang[item_id] = lang
+        if language_category(lang) in ('document', 'config'):
+            non_programming.append(item_id)
+        else:
+            prog_buckets[lang].append(item_id)
+
+    selected = []
+    if prog_buckets:
+        if len(prog_buckets) < 2:
+            raise ValueError('Auto-mix delivery requires at least 2 programming languages to satisfy the 80% cap')
+        # Iteratively trim the largest programming language so 5 * max_c <= 4 * total_prog.
+        caps = {lang: len(ids) for lang, ids in prog_buckets.items()}
+        while caps:
+            total_prog = sum(caps.values())
+            max_lang = max(sorted(caps), key=lambda l: caps[l])
+            other_prog = total_prog - caps[max_lang]
+            if 5 * caps[max_lang] <= 4 * total_prog:
+                break
+            caps[max_lang] = 4 * other_prog
+        total_feasible_prog = sum(caps.values())
+        if total_feasible_prog <= limit:
+            for lang in sorted(caps):
+                selected.extend(prog_buckets[lang][:caps[lang]])
+            remaining = limit - len(selected)
+            if remaining > 0:
+                selected.extend(non_programming[:remaining])
+        else:
+            per_lang_cap = (4 * limit) // 5
+            ordered_langs = sorted(prog_buckets)
+            taken = {lang: 0 for lang in ordered_langs}
+            picked = 0
+            while picked < limit:
+                progressed = False
+                for lang in ordered_langs:
+                    if picked >= limit:
+                        break
+                    if taken[lang] < min(caps[lang], per_lang_cap):
+                        taken[lang] += 1
+                        picked += 1
+                        progressed = True
+                if not progressed:
+                    break
+            for lang in ordered_langs:
+                selected.extend(prog_buckets[lang][:taken[lang]])
+            remaining = limit - len(selected)
+            if remaining > 0:
+                selected.extend(non_programming[:remaining])
+    else:
+        selected.extend(non_programming[:limit])
+
+    if not selected:
+        raise ValueError('No qualified unassigned objects available for auto-mix delivery')
+    counts = Counter(item_lang[item_id] for item_id in selected)
+    require_language_share(language_share_report(counts))
+    return sorted(selected)
 
 
 def batch_row(store, name):
@@ -333,8 +412,15 @@ def monitoring_markdown(stats):
         '- 题 7 口径未确认：本节仅作观察披露，不以阈值自动拒收或判退。\n')
 
 
-def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=None):
-    """Validate every physical JSONL row and count its tokens exactly once."""
+def _fast_delivery(fast=None):
+    if fast is not None:
+        return bool(fast)
+    return os.getenv('DATACOLLECT_FAST_DELIVERY', '0') == '1'
+
+
+def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=None, fast=None):
+    """Validate every physical JSONL row and verify token count (recount or SHA-256 bound fast mode)."""
+    is_fast = _fast_delivery(fast)
     inventory = _part_inventory(store, batch['batch_id'])
     if not inventory:
         raise ValueError('Delivery batch has no reserved rows')
@@ -384,10 +470,16 @@ def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=Non
                         or json.dumps(obj['meta'], sort_keys=True) != json.dumps(expected['meta'], sort_keys=True)):
                     raise ValueError(f'Wrong ID/body/meta at {path.name}:{line_no}')
                 text = obj['text']
-                actual = counter.count(text)
-                if actual < 32000 or actual != row['token_count']:
-                    raise ValueError('Final exported token count differs or is short')
-                if copy is not None:
+                if is_fast:
+                    actual = int(row['token_count'])
+                    if (sha256(text.encode('utf-8')).hexdigest() != obj['id']
+                            or obj['meta']['token_count'] != actual or actual < 32000):
+                        raise ValueError('Final exported digest or token count differs or is short')
+                else:
+                    actual = counter.count(text)
+                    if actual < 32000 or actual != row['token_count']:
+                        raise ValueError('Final exported token count differs or is short')
+                if copy is not None and not is_fast:
                     rebuild(store, row, text=text)
                     gate = reference.checks()
                     if gate and (issue := gate.post_reject(obj, min_tok=32000, min_bpt_density=gate.MIN_BPT_DENSITY)):
@@ -575,7 +667,8 @@ def verify_documents(store, batch, stats, dimensions):
         raise ValueError('README differs from the verified batch')
 
 
-def verify_delivery(store, name, counter, check_documents=True, *, sampling_records=None, output_part=None):
+def verify_delivery(store, name, counter, check_documents=True, *, sampling_records=None, output_part=None,
+                    fast=None):
     batch = batch_row(store, name)
     if batch['status'] == 'correction_required':
         raise ValueError('Batch has an outstanding quality correction')
@@ -585,7 +678,7 @@ def verify_delivery(store, name, counter, check_documents=True, *, sampling_reco
             or batch['scope'] != ('simulation' if store.simulation else 'real')):
         raise ValueError('Batch directory or scope differs from the requested environment')
     extra = sampling.Sampling.read(batch, sampling_records) if sampling_records else None
-    stats, dimensions = scan(store, batch, counter, extra=extra, output_part=output_part)
+    stats, dimensions = scan(store, batch, counter, extra=extra, output_part=output_part, fast=fast)
     if check_documents:
         verify_documents(store, batch, stats, dimensions)
     if batch_row(store, name)['status'] != 'internal_verified':
@@ -594,7 +687,7 @@ def verify_delivery(store, name, counter, check_documents=True, *, sampling_reco
 
 
 def export_delivery(store, name, ids, directory, rows_per_part, counter, after_part=None, *,
-                    sampling_records=None, enforce_language_share=True):
+                    sampling_records=None, enforce_language_share=True, fast=None):
     ids = sorted(set(ids))
     if '/' in name:
         raise ValueError('Batch name cannot contain a path')
@@ -632,7 +725,7 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
         if batch['status'] == 'correction_required':
             raise ValueError('Assigned quality decision changed; correction required')
         if batch['status'] == 'internal_verified':
-            return verify_delivery(store, name, counter, sampling_records=sampling_records)
+            return verify_delivery(store, name, counter, sampling_records=sampling_records, fast=fast)
         extra = sampling.Sampling.read(batch, sampling_records) if sampling_records else None
         if batch['status'] == 'planning':
             reserve(store, batch, ids, counter, enforce_language_share=enforce_language_share)
@@ -652,7 +745,7 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
                     store.objects.publish_file(key, Path(stream.name))
             if after_part:
                 after_part(part_no)
-        stats, dimensions = scan(store, batch, counter, extra=extra)
+        stats, dimensions = scan(store, batch, counter, extra=extra, fast=fast)
         if enforce_language_share:
             require_language_share(stats['language_share'])
         documents(store, batch, stats, dimensions)

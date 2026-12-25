@@ -107,9 +107,16 @@ def check_language_compatibility(share_report, verify_stdout):
     )
 
 
-def export(store, batch, parent, first_part=1):
+def export(store, batch, parent, first_part=1, *, fast=False, recount_sample=None, qc_jobs=None):
     if not reference.checks() or first_part < 1:
         raise ValueError('Configure DATACOLLECT_REFERENCE_PACK, QWEN_TOKENIZER and a positive first part')
+    is_fast = bool(fast) or os.getenv('DATACOLLECT_FAST_DELIVERY', '0') == '1'
+    if recount_sample is not None and not (0.0 < recount_sample <= 1.0):
+        raise ValueError('--recount-sample must be in (0, 1]')
+    if qc_jobs is not None and qc_jobs < 1:
+        raise ValueError('--qc-jobs must be a positive integer')
+    effective_sample = recount_sample if recount_sample is not None else (0.05 if is_fast else 1.0)
+    effective_jobs = qc_jobs if qc_jobs is not None else (min(4, os.cpu_count() or 1) if is_fast else None)
     pack = Path(os.environ['DATACOLLECT_REFERENCE_PACK']).resolve()
     tokenizer = os.environ['QWEN_TOKENIZER']
     parent = Path(parent).resolve()
@@ -127,15 +134,23 @@ def export(store, batch, parent, first_part=1):
             parts.append(path)
             return path.open('x', encoding='utf-8', newline='')
 
-        stats = delivery.verify_delivery(store, batch, CounterTokens(tokenizer), output_part=output_part)
+        stats = delivery.verify_delivery(store, batch, CounterTokens(tokenizer), output_part=output_part,
+                                         fast=is_fast)
         # Only an internal trial may have opted out of the batch language limit.
         delivery.require_language_share(stats['language_share'])
         names = documents(folder, parts, stats)
         verify_stdout = ''
-        for script, args in [('lt_qc.py', [folder, '--no-glm', '--exact-n', str(stats['rows']),
-                                           '--qwen-tokenizer', tokenizer]),
+        exact_n = (stats['rows'] if (not is_fast and recount_sample is None)
+                   else min(stats['rows'], max(20, int(stats['rows'] * effective_sample))))
+        qc_args = [folder, '--no-glm', '--exact-n', str(exact_n), '--qwen-tokenizer', tokenizer]
+        if effective_jobs is not None:
+            qc_args.extend(['--jobs', str(effective_jobs)])
+        verify_args = (['--dir', folder, '--recount-sample', str(effective_sample), '--qwen-tokenizer', tokenizer]
+                       if effective_sample < 1.0
+                       else ['--dir', folder, '--recount-all', '--qwen-tokenizer', tokenizer])
+        for script, args in [('lt_qc.py', qc_args),
                              ('finalize.py', [folder]),
-                             ('lt_verify.py', ['--dir', folder, '--recount-all', '--qwen-tokenizer', tokenizer])]:
+                             ('lt_verify.py', verify_args)]:
             proc = subprocess.run([sys.executable, '-B', pack / script, *args],
                                   capture_output=True, text=True)
             if script == 'lt_verify.py':
@@ -174,6 +189,13 @@ if __name__ == '__main__':
     parser.add_argument('--batch', required=True)
     parser.add_argument('--output', required=True, type=Path, help='Parent directory of the new dataset')
     parser.add_argument('--first-part', type=int, default=1)
+    parser.add_argument('--fast', action='store_true',
+                        help='Skip redundant recount/rebuild and sample lt_qc/lt_verify token recounts')
+    parser.add_argument('--recount-sample', type=float, default=None,
+                        help='Sampling rate in (0, 1] for lt_verify.py and lt_qc.py --exact-n')
+    parser.add_argument('--qc-jobs', type=int, default=None,
+                        help='Parallel worker count for lt_qc.py --jobs')
     args = parser.parse_args()
     with closing(Store()) as db:
-        print(export(db, args.batch, args.output, args.first_part))
+        print(export(db, args.batch, args.output, args.first_part,
+                     fast=args.fast, recount_sample=args.recount_sample, qc_jobs=args.qc_jobs))

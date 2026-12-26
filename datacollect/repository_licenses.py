@@ -530,7 +530,7 @@ def _license_lines(text):
 _ATTRIBUTION_TERMS = re.compile(
     r'(?i)\b(?:except|unless|only|under|for|licen[cs]\w*|terms?|conditions?|must|shall|'
     r'may|not|no|use[sd]?|restrict\w*|grant\w*|permission\w*|(?:re)?distribut\w*|'
-    r'commercial|sale|prohibit\w*|forbid\w*|requir\w*|fees?|payments?)\b|'
+    r'commercial|sale|additional|extra|obligations?|apply|private|prohibit\w*|forbid\w*|requir\w*|fees?|payments?)\b|'
     r'禁止|商业|付费|仅限|不得|限制|协议|条款|许可')
 
 
@@ -544,7 +544,10 @@ def _attribution_holder(line):
         return None
     holder = match[1].strip().rstrip('.')
     holder = re.sub(r'(?i)\b(inc|ltd|corp|co)\.(?=\s+and\b|$)', r'\1', holder)
-    if (not holder or _ATTRIBUTION_TERMS.search(holder)
+    holder = re.sub(r'(?i)(?<![\w.])([a-z])\.(?= +[a-z\u00c0-\u024f])', r'\1', holder)
+    # An unindented/wrapped operative copyright clause is not a holder.
+    if (not holder or re.search(r'(?i)\b(?:notice|license|licence|statement)\b', holder)
+            or _ATTRIBUTION_TERMS.search(holder)
             or ';' in holder or re.search(r'\.[ \t]+', holder)):
         return None
     return holder
@@ -658,9 +661,19 @@ def _scancode_result(payload, digest, rights_bytes):
                 # Some text rules end mid-sentence (observed in BSD fragments).
                 # For these suspicious/incomplete matches only, verify against
                 # the full standard text; do not make this a blanket variant gate.
-                if not ids or any(not complete_licenses.get(_spdx_key(identifier))
-                                  or words != _license_words(complete_licenses[_spdx_key(identifier)])
-                                  for identifier in ids):
+                def complete_words(identifier):
+                    reference = complete_licenses.get(_spdx_key(identifier))
+                    if not reference:
+                        return False
+                    reference_words = _license_words(reference)
+                    if words == reference_words:
+                        return True
+                    # Apache's application appendix is illustrative. All nine
+                    # operative sections must still match the complete reference.
+                    return (identifier == 'Apache-2.0' and match['match_coverage'] == 100
+                            and words == reference_words.partition(
+                                ' appendix how to apply the apache license to your work')[0])
+                if not ids or not all(map(complete_words, ids)):
                     return result('defer', expr, ev, 'scancode_incomplete_license_text')
             grants.append(dict(start_line=start, end_line=end, rule_identifier=match['rule_identifier']))
             evidenced.update(ids)

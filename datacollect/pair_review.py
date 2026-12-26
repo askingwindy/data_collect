@@ -9,7 +9,7 @@ import pymysql
 
 from .objects import pair_key, text_key
 from .store import TaskOwnershipError
-from .signatures import direct_decisions, exempt_group, overlap
+from .signatures import direct_decisions, exempt_group, overlap, pair_disposition
 
 
 def _is_lock_retryable(exc):
@@ -253,7 +253,12 @@ def _whole_pair(store, task, left, right):
     """Apply the two-line rule to material-bound pairs and retain replayable evidence."""
     a, b = task['text_id_a'], task['text_id_b']
     metrics = overlap(left, right)
-    proof = dict(mode='whole_text', full_metrics=metrics, snippets=context_snippets(left, right))
+    from .dedup import _sources
+    aliases = _sources(store, (a, b))
+    relation = pair_disposition(metrics, (aliases[a], aliases[b]), exact=left == right)
+    proof = dict(mode='whole_text', full_metrics=metrics, snippets=context_snippets(left, right),
+                 relation=relation, automatic_duplicate=relation == 'duplicate',
+                 source_aliases=[aliases[a], aliases[b]])
     record = dict(ids=[a, b], sha256=[task['sha_a'].hex(), task['sha_b'].hex()], differences=proof)
     raw = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
     digest = sha256(raw).digest()
@@ -266,10 +271,12 @@ def _whole_pair(store, task, left, right):
             require_current(store, task)
             from .dedup import _sources
             aliases = _sources(store, (a, b))
-            exempt = exempt_group((aliases[a], aliases[b]))
-            duplicate = bool(metrics['duplicate'] and not exempt)
+            current_relation = pair_disposition(metrics, (aliases[a], aliases[b]), exact=left == right)
+            if current_relation != relation:
+                raise InvalidBody('Pair identity scope changed while comparing')
+            duplicate = relation == 'duplicate'
             status = 'verified' if duplicate else 'done'
-            decision = ('same_project_pr' if exempt else 'independent') if not duplicate else None
+            decision = ('same_project_pr' if relation == 'same_project_pr' else 'independent') if not duplicate else None
             store.execute(
                 'UPDATE data_pair_review_task SET evidence_key=%s,evidence_sha256=%s,status=%s,'
                 'decision=%s,jaccard=%s,containment=%s,lease_until=NULL WHERE task_id=%s',
@@ -282,7 +289,8 @@ def _whole_pair(store, task, left, right):
                                      (task['task_id'],))[0]['status']
             return status, decision or 'duplicate', rejected
     status, decision, rejected = _with_deadlock_retry(_commit)
-    return dict(status=status, decision=decision, whole_text=metrics, rejected=rejected)
+    return dict(status=status, decision=decision, whole_text=metrics, rejected=rejected,
+                relation=relation, automatic_duplicate=relation == 'duplicate')
 
 
 def verify_one(store, worker, lease_seconds=600):

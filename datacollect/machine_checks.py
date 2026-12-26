@@ -8,6 +8,7 @@ import posixpath
 from pathlib import PurePosixPath
 import re
 import tomllib
+from urllib.parse import urlsplit
 
 from .assembly import review_hunk_allowed
 from .git_material import LICENSE
@@ -97,6 +98,17 @@ def _scope(row, rights, data, paths, proof, grant, approved, additional=None):
             if entry.get('mode') == '120000':
                 approved[path] = body
             continue
+        # A fixed-commit, complete standard grant may independently cover a
+        # module with its own holder/year. Keep that actual notice as an
+        # attachment; a matching family name alone is never enough evidence.
+        root_family = _family(rights)
+        if (entry.get('mode') in ('100644', '100755')
+                and entry.get('blob') == _blob(body.encode())
+                and root_family and _family(body.encode()) == root_family
+                and (root_family != 'Apache-2.0' or
+                     _apache_attribution_relation(root, body) in ('same', 'different'))):
+            approved[path] = body
+            continue
         if dual and body in (inventory.get('LICENSE-MIT'), inventory.get('LICENSE-APACHE')):
             approved[path] = body
             continue
@@ -138,6 +150,29 @@ _NO_TRAIN = re.compile(
     r'(?:禁止|不得|严禁|不允许)(?:将(?:本|此)?(?:项目|代码|软件|仓库|内容|数据)?)?'
     r'(?:用于)?.{0,12}(?:人工智能|AI|大?模型|语言模型|机器学习|深度学习)(?:的)?(?:训练|微调|预训练|学习)|'
     r'(?:禁止|不得|严禁|不允许)(?:AI|人工智能|大?模型|模型)(?:训练|微调))')
+_TRAIN_VERB = r'(?:train(?:ing|ed)?|pre[- ]?train(?:ing|ed)?|fine[- ]?tun(?:e[ds]?|ing))'
+_TRAIN_TARGET = r'(?:artificial intelligence|machine learning|AI|ML|LLMs?|neural|foundation|language|models?)'
+_TRAIN_ACTION = (r'(?:' + _TRAIN_VERB + r'\b[^.!?\n]{0,70}\b' + _TRAIN_TARGET
+                 + r'|' + _TRAIN_TARGET + r'\b[^.!?\n]{0,45}\b' + _TRAIN_VERB
+                 + r'|(?:training|pre[- ]?training|fine[- ]?tuning)\s+(?:data|datasets?|corpus|corpora))')
+_NO_TRAIN_VARIANTS = re.compile(
+    r'(?i)(?:\b(?:do\s+not|must\s+not|shall\s+not|may\s+not|cannot|can\s+not|'
+    r'not\s+(?:permitted|allowed|authorized|licensed)|prohibit(?:s|ed)?|forbid(?:s|den)?|'
+    r'not\s+to\s+be\s+used|not\s+for)\b[^.!?\n]{0,180}\b' + _TRAIN_ACTION + r'\b|'
+    r'\bno\s+' + _TRAIN_ACTION + r'\b|'
+    r'\b' + _TRAIN_ACTION + r'\b[^.!?\n]{0,100}\b(?:is\s+)?(?:prohibited|forbidden|'
+    r'not\s+(?:permitted|allowed|authorized)|must\s+not|may\s+not)\b|'
+    r'\b' + _TRAIN_TARGET + r'\b[^.!?\n]{0,60}\b(?:must|may|shall|can)\s+not\b'
+    r'[^.!?\n]{0,40}\b' + _TRAIN_VERB + r'\b|'
+    r'(?:禁止|不得|严禁|不允许|不可|不能|未经许可不得)[^。！？\n]{0,100}'
+    r'(?:训练|微调|预训练)[^。！？\n]{0,35}(?:模型|人工智能|机器学习|AI|LLM)|'
+    r'(?:用于|用作|供)[^。！？\n]{0,50}(?:模型|人工智能|机器学习|AI|LLM)[^。！？\n]{0,25}'
+    r'(?:训练|微调|预训练)[^。！？\n]{0,35}(?:禁止|不允许|不可|不予授权))')
+
+
+def _training_clause(text):
+    text = ' '.join(text.split())
+    return bool(_NO_TRAIN.search(text) or _NO_TRAIN_VARIANTS.search(text))
 _EXAMPLE_LINE = re.compile(
     r'(?i)(?:\b(?:for example|e\.g\.|such as|unlike|compared? (?:with|to)|instead of|versus|vs\.?|'
     r'reject(?:ed)? (?:if|when)|detect(?:s|ing)?|fixture|mock)\b|例如|示例|举例|对照|比如|不同于)')
@@ -158,6 +193,27 @@ def _apache_template(body):
             .replace('copyright {yyyy} {name of copyright owner}', 'copyright [yyyy] [name of copyright owner]'))
 
 
+def _apache_attribution_relation(root, component):
+    """Describe complete standard Apache copies for review; never establish scope."""
+    statements = []
+    for body in (root, component):
+        _, marker, appendix = body.partition('APPENDIX: How to apply the Apache License to your work.')
+        if not marker:
+            return 'unconfirmed'
+        # Standard clauses and appendix instructions also contain "copyright".
+        # Use the same standalone, capitalized slot as the complete-template recognizer.
+        lines = [' '.join(match[1].split()) for match in re.finditer(
+            r'(?m)^[ \t]*(Copyright [^\r\n]+?)[ \t]*\r?$', appendix)]
+        if not lines or any(re.search(r'(?i)[\[{](?:yyyy|name of copyright owner)[\]}]', line)
+                            for line in lines):
+            return 'template_or_missing'
+        if not all(_copyright(line.lower()) for line in lines):
+            return 'unconfirmed'
+        statements.append(lines)
+    # Fold whitespace only: years, holder spelling/case and punctuation remain evidence.
+    return 'same' if statements[0] == statements[1] else 'different'
+
+
 def _strip_copyright_contact(line):
     # Remove only valid inline emails or URL references while leaving holder text intact.
     cleaned = re.sub(r' \(https?://[\w.-]+/[\w./-]+\)', '', line)
@@ -176,9 +232,11 @@ def _copyright(line):
     if not _RESTRICTION.search(line):
         line = re.sub(r'(?:\.?[ \t]+all rights reserved\.?)$', '', line, flags=re.I).strip()
     line = re.sub(r'\b(inc|ltd|corp|co)\.(?=\s+and\b|$)', r'\1', line, flags=re.I)
+    # A single-letter initial between name tokens is attribution punctuation.
+    line = re.sub(r'(?i)(?<![\w.])([a-z])\.(?= +[a-z\u00c0-\u024f])', r'\1', line)
     if re.search(r'\.\s|\b(?:except|unless|only|under|for|licen[cs]\w*|terms?|conditions?|must|shall|'
                  r'may|not|no|use[sd]?|restrict\w*|grant\w*|permission\w*|(?:re)?distribut\w*|commercial|'
-                 r'sale|prohibit\w*|forbid\w*|requir\w*|fees?|payments?|[al]?gpl\w*|bsd|apache|mit)\b|'
+                 r'sale|additional|extra|obligations?|apply|private|prohibit\w*|forbid\w*|requir\w*|fees?|payments?|[al]?gpl\w*|bsd|apache|mit)\b|'
                  r'禁止|商业|付费|仅限|不得|限制|协议|条款|许可', line):
         return False
     # Allow ASCII, accented Latin, and CJK copyright holder names; require an explicit holder after prefix.
@@ -191,6 +249,30 @@ def _copyright(line):
     ) is not None
 
 
+_ORGANIZATION_NAME = re.compile(
+    r"(?:Ministry|Department|Agency|Bureau|Office|Council|University|Institute|Association) of "
+    r"[A-Z][A-Za-z]*(?: (?:[A-Z][A-Za-z]*|and|the)){0,2}"
+    r"|[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*){0,2} "
+    r"(?:Foundation|Corporation|Company|University|Institute|Association|Council|Organization|Organisation)")
+# These clause words are not covered by _copyright's existing restriction check.
+_ORGANIZATION_CLAUSE = re.compile(r'(?i)\b(?:additional|extra|legal|purposes?|rights?|private|is|are|has|have|'
+                                  r'owns?|retains?|keeps?)\b')
+
+
+def _mit_organization_qualifier(line):
+    """Normalize only a terminal, title-style institutional name for MIT matching."""
+    match = re.fullmatch(r'(.+) \(([^()]+)\)', line)
+    if not match:
+        return line
+    holder, organization = match.groups()
+    if (not _ORGANIZATION_NAME.fullmatch(organization)
+            or _ORGANIZATION_CLAUSE.search(organization)):
+        return line
+    normalized = holder + ' ' + organization
+    # Every name word stays visible to the existing restriction/holder checks.
+    return normalized if _copyright(normalized.lower()) else line
+
+
 def _family(rights):
     declared = None
     try:
@@ -198,10 +280,14 @@ def _family(rights):
     except UnicodeDecodeError:
         return None
     declaration = original.lower()
-    start = re.search(r'(?m)^[ \t]*(?:permission is hereby granted|permission to use, copy|redistribution and use in source)', declaration)
+    start = re.search(r'(?im)^[ \t]*(?:permission is hereby granted|permission to use, copy|redistribution and use in source)', original)
     if start:
-        prefix = declaration[:start.start()].strip()
+        prefix = original[:start.start()].strip()
+        grant_text = original[start.start():].lower()
         lines = [line.strip() for line in prefix.splitlines() if line.strip()]
+        if grant_text.startswith('permission is hereby granted'):
+            lines = [_mit_organization_qualifier(line) for line in lines]
+        lines = [line.lower() for line in lines]
         title = (r'(?:the )?mit license(?: \(mit\))?|isc license|'
                  r'(?:the )?bsd [23]-clause (?:"simplified" |"new" or "revised" )?license')
         if lines and re.fullmatch(title, lines[0]):
@@ -217,7 +303,7 @@ def _family(rights):
                         r'( and individual contributors\.)$', r'\1-\2\3', line) for line in lines]
         if _RESTRICTION.search(prefix) or not lines or not all(map(_copyright, lines)):
             return None
-        declaration = declaration[start.start():]
+        declaration = grant_text
         if declaration.startswith('redistribution and use in source'):
             # Unordered BSD clauses carry exactly the same obligations. Number
             # only actual list items; the complete grant still has to match.
@@ -394,10 +480,13 @@ def _active_lines(text, *, prose=False, path=None):
 
 
 def _no_train_hit(path, body):
-    if not _NO_TRAIN.search(body):
+    if not _training_clause(' '.join(body.split())):
         return False
     prose = bool(path) and (language_for(path) in DOCUMENTS or bool(LICENSE.fullmatch(PurePosixPath(path).name)))
-    return any(_NO_TRAIN.search(line) for line in _active_lines(body, prose=prose, path=path))
+    lines = list(_active_lines(body, prose=prose, path=path))
+    # Comment/prose wrapping must not split an operative declaration. Do not
+    # bridge paragraph boundaries, examples or complete sentence terminators.
+    return any(_training_clause(' '.join(lines[i:i + 3])) for i in range(len(lines)))
 
 
 _WRAPPED_DUAL_GRANT = re.compile(
@@ -406,10 +495,21 @@ _WRAPPED_DUAL_GRANT = re.compile(
     r'<LICENSE-MIT or https?://opensource\.org/licenses/MIT>, at your '
     r'option\. This file may not be copied, modified, or distributed '
     r'except according to those terms\.')
+_APACHE_SOURCE_NOTICE = re.compile(
+    r'(?m)^' + r'\s+'.join(map(re.escape, (
+        'Licensed under the Apache License, Version 2.0 (the "License"); '
+        'you may not use this file except in compliance with the License. '
+        'You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 '
+        'Unless required by applicable law or agreed to in writing, software '
+        'distributed under the License is distributed on an "AS IS" BASIS, '
+        'WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. '
+        'See the License for the specific language governing permissions and limitations under the License.'
+    ).split())).replace('http://', 'https?://').replace(r'"\);', r'"\);?').replace('BASIS,', 'BASIS,?') + r'[ \t]*$')
 _SPDX_LINE = re.compile(r'(?i)SPDX-License-Identifier:[ \t]*([^\n]*)')
 _ORDINARY_COLON_DECL = re.compile(r'(?i)^licen[cs]e\s*[:：]')
 _CONFLICT_LINE = re.compile(
     r'(?i)^(?:permission to use, copy|permission is hereby granted|'
+    r'additional (?:licen[cs]e )?terms|'
     r'redistribution and use in source|keep this notice in all copies|'
     r'see licen[cs]es?/[^\s]+|gnu (?:lesser |affero )?general public license|'
     r'mozilla public license)\b')
@@ -459,7 +559,27 @@ def _license_findings(path, text, family, *, prose=False, root_license=None):
             if families and not {opt.lower() for opt in ev['selected']} <= family_keys:
                 conflict = True
 
+    # Only an entire standard comment (plus ordinary copyright lines) qualifies.
+    # Additional or unknown text in that comment keeps the existing scan path.
+    if family == 'Apache-2.0':
+        def standard_apache_comment(match):
+            if 'Licensed under the Apache License' not in match[0]:
+                return match[0]
+            content = _active_lines(match[0], prose=prose, path=path)
+            notice = '\n'.join(line for line in content if line and not _copyright(line))
+            return '' if _APACHE_SOURCE_NOTICE.fullmatch(notice) else match[0]
+        text = re.sub(r'(?ms)^[ \t]*/\*.*?\*/', standard_apache_comment, text)
     lines = list(_active_lines(text, prose=prose, path=path))
+    # Consume only a complete standard notice, across source-comment wrapping.
+    # Stop exactly at its final sentence so adjacent declarations remain active.
+    if family == 'Apache-2.0':
+        for begin, line in enumerate(lines):
+            if not line.startswith('Licensed under the Apache License'):
+                continue
+            for end in range(begin + 1, len(lines) + 1):
+                if _APACHE_SOURCE_NOTICE.fullmatch(' '.join(lines[begin:end])):
+                    lines[begin:end] = [''] * (end - begin)
+                    break
     # A common Rust source header wraps an explicit OR grant over five lines.
     # Consume only that complete form, leaving adjacent provenance and additional
     # declarations visible to the other checks.
@@ -633,9 +753,35 @@ def _restricted_content(text):
         start = text.rfind('\n', 0, hit.start()) + 1
         end = text.find('\n', hit.end())
         line = text[start:end if end != -1 else len(text)]
+        if hit[0].lower() == 'confidential':
+            # Confirm technical meaning locally. Unknown confidentiality notices
+            # retain review rather than relying on an ever-growing list of
+            # company/label spellings to recognize actual source restrictions.
+            restrictive = re.search(
+                r'(?i)\b(?:copyright|proprietary|source\s+code|this\s+(?:source|code|software|file)|'
+                r'information\s+of|internal\s+(?:use\s+)?only|not\s+for\s+(?:re)?distribution|'
+                r'do\s+not\s+(?:re)?distribute)\b', line)
+            technology = (
+                re.search(r'(?i)\bconfidential\s+computing\b', line)
+                or (re.search(r'(?i)\bconfidential\s+clients?\b', line)
+                    and re.search(r'(?i)\boauth|openid|client\s+authentication\b', line))
+                or re.search(r'(?i)\b(?:mark|label|flag|classify)\b[^.\n]{0,60}'
+                             r'\b(?:documents?|data|records?)\b[^.\n]{0,35}\bas\s+confidential\b', line)
+                or re.fullmatch(r'\s*confidential\s*=\s*(?:request\.[A-Za-z_]\w*\(\)|true|false|True|False);?\s*', line)
+            )
+            if technology and not restrictive:
+                continue
         if re.fullmatch(r'[+-]?[ \t]*:param _\w+: Do not use\. For internal use only\.(?: Use)?', line):
             continue
         if re.fullmatch(r'[+-]?[ \t]*[1-5]\d\d: "[A-Za-z ]+",\s*# proprietary MS extension', line):
+            continue
+        if (hit[0].lower() == 'proprietary'
+                and re.match(r'proprietary (?:DNS |(?:[A-Z][a-z]+(?:-[A-Z][a-z]+)? )?'
+                             r'[A-Z][A-Z0-9-]{1,15}(?: \([A-Z][A-Z0-9-]{1,15}\))? )?record types?\b',
+                             text[hit.start():end if end != -1 else len(text)])
+                and re.search(r'(?i)\b(?:DNS|CNAME|ALIAS|ANAME|RRtypes?)\b', line)
+                and not re.search(r'(?i)\b(?:licen[cs]e|terms|copyright|confidential|'
+                                  r'not for|only|must|shall|restrict\w*|redistribut\w*|permission)\b', line)):
             continue
         # A documented application of capture protection, not a distribution condition.
         if (hit[0] == 'Confidential' and text.startswith(' documents\n', hit.end())
@@ -647,11 +793,49 @@ def _restricted_content(text):
     return False
 
 
-def _text_contact(text, project):
+
+_SUPPORT_LINK = re.compile(r'\[contact (?P<brand>[A-Za-z0-9][A-Za-z0-9 -]{0,60}) support\]'
+                           r'\((?P<url>https://[^\s()<>]+)\)', re.I)
+
+
+def _organization_support_link(line, offset, project, owner_type):
+    if (owner_type != 'Organization' or _CREDIT.search(line)
+            or re.search(r'(?i)\b(?:employee|staff|personal|person)\b', line)
+            or find_pii_candidates(line) or '@' in line or 'ANON_EMAIL_' in line
+            or len(re.findall(r'https?://', line)) != 1):
+        return False
+    link = _SUPPORT_LINK.search(line)
+    if not link or link.start() + 1 < offset:
+        return False
+    owner = _norm_slug(project.split('/')[0])
+    if any(_norm_slug(name) != owner and _is_person_name(name) for name in re.findall(
+            r'\b[A-Z][a-z]+(?: [A-Z][a-z]+){1,2}\b', line[:link.start()] + line[link.end():])):
+        return False
+    try:
+        url = urlsplit(link['url'])
+        host = (url.hostname or '').lower()
+    except ValueError:
+        return False
+    labels = host.split('.')
+    root_labels = 3 if len(labels) > 2 and labels[-2] in _MULTI_PART_SLD and len(labels[-1]) == 2 else 2
+    prefix = labels[:-root_labels]
+    return bool(owner and _norm_slug(link['brand']) == owner and _norm_slug(_registrable_label(host)) == owner
+                and prefix in ([], ['www'], ['support'], ['help'])
+                and not re.search(r'(?:^|\.)(?:github|gitlab|twitter|x|linkedin)\.com$|^t\.me$', host)
+                and url.netloc.lower() == host
+                and not (url.username or url.password or url.query or url.fragment)
+                and re.fullmatch(r'/(?:support|help)(?:/s)?/?', url.path))
+
+
+def _text_contact(text, project, *, owner_type=None):
     """Require supporting syntax in the final body. Metadata stays on the stricter check."""
     for hit in _CONTACT.finditer(text):
         start = hit.start()
         prefix = text[text.rfind('\n', 0, start) + 1:start]
+        end = text.find('\n', hit.end())
+        line = prefix + text[start:end if end != -1 else len(text)]
+        if _organization_support_link(line, len(prefix), project, owner_type):
+            continue
         if hit[0].endswith('/intent'):
             from .source_filter import anonymous_share, share_links
             end = text.find('\n', start)
@@ -795,12 +979,14 @@ def _padding(body):
     return max((len(line) * (n - 1) for line, n in lines.items() if n >= 3), default=0)
 
 
-def _residual_mentions(text, note, project, documents):
+def _residual_mentions(text, note, project, documents, data=None):
     # Check the actual final prose, not the unredacted original or the surrounding code fence.
     spans = note.get('document_spans', [])
     if note.get('mention_review_required') or len(spans) != len(documents):
         return True
     mentions, cursor = Mentions(project), 0
+    if data is not None:
+        mentions.learn_sources(data)
     for match in _COMMENT_ACCOUNT.finditer(text):
         # A commented Python example must include its function on the same diff side.
         if _TEMPLATE_DECORATOR.match(text, match.start()):
@@ -820,6 +1006,10 @@ def _residual_mentions(text, note, project, documents):
         return True
     for part in (note.get('assembly') or {}).get('parts') or []:
         if part.get('desc') and find_residual_author_names(part['desc']):
+            return True
+    for begin, end, language in note.get('code_spans', []):
+        if not 0 <= begin < end <= len(text) or find_residual_author_names(
+                text[begin:end], code_language=language):
             return True
     return False
 
@@ -935,7 +1125,7 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     diag_conflict_paths = []
     diag_origin_items = []
     diag_generated_items = []
-    diag_notice_count = None
+    apache_attribution = None
     data = parsed if parsed is not None else json.loads(raw)
     included = {part['path'] for part in note['assembly']['parts'] if part['role'] in ('file', 'post-file')}
     files = [f for f in data['files'] if f['path'] in included]
@@ -957,7 +1147,8 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         scope = None
     if not scope:
         reasons.append('source_or_license_boundary')
-    family = grant.family if grant and scope == 'root' else _family(rights)
+    root_template_family = None if grant and scope == 'root' else _family(rights)
+    family = grant.family if grant and scope == 'root' else root_template_family
     if scope == 'root' and {'LICENSE-MIT', 'LICENSE-APACHE'} <= approved.keys():
         family = 'Apache-2.0 OR MIT'
     scancode_info = None
@@ -965,7 +1156,7 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     scan_options = dict(cache_dir=scancode_cache, runner=scancode_runner)
     rights_text = rights.decode('utf-8-sig', errors='ignore')
     declaration = _root_declaration(rights_text) if not family else None
-    if _NO_TRAIN.search(rights_text):
+    if _training_clause(rights_text):
         reasons.append('no_training_clause')
     if declaration and declaration['status'] == 'allow':
         family = declaration['normalized']
@@ -1041,8 +1232,17 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         reasons.append('additional_license_review')
     witness = proof['license_path'] if scope == 'root' else None
 
+    # This assessment owns these results, including transient failures. Later
+    # assessments retry failures; the persistent scanner cache stays evidence-only.
+    component_results = {}
+
+    def component_result(raw_bytes):
+        if raw_bytes not in component_results:
+            component_results[raw_bytes] = scan_component(raw_bytes, **scan_options)
+        return component_results[raw_bytes]
+
     def scan_extra(path, body):
-        info = scan_component(body.encode(), **scan_options)
+        info = component_result(body.encode())
         supplemental.append(dict(path=path, **{k: info[k] for k in (
             'status', 'expression', 'reason', 'sha256', 'matched_grants') if info.get(k) is not None}))
         if info['status'] == 'block':
@@ -1053,8 +1253,13 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     # can pre-warm independent single-file ScanCode calls in parallel when
     # talking to a shared --scancode-server socket.
     additional_to_scan = []
-    for path, body in additional.items():
-        if not _family(body.encode()):
+    # Reuse this item's complete-template matches across paths and the evidence pass.
+    additional_templates = {}
+    for body in additional.values():
+        if body in additional_templates:
+            continue
+        additional_templates[body] = _family(body.encode())
+        if not additional_templates[body]:
             additional_to_scan.append(body.encode())
     payload_plan = []
     payload_to_scan = []
@@ -1087,21 +1292,25 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             unique_targets = list(dict.fromkeys(additional_to_scan + payload_to_scan))
             if len(unique_targets) > 1:
                 with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_targets))) as pool:
-                    list(pool.map(lambda raw_bytes: scan_component(raw_bytes, **scan_options), unique_targets))
+                    results = pool.map(lambda raw_bytes: scan_component(raw_bytes, **scan_options), unique_targets)
+                    component_results.update(zip(unique_targets, results))
 
     identified = {}
+    apache_attribution_reviews = Counter()
     for path, body in additional.items():
-        if _NO_TRAIN.search(body):
+        if _training_clause(body):
             reasons.append('no_training_clause')
         if _NO_LICENSE.search(body):
             reasons.append('no_license_grant')
         extra = _root_declaration(body)
         if _prohibited_terms(body, extra):
             reasons.append('prohibited_license')
-        # The exact complete template and its attribution have already been
-        # verified. Independent subtree applicability remains unresolved in scope.
-        if known := _family(body.encode()):
+        # Recognizing a complete standard grant does not establish matching
+        # attribution or independent subtree applicability.
+        if known := additional_templates[body]:
             identified[path] = dict(expression=known, sha256=sha256(body.encode()).hexdigest())
+            if known == root_template_family == 'Apache-2.0':
+                apache_attribution_reviews[_apache_attribution_relation(rights_text, body)] += 1
         else:
             scan_extra(path, body)
     for path, body in sources.items():
@@ -1139,10 +1348,12 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             attribution = (r'(?im)^[ \t]*(?:[#/*-][ \t]*)*copyright[ \t]+'
                            r'(?![^\n]*[\[{](?:yyyy|name of copyright owner)[\]}])[^\n]*\w')
             root_grant = rights.decode('utf-8-sig').strip()
-            if not any(body.strip() != root_grant and re.search(attribution, body)
-                       for body in notices + [body for _, body in payloads]):
-                reasons.append('attribution_missing')
-                diag_notice_count = len(notices)
+            # The whitelist requires a verified applicable grant, not creation of
+            # a copyright statement absent from the source. Existing statements
+            # and NOTICE evidence remain subject to scope, retention and privacy checks.
+            apache_attribution = dict(notice_count=len(notices), independent_copyright=any(
+                body.strip() != root_grant and re.search(attribution, body)
+                for body in notices + [body for _, body in payloads]))
     if (_restricted_content(text) or _PROHIBITED.search(text)
             or screen(row, text, rights, check_generated=False)):
         reasons.append('restricted_or_prohibited')
@@ -1151,8 +1362,8 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     fields = ('project', 'channel', 'native_key', 'url', 'domain', 'type', 'primary_language', 'author')
     documents = [lang for path in sorted(included) if (lang := language_for(path)) in DOCUMENTS]
     text_pii_cats = find_pii_candidates(text)
-    contact_text_hit = bool(_text_contact(text, row['project']))
-    residual_mentions_hit = bool(_residual_mentions(text, note, row['project'], documents))
+    contact_text_hit = bool(_text_contact(text, row['project'], owner_type=data.get('owner_type')))
+    residual_mentions_hit = bool(_residual_mentions(text, note, row['project'], documents, data))
     pii_field_names = []
     field_pii_cats = set()
     for k in fields:
@@ -1191,6 +1402,8 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         reasons.append('repeated_padding')
     metrics = dict(retained_files=len(files), review_hunks=len(hunks),
                    discussion_hunks=sum((sha, path) not in retained for sha, path, _ in hunks))
+    if apache_attribution is not None:
+        metrics['apache_attribution'] = apache_attribution
     if row.get('kind') == 'pr' and len(files) < 2:
         metrics['single_or_zero_post_file_review'] = True
     if scancode_info is not None:
@@ -1239,6 +1452,8 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
                 entry['review_hunk_paths'] = review_hunk_lic_paths[:5]
             if grant_blocks > 1:
                 entry['grant_blocks'] = grant_blocks
+            if apache_attribution_reviews:
+                entry['standard_apache_attribution'] = dict(apache_attribution_reviews)
             if entry:
                 diagnostics['additional_license_review'] = entry
         if 'license_conflict' in unique_reasons and diag_conflict_paths:
@@ -1251,8 +1466,6 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
                     sc_diag[k] = _short_str(val) if isinstance(val, str) else val
             if sc_diag:
                 diagnostics['license_unconfirmed'] = sc_diag
-        if 'attribution_missing' in unique_reasons and diag_notice_count is not None:
-            diagnostics['attribution_missing'] = dict(family=family, notice_count=diag_notice_count)
         if 'unconfirmed_origin_or_third_party' in unique_reasons and diag_origin_items:
             diagnostics['unconfirmed_origin_or_third_party'] = diag_origin_items[:5]
         if 'generated_or_bundled' in unique_reasons and diag_generated_items:

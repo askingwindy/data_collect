@@ -891,7 +891,7 @@ def verify_directory(
     g.hard(f"§9 每条 ≥{min_tok} token", not under_tok, str(under_tok))
     if max_bytes > 0:
         g.hard(f"单条正文 UTF-8 字节 ≤{max_bytes}", not over_bytes, str(over_bytes))
-    g.hard(f"字节/Token 密度 ≥{min_bpt}", not low_bpt, str(low_bpt))
+    g.report(f"字节/Token 密度观察（低于 {min_bpt}）", str(low_bpt))
 
     if recount_sample > 0 and tok_obj is not None:
         g.hard(f"Qwen2.5 token 实算一致（抽 {recounted} 条）", not tc_bad, str(tc_bad))

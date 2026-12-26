@@ -40,6 +40,11 @@ class RepoOverLimit(ValueError):
     """Whole repository text exceeds the early byte limit before full assembly."""
 
 
+def git_selective_enabled():
+    return os.getenv('DATACOLLECT_GIT_SELECTIVE',
+                     '1' if os.getenv('DATACOLLECT_MODE') == 'prod' else '0') == '1'
+
+
 def repo_early_byte_limit():
     """Return early UTF-8 text byte cap for whole repos (with 512 KiB safety margin), or None."""
     raw = os.getenv('DATACOLLECT_REPO_MAX_BYTES', '').strip()
@@ -146,7 +151,7 @@ def fetch_codeload_repo(work, project, sha, *, max_compressed_bytes=128 * 1024 *
                     continue
                 if member.size < 0:
                     raise ValueError('Negative tar member size')
-                why = None if is_license else (path_reason(path, pr=False) or (gate and gate.file_reject(path)))
+                why = None if is_license else (path_reason(path, pr=False) or (gate and reference.file_issue(gate, path)))
                 if why:
                     # Do not decompress skipped binary/asset blobs into memory.
                     files.append(dict(path=path, size=member.size, mode='100644', why=why,
@@ -218,12 +223,91 @@ class GitObjects:
     def __init__(self, work, project):
         project = project_name(project)
         self.project = project
+        self.work = work
+        self.selective = False
         self.root = work / 'git' / (project + '.git')
         self.remote = f'https://github.com/{project}.git'
         self.fetches = 0
 
+    def select_pr_cache(self, *, offline_sha=None):
+        """Keep optional PR partial objects separate from complete repository caches."""
+        if git_selective_enabled():
+            # Retained originals may predate the switch. Offline evidence reads
+            # can still use their complete cache without migrating or fetching.
+            if offline_sha and not self.selective and (self.root / 'HEAD').exists():
+                known = self.git('cat-file', '--batch-check', data=(offline_sha + '\n').encode())
+                if b' commit ' in known:
+                    return
+            self.selective = True
+            self.root = self.work / 'git-selective' / (self.project + '.git')
+
+    def select_repo_cache(self, *, offline_sha=None):
+        transport = os.getenv('DATACOLLECT_REPO_TRANSPORT',
+                              'selective' if os.getenv('DATACOLLECT_MODE') == 'prod' else 'git')
+        if transport != 'selective':
+            return
+        if offline_sha and not self.selective and (self.root / 'HEAD').exists():
+            known = self.git('cat-file', '--batch-check', data=(offline_sha + '\n').encode())
+            if b' commit ' in known:
+                return
+        self.selective = True
+        self.root = self.work / 'git-repo-selective' / (self.project + '.git')
+
+    def _fetch_repo_bodies(self, files):
+        # Metadata is complete before body I/O. Never fetch filtered paths just
+        # to learn their byte size; omitted records explicitly retain unknown size.
+        needed = [f for f in files if 'why' not in f or LICENSE.fullmatch(f['path'].rsplit('/', 1)[-1])]
+        total = 0
+        limit = repo_early_byte_limit()
+        for start in range(0, len(needed), 32):
+            group = needed[start:start + 32]
+            self.fetch_blobs([f['blob'] for f in group])
+            sizes = self.sizes(sorted({f['blob'] for f in group}))
+            for file in group:
+                file['size'] = sizes[file['blob']]
+            decoded = [f for f in group if 'why' not in f and not LICENSE.fullmatch(f['path'].rsplit('/', 1)[-1])]
+            for file, raw in zip(decoded, self._contents([f['blob'] for f in decoded], 'blob'), strict=True):
+                if b'\0' in raw:
+                    continue
+                try:
+                    raw.decode('utf-8')
+                except UnicodeDecodeError:
+                    continue
+                total += file['size']
+            if limit is not None and total > limit:
+                raise RepoOverLimit(f'Reference quality: record_too_big (early_repo_text_bytes={total} > {limit})')
+        for file in files:
+            if 'size' not in file:
+                file.update(size=0, size_known=False)
+        # Preserve the existing one-hop tree-local license evidence, even when
+        # its target has a filename that is normally filtered from delivery.
+        destinations = set()
+        for file in needed:
+            if file['mode'] != '120000' or not LICENSE.fullmatch(file['path'].rsplit('/', 1)[-1]):
+                continue
+            raw, = self._contents([file['blob']], 'blob')
+            target = raw.decode()
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(file['path']), target))
+            if target.startswith('/') or resolved == '..' or resolved.startswith('../'):
+                continue
+            entry = self.git('ls-tree', '-z', self._repo_head, '--', resolved)
+            if entry:
+                meta, name = entry.rstrip(b'\0').split(b'\t', 1)
+                mode, kind, oid = meta.decode().split()
+                if name.decode() != resolved or kind != 'blob':
+                    raise ValueError('Ambiguous license evidence path')
+                destinations.add(oid)
+        self.fetch_blobs(destinations)
+
     def git(self, *args, data=None, timeout=1800):
-        cmd = ['git', '--literal-pathspecs', *args]
+        if self.selective and args[0] == 'fetch' and not any(a.startswith('--filter=') for a in args):
+            args = (args[0], '--filter=blob:none', *args[1:])
+        # A filtered commit in this cache does not imply its blobs are present.
+        # Do not advertise such commits as "have" when explicitly fetching
+        # blobs: servers may otherwise omit the very objects being requested.
+        blob_fetch = self.selective and args[0] == 'fetch' and '--stdin' in args
+        config = ['-c', 'fetch.negotiationAlgorithm=noop'] if blob_fetch else []
+        cmd = ['git', '--literal-pathspecs', *config, *args]
         try:
             # Bound output before materializing a diff or batch of blobs in memory.
             with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors, \
@@ -231,7 +315,7 @@ class GitObjects:
                 input_file.write(data or b'')
                 input_file.seek(0)
                 with subprocess.Popen(cmd, cwd=self.root, stdin=input_file, stdout=output, stderr=errors,
-                                      env=dict(os.environ, GIT_TERMINAL_PROMPT='0', LC_ALL='C')) as child:
+                                      env=dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_NO_LAZY_FETCH='1', LC_ALL='C')) as child:
                     started = time.monotonic()
                     try:
                         while child.poll() is None:
@@ -309,6 +393,7 @@ class GitObjects:
         """Warm one repository. Exact commit and parent verification still runs in read()."""
         if not 1 <= len(numbers) <= 100 or any(type(n) is not int or n <= 0 for n in numbers):
             raise ValueError('Expected 1..100 positive PR numbers')
+        self.select_pr_cache()
         with self._locked_cache():
             if head and b' commit ' in self.git('cat-file', '--batch-check', data=(head + '\n').encode()):
                 return 0
@@ -335,10 +420,12 @@ class GitObjects:
                 raise
             return 1
 
-    def ensure(self, commits, *, timeout=1800):
+    def ensure(self, commits, *, timeout=1800, depth=1):
         ids = sorted(set(commits))
         if not ids or not all(SHA.fullmatch(oid) for oid in ids):
             raise ValueError('Invalid Git commit id')
+        if type(depth) is not int or not 1 <= depth <= 260:
+            raise ValueError('Invalid Git fetch depth')
         with self._locked_cache():
             known = self.git('cat-file', '--batch-check', data=('\n'.join(ids) + '\n').encode())
             missing = [oid for oid, line in zip(ids, known.decode().splitlines(), strict=True)
@@ -347,7 +434,84 @@ class GitObjects:
                 self.fetches += 1
                 # Advertise local tips during subsequent fetches so the server can omit shared trees.
                 refs = [f'{oid}:refs/cache/{oid}' for oid in missing[i:i + 100]]
-                self.git('fetch', '--no-tags', '--no-auto-gc', '--depth=1', self.remote, *refs, timeout=timeout)
+                self.git('fetch', '--no-tags', '--no-auto-gc', f'--depth={depth}', self.remote, *refs, timeout=timeout)
+
+    def fetch_blobs(self, ids, *, timeout=1800):
+        """Fetch missing known blobs in one explicit request; never lazy-fetch reads."""
+        ids = sorted(set(ids))
+        if not ids:
+            return
+        if not all(isinstance(oid, str) and SHA.fullmatch(oid) for oid in ids):
+            raise ValueError('Invalid Git blob id')
+        with self._locked_cache():
+            raw = self.git('cat-file', '--batch-check', data=('\n'.join(ids) + '\n').encode())
+            missing = []
+            for oid, line in zip(ids, raw.decode().splitlines(), strict=True):
+                fields = line.split()
+                if fields == [oid, 'missing']:
+                    missing.append(oid)
+                elif len(fields) != 3 or fields[:2] != [oid, 'blob']:
+                    raise ValueError('Incomplete Git blob inventory')
+            if missing:
+                self.fetches += 1
+                self.git('fetch', '--no-tags', '--no-auto-gc', '--no-write-fetch-head',
+                         '--stdin', self.remote, data=('\n'.join(missing) + '\n').encode(), timeout=timeout)
+            self.sizes(ids)
+
+    def _prefetch_pr_blobs(self, source, commits, parents, changed):
+        """Plan from trees/raw metadata, then fetch required PR bodies together."""
+        ids, paths = set(), {f['path'] for f in changed}
+        for commit, parent_ids in zip(commits, parents, strict=True):
+            sha = commit['oid']
+            args = ('--raw', '-z', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv',
+                    '--ignore-submodules=none')
+            raw = (self.git('diff', *args, parent_ids[0], sha) if parent_ids else
+                   self.git('diff-tree', '--root', '-r', '--no-commit-id', *args, sha))
+            fields = raw.rstrip(b'\0').split(b'\0') if raw else []
+            for meta, name in zip(fields[::2], fields[1::2], strict=True):
+                old_mode, mode, old, new, _ = meta.decode().lstrip(':').split()
+                paths.add(name.decode())
+                # Omitted paths keep the existing exact blob-size evidence too.
+                ids.update(oid for file_mode, oid in ((old_mode, old), (mode, new))
+                           if file_mode != '160000' and oid != '0' * 40)
+        paths.update(c['path'] for c in source.get('review_comments', []) if c.get('diff_hunk'))
+        ancestors = {str(p) for path in paths for p in PurePosixPath(path).parents}
+        licenses = []
+        for entry in self.tree_entries(source['sha'], ancestors):
+            if not entry:
+                continue
+            meta, name = entry.split(b'\t', 1)
+            mode, kind, oid = meta.decode().split()
+            path = name.decode()
+            is_license = LICENSE.fullmatch(path.rsplit('/', 1)[-1])
+            if kind == 'blob' and (path in paths or is_license or PurePosixPath(path).name == 'Cargo.toml'):
+                ids.add(oid)
+                if is_license and mode == '120000':
+                    licenses.append((path, oid))
+        if parents and parents[0]:
+            for entry in self.git('ls-tree', '-z', parents[0][0]).split(b'\0'):
+                if not entry:
+                    continue
+                meta, name = entry.split(b'\t', 1)
+                mode, kind, oid = meta.decode().split()
+                if kind == 'blob' and mode.startswith('100') and PurePosixPath(name.decode()).stem.lower() == 'readme':
+                    ids.add(oid)
+        self.fetch_blobs(ids)
+        destinations = set()
+        for path, oid in licenses:
+            raw, = self._contents([oid], 'blob')
+            target = raw.decode()
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+            if target.startswith('/') or resolved == '..' or resolved.startswith('../'):
+                continue
+            entry = self.git('ls-tree', '-z', source['sha'], '--', resolved)
+            if entry:
+                meta, name = entry.rstrip(b'\0').split(b'\t', 1)
+                mode, kind, target_oid = meta.decode().split()
+                if name.decode() != resolved or kind != 'blob':
+                    raise ValueError('Ambiguous license evidence path')
+                destinations.add(target_oid)
+        self.fetch_blobs(destinations)
 
     def sizes(self, ids):
         if not ids:
@@ -431,7 +595,7 @@ class GitObjects:
                           before=old, after=new)
             why = path_reason(path, pr=True)
             if not why and not LICENSE.fullmatch(path.rsplit('/', 1)[-1]) and (gate := reference.checks()):
-                why = gate.file_reject(path)
+                why = reference.file_issue(gate, path)
             if '160000' in (old_mode, mode):
                 why = 'submodule'
             else:
@@ -525,6 +689,10 @@ class GitObjects:
         This deliberately never calls ensure/fetch, so original PRs can be replayed
         offline into an isolated workspace using the same immutable Git objects.
         """
+        if source.get('kind') == 'pr':
+            self.select_pr_cache(offline_sha=source['sha'])
+        else:
+            self.select_repo_cache(offline_sha=source['sha'])
         head = source['sha']
         if not SHA.fullmatch(head):
             raise ValueError('Invalid license evidence commit')
@@ -587,6 +755,7 @@ class GitObjects:
         """Prove an upstream-equivalent final path using only the cached Git trees."""
         from .assembly import patch_inventory
 
+        self.select_pr_cache(offline_sha=data['sha'])
         commits, head = data['commits'], data['sha']
         index = next((i for i in reversed(range(len(commits))) if commits[i].get('second_parent')), None)
         _, missing = patch_inventory(data)
@@ -642,7 +811,7 @@ class GitObjects:
             restored[path] = dict(mode=mode, blob=blob)
         return dict(head=head, base=base, changes=changes, restored=restored)
 
-    def reconstruct_pr(self, base_oid, head_oid, merge_oid, expected_commits, expected_files):
+    def reconstruct_pr(self, base_oid, head_oid, merge_oid, expected_commits, expected_files, *, first_commit=None):
         """Reconstruct PR commit list and net changed files from local Git with strict count verification."""
         if not SHA.fullmatch(base_oid or '') or not SHA.fullmatch(head_oid or ''):
             raise ReconstructionMismatch('Missing baseRefOid or headRefOid')
@@ -650,6 +819,7 @@ class GitObjects:
             raise ReconstructionMismatch('Unexpected PR commit count')
         if type(expected_files) is not int or expected_files < 0 or expected_files > 3000:
             raise ReconstructionMismatch('Unexpected PR changed file count')
+        self.select_pr_cache()
         depth = min(expected_commits + 4, 260)
         need = list(dict.fromkeys((base_oid, head_oid)))
         with self._locked_cache():
@@ -674,6 +844,34 @@ class GitObjects:
                 refs = [f'{oid}:refs/cache/{oid}' for oid in need]
                 self.git('fetch', '--no-tags', '--no-auto-gc', f'--depth={depth}', self.remote, *refs)
             return True
+
+        # The platform's first commit anchors a linear PR independently of the
+        # current base branch and shallow revision boundaries. A single-commit
+        # PR is anchored by the verified head and count alone.
+        anchor = head_oid if expected_commits == 1 else first_commit
+        if anchor and SHA.fullmatch(anchor):
+            try:
+                chain = []
+                oid = head_oid
+                for _ in range(expected_commits):
+                    raw = next(self._contents([oid], 'commit'))
+                    header, _, body = raw.partition(b'\n\n')
+                    parents = [line[7:].decode() for line in header.splitlines()
+                               if line.startswith(b'parent ')]
+                    if len(parents) != 1:
+                        break
+                    chain.append(dict(oid=oid, message=body.decode('utf-8', errors='replace')))
+                    if oid == anchor:
+                        if len(chain) != expected_commits:
+                            break
+                        boundary = parents[0]
+                        self.ensure([boundary])
+                        return list(reversed(chain)), self._pr_net_files(boundary, head_oid, expected_files)
+                    oid = parents[0]
+            except (ValueError, OSError, StopIteration):
+                # Nonlinear, absent or inconsistent local evidence uses the
+                # existing merge-base walk, then the platform API if needed.
+                pass
 
         try:
             rev_raw = self.git('rev-list', '--reverse', '--topo-order', f'{base_oid}..{head_oid}')
@@ -704,34 +902,52 @@ class GitObjects:
             message = body.decode('utf-8', errors='replace')
             commits.append(dict(oid=oid, message=message))
         try:
-            diff_raw = self.git('diff', '--name-status', '-z', '--no-renames',
-                                '--ignore-submodules=none', f'{base_oid}...{head_oid}')
+            bases = self.git('merge-base', '--all', base_oid, head_oid).decode().split()
         except ValueError as exc:
-            if deepened:
-                raise ReconstructionMismatch(str(exc)) from exc
-            try:
-                _deepen_once()
-                diff_raw = self.git('diff', '--name-status', '-z', '--no-renames',
-                                    '--ignore-submodules=none', f'{base_oid}...{head_oid}')
-            except (ConnectionError, TimeoutError, ValueError, OSError) as exc2:
-                raise ReconstructionMismatch(str(exc2)) from exc2
-        fields = [f.decode('utf-8', errors='replace') for f in diff_raw.split(b'\0') if f]
+            raise ReconstructionMismatch(str(exc)) from exc
+        if len(bases) != 1:
+            raise ReconstructionMismatch('Ambiguous PR merge base')
+        return commits, self._pr_net_files(bases[0], head_oid, expected_files)
+
+    def _pr_net_files(self, base, head, expected):
+        """Verify net paths, preserving only unambiguous exact-blob renames."""
+        raw = self.git('diff', '--raw', '-z', '--no-renames', '--no-abbrev',
+                       '--ignore-submodules=none', base, head, '--')
+        fields = raw.split(b'\0')[:-1]
         if len(fields) % 2:
-            raise ReconstructionMismatch('Malformed git diff --name-status output')
-        mapping = {'A': 'ADDED', 'D': 'DELETED', 'M': 'MODIFIED', 'T': 'MODIFIED', 'C': 'MODIFIED'}
-        files = []
-        for code, path in zip(fields[::2], fields[1::2]):
-            change_type = mapping.get(code[:1])
-            if not change_type:
-                raise ReconstructionMismatch(f'Unsupported diff status: {code}')
-            files.append(dict(path=path, changeType=change_type))
-        if len(files) != expected_files:
-            raise ReconstructionMismatch(
-                f'Changed file count mismatch: git={len(files)} expected={expected_files}')
-        return commits, files
+            raise ReconstructionMismatch('Malformed Git net path inventory')
+        mapping = {'A': 'ADDED', 'D': 'DELETED', 'M': 'MODIFIED', 'T': 'MODIFIED'}
+        files, added, deleted = {}, {}, {}
+        for meta, path_raw in zip(fields[::2], fields[1::2], strict=True):
+            old_mode, new_mode, old_oid, new_oid, status = meta.decode().lstrip(':').split()
+            path = path_raw.decode('utf-8')
+            if status not in mapping or path in files:
+                raise ReconstructionMismatch('Unsupported Git net path status')
+            files[path] = dict(path=path, changeType=mapping[status])
+            if status == 'A':
+                added.setdefault((new_mode, new_oid), []).append(path)
+            elif status == 'D':
+                deleted.setdefault((old_mode, old_oid), []).append(path)
+        if len(files) != expected:
+            for key in added.keys() & deleted.keys():
+                # Blob identity and mode prove a full-content move. Duplicate
+                # candidates cannot identify the old/new path pairing.
+                if len(added[key]) != 1 or len(deleted[key]) != 1:
+                    raise ReconstructionMismatch('Ambiguous exact rename paths')
+                old, new = deleted[key][0], added[key][0]
+                del files[old]
+                files[new]['changeType'] = 'RENAMED'
+        if len(files) != expected:
+            raise ReconstructionMismatch(f'Changed file count mismatch: git={len(files)} expected={expected}')
+        return sorted(files.values(), key=lambda item: item['path'].encode('utf-8'))
 
     def read(self, source, commits, changed):
+        if changed is not None:
+            self.select_pr_cache()
+        else:
+            self.select_repo_cache()
         head = source['sha']
+        self._repo_head = head
         self.ensure([head] + [c['oid'] for c in commits])
         if changed is not None:
             targets = {f['path']: f['changeType'].lower() for f in changed}
@@ -750,6 +966,8 @@ class GitObjects:
             extra = [oid for ids in parents for oid in ids]
             if extra:
                 self.ensure(extra)
+            if self.selective:
+                self._prefetch_pr_blobs(source, commits, parents, changed)
             if not source.get('domain') and first and first[0]:
                 source['repository_readme'] = self.root_readme(first[0])
             source['commits'] = []
@@ -805,15 +1023,18 @@ class GitObjects:
                 record.update(why='submodule', size=0)
             elif mode == '120000':
                 record['why'] = 'symlink'
-            elif not is_license and (why := path_reason(path, pr=targets is not None) or (gate and gate.file_reject(path))):
+            elif not is_license and (why := path_reason(path, pr=targets is not None) or (gate and reference.file_issue(gate, path))):
                 record['why'] = why
             if kind == 'blob':
                 load.append(record)
-        sizes = self.sizes(sorted({e['blob'] for e in load}))
-        for entry in load:
-            entry['size'] = sizes[entry['blob']]
-            if targets is not None and entry['size'] > PR_FILE_LIMIT and entry not in licenses:
-                entry['why'] = 'oversize'
+        if targets is None and self.selective:
+            self._fetch_repo_bodies(load)
+        else:
+            sizes = self.sizes(sorted({e['blob'] for e in load}))
+            for entry in load:
+                entry['size'] = sizes[entry['blob']]
+                if targets is not None and entry['size'] > PR_FILE_LIMIT and entry not in licenses:
+                    entry['why'] = 'oversize'
         retained = [e for e in load if 'why' not in e]
         check_bytes(patch_bytes + sum(e['size'] for e in retained))
         self.blobs(retained, max_text_bytes=repo_early_byte_limit() if targets is None else None)
@@ -853,10 +1074,12 @@ class GitObjects:
                 found[key] = parts[0]
         return found
 
-    def prescreen_pr_batch(self, rows, *, byte_limit=LOCAL_GIT_SHORT_BYTE_LIMIT):
+    def prescreen_pr_batch(self, rows, *, byte_limit=LOCAL_GIT_SHORT_BYTE_LIMIT, fetch_depth=5,
+                           housekeeping_only=False):
         """Screen clearly short or housekeeping-only PRs using local Git before GraphQL."""
         from .assembly import _is_housekeeping_file
 
+        self.select_pr_cache()
         entries = []
         for row in rows:
             match = re.fullmatch(r'pull/([1-9][0-9]*)', str(row.get('native_key') or ''))
@@ -878,6 +1101,8 @@ class GitObjects:
             if not (isinstance(head_sha, str) and SHA.fullmatch(head_sha)):
                 head_sha = None
             counts = note.get('pull_counts') if isinstance(note.get('pull_counts'), dict) else {}
+            if counts.get('source') == 'gharchive':
+                continue  # Historical zeros do not describe current discussion boundaries.
             # Git cannot bound discussion text or issue bodies. In particular,
             # GH Archive REST review_comments is not a GraphQL thread count.
             if (any(type(counts.get(k)) is not int or counts[k] != 0
@@ -885,7 +1110,7 @@ class GitObjects:
                     or type(counts.get('commits')) is not int or counts['commits'] != 1
                     or type(counts.get('body_bytes')) is not int or counts['body_bytes'] < 0):
                 continue
-            entries.append((number, base_sha, head_sha, counts['body_bytes']))
+            entries.append((number, base_sha, head_sha, counts))
         if not entries:
             return {}
 
@@ -920,7 +1145,7 @@ class GitObjects:
         need_ensure = list(dict.fromkeys(need_ensure))
         for i in range(0, len(need_ensure), 100):
             try:
-                self.ensure(need_ensure[i:i + 100], timeout=prescreen_timeout)
+                self.ensure(need_ensure[i:i + 100], timeout=prescreen_timeout, depth=fetch_depth)
             except (ConnectionError, TimeoutError, ValueError, OSError):
                 pass
 
@@ -932,7 +1157,8 @@ class GitObjects:
         # Step B: Pure local SSD checks (fail open on any unknown/incomplete case).
         gate = reference.checks()
         verdicts = {}
-        for n, base_sha, head_sha, body_bytes in entries:
+        for n, base_sha, head_sha, counts in entries:
+            body_bytes = counts['body_bytes']
             base_oid = head_oid = mode = None
             if base_sha and head_sha and base_sha in local and head_sha in local:
                 base_oid, head_oid, mode = local[base_sha], local[head_sha], 'base_head'
@@ -957,6 +1183,22 @@ class GitObjects:
             if not base_oid or not head_oid:
                 continue
 
+            # The live PR base branch may have advanced. A verified single PR
+            # commit is bounded by its actual unique parent, not a newer base.
+            # Historical/unmarked hints cannot establish that current boundary.
+            try:
+                (raw_commit,) = self._contents([head_oid], 'commit')
+                parents = [line[7:].decode() for line in raw_commit.partition(b'\n\n')[0].splitlines()
+                           if line.startswith(b'parent ')]
+                if len(parents) != 1 or not SHA.fullmatch(parents[0]):
+                    continue
+                if parents[0] != base_oid:
+                    if counts.get('source') != 'graphql' or parents[0] not in self._local_commits(parents):
+                        continue
+                    base_oid = parents[0]
+            except (ValueError, OSError):
+                continue
+
             try:
                 diff_raw = self.git(
                     'diff', '--name-status', '-z', '--no-renames', '--ignore-submodules=none',
@@ -968,6 +1210,9 @@ class GitObjects:
             if len(fields) % 2:
                 continue
             changed = list(zip(fields[::2], fields[1::2]))
+            if counts.get('source') == 'graphql' and (
+                    type(counts.get('changed_files')) is not int or len(changed) != counts['changed_files']):
+                continue
             if len(changed) > 3000:
                 verdicts[n] = dict(
                     reject=True,
@@ -995,11 +1240,15 @@ class GitObjects:
                     )
                 continue
 
+            if housekeeping_only:
+                verdicts[n] = dict(reject=False, file_count=len(changed), mode=mode)
+                continue
+
             eligible = [
                 path for code, path in changed
                 if not code.startswith('D')
                 and not path_reason(path, pr=True)
-                and not (gate and gate.file_reject(path))
+                and not (gate and reference.file_issue(gate, path))
             ]
             seen_paths = {}
             failed = False
@@ -1065,9 +1314,9 @@ class GitObjects:
                     if sampled:
                         verdict.update(audit=True, reason_code='audit')
                     else:
-                        verdict.update(
-                            reject=True, reason_code='too_short',
-                            reason=(f'local_git_prescreen: post_bytes+diff_bytes+body_bytes='
-                                    f'{post_bytes + diff_bytes + body_bytes} <= {limit}'))
+                        # This omits title, commit message and rendering overhead,
+                        # and bytes alone do not prove the 32,000-token boundary.
+                        # Keep it as a scheduling diagnostic, never a rejection.
+                        verdict.update(short_signal=True)
             verdicts[n] = verdict
         return verdicts

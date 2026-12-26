@@ -234,6 +234,41 @@ class MergeTests(unittest.TestCase):
             self.assertEqual(self.merge()['batch'], 0)
             self.assertEqual(len(self.tasks()), i+1)
 
+    def test_cross_line_containment_is_observation_with_evidence_and_no_rejection(self):
+        a = self.native('example/contained', 12)
+        b = self.native('example/contained', None, self.body + ''.join(
+            f'extension_{i} = additional_{i}(other_{i}, different_{i})\n' for i in range(400)))
+        self.assertEqual(self.merge()['queued_cpu'], 1)
+        outcome = pair_review.verify_one(self.db, 'cpu')
+        self.assertEqual(outcome['relation'], 'cross_line_containment_observation')
+        self.assertFalse(outcome['automatic_duplicate'])
+        self.assertEqual(outcome['decision'], 'independent')
+        self.assertEqual(outcome['rejected'], {})
+        self.assertEqual(self.statuses(), ['pending_review', 'pending_review'])
+        task = self.tasks()[0]
+        self.assertEqual(task['decision'], 'independent')
+        self.assertGreaterEqual(task['containment'], .7)
+        self.assertLess(task['jaccard'], .88)
+        proof = pair_review.evidence(self.db, task)['differences']
+        self.assertEqual(proof['relation'], 'cross_line_containment_observation')
+        self.assertTrue(proof['full_metrics']['duplicate'])
+        self.assertFalse(proof['automatic_duplicate'])
+        self.assertEqual([len(group) for group in proof['source_aliases']], [1,1])
+        self.assertFalse(pair_review.open_pair(self.db, a) or pair_review.open_pair(self.db, b))
+
+    def test_cross_line_containment_with_mixed_aliases_keeps_automatic_rule(self):
+        from datacollect.github_native import candidate
+        a = self.native('example/mixed', 12)
+        b = self.native('example/mixed', None, self.body + ''.join(
+            f'extension_{i} = additional_{i}(other_{i}, different_{i})\n' for i in range(400)))
+        alias = self.db.register(candidate('outside/alias', number=51))
+        self.db.execute('UPDATE data_candidate SET text_id=%s WHERE item_id=%s', (a,alias))
+        self.assertEqual(self.merge()['queued_cpu'], 1)
+        outcome = pair_review.verify_one(self.db, 'cpu')
+        self.assertEqual(outcome['relation'], 'duplicate')
+        self.assertTrue(outcome['automatic_duplicate'])
+        self.assertEqual(len(outcome['rejected']), 1)
+
     def test_new_cross_line_pair_uses_sha_priority_and_whole_text(self):
         a, b = self.native('example/demo', 12), self.native('example/demo', None)
         self.assertEqual(self.merge()['queued_cpu'], 1)

@@ -200,7 +200,10 @@ class EngineTests(unittest.TestCase):
         _, pulls, _ = scan_hour(io.BytesIO(archive(source)), self.fail, pr_meta=meta)
         item, = self.db.register_group(pr_rows(pulls, meta))
         note = json.loads(self.db.items([item])[0]['boundary_note'])
-        self.assertEqual(note, dict(base_sha='a'*40, head_sha='b'*40, pull_counts=measures))
+        self.assertEqual(note, dict(base_sha='a'*40, head_sha='b'*40,
+                                    pull_counts=dict(measures, source='gharchive')))
+        for key in ('body_bytes', 'reviews', 'reviewThreads', 'closingIssuesReferences', 'observed_at', 'updated_at'):
+            self.assertNotIn(key, note['pull_counts'])
 
     def test_auto_mix_resumes_fully_reserved_planning_batch(self):
         from datacollect.delivery import select_balanced_ids

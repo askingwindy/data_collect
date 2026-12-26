@@ -21,6 +21,8 @@ def main():
     parser.add_argument('--tokenizer', default=str(WORK / 'models/qwen2.5.json'))
     parser.add_argument('--directory', help='Preview directory, or a separate directory for a delivery batch')
     parser.add_argument('--worker')
+    parser.add_argument('--line', choices=['pr', 'repo', 'both'], help='run only: collection line')
+    parser.add_argument('--no-pr-refill', action='store_true', help='run only: consume registered tasks without PR inventory requests')
     parser.add_argument('--shard-id', type=int, help='Collection shard owned by this worker (default from DATACOLLECT_SHARD_ID or 1)')
     parser.add_argument('--worker-index', type=int, help='Zero-based index of this process on the machine')
     parser.add_argument('--attempt', type=int, help='recover only: exact attempt number of the stopped worker on this node')
@@ -42,6 +44,10 @@ def main():
     parser.add_argument('--fast', action='store_true',
                         help='delivery/delivery-verify only: skip redundant Qwen2.5 recount and per-row raw rebuild')
     args = parser.parse_args()
+    if (args.line is not None or args.no_pr_refill) and args.command != 'run':
+        parser.error('--line and --no-pr-refill require run')
+    if args.line is not None:
+        os.environ['DATACOLLECT_COLLECT_KIND'] = args.line
     if args.shard_id is not None:
         if args.shard_id < 1 or args.shard_id > 65535:
             parser.error('--shard-id must be between 1 and 65535')
@@ -158,7 +164,8 @@ def main():
             batches = 0
             try:
                 while not stop.is_set() and (args.max_batches is None or batches < args.max_batches):
-                    if run(store, None, worker, counter, once=True, stop=stop):
+                    if (run(store, None, worker, counter, once=True, stop=stop, refill=not args.no_pr_refill)
+                            or getattr(store, '_refill_progress', False) is True):
                         batches += 1
                     elif args.continuous:
                         stop.wait(2)

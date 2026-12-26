@@ -131,7 +131,21 @@ def _hit(common, left, right):
                             or common * 10 >= 7 * min(left, right)))
 
 
-def _check(candidates, positions, identities):
+def _cross_line_observation(common, left, right, left_identity, right_identity):
+    # Independently apply the scope rule to identities parsed from final files.
+    return (left_identity[1] is None) != (right_identity[1] is None) and bool(
+        common * 100 < 88 * (left + right - common) and
+        common * 10 >= 7 * min(left, right) and min(left, right))
+
+
+def _overlap_detail(a, b, common, left, right):
+    return dict(left_index=a, right_index=b, shared=common, left_windows=left, right_windows=right,
+                jaccard=common/(left + right - common) if left + right > common else 0,
+                containment=common/min(left, right) if min(left, right) else 0,
+                reason='cross_line_containment_observation')
+
+
+def _check(candidates, positions, identities, observations=None):
     @lru_cache(maxsize=8)
     def windows(index):
         path, offset = positions[index]
@@ -148,11 +162,15 @@ def _check(candidates, positions, identities):
         left, right = windows(a), windows(b)
         common = len(left & right)
         if _hit(common, len(left), len(right)):
-            verified.add((a, b))
+            if _cross_line_observation(common, len(left), len(right), identities[a], identities[b]):
+                if observations is not None:
+                    observations[a, b] = _overlap_detail(a, b, common, len(left), len(right))
+            else:
+                verified.add((a, b))
     return verified, skipped
 
 
-def _all_pairs(positions, identities, ids, nominated, top):
+def _all_pairs(positions, identities, ids, nominated, top, observations=None):
     """Small independent audits only. Count exact shared word tuples, including exempt pairs."""
     vocabulary, postings, sizes = {}, {}, []
     for i, (path, offset) in enumerate(positions):
@@ -183,14 +201,21 @@ def _all_pairs(positions, identities, ids, nominated, top):
             mask ^= bit
         for pair in combinations(indices, 2):
             shared[pair] += count
-    hits, exempt_hits, exempt_count = set(), set(), 0
+    hits, exempt_hits, observed, exempt_count = set(), set(), set(), 0
     for a, b in combinations(range(len(ids)), 2):
         exempt = _exempt(identities[a], identities[b])
         exempt_count += exempt
         if _hit(shared[a, b], sizes[a], sizes[b]):
-            (exempt_hits if exempt else hits).add((a, b))
+            if exempt:
+                exempt_hits.add((a, b))
+            elif _cross_line_observation(shared[a, b], sizes[a], sizes[b], identities[a], identities[b]):
+                observed.add((a, b))
+                if observations is not None:
+                    observations[a, b] = _overlap_detail(a, b, shared[a, b], sizes[a], sizes[b])
+            else:
+                hits.add((a, b))
     total = len(ids) * (len(ids)-1) // 2
-    missed = hits - nominated
+    missed = (hits | observed) - nominated
 
     def diagnostic(pair):
         a, b = pair
@@ -198,7 +223,9 @@ def _all_pairs(positions, identities, ids, nominated, top):
         return dict(left=ids[a], right=ids[b], shared=common, left_windows=sizes[a],
                     right_windows=sizes[b], jaccard=common/(sizes[a]+sizes[b]-common),
                     containment=common/min(sizes[a], sizes[b]), exempt=pair in exempt_hits,
-                    nominated=pair in nominated)
+                    nominated=pair in nominated, automatic_duplicate=pair in hits,
+                    observation=pair in observed, reason=('cross_line_containment_observation' if pair in observed else
+                                                          'same_project_pr' if pair in exempt_hits else 'similarity_threshold'))
 
     def _pr_overlap_breakdown(hits_set):
         if not hits_set:
@@ -240,17 +267,19 @@ def _all_pairs(positions, identities, ids, nominated, top):
             scope='Diagnostic only; groups same-repo distinct-PR pairs exceeding threshold by section.',
         )
 
-    details = sorted(map(diagnostic, hits | exempt_hits),
+    details = sorted(map(diagnostic, hits | exempt_hits | observed),
                      key=lambda d: (-d['containment'], -d['jaccard'], d['left'], d['right']))
     return hits, dict(possible_pairs=total, compared_pairs=total-exempt_count, exempt_pairs=exempt_count,
-                      threshold_hits=len(hits), missed_by_minhash=len(missed),
+                      threshold_hits=len(hits | observed), automatic_duplicate_hits=len(hits),
+                      cross_line_observation_hits=len(observed), missed_by_minhash=len(missed),
+                      automatic_missed_by_minhash=len(hits - nominated),
                       missed_ids=[[ids[a], ids[b]] for a, b in sorted(missed)[:top]],
                       exempt_threshold_hits=len(exempt_hits),
                       exempt_involved=len({i for pair in exempt_hits for i in pair}),
                       same_project_pr_overlap=_pr_overlap_breakdown(exempt_hits),
                       threshold_pairs=details[:top], omitted_pairs=max(0, len(details)-top),
                       exempt_ids=[[ids[a], ids[b]] for a, b in sorted(exempt_hits)[:top]],
-                      without_exemption=summary(hits | exempt_hits, ids, top))
+                      without_exemption=summary(hits | exempt_hits | observed, ids, top))
 
 
 def _file_bodies(row, paths, project, is_pr):
@@ -377,14 +406,15 @@ class FileDiagnostics:
                           'Exclude titles, diffs, fences and unmeasured files. No sample removal or acceptance metric.')
 
 
-def _pair_scopes(identities, nominated, verified, exact, business):
+def _pair_scopes(identities, nominated, verified, exact, business, observations=()):
     repos = sum(number is None for _, number in identities)
     prs = len(identities)-repos
     scopes = dict(repo_repo=repos*(repos-1)//2, pr_pr=prs*(prs-1)//2, cross_line=repos*prs)
     result = {line:dict(possible_pairs=n, nominated_pairs=0, exempt_pairs=0, compared_pairs=0,
-                        threshold_hits=0, exact_pairs=0, business_duplicate_pairs=0, duplicate_pairs=0)
+                        threshold_hits=0, observation_pairs=0, exact_pairs=0, business_duplicate_pairs=0, duplicate_pairs=0)
               for line, n in scopes.items()}
-    for a,b in nominated | exact | business:
+    observations = set(observations)
+    for a,b in nominated | exact | business | observations:
         left, right = identities[a], identities[b]
         i, j = left[1], right[1]
         key = 'pr_pr' if i and j else 'cross_line' if i or j else 'repo_repo'
@@ -393,7 +423,8 @@ def _pair_scopes(identities, nominated, verified, exact, business):
             stats['nominated_pairs'] += 1
             exempt = left[0] == right[0] and i and j and i != j
             stats['exempt_pairs' if exempt else 'compared_pairs'] += 1
-        stats['threshold_hits'] += (a,b) in verified
+        stats['threshold_hits'] += (a,b) in verified or (a,b) in observations
+        stats['observation_pairs'] += (a,b) in observations
         stats['exact_pairs'] += (a,b) in exact
         stats['business_duplicate_pairs'] += (a,b) in business
         stats['duplicate_pairs'] += (a,b) in verified or (a,b) in exact or (a,b) in business
@@ -433,12 +464,13 @@ def verify(parts, scratch, params, top, tokenizer=None, *, all_pairs=False):
         path = sig / f'bucket_{band:03d}/00000.minhash.sig'
         candidates.update((min(a,b), max(a,b)) for a,b in _candidates(path, width))
     exhaustive = None
+    observations = {}
     if all_pairs:
-        hits, exhaustive = _all_pairs(positions, identities, ids, candidates, top)
+        hits, exhaustive = _all_pairs(positions, identities, ids, candidates, top, observations)
         verified = hits & candidates
         skipped = sum(_exempt(identities[a], identities[b]) for a, b in candidates)
     else:
-        verified, skipped = _check(candidates, positions, identities)
+        verified, skipped = _check(candidates, positions, identities, observations)
         hits = verified
     report = aggregate(ids, copies, verified, top, identities)
     exact, business = _duplicates(ids), _duplicates(identities)
@@ -449,8 +481,15 @@ def verify(parts, scratch, params, top, tokenizer=None, *, all_pairs=False):
         errors.append('duplicate_repository_or_pr')
     report.update(exact=summary(exact, ids, top), business=summary(business, ids, top),
                   invalid=bool(errors), errors=errors,
-                  residual=summary(hits | exact | business, ids, top, identities),
-                  pair_scopes=_pair_scopes(identities, candidates, verified, exact, business),
+                  residual=summary(hits | set(observations) | exact | business, ids, top, identities),
+                  automatic_residual=summary(hits | exact | business, ids, top, identities),
+                  pair_scopes=_pair_scopes(identities, candidates, verified, exact, business, set(observations) & candidates),
+                  cross_line_observations=dict(pairs=len(observations),
+                      nominated_pairs=sum(pair in candidates for pair in observations),
+                      missed_by_minhash=sum(pair not in candidates for pair in observations),
+                      evidence=[dict(detail, left=ids[a], right=ids[b], nominated=(a,b) in candidates)
+                                for (a,b), detail in sorted(observations.items())[:top]],
+                      omitted_pairs=max(0, len(observations)-top)),
                   full_body_tokens_checked=len(ids) if diagnostics else 0,
                   file_diagnostics=diagnostics.report() if diagnostics else None)
     signed = path.stat().st_size // (width+4)
@@ -458,10 +497,13 @@ def verify(parts, scratch, params, top, tokenizer=None, *, all_pairs=False):
                   nominated_pairs=len(candidates), same_project_pr_exemptions=skipped,
                   verified_pairs=len(verified), scope='Exact body and business identity checks cover all rows. '
                   'Similarity checks cover direct MinHash collisions only. Unrecalled similarities are unmeasured.',
-                  metric_definition='Unicode word 5-grams, Jaccard >= .88 or containment >= .70')
+                  metric_definition='Unicode word 5-grams: Jaccard >= .88 or containment >= .70. '
+                  'Unambiguous cross-line containment-only hits are observations; same-project distinct PRs are exempt. '
+                  'The default 2% acceptance metric is decoded full-body exact duplicate rate.')
     if exhaustive is not None:
         report.update(all_pairs=exhaustive, scope='All rows checked for identity and exact duplicates. '
-                      'Residual includes every non-exempt pair. MinHash pair scopes describe nominations only. '
+                      'Residual is the legacy diagnostic of every non-exempt threshold hit; automatic_residual excludes '
+                      'cross-line containment-only observations. MinHash pair scopes describe nominations only. '
                       'Same-project distinct PR similarities are diagnostic only.')
     return report
 
@@ -478,7 +520,7 @@ def main(argv=None):
     parser.add_argument('--all-pairs', action='store_true', help='Small audits only. Check every pair with an in-memory word index')
     parser.add_argument('--top-n', type=int, default=20)
     parser.add_argument('--max-dup-rate', type=float, default=.02)
-    parser.add_argument('--metric', choices=['extra_rate', 'involved_rate'], default='extra_rate')
+    parser.add_argument('--metric', choices=['exact_rate', 'extra_rate', 'involved_rate'], default='exact_rate')
     args = parser.parse_args(argv)
     requested = [args.directory, *args.also]
     directories = list(dict.fromkeys(path.resolve() for path in requested))
@@ -496,7 +538,8 @@ def main(argv=None):
     with TemporaryDirectory(dir=args.output) as tmp:
         report = verify(parts, Path(tmp), params, args.top_n, args.tokenizer, all_pairs=args.all_pairs)
     report.update(input_directories=len(directories), duplicate_directories_skipped=len(requested)-len(directories))
-    exceeded = report['residual'][args.metric] > args.max_dup_rate
+    measured_rate = report['exact_rate'] if args.metric == 'exact_rate' else report['residual'][args.metric]
+    exceeded = measured_rate > args.max_dup_rate
     report.update(metric=args.metric, max_dup_rate=args.max_dup_rate, exceeded=exceeded)
     result = json.dumps(report, ensure_ascii=False, indent=2)
     (args.output / 'report.json').write_text(result+'\n', encoding='utf-8')

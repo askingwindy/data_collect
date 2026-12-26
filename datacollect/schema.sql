@@ -8,12 +8,20 @@ CREATE TABLE IF NOT EXISTS data_source_registry (
   queue_state     ENUM('idle','active') NOT NULL DEFAULT 'idle',
   queue_ready_at  DATETIME(6) NULL,
   repo_meta       JSON NULL,
+  pr_priority     TINYINT UNSIGNED NOT NULL DEFAULT 1,
+  pr_queue_at     DATETIME(6) NULL,
+  repo_queue_at   DATETIME(6) NULL,
+  pr_refill_at    DATETIME(6) NULL DEFAULT CURRENT_TIMESTAMP(6),
   created_at      DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   updated_at      DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   UNIQUE KEY origin (channel, project),
   UNIQUE KEY uq_channel_repo_id (channel, github_repo_id),
   KEY idx_root_commit (root_commit_sha),
-  KEY by_shard_queue (shard_id, queue_state, queue_ready_at, source_id)
+  KEY by_shard_queue (shard_id, queue_state, queue_ready_at, source_id),
+  KEY by_pr_priority (shard_id, pr_priority, source_id),
+  KEY pr_queue (shard_id, pr_priority, pr_queue_at, source_id),
+  KEY repo_queue (shard_id, pr_priority, repo_queue_at, source_id),
+  KEY pr_refill (shard_id, pr_priority, pr_refill_at, source_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS data_candidate (
@@ -49,6 +57,8 @@ CREATE TABLE IF NOT EXISTS data_candidate (
   updated_at        DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   UNIQUE KEY native_object (source_id, kind, native_key_sha256),
   KEY source_queue (source_id, status, item_id),
+  KEY source_recent (source_id, kind, status, updated_at DESC, item_id DESC),
+  KEY source_lane (source_id, kind, status, next_run_at, item_id),
   KEY ready (status, next_run_at),
   KEY expired (status, lease_until),
   KEY by_text (text_id)

@@ -2,11 +2,12 @@ import json
 import unittest
 from unittest.mock import patch
 
-from datacollect.machine_checks import assess
+from datacollect.machine_checks import assess, _text_contact
 from hashlib import sha1, sha256
 from datacollect.assembly import build
 from datacollect.repository_licenses import Grant, GRANTS
 from tests.assembly_fixtures import material, row_for
+from datacollect.source_filter import Mentions
 
 
 MIT = b"""MIT License
@@ -109,6 +110,96 @@ class MachineChecks(unittest.TestCase):
         self.assertFalse(result['passed'])
         self.assertIn(reason, result['reasons'])
         return result
+
+    def test_protojson_type_keys_and_qualified_java_annotations_keep_other_accounts_reviewed(self):
+        valid = {
+            'events.log': ['    "@type": "type.googleapis.com/example.events.ErrorInfo",',
+                           '{"@type":"type.googleapis.com/another.package.Event", "code": 7}'],
+            'src/Model.java': ['  @org.example.meta.Key @net.other.json.JsonString',
+                               '@io.example.types.Field @org.acme.model.Value @net.other.meta.Optional'],
+        }
+        invalid = {
+            'events.log': ['"@alice": "type.googleapis.com/example.Person",',
+                           '"@type": "https://example.org/Person",',
+                           '"@type": "type.googleapis.com/Person",',
+                           '"@type": "type.googleapis.com/example.Person?user=alice",',
+                           '"@type": "type.googleapis.com/example.Event", "user": "@alice"',
+                           '"@type": "type.googleapis.com/example.Event", "contact": "@someone"',
+                           'Contact "@type": "type.googleapis.com/example.Event"',
+                           '"@type": "type.googleapis.com/example.Event" trailing text'],
+            'src/Model.java': ['@org.example.Key @alice',
+                               '@org.example.Key @net.other.Value // ask @someone',
+                               '@org.example.Key @net.other.Value "@someone"',
+                               '@org.example.Key @net.other.Value("@someone")',
+                               '@org.example.Key @net.other',
+                               'Ask @org.example.Key @net.other.Value'],
+        }
+        for path, lines in valid.items():
+            for line in lines:
+                with self.subTest(path=path, line=line):
+                    diff = '@@ -1 +1 @@\n+' + line + '\n'
+                    mentions = Mentions('demo/cache')
+                    self.assertEqual(mentions.patch(path, diff), diff)
+                    self.assertFalse(mentions.review_required)
+        for path, lines in invalid.items():
+            for line in lines:
+                with self.subTest(path=path, line=line):
+                    mentions = Mentions('demo/cache')
+                    mentions.patch(path, '@@ -1 +1 @@\n+' + line + '\n')
+                    self.assertTrue(mentions.review_required)
+        for path, line, participant in [('events.log', valid['events.log'][0], 'type'),
+                                         ('src/Model.java', valid['src/Model.java'][0], 'org')]:
+            mentions = Mentions('demo/cache')
+            mentions.participants = {participant}
+            mentions.patch(path, '@@ -1 +1 @@\n+' + line + '\n')
+            self.assertTrue(mentions.review_required)
+
+    def test_patch_technical_syntax_does_not_create_machine_privacy_signal(self):
+        factory = material
+        for path, line in [('events.log', '"@type": "type.googleapis.com/example.events.ErrorInfo",'),
+                           ('src/Model.java', '@org.example.meta.Key @net.other.json.JsonString')]:
+            def source(kind, **options):
+                data = factory(kind, **options)
+                data['files'][0]['path'] = path
+                data['commits'][0]['patches'][0].update(path=path,
+                    diff='@@ -1 +1 @@\n-old value\n+' + line + '\n')
+                return data
+            with patch('tests.test_machine_checks.material', side_effect=source):
+                self.assertTrue(evaluate(kind='pr')['passed'])
+                result = evaluate(kind='pr', mutate=lambda text, note: text + line + ' person@example.org\n')
+                self.assertIn('privacy_signal', result['reasons'])
+                self.assertTrue(result['diagnostics']['privacy_signal']['pii_text'])
+                result = evaluate(kind='pr', review_comments=[dict(path=path, body='Ask @someone for help.',
+                    author='reviewer', created_at='2020-01-01', originalCommit=dict(oid=PIN),
+                    diff_hunk='@@ -1 +1 @@\n+' + line + ' "@unresolved"\n')])
+                self.assertIn('privacy_signal', result['reasons'])
+
+    def test_verified_organization_support_links_keep_personal_and_mixed_contacts_blocked(self):
+        link = '[contact Example Labs support](https://support.examplelabs.com/support/s/)'
+        self.assertFalse(_text_contact('Read the troubleshooting guide, then ' + link + '.',
+                                       'examplelabs/docs', owner_type='Organization'))
+        for text, project, owner in [
+            (link, 'examplelabs/docs', 'User'), (link, 'other/docs', 'Organization'),
+            (link.replace('Example Labs', 'Alice Smith'), 'examplelabs/docs', 'Organization'),
+            ('Author Alice Smith: ' + link, 'examplelabs/docs', 'Organization'),
+            ('Contact Alice Smith via ' + link, 'examplelabs/docs', 'Organization'),
+            (link.replace('support.examplelabs.com', 'support.examplelabs.com[bad'), 'examplelabs/docs', 'Organization'),
+            (link.replace('support.examplelabs.com', 'support.examplelabs.com:invalid'), 'examplelabs/docs', 'Organization'),
+            ('Employee Alice Smith: ' + link, 'examplelabs/docs', 'Organization'),
+            ('Alice Smith: ' + link, 'examplelabs/docs', 'Organization'),
+            (link.replace('/support/s/', '/users/alice/'), 'examplelabs/docs', 'Organization'),
+            (link.replace('/support/s/', '/support/alice/'), 'examplelabs/docs', 'Organization'),
+            (link.replace('/support/s/', '/support/s/?user=alice'), 'examplelabs/docs', 'Organization'),
+            (link.replace('/support/s/', '/support/s/#alice'), 'examplelabs/docs', 'Organization'),
+            (link.replace('support.examplelabs.com', 'examplelabs.evil.com'), 'examplelabs/docs', 'Organization'),
+            (link.replace('support.examplelabs.com', 'twitter.com'), 'examplelabs/docs', 'Organization'),
+            (link + ' or person@example.org', 'examplelabs/docs', 'Organization'),
+            (link + ' or @someone', 'examplelabs/docs', 'Organization'),
+            (link + ' or contact someone at example.org', 'examplelabs/docs', 'Organization'),
+            (link + ' [profile](https://other.example.org/)', 'examplelabs/docs', 'Organization'),
+        ]:
+            with self.subTest(project=project, owner=owner, text=text):
+                self.assertTrue(_text_contact(text, project, owner_type=owner))
 
     def test_pinned_repo_and_pr(self):
         for kind in ('repo', 'pr'):
@@ -216,14 +307,16 @@ class MachineChecks(unittest.TestCase):
                           '# Licensed under the Apache License, Version 2.0 (the "License"); except resale\n'):
                 self.hold('license_conflict', **dict(params, text=params['text'] + extra))
             self.hold('restricted_or_prohibited', **dict(params, text=params['text'] + '# No redistribution\n'))
-            self.hold('attribution_missing', **dict(params, text=CODE + '# Copyright {yyyy} {name of copyright owner}\n'))
+            result = evaluate(**dict(params, text=CODE + '# Copyright {yyyy} {name of copyright owner}\n'))
+            self.assertTrue(result['passed'], result)
+            self.assertFalse(result['metrics']['apache_attribution']['independent_copyright'])
             params['extra_licenses'][0]['text'] += '\nAdditional restrictions.'
             self.hold('additional_license_review', **params)
             self.hold('additional_license_review', rights=root.encode(), text=APACHE_HEADER + CODE,
                       proof_updates={'license_paths': ['LICENSE', 'NOTICE']},
                       extra_licenses=[dict(path='NOTICE', text='Licensed under the MIT License')])
 
-    def test_apache_filled_example_requires_full_grant_and_separate_attribution(self):
+    def test_apache_filled_example_requires_full_grant_without_inventing_attribution(self):
         placeholder = 'Copyright [yyyy] [name of copyright owner]'
         holder = 'Copyright 2025 Example Author'
         root = ('Apache License\nVersion 2.0, January 2004\nComplete fixture terms.\n'
@@ -233,7 +326,7 @@ class MachineChecks(unittest.TestCase):
         with patch.dict('datacollect.machine_checks._TERMS', {digest: 'Apache-2.0'}):
             filled = root.replace(placeholder, holder)
             self.assertTrue(evaluate(rights=filled.encode(), text=APACHE_HEADER + CODE)['passed'])
-            self.hold('attribution_missing', rights=filled.encode())
+            self.assertTrue(evaluate(rights=filled.encode())['passed'])
             self.hold('additional_license_review', rights=filled.encode(), text=APACHE_HEADER + CODE,
                       proof_updates={'license_paths': ['LICENSE', 'src/LICENSE']},
                       extra_licenses=[dict(path='src/LICENSE', text=filled.replace('Example Author', 'Another Author'))])
@@ -245,7 +338,7 @@ class MachineChecks(unittest.TestCase):
             for valid_holder in (holder + ' <user@example.org>', 'Copyright 2025 张三', 'Copyright Example Author'):
                 res = evaluate(rights=root.replace(placeholder, valid_holder).encode(), text=APACHE_HEADER + CODE)
                 self.assertTrue(res['passed'], (valid_holder, res))
-                self.hold('attribution_missing', rights=root.replace(placeholder, valid_holder).encode())
+                self.assertTrue(evaluate(rights=root.replace(placeholder, valid_holder).encode())['passed'])
             for changed in (filled.replace('Complete fixture terms.', ''), filled.split('Licensed under')[0],
                             filled + 'No redistribution.'):
                 self.hold('license_unconfirmed', rights=changed.encode())
@@ -450,19 +543,22 @@ class MachineChecks(unittest.TestCase):
         records[0] = {'path':'src/COPYING','text':'unverified grant'}
         self.hold('additional_license_review', extra_licenses=records, proof_updates=proof)
 
-    def test_apache_attribution_uses_source_or_notice_not_wrapper(self):
+    def test_apache_attribution_is_observed_without_requiring_a_new_statement(self):
         rights = b'isolated Apache attribution fixture'
         with patch('datacollect.machine_checks._family', return_value='Apache-2.0'):
-            body = CODE
-            self.hold('attribution_missing', text=body, rights=rights)
-            late = '# ' + 'x' * 4200 + '\n' + body + '# Copyright 2024 Example Authors\n'
-            self.assertNotIn('attribution_missing', evaluate(text=late, rights=rights)['reasons'])
-            notice = [{'path':'src/NOTICE','text':'Copyright 2024 Example Authors'}]
-            self.assertTrue(evaluate(text=body, rights=rights, extra_licenses=notice,
-                                     proof_updates={'license_paths':['LICENSE','src/NOTICE']})['passed'])
-            notice[0]['text'] = 'Copyright [yyyy] [name of copyright owner]'
-            self.hold('attribution_missing', text=body, rights=rights, extra_licenses=notice,
-                      proof_updates={'license_paths':['LICENSE','src/NOTICE']})
+            result = evaluate(rights=rights)
+            self.assertTrue(result['passed'], result)
+            self.assertEqual(result['metrics']['apache_attribution'],
+                             dict(notice_count=0, independent_copyright=False))
+            late = '# ' + 'x' * 4200 + '\n' + CODE + '# Copyright 2024 Example Authors\n'
+            result = evaluate(text=late, rights=rights)
+            self.assertTrue(result['passed'], result)
+            self.assertTrue(result['metrics']['apache_attribution']['independent_copyright'])
+            notice = [dict(path='src/NOTICE', text='Copyright 2024 Example Authors')]
+            result = evaluate(rights=rights, extra_licenses=notice)
+            self.assertTrue(result['passed'], result)
+            self.assertEqual(result['metrics']['apache_attribution'],
+                             dict(notice_count=1, independent_copyright=True))
 
     def test_measured_length_content_distribution_and_integrity(self):
         self.hold('below_token_floor', token_count=31999)

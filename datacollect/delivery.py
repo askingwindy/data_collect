@@ -2,6 +2,7 @@
 import csv
 import io
 import json
+import math
 import os
 import re
 import tempfile
@@ -15,7 +16,7 @@ from . import sampling, reference
 from .sample import FILE_CATEGORIES, decode, file_counts, sample, validate_sample
 from .source_filter import language_category
 from .pair_review import open_pair
-from .selection import checked_source, rebuild, verify_proof
+from .selection import binding, checked_source, rebuild, verify_proof
 from .cleaning import measure_cleaning_status
 
 
@@ -63,7 +64,7 @@ def require_language_share(report):
     raise ValueError('Delivery batch exceeds single programming language 80% limit: ' + ', '.join(parts))
 
 
-def select_balanced_ids(store, limit, *, batch_name=None):
+def select_balanced_ids(store, limit, *, batch_name=None, exclude_ids=()):
     """Select up to `limit` unassigned, dedup-checked selected item_ids satisfying the 80% cap."""
     if type(limit) is not int or limit < 1:
         raise ValueError('Auto-mix limit must be a positive integer')
@@ -75,6 +76,11 @@ def select_balanced_ids(store, limit, *, batch_name=None):
             if not isinstance(ids, list) or not ids or any(type(i) is not int or i < 1 for i in ids):
                 raise ValueError('Cannot resume without the original delivery list')
             return ids
+    excluded = set(exclude_ids)
+    for batch in store.query("SELECT requested_ids FROM output_delivery_batch WHERE status='planning'"):
+        planned = json.loads(batch['requested_ids'] or 'null')
+        if isinstance(planned, list):
+            excluded.update(item for item in planned if type(item) is int)
     rows = store.query(
         'SELECT c.item_id, t.text_id, t.primary_language '
         'FROM data_text t '
@@ -88,7 +94,7 @@ def select_balanced_ids(store, limit, *, batch_name=None):
     non_programming = []
     item_lang = {}
     for row in rows:
-        if row['text_id'] in blocked:
+        if row['text_id'] in blocked or row['item_id'] in excluded:
             continue
         item_id = row['item_id']
         lang = row['primary_language']
@@ -253,6 +259,148 @@ def unassigned_failure(store, item_id, stage, error):
                             'reason': 'Unassigned object failed current delivery validation'}, ensure_ascii=False))
 
 
+class ReservationConflict(ValueError):
+    """An optimistic auto-mix list changed before its atomic reservation."""
+
+
+def _reservation_binding(row):
+    return binding(row), tuple(row.get(key) for key in (
+        'winner_item_id', 'proof_location', 'proof_sha256', 'dedup_state'))
+
+
+def _auto_mix_batch(store, name, limit, directory_key, rows_per_part, *, enforce_language_share):
+    """Do body I/O before the global lock; atomically freeze and assign the complete list."""
+    scope = 'simulation' if store.simulation else 'real'
+    lock = f'dc:automix:{store.database}'
+    excluded = set()
+    while True:
+        ids = sorted(set(select_balanced_ids(store, limit, batch_name=name, exclude_ids=excluded)))
+        existing = store.query('SELECT * FROM output_delivery_batch WHERE name=%s', (name.encode(),))
+        if existing:
+            batch = existing[0]
+            if (batch['directory'] != directory_key or batch['scope'] != scope
+                    or batch['rows_per_part'] != rows_per_part):
+                raise ValueError('Resume requires the same limited list, directory and part size')
+            if batch['status'] != 'planning':
+                return ids
+        elif store.objects.names(directory_key):
+            raise ValueError('New delivery requires an empty directory separate from earlier previews')
+        rows = store.items(ids)
+        if len(rows) != len(ids):
+            raise ValueError('Unknown object in delivery list')
+        snapshot = {}
+        invalid = set()
+        for row in rows:
+            try:
+                if (row.get('status') != 'selected' or row.get('content_status') != 'selected'
+                        or row.get('winner_item_id') != row['item_id'] or row.get('dedup_state') != 'checked'):
+                    raise ValueError('Auto-mix selection changed before body validation')
+                source = checked_source(store, row, None)
+                obj = formal_sample(row, source.text)
+                validate_sample(obj, formal=True)
+                if not existing and (gate := reference.checks()) is not None:
+                    issues = reference.reservation_issues(gate, obj)
+                    if issues:
+                        store.event(row['item_id'], 'reference_reservation', 'skipped', json.dumps(
+                            dict(batch=name, target='reference', text_sha256=obj['id'], issues=issues),
+                            ensure_ascii=False, sort_keys=True))
+                        invalid.add(row['item_id'])
+                        continue
+            except (ValueError, OSError) as exc:
+                if existing:
+                    raise
+                unassigned_failure(store, row['item_id'], 'auto_mix', exc)
+                invalid.add(row['item_id'])
+                continue
+            snapshot[row['item_id']] = _reservation_binding(row)
+        if invalid:
+            excluded.update(invalid)
+            continue
+        acquired = store.query('SELECT GET_LOCK(%s,60) AS acquired', (lock,))[0]['acquired']
+        if acquired != 1:
+            raise ValueError('Timed out waiting for auto-mix reservation lock')
+        retry = False
+        try:
+            store.conn.begin()
+            current_batch = store.query('SELECT * FROM output_delivery_batch WHERE name=%s FOR UPDATE',
+                                        (name.encode(),))
+            batch = current_batch[0] if current_batch else None
+            if batch and (json.loads(batch['requested_ids'] or 'null') != ids
+                          or batch['directory'] != directory_key or batch['scope'] != scope
+                          or batch['rows_per_part'] != rows_per_part):
+                # Another caller froze this same name while we validated bodies.
+                raise ReservationConflict('Batch list was frozen by another exporter')
+            if batch and batch['status'] != 'planning':
+                store.conn.commit()
+                return ids
+            for planned_batch in store.query("SELECT requested_ids FROM output_delivery_batch "
+                                              "WHERE status='planning' AND name<>%s", (name.encode(),)):
+                planned = json.loads(planned_batch['requested_ids'] or 'null')
+                if isinstance(planned, list) and set(ids).intersection(planned):
+                    raise ReservationConflict('Objects belong to another frozen planning batch')
+            text_ids = [row['text_id'] for row in rows]
+            locked = store.query('SELECT t.text_id,t.primary_language,t.domain FROM data_text t JOIN data_candidate c '
+                                 'ON c.item_id=t.winner_item_id WHERE t.text_id IN %s '
+                                 'ORDER BY t.text_id FOR UPDATE', (text_ids,))
+            text_meta = {row['text_id']: (row['primary_language'], row['domain']) for row in locked}
+            current = store.items(ids)
+            batch_id = batch['batch_id'] if batch else None
+            blocked = _open_pair_ids(store, text_ids)
+            counts = Counter()
+            for row in current:
+                if text_meta.get(row['text_id']) != (row['primary_language'], row['domain']):
+                    raise ValueError('Text metadata differs from selected source')
+                if (row['item_id'] not in snapshot or _reservation_binding(row) != snapshot[row['item_id']]
+                        or row.get('status') != 'selected' or row.get('content_status') != 'selected'
+                        or row.get('batch_id') not in (None, batch_id) or row['text_id'] in blocked):
+                    raise ReservationConflict('Auto-mix objects changed or were assigned concurrently')
+                counts[row['primary_language']] += 1
+            if len(current) != len(ids):
+                raise ReservationConflict('Auto-mix object disappeared')
+            if enforce_language_share:
+                require_language_share(language_share_report(counts))
+            if not batch:
+                batch_id = store.execute(
+                    'INSERT INTO output_delivery_batch(name,directory,scope,rows_per_part,requested_ids,status) '
+                    "VALUES(%s,%s,%s,%s,%s,'planning')",
+                    (name.encode(), directory_key.encode(), scope, rows_per_part, json.dumps(ids)))
+            existing_assignments = store.query('SELECT winner_item_id,text_id,part_no,line_no FROM data_text '
+                                               'WHERE batch_id=%s ORDER BY part_no,line_no', (batch_id,))
+            expected_ids = {row['item_id'] for row in current}
+            if any(row['winner_item_id'] not in expected_ids for row in existing_assignments):
+                raise ValueError('Frozen delivery list differs from prior assignments')
+            # Existing planning batches resume their original contiguous prefix.
+            for number, row in enumerate(existing_assignments):
+                if (row['part_no'], row['line_no']) != (number // rows_per_part + 1, number % rows_per_part + 1):
+                    raise ValueError('Existing delivery assignments are not contiguous')
+            assigned = {row['text_id'] for row in existing_assignments}
+            number = len(assigned)
+            updates = []
+            for row in current:
+                if row['text_id'] in assigned:
+                    continue
+                updates.append((batch_id, number // rows_per_part + 1, number % rows_per_part + 1, row['text_id']))
+                number += 1
+            store.executemany('UPDATE data_text SET batch_id=%s,part_no=%s,line_no=%s WHERE text_id=%s', updates)
+            store.execute("UPDATE output_delivery_batch SET status='writing' WHERE batch_id=%s AND status='planning'",
+                          (batch_id,))
+            store.conn.commit()
+            return ids
+        except ReservationConflict:
+            store.conn.rollback()
+            if existing:
+                # A frozen list may never silently shrink or pick replacement IDs.
+                raise ValueError('Frozen auto-mix delivery list changed; resume the original objects')
+            retry = True
+        except BaseException:
+            store.conn.rollback()
+            raise
+        finally:
+            store.query('SELECT RELEASE_LOCK(%s)', (lock,))
+        if not retry:
+            raise ValueError('Auto-mix reservation did not complete')
+
+
 def reserve(store, batch, ids, counter, *, enforce_language_share=True):
     """Reserve one batch of selected texts in batched short transactions using SKIP LOCKED."""
     batch_id = batch['batch_id']
@@ -350,6 +498,124 @@ _LOG_SUSPECT = re.compile(r'(?im)^\s*(?:\[?\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2
 _NEWS_SUSPECT = re.compile(r'(?i)\b(?:breaking\s+news|press\s+release|reuters|associated\s+press|news\s+wire)\b')
 
 
+class SameRepoPRMonitor:
+    """Exact final-body disclosure. Temporary workspace only; no business state."""
+    def __init__(self):
+        self.workspace = tempfile.TemporaryDirectory(prefix='datacollect-pr-overlap-')
+        self.directory = Path(self.workspace.name)
+        self.groups = {}
+        self.counts = Counter()
+        self.part_ranges = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.workspace.cleanup()
+
+    def add(self, obj, part_no, line_no):
+        source = obj['meta']['source']
+        identity = re.fullmatch(r'GitHub PR: ([\w.-]+/[\w.-]+)#([1-9]\d*)', source)
+        if not identity:
+            return
+        project, number = identity[1].lower(), identity[2]
+        group = self.groups.setdefault(project, len(self.groups))
+        self.counts[project] += 1
+        first, last = self.part_ranges.get(project, (part_no, part_no))
+        self.part_ranges[project] = min(first, part_no), max(last, part_no)
+        # Only one current article is resident; final text is read once from
+        # the actual shard and later tokenized once, irrespective of pair count.
+        with (self.directory / f'{group}.jsonl').open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(dict(id=obj['id'], number=number, part_no=part_no,
+                                         line_no=line_no, text=obj['text']), ensure_ascii=False) + '\n')
+
+    def summary(self):
+        import numpy as np
+
+        result = dict(scope='current batch, all final shards; distinct PR numbers in the same repository',
+                      metric='case-sensitive Unicode word contiguous 5-gram sets; exact shared word IDs',
+                      jaccard_threshold=0.88, containment_threshold=0.70,
+                      expected_pairs=0, compared_pairs=0, high_overlap_pairs=0, involved_records=0,
+                      pr_records=0, repositories=0, repositories_with_pairs=0,
+                      cross_batch='not measured here; use the independent cross-batch final-file audit',
+                      repositories_detail=[], pair_examples=[], pair_example_limit=20)
+        for project, group in sorted(self.groups.items()):
+            if self.counts[project] == 1:
+                first, last = self.part_ranges[project]
+                result['repositories_detail'].append(dict(project=project, records=1, expected_pairs=0,
+                    compared_pairs=0, high_overlap_pairs=0, involved_records=0,
+                    first_part=first, last_part=last))
+                result['pr_records'] += 1
+                result['repositories'] += 1
+                continue
+            vocabulary, articles = {}, []
+
+            def token_ids(text):
+                for match in re.finditer(r'\w+', text):
+                    word = match[0]
+                    number = vocabulary.get(word)
+                    if number is None:
+                        number = len(vocabulary) + 1
+                        if number > np.iinfo(np.uint32).max:
+                            raise ValueError('Too many distinct words in repository overlap disclosure')
+                        vocabulary[word] = number
+                    yield number
+
+            with (self.directory / f'{group}.jsonl').open(encoding='utf-8') as stream:
+                for line in stream:
+                    article = json.loads(line)
+                    tokens = np.fromiter(token_ids(article.pop('text')), dtype=np.uint32)
+                    grams = (np.unique(np.ascontiguousarray(
+                        np.lib.stride_tricks.sliding_window_view(tokens, 5)).view('V20').ravel())
+                        if len(tokens) >= 5 else np.empty(0, dtype='V20'))
+                    name = self.directory / f'{group}-{len(articles)}.npy'
+                    np.save(name, grams, allow_pickle=False)
+                    articles.append((article, name, len(grams)))
+                    del tokens, grams
+            vocabulary.clear()
+            numbers = Counter(article['number'] for article, _, _ in articles)
+            expected = len(articles) * (len(articles) - 1) // 2 - sum(
+                n * (n - 1) // 2 for n in numbers.values())
+            compared = high = 0
+            involved = set()
+            for i, (left, left_path, left_size) in enumerate(articles):
+                a = np.load(left_path, mmap_mode='r', allow_pickle=False)
+                for j in range(i + 1, len(articles)):
+                    right, right_path, right_size = articles[j]
+                    if left['number'] == right['number']:
+                        continue
+                    b = np.load(right_path, mmap_mode='r', allow_pickle=False)
+                    shared = len(np.intersect1d(a, b, assume_unique=True))
+                    compared += 1
+                    shorter = min(left_size, right_size)
+                    union = left_size + right_size - shared
+                    if shorter and (100 * shared >= 88 * union or 10 * shared >= 7 * shorter):
+                        high += 1
+                        involved.update((i, j))
+                        if len(result['pair_examples']) < result['pair_example_limit']:
+                            result['pair_examples'].append(dict(project=project, left=left, right=right,
+                                jaccard=shared / union if union else 0,
+                                containment=shared / shorter))
+                    del b
+                del a
+            if compared != expected:
+                raise ValueError('Incomplete same-repository PR final-body comparisons')
+            detail = dict(project=project, records=len(articles), expected_pairs=expected,
+                          compared_pairs=compared, high_overlap_pairs=high, involved_records=len(involved),
+                          first_part=min(a['part_no'] for a, _, _ in articles),
+                          last_part=max(a['part_no'] for a, _, _ in articles))
+            result['repositories_detail'].append(detail)
+            for key in ('expected_pairs', 'compared_pairs', 'high_overlap_pairs', 'involved_records'):
+                result[key] += detail[key]
+            result['pr_records'] += len(articles)
+            result['repositories'] += 1
+            result['repositories_with_pairs'] += bool(expected)
+            for _, path, _ in articles:
+                path.unlink()
+        result['undisplayed_high_overlap_pairs'] = result['high_overlap_pairs'] - len(result['pair_examples'])
+        return result
+
+
 def monitor_text(text):
     """Lightweight, explicitly heuristic §8 observations over delivered final text.
 
@@ -367,7 +633,8 @@ def monitor_text(text):
                 news_log_lines=int(bool(news_log)))
 
 
-def monitor_summary(monitor, rows, store=None, batch_id=None, *, decisions=None, cutoff=None):
+def monitor_summary(monitor, rows, store=None, batch_id=None, *, decisions=None, cutoff=None,
+                    same_repo_pr_overlap=None):
     chars = monitor.get('chars', 0) or 0
     gen = monitor.get('generated_chars', 0)
     news = monitor.get('news_log_chars', 0)
@@ -385,6 +652,8 @@ def monitor_summary(monitor, rows, store=None, batch_id=None, *, decisions=None,
         external_public_corpus_overlap='not_measured: no approved external corpus provided',
         finished_prompt_dataset_ingest='none: this batch does not collect published prompt datasets',
     )
+    if same_repo_pr_overlap is not None:
+        summary['same_repo_pr_overlap'] = same_repo_pr_overlap
     if decisions is not None:
         summary['pair_decisions'] = decisions
     elif store is not None and batch_id is not None:
@@ -400,10 +669,35 @@ def monitor_summary(monitor, rows, store=None, batch_id=None, *, decisions=None,
     return summary
 
 
-def monitoring_markdown(stats):
+def monitoring_markdown(stats, *, include_same_repo=True):
     m = stats.get('monitoring') or {}
     if not m:
         return '## 批次监测（文档二 §8，观察项）\n\n未生成监测数据。\n'
+    overlap = m.get('same_repo_pr_overlap') if include_same_repo else None
+    disclosure = ''
+    if overlap is not None:
+        disclosure = (
+            f'- 同仓异号 PR 正文重合：本批所有分片的 {overlap["pr_records"]} 条 PR、'
+            f'{overlap["repositories"]} 个仓；应比较 {overlap["expected_pairs"]} 对，'
+            f'已比较 {overlap["compared_pairs"]} 对；高重合 {overlap["high_overlap_pairs"]} 对，'
+            f'涉及 {overlap["involved_records"]} 条。采用区分大小写 Unicode 连续五词集合，'
+            '精确 Jaccard ≥88% 或短侧包含率 ≥70%；同仓异号豁免自动去重，不因本观察项判退。'
+            '本项与全等重复率及其 2% 上限分列。跨批范围本节未测，须用独立成品工具复核。\n')
+        for group in overlap['repositories_detail']:
+            if group['expected_pairs']:
+                disclosure += (f'  - `{group["project"]}`：{group["records"]} 条，'
+                    f'本批分片顺序 {group["first_part"]}–{group["last_part"]}；'
+                    f'应比/已比 {group["expected_pairs"]}/{group["compared_pairs"]}，'
+                    f'高重合 {group["high_overlap_pairs"]} 对、涉及 {group["involved_records"]} 条。\n')
+        for pair in overlap['pair_examples']:
+            left, right = pair['left'], pair['right']
+            disclosure += (f'  - 定位 `{pair["project"]}#{left["number"]}` '
+                f'（{left["id"]}，分片顺序 {left["part_no"]}:{left["line_no"]}）与 '
+                f'`#{right["number"]}`（{right["id"]}，分片顺序 {right["part_no"]}:{right["line_no"]}）：'
+                f'Jaccard {pair["jaccard"]:.4%}，包含率 {pair["containment"]:.4%}。\n')
+        if overlap['undisplayed_high_overlap_pairs']:
+            disclosure += (f'  - 定位明细最多展示 {overlap["pair_example_limit"]} 对；'
+                           f'另 {overlap["undisplayed_high_overlap_pairs"]} 对已计入以上全量统计。\n')
     return (
         '## 批次监测（文档二 §8，观察项，不作硬判退）\n\n'
         f'- 范围：全批回读的最终正文机器观察，非人工抽检；总字符 {m.get("total_text_chars", 0)}。\n'
@@ -418,6 +712,7 @@ def monitoring_markdown(stats):
         f'- 成品提示词集：{m.get("finished_prompt_dataset_ingest", "未采入")}。\n'
         f'- 重复/近重摘要：精确重复率 {stats.get("exact_duplicate_rate", 0):.4%}；'
         f'配对决定 {m.get("pair_decisions", {})}。\n'
+        + disclosure +
         '- 题 7 口径未确认：本节仅作观察披露，不以阈值自动拒收或判退。\n')
 
 
@@ -425,6 +720,32 @@ def _fast_delivery(fast=None):
     if fast is not None:
         return bool(fast)
     return os.getenv('DATACOLLECT_FAST_DELIVERY', '0') == '1'
+
+
+def _same_report_summary(recorded, measured, path=()):
+    """Keep the full receipt exact except one-ULP JSON round trips of pair scores."""
+    if type(recorded) is not type(measured):
+        return False
+    if isinstance(measured, dict):
+        return recorded.keys() == measured.keys() and all(
+            _same_report_summary(recorded[key], measured[key], (*path, key)) for key in measured)
+    if isinstance(measured, list):
+        return len(recorded) == len(measured) and all(
+            _same_report_summary(left, right, (*path, index))
+            for index, (left, right) in enumerate(zip(recorded, measured)))
+    if isinstance(measured, float):
+        if not math.isfinite(recorded) or not math.isfinite(measured):
+            return False
+        if recorded == measured:
+            return True
+        # MySQL's binary JSON can round a long decimal score to the adjacent
+        # double. Counts, identities, positions, thresholds and all other
+        # receipt inputs remain exact; this is not a general numeric tolerance.
+        return (len(path) == 4 and path[:2] == ('same_repo_pr_overlap', 'pair_examples')
+                and type(path[2]) is int and path[3] in ('jaccard', 'containment')
+                and 0 <= recorded <= 1 and 0 <= measured <= 1
+                and math.nextafter(recorded, measured) == measured)
+    return recorded == measured
 
 
 def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=None, fast=None,
@@ -459,67 +780,70 @@ def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=Non
     stats['file_counts'] = {kind: Counter(dict.fromkeys(FILE_CATEGORIES, 0)) for kind in ('repo', 'pr')}
     dimensions = {k: Counter() for k in ('language', 'domain', 'source', 'project', 'line', 'type', 'is_truncated')}
     scanned = []
-    for index, part in enumerate(parts, 1):
-        key = directory + '/' + part_name(part['part_no'])
-        planned = mappings(store, batch['batch_id'], part['part_no'])
-        scanned.extend(planned)
-        qualified = qualified_rows(store, planned, verify_original=output_part is None)
-        count, tokens = 0, 0
-        target = output_part(index) if output_part else nullcontext()
-        with store.objects.local(key) as path, path.open(encoding='utf-8', newline='') as stream, target as copy:
-            file_bytes = path.stat().st_size
-            for line_no, line in enumerate(stream, 1):
-                if line_no > len(planned):
-                    raise ValueError(f'Extra row in {path.name}:{line_no}')
-                mapping = planned[line_no - 1]
-                if mapping['line_no'] != line_no:
-                    raise ValueError('Noncontiguous registered line numbers')
-                row, expected = next(qualified)
-                obj = validate_sample(decode(line), formal=True)
-                if (obj['id'] != expected['id'] or obj['text'] != expected['text']
-                        or json.dumps(obj['meta'], sort_keys=True) != json.dumps(expected['meta'], sort_keys=True)):
-                    raise ValueError(f'Wrong ID/body/meta at {path.name}:{line_no}')
-                text = obj['text']
-                if is_fast:
-                    actual = int(row['token_count'])
-                    if (sha256(text.encode('utf-8')).hexdigest() != obj['id']
-                            or obj['meta']['token_count'] != actual or actual < 32000):
-                        raise ValueError('Final exported digest or token count differs or is short')
-                else:
-                    actual = counter.count(text)
-                    if actual < 32000 or actual != row['token_count']:
-                        raise ValueError('Final exported token count differs or is short')
-                if copy is not None and not is_fast:
-                    rebuild(store, row, text=text)
-                    gate = reference.checks()
-                    if gate and (issue := gate.post_reject(obj, min_tok=32000, min_bpt_density=gate.MIN_BPT_DENSITY)):
-                        raise ValueError('Reference quality: ' + issue)
-                stats['file_counts'][row['kind']].update(row['_file_counts'])
-                audit.bind(obj, row['item_id'])
-                if extra is not None:
-                    extra.bind(obj, row['item_id'])
-                if copy is not None:
-                    copy.write(line)
-                observed = monitor_text(text)
-                for field in ('chars', 'generated_chars', 'news_log_chars'):
-                    monitor[field] += observed[field]
-                if observed['news_log_lines']:
-                    monitor_lines += 1
-                count += 1
-                tokens += actual
-                stats['min_tokens'] = actual if stats['min_tokens'] is None else min(stats['min_tokens'], actual)
-                for dimension, value in [('language', row['primary_language']), ('domain', row['domain']),
-                                         ('source', row['channel']), ('project', row['project']),
-                                         ('line', obj['meta']['assembly']['method']), ('type', obj['meta']['type']),
-                                         ('is_truncated', obj['meta']['is_truncated'])]:
-                    dimensions[dimension][value] += 1
-        if count != len(planned) or not count:
-            raise ValueError(f'Missing/empty registered rows in {path.name}')
-        if part_totals is not None:
-            part_totals.append((part['part_no'], count, file_bytes, tokens))
-        stats['rows'] += count
-        stats['file_bytes'] += file_bytes
-        stats['total_tokens'] += tokens
+    with SameRepoPRMonitor() as overlap:
+        for index, part in enumerate(parts, 1):
+            key = directory + '/' + part_name(part['part_no'])
+            planned = mappings(store, batch['batch_id'], part['part_no'])
+            scanned.extend(planned)
+            qualified = qualified_rows(store, planned, verify_original=output_part is None)
+            count, tokens = 0, 0
+            target = output_part(index) if output_part else nullcontext()
+            with store.objects.local(key) as path, path.open(encoding='utf-8', newline='') as stream, target as copy:
+                file_bytes = path.stat().st_size
+                for line_no, line in enumerate(stream, 1):
+                    if line_no > len(planned):
+                        raise ValueError(f'Extra row in {path.name}:{line_no}')
+                    mapping = planned[line_no - 1]
+                    if mapping['line_no'] != line_no:
+                        raise ValueError('Noncontiguous registered line numbers')
+                    row, expected = next(qualified)
+                    obj = validate_sample(decode(line), formal=True)
+                    if (obj['id'] != expected['id'] or obj['text'] != expected['text']
+                            or json.dumps(obj['meta'], sort_keys=True) != json.dumps(expected['meta'], sort_keys=True)):
+                        raise ValueError(f'Wrong ID/body/meta at {path.name}:{line_no}')
+                    text = obj['text']
+                    if is_fast:
+                        actual = int(row['token_count'])
+                        if (sha256(text.encode('utf-8')).hexdigest() != obj['id']
+                                or obj['meta']['token_count'] != actual or actual < 32000):
+                            raise ValueError('Final exported digest or token count differs or is short')
+                    else:
+                        actual = counter.count(text)
+                        if actual < 32000 or actual != row['token_count']:
+                            raise ValueError('Final exported token count differs or is short')
+                    if copy is not None and not is_fast:
+                        rebuild(store, row, text=text)
+                        gate = reference.checks()
+                        if gate and (issue := reference.post_issue(gate, obj, min_tok=32000)):
+                            raise ValueError('Reference quality: ' + issue)
+                    stats['file_counts'][row['kind']].update(row['_file_counts'])
+                    audit.bind(obj, row['item_id'])
+                    if extra is not None:
+                        extra.bind(obj, row['item_id'])
+                    if copy is not None:
+                        copy.write(line)
+                    overlap.add(obj, part['part_no'], line_no)
+                    observed = monitor_text(text)
+                    for field in ('chars', 'generated_chars', 'news_log_chars'):
+                        monitor[field] += observed[field]
+                    if observed['news_log_lines']:
+                        monitor_lines += 1
+                    count += 1
+                    tokens += actual
+                    stats['min_tokens'] = actual if stats['min_tokens'] is None else min(stats['min_tokens'], actual)
+                    for dimension, value in [('language', row['primary_language']), ('domain', row['domain']),
+                                             ('source', row['channel']), ('project', row['project']),
+                                             ('line', obj['meta']['assembly']['method']), ('type', obj['meta']['type']),
+                                             ('is_truncated', obj['meta']['is_truncated'])]:
+                        dimensions[dimension][value] += 1
+            if count != len(planned) or not count:
+                raise ValueError(f'Missing/empty registered rows in {path.name}')
+            if part_totals is not None:
+                part_totals.append((part['part_no'], count, file_bytes, tokens))
+            stats['rows'] += count
+            stats['file_bytes'] += file_bytes
+            stats['total_tokens'] += tokens
+        same_repo_overlap = overlap.summary()
     current = mappings(store, batch['batch_id'])
     if current != scanned:
         raise ValueError('Delivery positions changed during scan')
@@ -551,7 +875,21 @@ def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=Non
     stats['monitoring'] = monitor_summary(
         monitor, stats['rows'], store, batch['batch_id'],
         decisions=recorded['pair_decisions'] if recorded is not None else None,
-        cutoff=batch['updated_at'] if legacy else None)
+        cutoff=batch['updated_at'] if legacy else None, same_repo_pr_overlap=same_repo_overlap)
+    stats['_historical_monitoring'] = bool(batch.get('status') == 'internal_verified' and
+                                           (recorded or {}).get('same_repo_pr_overlap') is None)
+    if stats['_historical_monitoring']:
+        # Older receipts have no frozen overlap input. Select only their
+        # presentation template from the stored report; all values above are
+        # still recomputed from final shards. A missing freeze on a new-format
+        # receipt must not make its newly disclosed section disappear.
+        report_key = directory + '/质检抽检报告.md'
+        if store.objects.exists(report_key) and '同仓异号 PR 正文重合：' in store.objects.read(report_key).decode('utf-8'):
+            stats['_historical_monitoring'] = False
+    if recorded is not None and recorded.get('same_repo_pr_overlap') is not None:
+        if not _same_report_summary({'same_repo_pr_overlap': recorded['same_repo_pr_overlap']},
+                                    {'same_repo_pr_overlap': same_repo_overlap}):
+            raise ValueError('Recorded same-repository PR overlap differs from final shards')
     if not legacy:
         # MySQL JSON does not preserve object key order across reads.
         pairs = stats['monitoring']['pair_decisions']
@@ -635,7 +973,8 @@ def quality_report(store, batch, stats, method=DIGEST_CHECK):
              '合成模拟不能计入真实入选、交付或人工抽检量。逐条列出机器证据标识。\n',
              method[1] + '\n',
              f'抽样总体 {stats["rows"]} 条。第三方 SDK 许可及跨线局部重合需另行专项核实。\n',
-             sampling.report(stats['sampling']), '\n', monitoring_markdown(stats), '\n## 逐件记录\n',
+             sampling.report(stats['sampling']), '\n', monitoring_markdown(
+                 stats, include_same_repo=not stats.get('_historical_monitoring', False)), '\n## 逐件记录\n',
              '| 编号 | 分片 | 行号 | 入选依据 |\n| --- | --- | --- | --- |\n']
     rows = store.query(
         'SELECT t.winner_item_id AS item_id,t.text_id,t.part_no,t.line_no,LOWER(HEX(t.text_sha256)) AS sample_id,'
@@ -727,18 +1066,12 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
         raise ValueError('Batch requires stable name, nonempty limited IDs and positive rows per part')
     if not directory.is_relative_to(store.work) or directory == store.work:
         raise ValueError('Batch directory must be below the configured work root')
-    automix_lock = None
     batch = None
     batch_lock = None
     try:
         if auto_mix is not None:
-            automix_lock = f'dc:automix:{store.database}'
-            if store.query('SELECT GET_LOCK(%s, 60) AS acquired', (automix_lock,))[0]['acquired'] != 1:
-                automix_lock = None
-                raise ValueError('Timed out waiting for auto-mix reservation lock')
-            ids = sorted(set(select_balanced_ids(store, auto_mix, batch_name=name)))
-            if not ids:
-                raise ValueError('Batch requires stable name, nonempty limited IDs and positive rows per part')
+            ids = _auto_mix_batch(store, name, auto_mix, directory_key, rows_per_part,
+                                  enforce_language_share=enforce_language_share)
         existing = store.query('SELECT name FROM output_delivery_batch WHERE name=%s', (name.encode(),))
         if not existing:
             if store.objects.names(directory_key):
@@ -765,18 +1098,12 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
         if batch['status'] == 'correction_required':
             raise ValueError('Assigned quality decision changed; correction required')
         if batch['status'] == 'internal_verified':
-            if automix_lock is not None:
-                store.query('SELECT RELEASE_LOCK(%s)', (automix_lock,))
-                automix_lock = None
             return verify_delivery(store, name, counter, sampling_records=sampling_records, fast=fast,
                                    supplemental=False)
         extra = sampling.Sampling.read(batch, sampling_records) if sampling_records else None
         if batch['status'] == 'planning':
             reserve(store, batch, ids, counter, enforce_language_share=enforce_language_share)
             batch = batch_row(store, name)
-        if automix_lock is not None:
-            store.query('SELECT RELEASE_LOCK(%s)', (automix_lock,))
-            automix_lock = None
         if batch['status'] != 'writing':
             raise ValueError('Batch is not writable')
         inventory = _part_inventory(store, batch['batch_id'])
@@ -800,7 +1127,8 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
             require_language_share(stats['language_share'])
         if not batch.get('sampling_summary'):
             # Record both report inputs before publishing immutable companion files.
-            summary = dict(sampling=stats['sampling'], pair_decisions=stats['monitoring']['pair_decisions'])
+            summary = dict(sampling=stats['sampling'], pair_decisions=stats['monitoring']['pair_decisions'],
+                           same_repo_pr_overlap=stats['monitoring']['same_repo_pr_overlap'])
             if extra is not None and not batch.get('sampling_records'):
                 extra.save(store, summary=summary)
             else:
@@ -808,7 +1136,8 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
                               "WHERE batch_id=%s AND status='writing'",
                               (json.dumps(summary), batch['batch_id']))
             batch = batch_row(store, name)
-            if batch['status'] != 'writing' or json.loads(batch['sampling_summary']) != summary:
+            if batch['status'] != 'writing' or not _same_report_summary(
+                    json.loads(batch['sampling_summary']), summary):
                 raise ValueError('Batch changed during export')
         documents(store, batch, stats, dimensions)
         verify_documents(store, batch, stats, dimensions)
@@ -819,6 +1148,7 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
              json.dumps(stats['language_share'], ensure_ascii=False), batch['batch_id']))
         if batch_row(store, name)['status'] != 'internal_verified':
             raise ValueError('Quality decision changed during export; correction required')
+        store.promote_batch_sources(batch['batch_id'])
         return stats
     except BaseException as exc:
         if batch is not None and batch_lock is not None:
@@ -831,9 +1161,5 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
                             f'Batch {batch["batch_id"]}: {type(exc).__name__}: {str(exc)[:500]}')
         raise
     finally:
-        try:
-            if automix_lock is not None:
-                store.query('SELECT RELEASE_LOCK(%s)', (automix_lock,))
-        finally:
-            if batch_lock is not None:
-                store.query('SELECT RELEASE_LOCK(%s)', (batch_lock,))
+        if batch_lock is not None:
+            store.query('SELECT RELEASE_LOCK(%s)', (batch_lock,))

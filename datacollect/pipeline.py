@@ -12,8 +12,9 @@ from pymysql import err
 from pymysql.constants import ER
 
 from . import reference
-from .git_material import RepoOverLimit
-from .github_native import FIELDS, PullLimit, collect, normalize, license_url, prefetch_details, pr_batch_size
+from .git_material import RepoOverLimit, git_selective_enabled
+from .github_native import (FIELDS, PullLimit, LocalGitRejected, collect, normalize, license_url,
+                            prefetch_details, prescreen_metadata, prescreen_details, pr_batch_size)
 from .generated import generated_header
 from .http_client import MAX_WAIT, HostDeferred, github_wait, retry_delay
 from .objects import text_key
@@ -216,7 +217,7 @@ def limit_reason(kind, text_bytes, token_count=None):
     return None
 
 
-def prepare(store, row, text, rights, counter, *, compute_signature=True):
+def prepare(store, row, text, rights, counter, *, compute_signature=True, recount=False):
     start = time.perf_counter()
     # Stream the encoding into one digest, avoiding a second full body during tokenization.
     hasher, size = sha256(), 0
@@ -231,10 +232,11 @@ def prepare(store, row, text, rights, counter, *, compute_signature=True):
     found = time.perf_counter()
     count = None
     if not ceiling:
-        count = match['token_count'] if match else counter.count(text)
+        count = match['token_count'] if match and not recount else counter.count(text)
         ceiling = limit_reason(row['kind'], size, count)
     timing = dict(hash_s=hashed-start, exact_lookup_s=found-hashed, tokenize_s=time.perf_counter()-found,
-                  tokenization_calls=int(count is not None and not match), same_body_count_reused=bool(match),
+                  tokenization_calls=int(count is not None and (not match or recount)),
+                  same_body_count_reused=bool(match and not recount),
                   candidate_body_reads=0, candidate_body_read_bytes=0)
     metrics = dict(text_bytes=size, line_breaks=text.count('\n'), token_count=count)
     status = 'rejected' if ceiling else length_status(count)
@@ -244,12 +246,14 @@ def prepare(store, row, text, rights, counter, *, compute_signature=True):
         reject = screen(row, text, rights, check_generated=False)
         if not reject and (gate := reference.checks()):
             meta = dict(primary_language=row['primary_language'], token_count=count)
-            issue = gate.post_reject(dict(meta=meta, text=text), min_tok=32000, min_bpt_density=gate.MIN_BPT_DENSITY)
+            issue = reference.post_issue(gate, dict(meta=meta, text=text), min_tok=32000)
             if issue:
                 reject = 'Reference quality: ' + issue
         if reject:
             status, reason = 'rejected', reject
     note = dict(stage_metrics=timing, count_s=timing['tokenize_s'])
+    if signal := reference.density_signal(text, count):
+        note['observed_token_density'] = signal
     plan = None
     if ceiling:
         note['over_limit'] = True
@@ -286,11 +290,95 @@ def retain(store, row, raw, rights, boundary):
     row['_retained'] = build_boundary(row, raw, rights, boundary, raw_key=raw_key, rights_key=rights_key)
 
 
-def process(store, row, counter, fetcher=None, *, pending=(), prime=False):
-    _process(store, row, counter, fetcher, pending if prime else ())
+def process(store, row, counter, fetcher=None, *, pending=(), prime=False, recheck=False, preview=False):
+    return _process(store, row, counter, fetcher, pending if prime else (), recheck=recheck, preview=preview)
 
 
-def _process(store, row, counter, fetcher, batch_tail):
+def prefetch_single_commit_git(store, rows):
+    """Batch leased PR endpoints and complete selective-mode commit inventories."""
+    from .github_native import SHA, changed_paths, pr_slim_mode, public_project
+    from .git_material import GitObjects
+
+    if os.getenv('DATACOLLECT_GIT_BATCH', '0') != '1' or not pr_slim_mode():
+        return
+    eligible, commits, project, repository_id = [], [], None, None
+    for row in rows:
+        if row.get('kind') != 'pr' or row.get('raw_location') or row.get('rights_location'):
+            continue
+        if row.get('_detail_prescreen', {}).get('reject') is True:
+            continue
+        detail = row.get('_detail')
+        if not isinstance(detail, tuple) or len(detail) != 2 or row.get('_detail_error'):
+            continue
+        repo, pr = detail
+        try:
+            if (not isinstance(repo, dict) or not isinstance(pr, dict)
+                    or public_project(repo) != row['project'] or not repo.get('id')
+                    or type(pr.get('number')) is not int or row['native_key'] != f"pull/{pr['number']}"
+                    or not pr.get('id') or pr.get('merged') is not True
+                    or not pr.get('mergedAt') or pr.get('state') != 'MERGED'
+                    or type((pr.get('commits') or {}).get('totalCount')) is not int
+                    or not 1 <= pr['commits']['totalCount'] <= 250
+                    or not all(isinstance(pr.get(key), str) and SHA.fullmatch(pr[key])
+                               for key in ('baseRefOid', 'headRefOid'))):
+                continue
+            oids = [pr['baseRefOid'], pr['headRefOid']]
+            if pr['commits']['totalCount'] != 1:
+                if not git_selective_enabled():
+                    continue
+                # Only already complete platform pages can supply extra tips.
+                # Partial or malformed inventories keep the individual path.
+                pages = [pr['commits'], pr.get('files') or {}]
+                if any(not isinstance(page.get('nodes'), list)
+                       or (page.get('pageInfo') or {}).get('hasNextPage') is not False
+                       or type(page.get('totalCount')) is not int
+                       or page['totalCount'] != len(page['nodes']) for page in pages):
+                    continue
+                nodes = [node['commit'] for node in pages[0]['nodes']]
+                extra = [node['oid'] for node in nodes]
+                if (len(set(extra)) != len(extra) or extra[-1] != pr['headRefOid']
+                        or any(not isinstance(oid, str) or not SHA.fullmatch(oid) for oid in extra)
+                        or any(not isinstance(node.get('message'), str) for node in nodes)
+                        or type(pr.get('changedFiles')) is not int or not 0 <= pr['changedFiles'] <= 3000
+                        or any(not isinstance(f.get('path'), str) or not f['path']
+                               or f.get('changeType') not in
+                               ('ADDED', 'CHANGED', 'COPIED', 'DELETED', 'MODIFIED', 'RENAMED', 'UNCHANGED')
+                               for f in pages[1]['nodes'])):
+                    continue
+                changed_paths(pages[1]['nodes'], pr['changedFiles'])
+                oids.extend(extra)
+            note = json.loads(row.get('boundary_note') or '{}')
+            expected = note.get('repository_id')
+            if (expected is not None and expected != repo['id']) or (
+                    project is not None and (row['project'], repo['id']) != (project, repository_id)):
+                continue
+            store.check_fetch_owner(row)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+        project, repository_id = row['project'], repo['id']
+        eligible.append(row)
+        commits.extend(oids)
+    if len(eligible) < 2:
+        return
+    git = GitObjects(store.work, project)
+    git.select_pr_cache()
+    try:
+        # Depth five retains the single-commit reconstruction warm path and
+        # supplies immediate merge parents for every complete commit inventory.
+        # ensure() caps each request at 100 objects; each PR still verifies Git.
+        git.ensure(commits, depth=5)
+    except (ConnectionError, TimeoutError, ValueError, OSError):
+        pass  # An unavailable peer SHA must not prevent individual fixed-SHA recovery.
+    finally:
+        if git.fetches:
+            store.record_traffic(
+                eligible[0], git.fetches, 0,
+                usage=dict(graphql_cost=0, graphql_requests=0, graphql_unknown=0,
+                           git_batch_fetches=git.fetches),
+            )
+
+
+def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview=False):
     from .assembly import AssemblyRejected, DOMAINS, MissingPRFile, build, build_parsed
     start = time.perf_counter()
     if (row['kind'] == 'pr' and not row.get('raw_location') and row.get('source_id')
@@ -304,7 +392,14 @@ def _process(store, row, counter, fetcher, batch_tail):
             # The shared request may have outlived the lease. Do not start
             # per-PR pagination, Git or fallback reads for an old attempt.
             store.check_fetch_owner(row)
+            prescreen_metadata(store, (row, *batch_tail))
+            prefetch_single_commit_git(store, (row, *batch_tail))
+            prescreen_details(store, (row, *batch_tail))
         raw, rights, boundary = (fetcher or fetch)(store, row)
+    except LocalGitRejected as exc:
+        store.finish(row, 'rejected', str(exc), reason_code=exc.verdict['reason_code'],
+                     processing_note=json.dumps({'local_git_prescreen': exc.verdict}))
+        return
     except PullLimit as exc:
         limit_kind = 'platform_truncated' if exc.reason == 'platform_truncated' else 'platform_limit'
         store.finish(row, 'rejected', str(exc),
@@ -322,12 +417,12 @@ def _process(store, row, counter, fetcher, batch_tail):
     fetched = time.perf_counter()
     if row.get('expected_bytes') is not None and len(raw) != row['expected_bytes']:
         raise ValueError('Retained original differs from registered length')
-    pre_screen_enabled = (
+    pre_screen_enabled = recheck or (
         (fetcher is None and os.getenv('DATACOLLECT_PRE_SCREEN', '1') != '0')
         or (fetcher is not None and os.getenv('DATACOLLECT_PRE_SCREEN') == '1')
     )
     had_retained = bool(row.get('raw_location') and row.get('rights_location'))
-    if row['kind'] == 'pr' and not fetcher and had_retained:
+    if had_retained and (recheck or (row['kind'] == 'pr' and not fetcher)):
         # fetch() verified both immutable inputs. Only this attempt's traffic changes.
         row['_retained'] = dict(raw_location=row['raw_location'], rights_location=row['rights_location'],
                                 expected_bytes=len(raw), rights_url=row['rights_url'],
@@ -351,7 +446,7 @@ def _process(store, row, counter, fetcher, batch_tail):
                 text, note = build(row, raw)
         except MissingPRFile:
             from .git_material import GitObjects
-            if 'upstream_restore' in boundary:
+            if recheck or 'upstream_restore' in boundary:
                 raise
             if parsed_raw is None:
                 parsed_raw = json.loads(raw)
@@ -369,6 +464,8 @@ def _process(store, row, counter, fetcher, batch_tail):
             extra_fields['processing_note'] = json.dumps({'over_limit': True, 'limit_kind': 'record_too_big'})
         elif message.startswith(('Trivial PR change', 'Translation-only PR')):
             extra_fields['processing_note'] = json.dumps({'trivial_pr_change': True})
+        if preview:
+            return dict(status='rejected', reasons=[message])
         store.finish(row, 'rejected', message, **extra_fields)
         return
     if not pre_screen_enabled:
@@ -376,7 +473,8 @@ def _process(store, row, counter, fetcher, batch_tail):
     cleaned = time.perf_counter()
     metadata = {key: note[key] for key in ('domain', 'primary_language', 'type', 'author', 'public_date')}
     row.update(metadata)
-    status, reason, plan, stats = prepare(store, row, text, rights, counter, compute_signature=not pre_screen_enabled)
+    status, reason, plan, stats = prepare(store, row, text, rights, counter,
+                                        compute_signature=not pre_screen_enabled, recount=recheck)
     pre_review = None
     retain_objects = not pre_screen_enabled or had_retained
     if status == 'pending_review' and pre_screen_enabled:
@@ -391,6 +489,9 @@ def _process(store, row, counter, fetcher, batch_tail):
         del parsed_raw
         stats['stage_metrics']['pre_screen_s'] = time.perf_counter() - pre_started
         proof['rights_sha256'] = boundary.get('rights_sha256')
+        proof['raw_sha256'] = boundary.get('raw_sha256')
+        proof['rights_url'] = row['rights_url']
+        proof['token_count'] = plan['token_count']
         if plan.get('text_sha256'):
             proof['text_sha256'] = plan['text_sha256'].hex()
         if proof['passed'] is not True:
@@ -410,7 +511,7 @@ def _process(store, row, counter, fetcher, batch_tail):
         if proof['passed'] is True:
             retain_objects = True
             pre_review = ('machine_screen', 'passed', proof)
-            if not plan.get('sig_blob') and (not plan.get('text_id') or plan.get('dedup_state', 'pending') == 'pending'):
+            if not plan.get('sig_blob') and (recheck or not plan.get('text_id') or plan.get('dedup_state', 'pending') == 'pending'):
                 sig_started = time.perf_counter()
                 plan['sig_blob'] = signature(text, row['primary_language'])
                 stats['stage_metrics']['signature_s'] = time.perf_counter() - sig_started
@@ -426,17 +527,14 @@ def _process(store, row, counter, fetcher, batch_tail):
         else:
             status, reason = 'pending_review', 'machine_screen: needs_review'
             pre_review = ('machine_screen', 'needs_review', proof)
-            if os.getenv('DATACOLLECT_RETAIN_NEEDS_REVIEW', '0') == '1':
-                retain_objects = True
-                plan.pop('sig_blob', None)
-            elif not retain_objects:
-                stats['screened_out'] = dict(text_bytes=plan['text_bytes'], line_breaks=plan['line_breaks'],
-                                             token_count=plan['token_count'])
-                plan = None
-            else:
-                plan.pop('sig_blob', None)
+            retain_objects = True
+            plan.pop('sig_blob', None)
     elif pre_screen_enabled:
         del parsed_raw
+    if preview:
+        disposition = pre_review[1] if pre_review else status
+        return dict(status={'passed': 'would_recheck_pass', 'needs_review': 'needs_review'}.get(
+            disposition, disposition), reasons=list((pre_review[2].get('reasons') or []) if pre_review else [reason]))
     before = time.perf_counter()
     if pre_screen_enabled:
         if retain_objects and not had_retained:
@@ -468,15 +566,26 @@ def download_failed(store, rows, error):
     return store.fail_downloads(rows, reason, delays, deferred=deferred)
 
 
-def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
+def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, refill=True):
+    from . import pr_refill
+
     results = []
     stop = stop or Event()
     batch_size = 1 if fetcher else (pr_batch_size() if 'DATACOLLECT_PR_BATCH' in os.environ else None)
+    replenish = pr_refill.callback(store, worker, stop=stop) if pr_refill.enabled(
+        ids, fetcher, allowed=refill) else None
     while not stop.is_set():
         cooldown = 0 if fetcher else github_wait('graphql')
-        rows = store.claim_batch(ids, worker, bundle=fetcher is None, local_only=cooldown > 0,
-                                 pr_limit=1 if cooldown else batch_size)
+        claim_options = dict(bundle=fetcher is None, local_only=cooldown > 0,
+                             pr_limit=1 if cooldown else batch_size)
+        if replenish is not None and not cooldown:
+            claim_options['refill'] = replenish
+        rows = store.claim_batch(ids, worker, **claim_options)
         if not rows:
+            if replenish is not None and getattr(store, '_refill_progress', False) is True:
+                if once:
+                    break
+                continue
             delay = store.queued_delay(ids) if ids and not once else None
             if cooldown and (not ids or once or delay is not None):
                 delay = cooldown
@@ -491,6 +600,7 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
             ]
             if unretained_prs and len({r['project'] for r in unretained_prs}) == 1:
                 from .git_material import GitObjects
+                git = None
                 try:
                     git = GitObjects(store.work, unretained_prs[0]['project'])
                     verdicts = git.prescreen_pr_batch(unretained_prs)
@@ -501,11 +611,14 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
                     return results
                 except Exception:
                     verdicts = {}
-                    git = None
-                if git is not None and git.fetches:
+                if git is not None:
                     store.record_traffic(
                         unretained_prs[0], git.fetches, 0,
-                        usage={'graphql_cost': 0, 'graphql_requests': 0, 'graphql_unknown': 0},
+                        usage=dict(graphql_cost=0, graphql_requests=0, graphql_unknown=0,
+                                   local_git_before_candidates=len(unretained_prs),
+                                   local_git_before_checked=len(verdicts),
+                                   local_git_before_rejected=sum(
+                                       v.get('reject') is True for v in verdicts.values())),
                     )
                 if verdicts:
                     unretained_ids = {r['item_id'] for r in unretained_prs}
@@ -519,7 +632,8 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None):
                                 store.finish(
                                     row, 'rejected', verdict['reason'],
                                     reason_code=verdict['reason_code'],
-                                    processing_note=json.dumps({'local_git_prescreen': verdict}, ensure_ascii=False),
+                                    processing_note=json.dumps({'local_git_prescreen': dict(
+                                        verdict, stage='before_details')}, ensure_ascii=False),
                                 )
                             except TaskOwnershipError:
                                 superseded = True

@@ -1,25 +1,8 @@
-"""Persistent background daemon for dual-track legal high-value GitHub mining.
+"""Discover, verify and register repositories for downstream collection.
 
-Dual-track pipeline per cycle (strictly serial GitHub GraphQL, SSL-retry hardened):
-  Track 1 (Horizontal Repo Expansion + Zero-API Historical GH Archive Backfill):
-    - Roll backward through UTC GH Archive windows (zero GitHub API cost, in-memory
-      streaming, per-hour SSL retry). Any merged PR belonging to an already-verified
-      compliant repo (with ``github_repo_id``) is registered immediately into
-      ``data_candidate(kind='pr', status='queued')``.
-    - Batch-verify unscreened repos via serial GitHub GraphQL (25 repos/call, per-chunk
-      SSL retry) for: original public non-fork non-mirror non-archived non-empty repo,
-      explicit ``ALLOWED_SPDX`` license, and high-value volume bar.
-    - Register newly verified compliant repos via ``discover_github.py --line repo
-      --register --shard-ids <ids>`` (with automatic retry and startup reconciliation
-      for any previously missed compliant repos).
-
-  Track 2 (Vertical Mega-Repo Deep PR Pagination):
-    - Interleave high-PR compliant repos (``merged_prs >= --mega-min-prs``) across
-      programming languages so the PR candidate queue stays multi-language balanced.
-    - Each cycle, paginate ``--pr-pages`` pages (100 merged PRs/page) for the next
-      ``--pr-expand-repos`` unfinished mega-repos using ``discover_github.py --line pr
-      --newest-first --prioritize --workers 1 --register --shard-ids <ids>``,
-      checkpointed persistently in ``daemon-mega-pr.state.json``.
+GH Archive supplies repository-name hints only. Historical merged-PR counts are
+sorting metadata; PR discovery and pagination belong to collection, never this
+ordinary miner. Legacy CLI flags and existing state files remain readable.
 """
 import argparse
 from collections import Counter, defaultdict, deque
@@ -53,6 +36,7 @@ from datacollect.repository_licenses import ALLOWED_SPDX, BLOCKED_SPDX
 from datacollect.search_plan import NON_ENGINEERING, PROHIBITED
 from datacollect.store import Store
 from scripts.catalog_projects import ASSETS
+from scripts.import_repo_volume import merged_count, save_repo_volumes
 from scripts.discover_gharchive import archive_scope, save as save_archive
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,7 +67,7 @@ SEARCH_REPO_FIELDS = (
     'id nameWithOwner owner{__typename} isPrivate isFork isMirror isArchived isDisabled '
     'description licenseInfo{spdxId name} defaultBranchRef{target{oid}} '
     'repositoryTopics(first:20){nodes{topic{name}}} '
-    'stargazerCount diskUsage primaryLanguage{name}'
+    'stargazerCount diskUsage primaryLanguage{name} pullRequests(states:[MERGED]){totalCount}'
 )
 SEARCH_LICENSES = (
     'mit', 'apache-2.0', 'bsd-3-clause', 'bsd-2-clause', 'isc',
@@ -331,73 +315,6 @@ def find_unregistered_compliant(work_dir, screen_path, verified_with_gid):
     return missing
 
 
-def build_mega_pr_pool(work_dir, screen_path, verified_with_gid, min_prs):
-    """Build a language-interleaved list of compliant registered repos with merged_prs >= min_prs."""
-    repos = {}  # lower -> dict(project, lang, merged_prs, stars)
-
-    flagship = work_dir / 'flagship-both.csv'
-    if flagship.exists():
-        with flagship.open(encoding='utf-8', newline='') as f:
-            for r in csv.DictReader(f):
-                p = (r.get('project') or '').strip()
-                low = p.lower()
-                if low == 'facebook/react':
-                    low = 'react/react'
-                if low not in verified_with_gid:
-                    continue
-                prs = int(r.get('merged_prs') or 0)
-                if prs >= min_prs:
-                    repos[low] = dict(
-                        project='react/react' if low == 'react/react' else p,
-                        lang=(r.get('primary_language') or 'Other').strip() or 'Other',
-                        merged_prs=prs,
-                        stars=int(r.get('stars') or 0),
-                    )
-
-    if screen_path.exists():
-        with screen_path.open(encoding='utf-8') as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                if r.get('verdict') != 'keep' or not r.get('project'):
-                    continue
-                p = r['project'].strip()
-                low = p.lower()
-                if low not in verified_with_gid or low in repos:
-                    continue
-                prs = int(r.get('merged_prs') or 0)
-                if prs >= min_prs:
-                    repos[low] = dict(
-                        project=p,
-                        lang=(r.get('lang') or 'Other').strip() or 'Other',
-                        merged_prs=prs,
-                        stars=int(r.get('stars') or 0),
-                    )
-
-    # Interleave across languages (highest merged_prs first within each language)
-    by_lang = defaultdict(list)
-    for info in repos.values():
-        by_lang[info['lang']].append(info)
-    queues = []
-    for lang, items in sorted(by_lang.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-        items.sort(key=lambda x: (-x['merged_prs'], -x['stars'], x['project'].lower()))
-        queues.append(deque(items))
-
-    interleaved = []
-    while queues:
-        next_queues = []
-        for q in queues:
-            interleaved.append(q.popleft())
-            if q:
-                next_queues.append(q)
-        queues = next_queues
-    return interleaved
-
-
 _ACTIVE_CHILD = {'proc': None}
 
 
@@ -452,101 +369,16 @@ def _run_discover_subprocess(cmd, env, stop_flag, log_path, label):
     return None, last_rc, last_err
 
 
-def expand_mega_prs(work_dir, screen_path, verified_with_gid, shard_ids, interval,
-                    min_prs, repo_count, pages_per_repo, pr_workers, stop_flag, log_path):
-    """Paginate deep merged PRs for the next batch of unfinished multi-language mega-repos."""
-    t0 = time.monotonic()
-    pool = build_mega_pr_pool(work_dir, screen_path, verified_with_gid, min_prs)
-    if not pool:
-        return dict(pool_size=0, picked=0, pr_registered=0, pages=0, elapsed_s=0.0)
-
-    pr_state_path = work_dir / 'daemon-mega-pr.state.json'
-    pr_manifest_path = work_dir / 'daemon-mega-pr.manifest.csv'
-    rr_path = work_dir / 'daemon-pr-rr.json'
-
-    completed = set()
-    if pr_state_path.exists():
-        try:
-            st = json.loads(pr_state_path.read_text(encoding='utf-8'))
-            for name, info in (st.get('progress') or {}).items():
-                if info.get('complete'):
-                    completed.add(name.lower())
-        except ValueError:
-            pass
-
-    unfinished = [r for r in pool if r['project'].lower() not in completed]
-    if not unfinished:
-        return dict(pool_size=len(pool), unfinished=0, picked=0, pr_registered=0, pages=0, elapsed_s=0.0)
-
-    rr = json.loads(rr_path.read_text(encoding='utf-8')) if rr_path.exists() else {}
-    offset = int(rr.get('offset', 0)) % len(unfinished)
-    ordered = unfinished[offset:] + unfinished[:offset]
-    picked = ordered[:repo_count]
-
-    tmp_csv = work_dir / f'.mega-pr-slice-{os.getpid()}.csv'
-    try:
-        with tmp_csv.open('w', newline='', encoding='utf-8') as f:
-            w = csv.DictWriter(f, ['project'])
-            w.writeheader()
-            for r in picked:
-                w.writerow(dict(project=r['project']))
-
-        env = dict(os.environ)
-        env['DATACOLLECT_GRAPHQL_INTERVAL'] = str(interval)
-        env['DATACOLLECT_HTTP_PACE_DIR'] = str(work_dir / 'pace')
-        cmd = [
-            sys.executable, str(ROOT / 'scripts' / 'discover_github.py'),
-            '--projects-file', str(tmp_csv),
-            '--line', 'pr', '--newest-first', '--prioritize',
-            '--pages', str(pages_per_repo),
-            '--workers', str(pr_workers), '--register',
-            '--shard-ids', ','.join(str(x) for x in shard_ids),
-            '--state', str(pr_state_path),
-            '--manifest', str(pr_manifest_path),
-        ]
-        try:
-            report, rc, stderr = _run_discover_subprocess(cmd, env, stop_flag, log_path, 'mega_pr_expand')
-        finally:
-            # Always advance round-robin offset so a heavy repo hitting HostDeferred
-            # rotates smoothly instead of hammering the same 6 repos back-to-back.
-            rr['offset'] = (offset + len(picked)) % max(1, len(unfinished))
-            rr['updated_at'] = time.time()
-            atomic_write_json(rr_path, rr)
-        elapsed_s = round(time.monotonic() - t0, 2)
-        disc = (report or {}).get('discovered') or {}
-        traffic = (report or {}).get('traffic') or {}
-        errs = (report or {}).get('errors') or []
-        pr_reg = int(disc.get('registered', 0))
-        cost = int(traffic.get('graphql_cost', 0))
-        return dict(
-            pool_size=len(pool),
-            unfinished=len(unfinished),
-            picked=len(picked),
-            projects=[r['project'] for r in picked],
-            pr_registered=pr_reg,
-            pages=int(disc.get('pages', 0)),
-            likely_short=int(disc.get('likely_short', 0)),
-            over_limit=int(disc.get('over_limit', 0)),
-            graphql_cost=cost,
-            elapsed_s=elapsed_s,
-            prs_per_s=round(pr_reg / elapsed_s, 2) if elapsed_s > 0 else 0.0,
-            prs_per_hour=int(round(pr_reg * 3600 / elapsed_s)) if elapsed_s > 0 else 0,
-            pts_per_hour=int(round(cost * 3600 / elapsed_s)) if elapsed_s > 0 else 0,
-            errors=len(errs),
-            rc=rc,
-            stderr_tail=(stderr or '')[-200:] if rc and not report else '',
-        )
-    finally:
-        tmp_csv.unlink(missing_ok=True)
-
-
 def _fetch_gharchive_hour(hour_key):
     """Spawn-safe worker: fetch and parse one UTC GH Archive hour without touching DB."""
     last_err = None
     for idx in range(3):
         try:
-            _, pulls, counts = read_hour(hour_key, None, lambda _line, _msg: None)
-            return hour_key, {p: sorted(nums) for p, nums in pulls.items()}, dict(counts), None
+            projects, pulls, counts = read_hour(hour_key, None, lambda _line, _msg: None)
+            hints = {p: sorted(nums) for p, nums in pulls.items()}
+            for project in projects:
+                hints.setdefault(project, [])
+            return hour_key, hints, dict(counts), None
         except HostDeferred:
             raise
         except Exception as exc:
@@ -578,7 +410,7 @@ def _resolve_backfill_window(end_day: date, days: int) -> tuple[date, date]:
 
 def _select_backfill_repos(new_pr_counts: Counter,
                            target_repos: int = GHARCHIVE_REFILL_TARGET_REPOS) -> list[dict]:
-    """Keep all c>=2 repos first (most_common), then fill with c==1 up to target_repos."""
+    """Keep multi-PR hints first, then other names up to target_repos."""
     ordered = new_pr_counts.most_common()
     new_repos = [dict(project=p, archive_prs=c) for p, c in ordered if c >= 2]
     if len(new_repos) < target_repos:
@@ -592,7 +424,7 @@ def _select_backfill_repos(new_pr_counts: Counter,
 
 def backfill_gharchive(work_dir, state_path, days, verified_with_gid, screened, shard_ids,
                        stop_flag, log_path, gharchive_workers=1):
-    """Stream N UTC days backward from GH Archive (0 GitHub API cost, concurrent workers)."""
+    """Discover new repository names from archive events without registering PRs."""
     state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
     end_str = state.get('next_end_date', '2026-12-15')
     start_day, end_day = _resolve_backfill_window(date.fromisoformat(end_str), days)
@@ -607,8 +439,6 @@ def backfill_gharchive(work_dir, state_path, days, verified_with_gid, screened, 
         cur -= timedelta(days=1)
 
     new_pr_counts = Counter()
-    new_pr_numbers = defaultdict(set)
-    matched_existing = {}
     hours_ok, hours_err, total_events, total_prs = 0, 0, 0, 0
 
     def _consume_hour(hour_key, pulls, counts, err_msg):
@@ -623,15 +453,10 @@ def backfill_gharchive(work_dir, state_path, days, verified_with_gid, screened, 
         total_prs += (counts or {}).get('pr', 0)
         for proj, nums in pulls.items():
             low = proj.lower()
-            if low in verified_with_gid:
-                for n in nums:
-                    matched_existing[(low, n)] = candidate(proj, number=n)
-            elif low not in screened:
+            if low not in verified_with_gid and low not in screened:
                 if PROHIBITED.search(proj) or NON_ENGINEERING.search(proj) or ASSETS.search(proj):
                     continue
                 new_pr_counts[proj] += len(nums)
-                if len(new_pr_numbers[low]) < 200:
-                    new_pr_numbers[low].update(nums)
 
     workers = min(max(1, int(gharchive_workers)), 16)
     if workers <= 1 or len(hour_keys) <= 1:
@@ -639,11 +464,14 @@ def backfill_gharchive(work_dir, state_path, days, verified_with_gid, screened, 
             if stop_flag['stop']:
                 break
             try:
-                _, pulls, counts = retry_network(
+                projects, pulls, counts = retry_network(
                     lambda hk=hour_key: read_hour(hk, None, lambda _line, _msg: None),
                     stop_flag, attempts=3, base_delay=3.0, label=f'gharchive:{hour_key}', log_path=log_path,
                 )
-                _consume_hour(hour_key, pulls, counts, None)
+                hints = dict(pulls)
+                for project in projects:
+                    hints.setdefault(project, [])
+                _consume_hour(hour_key, hints, counts, None)
             except Exception as exc:
                 _consume_hour(hour_key, None, None, f'{type(exc).__name__}: {str(exc)[:200]}')
     else:
@@ -670,14 +498,6 @@ def backfill_gharchive(work_dir, state_path, days, verified_with_gid, screened, 
                         pending[pool.submit(_fetch_gharchive_hour, nxt)] = nxt
 
     pr_ack = 0
-    if matched_existing and not stop_flag['stop']:
-        rows = [matched_existing[k] for k in sorted(matched_existing)]
-        with closing(Store()) as s:
-            it = iter(rows)
-            while batch := list(islice(it, 200)):
-                ids, _ = register_rows(s, batch, shard_ids=shard_ids)
-                pr_ack += sum(1 for x in ids if x)
-
     new_repos = _select_backfill_repos(new_pr_counts)
     sparse_jump = False
     if not stop_flag['stop'] and hours_ok > 0:
@@ -702,7 +522,7 @@ def backfill_gharchive(work_dir, state_path, days, verified_with_gid, screened, 
         new_candidate_repos=len(new_repos),
         sparse_jump=sparse_jump,
     )
-    return new_repos, pr_ack, new_pr_numbers, summary
+    return new_repos, pr_ack, {}, summary
 
 
 class AsyncGhArchivePrefetcher:
@@ -894,15 +714,15 @@ def screen_batch(candidates, screen_path, interval, min_prs, min_stars, stop_fla
                 canon = r['nameWithOwner']
                 spdx = (r.get('licenseInfo') or {}).get('spdxId') or ''
                 lic_name = (r.get('licenseInfo') or {}).get('name') or ''
-                merged = (r.get('pullRequests') or {}).get('totalCount') or 0
+                merged = merged_count((r.get('pullRequests') or {}).get('totalCount'))
                 lang = (r.get('primaryLanguage') or {}).get('name') or ''
                 stars = r.get('stargazerCount') or 0
-                disk_kb = r.get('diskUsage') or 0
+                disk_kb = r.get('diskUsage')
                 head_oid = ((r.get('defaultBranchRef') or {}).get('target') or {}).get('oid')
                 rec = dict(
                     input=orig, project=canon, repo_id=r.get('id'),
                     stars=stars, disk_kb=disk_kb, lang=lang,
-                    spdx=spdx, license_name=lic_name, merged_prs=merged,
+                    spdx=spdx, license_name=lic_name, merged_prs=merged, merged_prs_known=merged is not None,
                     archive_prs_window=src.get('archive_prs', 0),
                 )
                 low_spdx = spdx.lower().strip()
@@ -926,7 +746,7 @@ def screen_batch(candidates, screen_path, interval, min_prs, min_stars, stop_fla
                     rec.update(verdict='exclude', reason=f'unverified_license:{spdx or "none"}')
                     excluded['unverified_license'] += 1
                     jsonl_rec = rec
-                elif merged >= min_prs or (stars >= min_stars and disk_kb >= 500):
+                else:
                     repo_evidence = {k: v for k, v in r.items() if k in _REPO_EVIDENCE_FIELDS}
                     rec.update(verdict='keep', reason=spdx)
                     jsonl_rec = dict(rec)
@@ -940,10 +760,6 @@ def screen_batch(candidates, screen_path, interval, min_prs, min_stars, stop_fla
                     )
                     rec['_head_oid'] = head_oid
                     kept.append(rec)
-                else:
-                    rec.update(verdict='exclude', reason=f'low_volume:prs={merged},stars={stars}')
-                    excluded['low_volume'] += 1
-                    jsonl_rec = rec
             out.write(json.dumps(jsonl_rec, ensure_ascii=False) + '\n')
             screened_n += 1
             if screened_inputs is not None:
@@ -1130,6 +946,8 @@ def _fetch_search_page(query_str, cursor, page_size, stop_flag, log_path):
         '} }'
     )
     last_exc = None
+    page_started = time.monotonic()
+    attempts = 0
     for idx, sz in enumerate(sizes):
         if stop_flag['stop']:
             raise KeyboardInterrupt('stopped')
@@ -1137,11 +955,25 @@ def _fetch_search_page(query_str, cursor, page_size, stop_flag, log_path):
             if stop_flag['stop']:
                 raise KeyboardInterrupt('stopped')
             t0 = time.monotonic()
+            attempts += 1
             checked_at = time.time()
             try:
                 resp = graphql(gql_query, q=query_str, first=sz, after=cursor)
+                if log_path is not None:
+                    append_jsonl(log_path, dict(
+                        at=time.time(), event='search_page', requested_size=page_size,
+                        page_size=sz, attempts=attempts,
+                        elapsed_s=round(time.monotonic() - page_started, 4),
+                        attempt_elapsed_s=round(time.monotonic() - t0, 4),
+                    ))
                 return (resp.get('search') or {}), checked_at, time.monotonic() - t0
-            except HostDeferred:
+            except HostDeferred as exc:
+                if log_path is not None:
+                    append_jsonl(log_path, dict(
+                        at=time.time(), event='search_page_failed', page_size=sz,
+                        attempts=attempts, elapsed_s=round(time.monotonic() - page_started, 4),
+                        deferred=True, retry_after=exc.retry_after,
+                    ))
                 raise
             except Exception as exc:
                 last_exc = exc
@@ -1150,6 +982,7 @@ def _fetch_search_page(query_str, cursor, page_size, stop_flag, log_path):
                         append_jsonl(log_path, dict(
                             at=time.time(), event='search_page_halve',
                             from_size=sz, to_size=sizes[idx + 1],
+                            elapsed_s=round(time.monotonic() - t0, 4),
                             error=f'{type(exc).__name__}: {str(exc)[:200]}',
                         ))
                     break
@@ -1158,29 +991,38 @@ def _fetch_search_page(query_str, cursor, page_size, stop_flag, log_path):
                         append_jsonl(log_path, dict(
                             at=time.time(), event='transient_retry', label='search_page',
                             attempt=attempt + 1, sleep_s=4.0,
+                            page_size=sz, elapsed_s=round(time.monotonic() - t0, 4),
                             error=f'{type(exc).__name__}: {str(exc)[:200]}',
                         ))
                     sleep_interruptible(4.0, stop_flag)
                 else:
                     if idx + 1 < len(sizes):
                         break
+                    if log_path is not None:
+                        append_jsonl(log_path, dict(
+                            at=time.time(), event='search_page_failed', page_size=sz,
+                            attempts=attempts, elapsed_s=round(time.monotonic() - page_started, 4),
+                            error=f'{type(exc).__name__}: {str(exc)[:200]}',
+                        ))
                     raise last_exc
     raise last_exc
 
 
 def evaluate_search_repo_node(r, *, min_size=500, checked_at=0.0):
-    """Evaluate a GraphQL search Repository node with identical compliance rules to screen_batch."""
+    """Apply source compliance; legacy min_size never rejects a discovered repo."""
     canon = r['nameWithOwner']
     spdx = (r.get('licenseInfo') or {}).get('spdxId') or ''
     lic_name = (r.get('licenseInfo') or {}).get('name') or ''
     lang = (r.get('primaryLanguage') or {}).get('name') or ''
     stars = r.get('stargazerCount') or 0
-    disk_kb = r.get('diskUsage') or 0
+    disk_kb = r.get('diskUsage')
     head_oid = ((r.get('defaultBranchRef') or {}).get('target') or {}).get('oid')
     rec = dict(
         input=canon, project=canon, repo_id=r.get('id'),
         stars=stars, disk_kb=disk_kb, lang=lang,
-        spdx=spdx, license_name=lic_name, merged_prs=0,
+        spdx=spdx, license_name=lic_name,
+        merged_prs=merged_count((r.get('pullRequests') or {}).get('totalCount')),
+        merged_prs_known=merged_count((r.get('pullRequests') or {}).get('totalCount')) is not None,
         archive_prs_window=0, discovery_source='graphql_search',
     )
     low_spdx = spdx.lower().strip()
@@ -1199,9 +1041,6 @@ def evaluate_search_repo_node(r, *, min_size=500, checked_at=0.0):
     if low_spdx not in ALLOWED_SPDX:
         rec.update(verdict='exclude', reason=f'unverified_license:{spdx or "none"}')
         return rec, rec, 'unverified_license'
-    if disk_kb < min_size:
-        rec.update(verdict='exclude', reason=f'low_volume:disk_kb={disk_kb},stars={stars}')
-        return rec, rec, 'low_volume'
     repo_evidence = {k: v for k, v in r.items() if k in _REPO_EVIDENCE_FIELDS}
     rec.update(verdict='keep', reason=spdx)
     jsonl_rec = dict(rec)
@@ -1386,6 +1225,42 @@ def search_repos_batch(state, state_path, screen_path, target_kept, page_size, s
     return kept, excluded, scanned_n, stats
 
 
+def _registered_sources_for_rows(store, rows):
+    """Resolve this batch by immutable ID, retaining metadata and old names."""
+    projects = sorted({row['project'] for row in rows})
+    repo_ids = sorted({row.get('_repository_id') or row.get('github_repo_id') or row.get('repo_id')
+                       for row in rows} - {None, ''})
+    if not projects:
+        return {}
+    where = 'project IN %s'
+    args = ('GitHub', projects)
+    if repo_ids:
+        where = '(project IN %s OR github_repo_id IN %s)'
+        args = ('GitHub', projects, repo_ids)
+    registry = store.query(
+        'SELECT source_id, project, github_repo_id, repo_meta FROM data_source_registry '
+        'WHERE channel=%s AND ' + where, args,
+    )
+    by_name, by_id = defaultdict(list), defaultdict(list)
+    for source in registry:
+        by_name[source['project'].lower()].append(source)
+        if source.get('github_repo_id'):
+            by_id[source['github_repo_id']].append(source)
+    sources = {}
+    for row in rows:
+        project = row['project'].lower()
+        repo_id = row.get('_repository_id') or row.get('github_repo_id') or row.get('repo_id')
+        matches = by_id.get(repo_id, ()) if repo_id else ()
+        if len(matches) > 1:
+            continue
+        if not matches:
+            matches = by_name.get(project, ())
+            if len(matches) != 1 or (repo_id and matches[0].get('github_repo_id') not in (None, '', repo_id)):
+                continue
+        sources[project] = dict(matches[0])
+    return sources
+
+
 def register_screened_repos(work_dir, kept, shard_ids, pr_map, log_path):
     """Register single-pass screened compliant repos directly into MySQL without re-querying GitHub."""
     if not kept:
@@ -1428,54 +1303,22 @@ def register_screened_repos(work_dir, kept, shard_ids, pr_map, log_path):
         registered_repos = len(ok_rows)
         # Ensure github_repo_id is populated on data_source_registry for every registered row (single batch lookup).
         if ok_rows:
-            projs = [r['project'] for r in ok_rows]
-            existing_src = {
-                r['project'].lower(): (r['source_id'], r['github_repo_id'])
-                for r in s.query(
-                    'SELECT source_id, project, github_repo_id FROM data_source_registry '
-                    'WHERE channel=%s AND project IN %s', ('GitHub', projs),
-                )
-            }
+            sources = _registered_sources_for_rows(s, ok_rows)
             for row in ok_rows:
                 rid = row.get('_repository_id') or row.get('github_repo_id')
-                info = existing_src.get(row['project'].lower())
-                if rid and info and not info[1]:
-                    s.set_source_identity(info[0], github_repo_id=rid)
+                source = sources.get(row['project'].lower())
+                if rid and source and not source.get('github_repo_id'):
+                    s.set_source_identity(source['source_id'], github_repo_id=rid)
+                    source['github_repo_id'] = rid
             _append_repo_manifest(work_dir / 'daemon-repos.manifest.csv', ok_rows)
-
-        # Attach matched PRs for confirmed repos with github_repo_id
-        if pr_map and ok_rows:
-            verified = set()
-            projs = [r['project'] for r in ok_rows]
-            for r in s.query('SELECT project, github_repo_id FROM data_source_registry '
-                             'WHERE channel=%s AND project IN %s', ('GitHub', projs)):
-                if r['github_repo_id']:
-                    verified.add(r['project'].lower())
-            matched_prs = []
-            seen_pr = set()
-            for rec in kept:
-                low = (rec.get('project') or '').lower()
-                if low not in verified:
-                    continue
-                orig_low = (rec.get('input') or low).lower()
-                nums = pr_map.get(low) or pr_map.get(orig_low)
-                if nums:
-                    for n in sorted(nums):
-                        key = (low, n)
-                        if key not in seen_pr:
-                            seen_pr.add(key)
-                            matched_prs.append(candidate(low, number=n))
-            it = iter(matched_prs)
-            while batch := list(islice(it, 200)):
-                p_ids, _ = register_rows(s, batch, shard_ids=shard_ids)
-                pr_ack += sum(1 for x in p_ids if x)
+            save_repo_volumes(s, kept, sources)
     return registered_repos, pr_ack
 
 
 def register_verified_repos(work_dir, kept, shard_ids, interval, pr_map, stop_flag, log_path):
     """Register newly verified repos via official discover_github.py --line repo with SSL retry.
 
-    Only registers matched PRs for projects confirmed to have github_repo_id in DB.
+    Legacy pr_map is accepted but never used to register PRs.
     """
     if not kept:
         return 0, 0
@@ -1506,26 +1349,11 @@ def register_verified_repos(work_dir, kept, shard_ids, interval, pr_map, stop_fl
                                         count=len(kept), rc=rc, stderr=(stderr or '')[-300:]))
             return 0, 0
 
-        # Refresh verified set so we ONLY attach PRs to repos confirmed with github_repo_id
-        _, verified_with_gid, _, _ = load_registered()
-        matched_prs = []
-        for r in kept:
-            low = r['project'].lower()
-            if low not in verified_with_gid:
-                continue
-            orig_low = r.get('input', r['project']).lower()
-            nums = pr_map.get(low) or pr_map.get(orig_low)
-            if nums:
-                for n in sorted(nums):
-                    matched_prs.append(candidate(r['project'], number=n))
-        pr_ack = 0
-        if matched_prs:
-            with closing(Store()) as s:
-                it = iter(matched_prs)
-                while batch := list(islice(it, 200)):
-                    ids, _ = register_rows(s, batch, shard_ids=shard_ids)
-                    pr_ack += sum(1 for x in ids if x)
-        return registered_repos, pr_ack
+        # Re-query registry identity after the existing Repo-only discovery path.
+        with closing(Store()) as s:
+            sources = _registered_sources_for_rows(s, kept)
+            save_repo_volumes(s, kept, sources)
+        return registered_repos, 0
     finally:
         tmp_csv.unlink(missing_ok=True)
         tmp_state.unlink(missing_ok=True)
@@ -1538,12 +1366,12 @@ def _verified_repo_count(verified_with_gid):
 
 
 def select_mining_phase(verified_count, target_repos):
-    """Select the active mining phase for the minimalist two-stage flow."""
-    if target_repos > 0:
-        return 'track2a_repo_expand' if verified_count < target_repos else 'track1_gharchive_backfill'
-    return 'dual_track'
+    """Legacy targets are progress markers, never permission to start PR mining."""
+    return 'repo_target_reached' if target_repos > 0 and verified_count >= target_repos else 'repo_expand'
 
 
+# Explicit historical-tool helpers remain for existing recovery tooling/tests.
+# Ordinary mining below never calls these helpers or rewrites their state files.
 def default_backfill_to(today_utc=None):
     base = today_utc if today_utc is not None else datetime.now(timezone.utc).date()
     return base - timedelta(days=1)
@@ -1624,7 +1452,7 @@ def prepare_track1(work_dir, cursor, projects, retry_failed=False, bounds=None):
     return state, len(active)
 
 
-def track1_chunk(cursor, state, size, first, last, span, expand):
+def track1_chunk(cursor, state, size, first, last, span, expand, rolling=False):
     """Reconcile even after a child or daemon exit between the two atomic writes."""
     cursor.update(state['track1'])
     cursor.update(backfill_from=str(first), backfill_to=str(last), project_slots=size)
@@ -1635,7 +1463,7 @@ def track1_chunk(cursor, state, size, first, last, span, expand):
     retry = defaultdict(int)
     for hour, failure in failed.items():
         day, h = hour.rsplit('-', 1)
-        if failure.get('deferred'):
+        if rolling or failure.get('deferred'):
             deferred[day] |= 1 << int(h)
         else:
             retry[day] |= 1 << int(h)
@@ -1657,7 +1485,7 @@ def track1_chunk(cursor, state, size, first, last, span, expand):
     cursor.update(unconfirmed_hours=missing, deferred_hours=partial,
                   next_end_date=str(end or day), exhausted=end is None and not (partial or missing),
                   updated_at=time.time())
-    if end:
+    if end and not rolling:
         # Keep the same window for its one retry even if its newest days just succeeded.
         for key in cursor.get('chunk_retries', {}):
             start, stop = map(date.fromisoformat, key.split('..'))
@@ -1665,6 +1493,43 @@ def track1_chunk(cursor, state, size, first, last, span, expand):
                 cursor['next_end_date'] = str(stop)
                 return start, stop
     return next_backfill_chunk(end or day, first, span)
+
+
+def rolling_progress(cursor, state, size, first, last, span):
+    """Close only fully accounted windows, even when older hours finished first."""
+    window_end = min(last, date.fromisoformat(cursor.get('rolling_end_date', cursor['next_end_date'])))
+    pending = track1_chunk(cursor, state, size, first, last, span, False, rolling=True)
+    frontier = date.fromisoformat(cursor['next_end_date'])
+    window_end = max(window_end, frontier)
+    while window_end >= first:
+        start, end = next_backfill_chunk(window_end, first, span)
+        if frontier >= start:
+            break
+        key = f'{start}..{end}'
+        failures = sum(str(start) <= h[:10] <= str(end) for h in state.get('failed', {}))
+        if failures:
+            gaps = cursor.setdefault('partial_chunks', [])
+            if not any(item['chunk'] == key for item in gaps):
+                gaps.append(dict(chunk=key, failed_hours=failures))
+        else:
+            cursor['completed_chunks'] += 1
+        cursor.get('chunk_retries', {}).pop(key, None)
+        window_end = start - timedelta(days=1)
+    cursor['rolling_end_date'] = str(window_end)
+    return next_backfill_chunk(window_end, first, span) if pending else None
+
+
+def finish_rolling_scan(res, stopped):
+    """An incomplete report must never be treated as exhaustion or retried as a week."""
+    if stopped:
+        return False
+    expected = 24 * ((date.fromisoformat(res['to_date']) - date.fromisoformat(res['from_date'])).days + 1)
+    accounted = sum(res[k] for k in ('completed_hours', 'skipped_hours', 'deferred_hours', 'failed_hours'))
+    if res['outage'] or (res['failed_hours'] and not res['completed_hours']):
+        res['pause_reason'] = 'all_hours_failed'
+    elif accounted != expected or res['rc'] != int(bool(res['failed_hours'])):
+        res['pause_reason'] = 'incomplete_child_report'
+    return 'pause_reason' in res
 
 
 def finish_track1_chunk(path, cursor, state, res, stopped):
@@ -1704,8 +1569,9 @@ def finish_track1_chunk(path, cursor, state, res, stopped):
     return False
 
 
-def run_track1_backfill_chunk(work_dir, shard_ids, chunk_start, chunk_end, workers, stop_flag, log_path, expand=False):
-    """Run one reverse multi-process whitelisted GH Archive chunk via discover_gharchive.py."""
+def run_track1_backfill_chunk(work_dir, shard_ids, chunk_start, chunk_end, workers, stop_flag, log_path,
+                              expand=False, rolling_days=0, progress=None):
+    """Run a bounded window or stream one reverse scan across all remaining windows."""
     t0 = time.monotonic()
     state_path = work_dir / 'track1-gharchive.state.json'
     cmd = [
@@ -1720,17 +1586,51 @@ def run_track1_backfill_chunk(work_dir, shard_ids, chunk_start, chunk_end, worke
     ]
     if expand:
         cmd.append('--expand-history')
+    if rolling_days:
+        cmd.extend(['--rolling-days', str(rolling_days)])
     env = dict(os.environ)
     env['DATACOLLECT_SHARD_IDS'] = ','.join(str(x) for x in shard_ids)
     env['DATACOLLECT_HTTP_PACE_DIR'] = str(work_dir / 'pace')
 
     proc = subprocess.Popen(
-        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if rolling_days else subprocess.PIPE, text=True,
         start_new_session=True,
     )
     _ACTIVE_CHILD['proc'] = proc
     try:
-        stdout, stderr = proc.communicate()
+        # The stop signal could have arrived between Popen and publishing the child.
+        if stop_flag.get('stop') and proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+        if not rolling_days:
+            stdout, stderr = proc.communicate()
+        else:
+            # Do not buffer years of per-hour output in communicate().
+            stdout = ''
+            tail = deque(maxlen=8)
+            with proc.stdout:
+                for line in proc.stdout:
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        tail.append(line[-1200:])
+                        continue
+                    if 'hourly_totals' in record:
+                        stdout = line
+                    elif 'rolling_window' in record:
+                        append_jsonl(log_path, dict(at=time.time(), event='track1_window_opened', **record))
+                    elif 'hour' in record:
+                        if 'error' in record:
+                            tail.append(line[-1200:])
+                            append_jsonl(log_path, dict(at=time.time(), event='track1_hour_error', issue=record))
+                        if 'complete' in record or set(record) == {'hour', 'error'}:
+                            progress(record['hour'])
+            proc.wait()
+            stderr = ''.join(tail)
+    except BaseException:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait()
+        raise
     finally:
         _ACTIVE_CHILD['proc'] = None
 
@@ -1749,7 +1649,7 @@ def run_track1_backfill_chunk(work_dir, shard_ids, chunk_start, chunk_end, worke
     skipped_hours = int(hourly_totals.get('skipped_hours', 0))
     acknowledged = int(hourly_totals.get('acknowledged', 0))
     pr_count = int(hourly_totals.get('pr', 0))
-    for line in (stderr or '').splitlines():
+    for line in (() if rolling_days else (stderr or '').splitlines()):
         try:
             issue = json.loads(line)
         except ValueError:
@@ -1771,6 +1671,7 @@ def run_track1_backfill_chunk(work_dir, shard_ids, chunk_start, chunk_end, worke
         prs_per_hour=int(round(acknowledged * 3600 / elapsed_s)) if elapsed_s > 0 else 0,
         rc=proc.returncode,
         deferred_hours=int(hourly_totals.get('deferred_hours', 0)),
+        **({'outage': bool(hourly_totals.get('outage'))} if rolling_days else {}),
         stderr_tail=(stderr or '')[-1200:] if proc.returncode or failed_hours else '',
     )
 
@@ -1853,29 +1754,31 @@ def main(argv=None):
                         help='Repositories per GraphQL search page in --repo-source search mode (10..100, default 50)')
     parser.add_argument('--search-batch-kept', type=int, default=2000,
                         help='Target new compliant repos per cycle in --repo-source search mode (default 2000)')
-    parser.add_argument('--min-prs', type=int, default=50, help='Minimum historical merged PRs for high-value keep')
-    parser.add_argument('--min-stars', type=int, default=500, help='Alternative star floor (with >=500KB disk)')
-    parser.add_argument('--mega-min-prs', type=int, default=500, help='Historical merged PR floor for deep PR expansion')
-    parser.add_argument('--pr-expand-repos', type=int, default=6, help='Mega-repos to deep-paginate PRs per cycle')
-    parser.add_argument('--pr-pages', type=int, default=4, help='PR pages (100 PRs/page) per mega-repo per cycle')
-    parser.add_argument('--pr-workers', type=int, default=1, help='GraphQL workers for mega-PR expansion (1 recommended per token)')
+    parser.add_argument('--min-prs', type=int, default=50, help='Legacy option, accepted but not used as a repository rejection rule')
+    parser.add_argument('--min-stars', type=int, default=500, help='Legacy option, accepted but not used as a repository rejection rule')
+    parser.add_argument('--mega-min-prs', type=int, default=500, help='Legacy option, accepted; this miner does not expand PRs')
+    parser.add_argument('--pr-expand-repos', type=int, default=6, help='Legacy option, accepted; this miner does not expand PRs')
+    parser.add_argument('--pr-pages', type=int, default=4, help='Legacy option, accepted; this miner does not expand PRs')
+    parser.add_argument('--pr-workers', type=int, default=1, help='Legacy option, accepted; this miner does not expand PRs')
     parser.add_argument('--screen-workers', type=int, default=2, help='Concurrent GraphQL worker threads for Track 2a repo screening (default 2)')
     parser.add_argument('--interval', type=float, default=0.2, help='Serial GraphQL interval seconds')
     parser.add_argument('--quota-floor', type=int, default=300, help='Pause GraphQL when remaining points drop below this')
     parser.add_argument('--target-repos', type=int, default=0,
-                        help='Two-stage mode: expand repo whitelist to N verified repos (Track 2a), then auto-handoff to reverse GH Archive backfill (Track 1)')
+                        help='Stop after N verified repositories; never hands off to PR mining (0 = no target)')
     parser.add_argument('--gharchive-backfill-from', default='2015-01-01',
-                        help='Oldest UTC date (YYYY-MM-DD) for Track 1 reverse GH Archive backfill')
+                        help='Legacy PR-backfill option, accepted but unused by Repo-only mining')
     parser.add_argument('--gharchive-backfill-to', default='',
-                        help='Newest UTC date (YYYY-MM-DD) for Track 1 reverse GH Archive backfill (default: yesterday UTC)')
+                        help='Legacy PR-backfill option, accepted but unused by Repo-only mining')
     parser.add_argument('--gharchive-workers', type=int, default=6,
-                        help='Worker processes for Track 1 reverse GH Archive backfill (default 6)')
+                        help='Worker processes for GH Archive repository-name discovery (default 6)')
     parser.add_argument('--gharchive-expand-history', action='store_true',
-                        help='Revisit earlier hours for added projects; recheck unbound legacy hours in range')
-    parser.add_argument('--gharchive-retry-failed', action='store_true', help='Reopen deferred Track 1 hours once')
+                        help='Legacy PR-backfill option, accepted; historical work is never reopened')
+    parser.add_argument('--gharchive-retry-failed', action='store_true', help='Legacy PR-backfill option, accepted; historical work is never reopened')
+    parser.add_argument('--gharchive-rolling', action='store_true',
+                        help='Legacy PR-backfill option, accepted but unused by Repo-only mining')
     parser.add_argument('--gharchive-chunk-days', type=int, default=7,
-                        help='Days per Track 1 reverse GH Archive backfill chunk (default 7)')
-    parser.add_argument('--once', action='store_true', help='Run one dual-track cycle and exit')
+                        help='Legacy PR-backfill option, accepted but unused by Repo-only mining')
+    parser.add_argument('--once', action='store_true', help='Run one repository discovery cycle and exit')
     parser.add_argument('--status', action='store_true', help='Print live daemon and DB status')
     parser.add_argument('--stop', action='store_true', help='Stop the running daemon cleanly via SIGTERM')
     args = parser.parse_args(argv)
@@ -1900,15 +1803,6 @@ def main(argv=None):
         parser.error('--search-page-size must be between 10 and 100')
     if args.search_batch_kept < 1:
         parser.error('--search-batch-kept must be >= 1')
-    try:
-        backfill_from = date.fromisoformat(args.gharchive_backfill_from)
-        backfill_to = (date.fromisoformat(args.gharchive_backfill_to)
-                       if args.gharchive_backfill_to else default_backfill_to())
-    except ValueError as exc:
-        parser.error(f'Invalid --gharchive-backfill-* date: {exc}')
-    if backfill_to < backfill_from:
-        parser.error('--gharchive-backfill-to precedes --gharchive-backfill-from')
-
     shard_ids = parse_shard_ids(args.shard_ids)
     os.environ['DATACOLLECT_SHARD_IDS'] = ','.join(str(x) for x in shard_ids)
     os.environ.setdefault('DATACOLLECT_HTTP_PACE_DIR', str(work_dir / 'pace'))
@@ -1929,7 +1823,6 @@ def main(argv=None):
     queue_path = work_dir / 'daemon-queue.csv'
     gh_state_path = work_dir / 'daemon-gharchive.state.json'
     search_state_path = work_dir / 'daemon-repo-search.state.json'
-    track1_cursor_path = work_dir / 'track1-backfill-cursor.json'
 
     stop_flag = {'stop': False}
 
@@ -1950,11 +1843,12 @@ def main(argv=None):
 
     pid_path.write_text(f'{os.getpid()}\n', encoding='utf-8')
     started_at = time.time()
+    stop_reason = ''
     totals = Counter()
     pr_map_cache = {}
     cycle = 0
     prefetcher = AsyncGhArchivePrefetcher()
-    mode_name = 'two_stage_track2a_then_track1' if args.target_repos > 0 else 'dual_track_repo_plus_mega_pr'
+    mode_name = 'repo_only'
 
     def write_status(phase, extra=None):
         payload = dict(
@@ -1969,11 +1863,6 @@ def main(argv=None):
         )
         if args.target_repos > 0:
             payload['target_repos'] = args.target_repos
-            if track1_cursor_path.exists():
-                try:
-                    payload['track1_backfill'] = json.loads(track1_cursor_path.read_text(encoding='utf-8'))
-                except (ValueError, OSError):
-                    pass
         if extra:
             payload.update(extra)
         atomic_write_json(status_path, payload)
@@ -1992,98 +1881,20 @@ def main(argv=None):
                                     pid=os.getpid(), shard_ids=list(shard_ids),
                                     db_repos=src_n, screened=len(screened)))
 
-        # One-time startup reconciliation for any previously kept compliant repos missing github_repo_id
-        # (only when repo-screening track is enabled; safely handles an active cooldown)
-        if args.batch_screen > 0 and not stop_flag['stop']:
-            reconcile = find_unregistered_compliant(work_dir, screen_path, verified_with_gid)
-            if reconcile:
-                try:
-                    write_status('reconciling_missed_repos', dict(count=len(reconcile), db_repos=src_n))
-                    rec_ack, _ = register_verified_repos(
-                        work_dir, reconcile, shard_ids, args.interval, {}, stop_flag, log_path,
-                    )
-                    totals['reconciled_repos'] += rec_ack
-                    append_jsonl(log_path, dict(at=time.time(), event='reconciled_missed_repos',
-                                                attempted=len(reconcile), registered=rec_ack))
-                except HostDeferred as exc:
-                    wait_s = max(30.0, float(exc.retry_after) + 10.0)
-                    write_status('host_deferred', dict(sleep_s=round(wait_s, 1)))
-                    append_jsonl(log_path, dict(at=time.time(), event='host_deferred', sleep_s=round(wait_s, 1)))
-                    sleep_interruptible(wait_s, stop_flag)
-
+        # Historical screening failures and missing identities are retained;
+        # restarting ordinary mining never reopens or rescans old work.
         while not stop_flag['stop']:
             cycle += 1
             cycle_t0 = time.monotonic()
             try:
                 all_reg, verified_with_gid, src_n, _ = load_registered(include_alias=False)
                 verified_count = _verified_repo_count(verified_with_gid)
-                active_stage = select_mining_phase(verified_count, args.target_repos)
-
-                # Phase B (Track 1): Auto-handoff to multi-process reverse GH Archive whitelist backfill
-                if active_stage == 'track1_gharchive_backfill':
-                    if prefetcher.is_running() or prefetcher.has_result():
-                        if prefetcher.is_running():
-                            write_status('waiting_gharchive_prefetch', dict(
-                                verified_with_gid=verified_count, db_repos=src_n,
-                            ))
-                            prefetcher.wait(stop_flag)
-                            prefetcher.join(timeout=30.0)
-                        q_tmp = [r for r in load_queue(queue_path)
-                                 if r['project'].lower() not in screened and r['project'].lower() not in all_reg]
-                        _harvest_prefetch(prefetcher, q_tmp, queue_path, pr_map_cache,
-                                          totals, log_path, cycle, screened, all_reg)
-                    cursor = load_track1_cursor(track1_cursor_path, backfill_from, backfill_to)
-                    state, size = prepare_track1(work_dir, cursor, verified_with_gid, args.gharchive_retry_failed,
-                                                 bounds=(backfill_from, backfill_to))
-                    args.gharchive_retry_failed = False
-                    bounds = (size, backfill_from, backfill_to, args.gharchive_chunk_days,
-                              args.gharchive_expand_history)
-                    chunk = track1_chunk(cursor, state, *bounds)
-                    atomic_write_json(track1_cursor_path, cursor)
-                    if chunk is None:
-                        phase = 'track1_backfill_exhausted' if cursor['exhausted'] else 'track1_backfill_incomplete'
-                        write_status(phase, dict(verified_with_gid=verified_count, db_repos=src_n,
-                                                 track1_backfill=cursor))
-                        if args.once:
-                            break
-                        sleep_interruptible(30.0, stop_flag)
-                        continue
-                    chunk_start, chunk_end = chunk
-                    write_status('track1_gharchive_backfill', dict(
-                        verified_with_gid=verified_count,
-                        db_repos=src_n,
-                        chunk_from=chunk_start.isoformat(),
-                        chunk_to=chunk_end.isoformat(),
-                        workers=args.gharchive_workers,
-                        track1_backfill=cursor,
-                    ))
-                    res = run_track1_backfill_chunk(
-                        work_dir, shard_ids, chunk_start, chunk_end,
-                        args.gharchive_workers, stop_flag, log_path, expand=args.gharchive_expand_history,
-                    )
-                    state_path = work_dir / 'track1-gharchive.state.json'
-                    state = json.loads(state_path.read_text())
-                    ledger = state['track1']
-                    totals['track1_backfill_hours'] += ledger['completed_hours'] - cursor['completed_hours']
-                    totals['track1_backfill_ack'] += ledger['total_acknowledged'] - cursor['total_acknowledged']
-                    paused = finish_track1_chunk(state_path, cursor, state, res, stop_flag['stop'])
-                    track1_chunk(cursor, state, *bounds)
-                    cursor['paused'] = paused
-                    atomic_write_json(track1_cursor_path, cursor)
-                    append_jsonl(log_path, dict(at=time.time(), event='track1_backfill_chunk',
-                                                cycle=cycle, paused=paused, **res))
-                    if paused:
-                        return 1
-                    write_status('idle_between_cycles', dict(
-                        verified_with_gid=verified_count,
-                        db_repos=src_n,
-                        track1_backfill=cursor,
-                        last_chunk=res,
-                    ))
-                    if args.once:
-                        break
-                    sleep_interruptible(2.0 if res['rc'] == 0 else 15.0, stop_flag)
-                    continue
+                if select_mining_phase(verified_count, args.target_repos) == 'repo_target_reached':
+                    stop_reason = 'repo_target_reached'
+                    append_jsonl(log_path, dict(at=time.time(), event=stop_reason,
+                                                verified_with_gid=verified_count,
+                                                target_repos=args.target_repos))
+                    break
 
                 if 'react/react' in verified_with_gid:
                     verified_with_gid.add('facebook/react')
@@ -2310,29 +2121,6 @@ def main(argv=None):
                     if deferred_out.get('exc') is not None:
                         raise deferred_out['exc']
 
-                # Step 4: Track 2 - Deep PR pagination for multi-language mega-repos
-                # (Skipped automatically during Phase A Track 2a repo whitelist expansion.)
-                pr_expand_summary = {}
-                if (active_stage != 'track2a_repo_expand'
-                        and args.pr_expand_repos > 0 and args.pr_pages > 0 and not stop_flag['stop']):
-                    rl = graphql_quota(stop_flag, log_path)
-                    if not rl or rl['remaining'] >= args.quota_floor:
-                        _, verified_with_gid, src_n, _ = load_registered()
-                        write_status('expanding_mega_prs', dict(
-                            pr_expand_repos=args.pr_expand_repos, pr_pages=args.pr_pages,
-                            queue_remaining=len(remaining_queue), db_repos=src_n,
-                            graphql_remaining=rl['remaining'] if rl else None,
-                        ))
-                        pr_expand_summary = expand_mega_prs(
-                            work_dir, screen_path, verified_with_gid, shard_ids, args.interval,
-                            args.mega_min_prs, args.pr_expand_repos, args.pr_pages, args.pr_workers,
-                            stop_flag, log_path,
-                        )
-                        totals['mega_pr_registered'] += int(pr_expand_summary.get('pr_registered', 0))
-                        totals['mega_pr_pages'] += int(pr_expand_summary.get('pages', 0))
-                        append_jsonl(log_path, dict(at=time.time(), event='mega_pr_expand',
-                                                    cycle=cycle, **pr_expand_summary))
-
                 _, _, src_n_after, cands_after = load_registered()
                 cycle_elapsed = round(time.monotonic() - cycle_t0, 2)
                 cycle_rec = dict(
@@ -2340,10 +2128,6 @@ def main(argv=None):
                     cycle_elapsed_s=cycle_elapsed,
                     screened=screened_n, kept=len(kept),
                     registered_repos=reg_repos, registered_prs=reg_prs,
-                    mega_pr_registered=int(pr_expand_summary.get('pr_registered', 0)),
-                    mega_pr_elapsed_s=pr_expand_summary.get('elapsed_s', 0.0),
-                    mega_pr_prs_per_hour=pr_expand_summary.get('prs_per_hour', 0),
-                    mega_pr_pts_per_hour=pr_expand_summary.get('pts_per_hour', 0),
                     excluded=dict(excluded),
                     queue_remaining=len(remaining_queue),
                     db_repos=src_n_after,
@@ -2375,7 +2159,7 @@ def main(argv=None):
     finally:
         stop_flag['stop'] = True
         prefetcher.join(timeout=30.0)
-        write_status('stopped')
+        write_status('stopped', dict(stop_reason=stop_reason))
         append_jsonl(log_path, dict(at=time.time(), event='stopped', pid=os.getpid(), totals=dict(totals)))
         pid_path.unlink(missing_ok=True)
         try:

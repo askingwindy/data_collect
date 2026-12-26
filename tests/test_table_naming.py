@@ -15,11 +15,18 @@ class SchemaStore(Store):
 
     def query(self, sql, args=()):
         if sql.startswith('SELECT COLUMN_NAME FROM information_schema.COLUMNS'):
-            return [dict(COLUMN_NAME=column) for column in ('owner_node', 'owner_until')]
+            return [dict(COLUMN_NAME=column) for column in
+                    ('pr_priority', 'pr_queue_at', 'repo_queue_at', 'pr_refill_at')]
         if 'information_schema.STATISTICS' in sql:
-            if 'SELECT COLUMN_NAME' in sql:
-                return [dict(COLUMN_NAME=c) for c in ('item_id', 'text_id', 'check_name')]
-            return [{'1': 1}]
+            indexes = ({'by_pr_priority': ('shard_id', 'pr_priority', 'source_id'),
+                        'pr_queue': ('shard_id', 'pr_priority', 'pr_queue_at', 'source_id'),
+                        'repo_queue': ('shard_id', 'pr_priority', 'repo_queue_at', 'source_id'),
+                        'pr_refill': ('shard_id', 'pr_priority', 'pr_refill_at', 'source_id')}
+                       if args == ('data_source_registry',) else
+                       {'source_recent': ('source_id', 'kind', 'status', 'updated_at', 'item_id'),
+                        'source_lane': ('source_id', 'kind', 'status', 'next_run_at', 'item_id')})
+            return [dict(INDEX_NAME=name, COLUMN_NAME=column)
+                    for name, columns in indexes.items() for column in columns]
         if 'information_schema.TABLES' not in sql:
             raise AssertionError(sql)
         return [dict(TABLE_NAME=name, TABLE_TYPE=self.table_type, ENGINE=self.engine)

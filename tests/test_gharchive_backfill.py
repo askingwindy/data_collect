@@ -193,10 +193,12 @@ class Track1RecoveryTests(unittest.TestCase):
         return scan_hour(io.BytesIO(_archive(_pr_event(int(hour[-2:].strip('-')) + 1),
                                              _pr_event(88, project='added/repo'))), on_error, **kwargs)
 
-    def run_scan(self, expand=False, workers=1, expected=0):
-        args = ['--from', str(self.day), '--to', str(self.day), '--register', '--filter-invalid',
+    def run_scan(self, expand=False, workers=1, expected=0, *, first=None, rolling_days=None):
+        args = ['--from', str(first or self.day), '--to', str(self.day), '--register', '--filter-invalid',
                 '--whitelist-db', '--state', str(self.path), '--workers', str(workers),
                 '--coverage-projects', str(self.root / 'track1-projects.json')]
+        if rolling_days is not None:
+            args.extend(['--reverse', '--rolling-days', str(rolling_days)])
         if expand:
             args.append('--expand-history')
         with patch.object(discovery, 'ProcessPoolExecutor', ThreadPoolExecutor), \
@@ -207,6 +209,188 @@ class Track1RecoveryTests(unittest.TestCase):
     def plan_chunk(self, size, expand=False):
         return daemon.track1_chunk(self.cursor, json.loads(self.path.read_text()), size,
                                    self.day, self.day, 7, expand)
+
+    def test_rolling_pool_starts_older_week_while_newest_hour_is_still_running(self):
+        first = self.day - timedelta(days=7)
+        state, _ = daemon.prepare_track1(self.root, self.cursor, self.projects)
+        full = (1 << 24) - 1
+        state['days'] = {str(self.day - timedelta(days=i)): full for i in range(7)}
+        state['days'][str(self.day)] = (1 << 18) - 1
+        state['track1'].update(completed_hours=162, legacy_hours=162)
+        self.path.write_text(json.dumps(state))
+        older_started = threading.Event()
+        newest = f'{self.day}-23'
+
+        def delayed(hour, *args, **kwargs):
+            if hour == newest:
+                self.assertTrue(older_started.wait(5), 'pool drained at week boundary')
+            if hour == f'{first}-23':
+                older_started.set()
+            return self.read_hour(hour, *args, **kwargs)
+
+        self.read.side_effect = delayed
+        wait_for_futures = discovery.wait
+
+        def bounded_wait(futures, **kwargs):
+            self.assertLessEqual(len(futures), 4)  # At most twice the worker count.
+            return wait_for_futures(futures, **kwargs)
+
+        with patch.object(discovery, 'wait', bounded_wait):
+            totals = self.run_scan(first=first, rolling_days=7, workers=2)
+        expected = [f'{self.day}-{h}' for h in range(18, 24)] + [f'{first}-{h}' for h in range(24)]
+        self.assertCountEqual([c.args[0] for c in self.read.call_args_list], expected)
+        self.assertEqual((totals['completed_hours'], totals['skipped_hours']), (30, 162))
+        state = json.loads(self.path.read_text())
+        self.assertEqual(state['track1']['completed_hours'], 192)
+        self.assertEqual(state['track1']['rescanned_hours'], 0)
+        self.assertEqual(state['coverage'], {'1': {str(first): full, str(self.day): full ^ ((1 << 18) - 1)}})
+
+    def test_rolling_restart_skips_failures_and_completed_hours_across_days(self):
+        first = self.day - timedelta(days=1)
+        state, size = daemon.prepare_track1(self.root, self.cursor, self.projects)
+        failures = {f'{self.day}-22': dict(error='DNS', attempts=1, acknowledged=2, pr=3),
+                    f'{self.day}-21': dict(error='EOF', deferred=True, attempts=2)}
+        state['failed'] = failures
+        state['days'] = {str(self.day): (1 << 21) - 1}
+        state['track1'].update(completed_hours=21, legacy_hours=21)
+        self.path.write_text(json.dumps(state))
+        self.cursor['chunk_retries'] = {f'{first}..{self.day}': 1}
+        bounds = (size, first, self.day, 1, False)
+        self.assertIsNotNone(daemon.track1_chunk(self.cursor, state, *bounds, rolling=True))
+        self.assertEqual(self.cursor['next_end_date'], str(self.day))
+
+        def interrupt(hour, *args, **kwargs):
+            if hour == f'{first}-22':
+                raise KeyboardInterrupt
+            return self.read_hour(hour, *args, **kwargs)
+
+        self.read.side_effect = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_scan(first=first, rolling_days=1)
+        self.assertEqual([c.args[0] for c in self.read.call_args_list],
+                         [f'{self.day}-23', f'{first}-23', f'{first}-22'])
+        state = json.loads(self.path.read_text())
+        self.assertIsNotNone(daemon.track1_chunk(self.cursor, state, *bounds, rolling=True))
+        self.assertEqual(self.cursor['next_end_date'], str(first))
+        self.assertEqual((self.cursor['deferred_hours'], self.cursor['pending_acknowledged']), (2, 2))
+        self.read.reset_mock()
+        self.read.side_effect = self.read_hour
+        totals = self.run_scan(first=first, rolling_days=1)
+        self.assertEqual([c.args[0] for c in self.read.call_args_list], [f'{first}-{h}' for h in reversed(range(23))])
+        self.assertEqual((totals['deferred_hours'], totals['skipped_hours'], totals['completed_hours']), (2, 23, 23))
+        state = json.loads(self.path.read_text())
+        self.assertEqual(state['failed'], failures)
+        self.assertIsNone(daemon.track1_chunk(self.cursor, state, *bounds, rolling=True))
+        self.assertFalse(self.cursor['exhausted'])
+        self.assertEqual((self.cursor['completed_hours'], self.cursor['total_acknowledged']), (46, 25))
+        self.assertEqual((self.cursor['unconfirmed_hours'], self.cursor['rescanned_hours']), (21, 0))
+
+    def test_rolling_pauses_sustained_outage_and_preserves_evidence_on_resume(self):
+        first = self.day - timedelta(days=1)
+        daemon.prepare_track1(self.root, self.cursor, self.projects)
+        self.read.side_effect = OSError('offline')
+        totals = self.run_scan(first=first, rolling_days=1, expected=1)
+        self.assertEqual((totals['outage'], totals['failed_hours'], self.read.call_count), (1, 24, 24))
+        failures = json.loads(self.path.read_text())['failed']
+        self.read.reset_mock()
+        self.read.side_effect = self.read_hour
+        totals = self.run_scan(first=first, rolling_days=1)
+        self.assertEqual((totals['deferred_hours'], totals['completed_hours']), (24, 24))
+        self.assertEqual(json.loads(self.path.read_text())['failed'], failures)
+        self.assertTrue(all(c.args[0].startswith(str(first)) for c in self.read.call_args_list))
+
+    def test_rolling_progress_closes_out_of_order_windows_only_once(self):
+        middle = self.day - timedelta(days=1)
+        first = middle - timedelta(days=1)
+        full = (1 << 24) - 1
+        state, size = daemon.prepare_track1(self.root, self.cursor, self.projects)
+        state['days'] = {str(first): full, str(middle): full ^ 3, str(self.day): full}
+        state['coverage'] = {'1': state['days'].copy()}
+        state['track1']['completed_hours'] = 70
+        state['failed'] = {f'{middle}-0': dict(error='EOF', attempts=1)}
+        bounds = (state, size, first, self.day, 2)
+        self.assertEqual(daemon.rolling_progress(self.cursor, *bounds), (middle, self.day))
+        self.assertEqual((self.cursor['next_end_date'], self.cursor['completed_chunks']), (str(middle), 0))
+        state['days'][str(middle)] = state['coverage']['1'][str(middle)] = full ^ 1
+        state['track1']['completed_hours'] += 1
+        for _ in range(2):
+            self.cursor = json.loads(json.dumps(self.cursor))
+            self.assertIsNone(daemon.rolling_progress(self.cursor, *bounds))
+            self.assertEqual(self.cursor['completed_chunks'], 1)
+            self.assertEqual(self.cursor['partial_chunks'], [dict(chunk=f'{middle}..{self.day}', failed_hours=1)])
+            self.assertEqual(self.cursor['next_end_date'], str(first - timedelta(days=1)))
+            self.assertEqual(self.cursor['deferred_hours'], 1)
+            self.assertFalse(self.cursor['exhausted'])
+
+    def test_rolling_summary_requires_complete_accounting_unless_stopped(self):
+        report = dict(from_date=str(self.day), to_date=str(self.day), rc=1, completed_hours=15,
+                      skipped_hours=5, deferred_hours=3, failed_hours=1, outage=False)
+        self.assertFalse(daemon.finish_rolling_scan(report, False))
+        report['completed_hours'] -= 1
+        self.assertFalse(daemon.finish_rolling_scan(report, True))
+        self.assertTrue(daemon.finish_rolling_scan(report, False))
+        self.assertEqual(report['pause_reason'], 'incomplete_child_report')
+
+    def test_rolling_rejects_expansion_before_fetch(self):
+        daemon.prepare_track1(self.root, self.cursor, self.projects)
+        with self.assertRaises(SystemExit) as raised:
+            self.run_scan(expand=True, rolling_days=7)
+        self.assertEqual(raised.exception.code, 2)
+        self.read.assert_not_called()
+
+    def test_rolling_reconnects_before_new_hour_without_replaying_failed_write(self):
+        daemon.prepare_track1(self.root, self.cursor, self.projects)
+        self.db.conn.ping.side_effect = [None, discovery.MySQLError('stale')] + [None] * 22
+        seen = []
+
+        def publish(store, rows, errors):
+            seen.append(rows[0]['native_key'])
+            if len(seen) == 1:
+                raise discovery.MySQLError('write interrupted')
+            return rows
+
+        self.register.side_effect = publish
+        totals = self.run_scan(rolling_days=7, expected=1)
+        self.db.conn.connect.assert_called_once_with()
+        self.assertEqual((len(seen), len(set(seen))), (24, 24))
+        self.assertEqual((totals['failed_hours'], totals['completed_hours']), (1, 23))
+        failures = json.loads(self.path.read_text())['failed']
+        self.assertEqual(failures[f'{self.day}-23']['attempts'], 1)
+
+    def test_rolling_parent_streams_window_and_hour_reports(self):
+        hour = f'{self.day}-1'
+        entries = [dict(rolling_window=str(self.day), first_pending=hour),
+                   dict(hour=hour, error='bad line', line=2),
+                   dict(hour=hour, complete=True),
+                   dict(hour=f'{self.day}-0', error='connection lost'),
+                   dict(hourly_totals=dict(failed_hours=1, completed_hours=1, skipped_hours=22))]
+        recorded = []
+        with patch.object(daemon.subprocess, 'Popen') as start:
+            child = start.return_value
+            child.returncode = 1
+            child.stdout = io.StringIO(''.join(json.dumps(r) + '\n' for r in entries))
+            report = daemon.run_track1_backfill_chunk(
+                self.root, (1,), self.day, self.day, 40, {}, self.log,
+                rolling_days=7, progress=recorded.append)
+            child.communicate.assert_not_called()
+            self.assertIn('--rolling-days', start.call_args.args[0])
+        self.assertEqual(recorded, [hour, f'{self.day}-0'])
+        self.assertFalse(daemon.finish_rolling_scan(report, False))
+        self.assertEqual([json.loads(s)['event'] for s in self.log.read_text().splitlines()],
+                         ['track1_window_opened', 'track1_hour_error', 'track1_hour_error'])
+
+    def test_stop_between_start_and_child_registration_terminates_process_group(self):
+        with patch.object(daemon.subprocess, 'Popen') as start, patch.object(daemon.os, 'killpg') as stop:
+            child = start.return_value
+            child.poll.return_value = None
+            child.returncode = -15
+            child.stdout = io.StringIO()
+            report = daemon.run_track1_backfill_chunk(
+                self.root, (1,), self.day, self.day, 40, {'stop': True}, self.log,
+                rolling_days=7, progress=self.fail)
+            stop.assert_called_once_with(child.pid, daemon.signal.SIGTERM)
+            child.wait.assert_called_once()
+            self.assertFalse(daemon.finish_rolling_scan(report, True))
 
     def test_expansion_after_exhaustion_replays_only_missing_projects(self):
         daemon.prepare_track1(self.root, self.cursor, self.projects)
@@ -330,10 +514,10 @@ class Track1RecoveryTests(unittest.TestCase):
 
 class MiningDaemonPhaseTests(unittest.TestCase):
     def test_select_mining_phase(self):
-        self.assertEqual(daemon.select_mining_phase(100, 0), 'dual_track')
-        self.assertEqual(daemon.select_mining_phase(99, 100), 'track2a_repo_expand')
-        self.assertEqual(daemon.select_mining_phase(100, 100), 'track1_gharchive_backfill')
-        self.assertEqual(daemon.select_mining_phase(250, 100), 'track1_gharchive_backfill')
+        for verified, target in ((100, 0), (99, 100)):
+            self.assertEqual(daemon.select_mining_phase(verified, target), 'repo_expand')
+        for verified in (100, 250):
+            self.assertEqual(daemon.select_mining_phase(verified, 100), 'repo_target_reached')
 
     def test_next_backfill_chunk_walks_backward_and_stops(self):
         backfill_from = date(2026, 1, 1)
@@ -459,8 +643,9 @@ class MiningDaemonTrack2aUpgradeTests(unittest.TestCase):
         finally:
             github_auth.reset_pool_cache()
 
-    def test_backfill_gharchive_concurrent_aggregates_matched_and_new(self):
-        self.state_path.write_text(json.dumps({'next_end_date': '2026-12-10'}), encoding='utf-8')
+    def test_backfill_gharchive_concurrent_only_discovers_new_repos(self):
+        self.state_path.write_text(json.dumps({'next_end_date': '2026-12-10',
+                                               'old_failed_hours': ['2026-12-11-1']}), encoding='utf-8')
         registered_batches = []
 
         def fake_read_hour(hour_key, _wh, _on_err):
@@ -480,7 +665,7 @@ class MiningDaemonTrack2aUpgradeTests(unittest.TestCase):
 
         with patch('scripts.mining_daemon.read_hour', side_effect=fake_read_hour), \
                 patch('scripts.mining_daemon.ProcessPoolExecutor', ThreadPoolExecutor), \
-                patch('scripts.mining_daemon.Store', return_value=fake_store), \
+                patch('scripts.mining_daemon.Store', return_value=fake_store) as open_store, \
                 patch('scripts.mining_daemon.register_rows', side_effect=fake_register_rows):
             new_repos, pr_ack, new_pr_numbers, summary = daemon.backfill_gharchive(
                 self.root, self.state_path, 1,
@@ -490,13 +675,15 @@ class MiningDaemonTrack2aUpgradeTests(unittest.TestCase):
 
         self.assertEqual(summary['hours_ok'], 24)
         self.assertEqual(summary['hours_err'], 0)
-        self.assertEqual(pr_ack, 3)
-        self.assertEqual(sorted(r['native_key'] for r in registered_batches), ['pull/101', 'pull/102', 'pull/103'])
+        self.assertEqual(pr_ack, 0)
+        self.assertEqual(registered_batches, [])
+        open_store.assert_not_called()
         self.assertEqual(new_repos, [{'project': 'New/Proj', 'archive_prs': 2}])
-        self.assertEqual(new_pr_numbers['new/proj'], {5, 6})
+        self.assertEqual(new_pr_numbers, {})
         saved = json.loads(self.state_path.read_text(encoding='utf-8'))
         self.assertEqual(saved['next_end_date'], '2026-12-09')
         self.assertEqual(saved['completed_windows'], 1)
+        self.assertEqual(saved['old_failed_hours'], ['2026-12-11-1'])
 
 
 class MiningDaemonPlanBTests(unittest.TestCase):

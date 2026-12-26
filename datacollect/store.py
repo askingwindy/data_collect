@@ -1,9 +1,13 @@
 """InnoDB task store for a single physical environment (five-table layout)."""
 import json
+import heapq
 import os
+import sys
+import uuid
 from socket import gethostname
 from datetime import date
 from hashlib import sha256
+from itertools import chain
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,7 +15,7 @@ from pathlib import Path
 import pymysql
 
 from .objects import Objects, proof_key
-from .github_native import INVENTORY_TTL, max_pr_batch, normalize, pr_batch_size
+from .github_native import INVENTORY_TTL, RefillUnavailable, max_pr_batch, normalize, pr_batch_size
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / 'work'
@@ -57,6 +61,100 @@ def engine_test_roots():
 
 def decode(row):
     return {k: v.decode('utf-8') if isinstance(v, bytes) and k not in BINARY else v for k, v in row.items()}
+
+
+def collection_kind():
+    value = os.getenv('DATACOLLECT_COLLECT_KIND', 'pr' if os.getenv('DATACOLLECT_MODE') == 'prod' else '').strip()
+    if value in ('', 'both'):
+        return None
+    if value not in ('pr', 'repo'):
+        raise ValueError('DATACOLLECT_COLLECT_KIND must be pr, repo or both')
+    return value
+
+
+def source_feedback_enabled():
+    return os.getenv('DATACOLLECT_SOURCE_YIELD_FEEDBACK',
+                     '1' if os.getenv('DATACOLLECT_MODE') == 'prod' else '0') == '1'
+
+
+def source_continue_limit():
+    value = os.getenv('DATACOLLECT_SOURCE_CONTINUE', '0').strip()
+    if not value.isdecimal() or not 0 <= int(value) <= 100:
+        raise ValueError('DATACOLLECT_SOURCE_CONTINUE must be from 0 to 100')
+    return int(value)
+
+
+def _note_object(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, TypeError):
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _post_paths(row):
+    """Only final files actually present in a completed PR, never patch/commit paths."""
+    assembly = _note_object(_note_object(row.get('processing_note')).get('assembly'))
+    parts = assembly.get('parts') or ()
+    return {p['path'] for p in parts if isinstance(p, dict) and p.get('role') == 'post-file'
+            and isinstance(p.get('path'), str) and p['path']}
+
+
+def segment_feedback(rows, covered_paths=()):
+    """Marginal machine output for scheduling only; unknown files stay unknown.
+
+    A repeated path is a concentration hint, not a duplicate verdict. No candidate
+    or text status is changed here, including same-repository PR exceptions.
+    """
+    covered, novel, passed = set(covered_paths), 0, 0
+    for row in sorted(rows, key=lambda row: row['item_id']):
+        if (row.get('status') not in ('passed', 'selected') or not row.get('text_id')
+                or row.get('winner_item_id') != row['item_id']
+                or row.get('content_status') not in ('pending_dedup', 'eligible', 'selected')):
+            continue
+        passed += 1
+        paths = _post_paths(row)
+        if not paths or paths - covered:
+            novel += 1
+        covered.update(paths)
+    finished = sum(row.get('status') in ('passed', 'selected', 'needs_review', 'pending_review',
+                                         'rejected', 'quality_rejected', 'duplicate') for row in rows)
+    return dict(finished=finished, passed=passed, novel=novel, covered=covered)
+
+
+def order_candidate_window(rows, *, signals=None, covered_paths=()):
+    """Reorder a bounded same-repository experiment window without dropping any rows.
+
+    ``signals`` is optional existing inventory/cache evidence keyed by item_id;
+    absent evidence stays unknown. This helper does no I/O and is not a queue gate.
+    """
+    from .github_native import _priority, order_by_signals
+
+    rows = list(rows)
+    hints, priorities, volumes = {}, {}, {}
+    for index, row in enumerate(rows):
+        note = row.get('boundary_note') or {}
+        if isinstance(note, str):
+            try:
+                note = json.loads(note)
+            except (ValueError, TypeError):
+                note = {}
+        counts = note.get('pull_counts') if isinstance(note, dict) else None
+        counts = counts if isinstance(counts, dict) else {}
+        count = counts.get('changedFiles', counts.get('changed_files'))
+        commits = counts.get('commits')
+        hint = dict(post_bytes=None, changedFiles=count if type(count) is int and count > 0 else None,
+                    commits=commits if type(commits) is int and commits > 0 else None)
+        hint.update(_note_object(note.get('pull_signals')) if isinstance(note, dict) else {})
+        hint.update((signals or {}).get(row.get('item_id'), {}))
+        hints[index] = hint
+        priorities[index] = _priority(hint)
+        sizes = [counts.get(key) for key in ('additions', 'deletions')]
+        volumes[index] = sum(sizes) if all(type(n) is int and n >= 0 for n in sizes) else 0
+    # Keep this tie-break subordinate to existing file-byte and pagination signals.
+    numbers = sorted(range(len(rows)), key=lambda i: -volumes[i])
+    return [rows[i] for i in order_by_signals(numbers, priorities, hints, covered_paths=covered_paths)]
 
 
 class Store:
@@ -142,13 +240,59 @@ class Store:
             if row['TABLE_TYPE'] != 'BASE TABLE' or row['ENGINE'] != 'InnoDB':
                 raise ValueError(f'{name} must be an InnoDB base table')
             tables.add(name)
-        if not initializing and tables == TABLES and self._queue_ddl():
-            raise ValueError('Run datacollect init once before starting collection nodes')
         return tables
 
     def _queue_ddl(self):
-        """The five-table schema is fixed; existing installations are not migrated in place."""
-        return []
+        """Add only missing scheduling columns/indexes to existing five-table ledgers."""
+        statements = []
+        for table, columns, indexes in (
+            ('data_source_registry', {'pr_priority': 'TINYINT UNSIGNED NOT NULL DEFAULT 1',
+                'pr_queue_at': 'DATETIME(6) NULL', 'repo_queue_at': 'DATETIME(6) NULL',
+                'pr_refill_at': 'DATETIME(6) NULL DEFAULT CURRENT_TIMESTAMP(6)'},
+             {'by_pr_priority': '(shard_id,pr_priority,source_id)',
+              'pr_queue': '(shard_id,pr_priority,pr_queue_at,source_id)',
+              'repo_queue': '(shard_id,pr_priority,repo_queue_at,source_id)',
+              'pr_refill': '(shard_id,pr_priority,pr_refill_at,source_id)'}),
+            ('data_candidate', {}, {'source_recent': '(source_id,kind,status,updated_at DESC,item_id DESC)',
+                                    'source_lane': '(source_id,kind,status,next_run_at,item_id)'})):
+            present = {r['COLUMN_NAME'] for r in self.query('SELECT COLUMN_NAME FROM information_schema.COLUMNS '
+                'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s', (table,))}
+            existing = {}
+            for row in self.query('SELECT INDEX_NAME,COLUMN_NAME FROM information_schema.STATISTICS '
+                'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s ORDER BY INDEX_NAME,SEQ_IN_INDEX', (table,)):
+                existing.setdefault(row['INDEX_NAME'], []).append(row['COLUMN_NAME'])
+            statements.extend(f'ALTER TABLE {table} ADD COLUMN {name} {definition}'
+                              for name, definition in columns.items() if name not in present)
+            for name, definition in indexes.items():
+                expected = [part.strip().split()[0] for part in definition.strip('()').split(',')]
+                if existing.get(name) != expected:
+                    if name in existing:
+                        statements.append(f'ALTER TABLE {table} DROP INDEX {name}')
+                    statements.append(f'ALTER TABLE {table} ADD INDEX {name} {definition}')
+        return statements
+
+    @staticmethod
+    def _volume_sql(alias=''):
+        value = f"JSON_EXTRACT({alias}repo_meta,'$.merged_prs')"
+        return f"(CASE WHEN JSON_TYPE({value}) IN ('INTEGER','UNSIGNED INTEGER') THEN CAST(JSON_UNQUOTE({value}) AS UNSIGNED) ELSE NULL END)"
+
+    @staticmethod
+    def _refill_due_sql(alias=''):
+        value = f"JSON_EXTRACT({alias}repo_meta,'$.pr_inventory.retry_at')"
+        return (f"CASE WHEN JSON_EXTRACT({alias}repo_meta,'$.pr_inventory.exhausted')=true THEN NULL ELSE "
+                f"GREATEST(NOW(6),FROM_UNIXTIME(CASE WHEN JSON_TYPE({value}) IN ('INTEGER','DOUBLE','DECIMAL') "
+                f"THEN CAST(JSON_UNQUOTE({value}) AS DECIMAL(20,6)) ELSE 0 END)) END")
+
+    def _backfill_source_schedule(self):
+        self.execute("UPDATE data_source_registry s LEFT JOIN (SELECT source_id,"
+            "MIN(CASE WHEN status='queued' THEN next_run_at END) ready_at,"
+            "MIN(CASE WHEN kind='pr' AND status='queued' THEN next_run_at END) pr_at,"
+            "MIN(CASE WHEN kind='repo' AND status='queued' THEN next_run_at END) repo_at,"
+            "SUM(kind='pr' AND status='working') pr_working FROM data_candidate "
+            "WHERE status IN ('queued','working') GROUP BY source_id) q USING(source_id) "
+            "SET s.queue_state=IF(q.ready_at IS NULL,'idle','active'),s.queue_ready_at=q.ready_at,"
+            "s.pr_queue_at=q.pr_at,s.repo_queue_at=q.repo_at,s.pr_refill_at=CASE "
+            "WHEN q.pr_at IS NOT NULL OR COALESCE(q.pr_working,0)>0 THEN NULL ELSE " + self._refill_due_sql('s.') + ' END')
 
     def init(self):
         present = self.named_tables(initializing=True)
@@ -157,6 +301,28 @@ class Store:
         for statement in Path(__file__).with_name('schema.sql').read_text().split(';'):
             if statement.strip():
                 self.execute(statement)
+        changes = self._queue_ddl()
+        for statement in changes:
+            if 'ADD COLUMN' in statement:
+                self.execute(statement)
+        if changes:
+            # Historical package evidence is only a scheduling signal. This
+            # does not alter a candidate, a text, or a delivery decision.
+            self._backfill_source_schedule()
+            self.execute("UPDATE data_source_registry s SET pr_priority=0 WHERE pr_priority<>2 AND (" +
+                         self._volume_sql('s.') + ">=500 "
+                         "OR EXISTS (SELECT 1 FROM data_text t JOIN output_delivery_batch b "
+                         "ON b.batch_id=t.batch_id WHERE t.source_id=s.source_id AND t.kind='pr' "
+                         "AND t.content_status='selected' AND t.dedup_state='checked' "
+                         "AND b.status='internal_verified'))")
+            self.execute("UPDATE data_source_registry s JOIN data_text t ON t.source_id=s.source_id "
+                         "JOIN output_delivery_batch b ON b.batch_id=t.batch_id SET "
+                         "s.repo_meta=JSON_SET(COALESCE(s.repo_meta,JSON_OBJECT()),'$.pr_productive',true) "
+                         "WHERE t.kind='pr' AND t.content_status='selected' AND t.dedup_state='checked' "
+                         "AND b.status='internal_verified'")
+            for statement in changes:
+                if 'ADD COLUMN' not in statement:
+                    self.execute(statement)
 
     def schema_report(self):
         """Read the actual table inventory needed by the five-table acceptance gate."""
@@ -227,14 +393,63 @@ class Store:
         return repo, root
 
     def _meta_set(self, source_id, key, value):
-        rows = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s', (source_id,))
-        current = json.loads(rows[0]['repo_meta'] or '{}') if rows else {}
-        if not isinstance(current, dict):
-            current = {}
-        if current.get(key) != value:
-            current[key] = value
-            self.execute('UPDATE data_source_registry SET repo_meta=%s WHERE source_id=%s',
-                         (json.dumps(current, ensure_ascii=False), source_id))
+        # A local JSON mutation avoids overwriting aliases, refill progress or
+        # mining hints written concurrently by another connection.
+        self.execute('UPDATE data_source_registry SET repo_meta=JSON_SET('
+                     'COALESCE(repo_meta,JSON_OBJECT()),%s,CAST(%s AS JSON)) WHERE source_id=%s',
+                     ('$.' + key, json.dumps(value, ensure_ascii=False), source_id))
+        if key == 'pr_inventory':
+            self.execute('UPDATE data_source_registry SET pr_refill_at=' + self._refill_due_sql() +
+                         ' WHERE source_id=%s AND pr_refill_at IS NOT NULL', (source_id,))
+
+    def set_repo_volume(self, source_id, merged_prs):
+        """Atomically retain the largest observed count; unknown is never zero."""
+        if type(merged_prs) is not int or merged_prs < 0:
+            raise ValueError('merged_prs must be a nonnegative integer')
+        self.execute("UPDATE data_source_registry SET repo_meta=JSON_SET("
+                     "COALESCE(repo_meta,JSON_OBJECT()),'$.merged_prs',%s), "
+                     "pr_priority=CASE WHEN pr_priority=2 THEN 2 "
+                     "WHEN JSON_EXTRACT(repo_meta,'$.pr_review_backlog')=true THEN 1 WHEN %s>=500 THEN 0 "
+                     "ELSE pr_priority END WHERE source_id=%s AND (" + self._volume_sql() +
+                     ' IS NULL OR ' + self._volume_sql() + '<%s)',
+                     (merged_prs, merged_prs, source_id, merged_prs))
+
+    def refresh_repo_priority(self, source_ids, *, feedback=None):
+        """Bounded recent results adjust scheduling only, never candidate decisions."""
+        for source in sorted(set(source_ids)):
+            result = (feedback or {}).get(source)
+            if result is None:
+                result = self._source_pr_yield(source, details=True)
+            if isinstance(result, dict):
+                finished, reached = result['finished'], result['reached']
+                passed, pending = result['passed'], result['pending']
+            else:
+                finished, reached = result
+                passed = pending = 0
+            low = finished >= 20 and reached == 0
+            backlog = finished >= 20 and reached > 0 and passed == 0 and pending > 0
+            self.execute("UPDATE data_source_registry SET pr_priority=CASE WHEN %s THEN 2 "
+                         "WHEN %s THEN 1 WHEN %s OR JSON_EXTRACT(repo_meta,'$.pr_productive')=true OR " +
+                         self._volume_sql() + ">=500 THEN 0 ELSE 1 END, "
+                         "repo_meta=JSON_SET(COALESCE(repo_meta,JSON_OBJECT()),'$.pr_review_backlog',"
+                         "CAST(%s AS JSON)) WHERE source_id=%s",
+                         (low, backlog, passed > 0, json.dumps(backlog), source))
+
+    def promote_batch_sources(self, batch_id):
+        """Best-effort package scheduling feedback, independent of batch validity."""
+        try:
+            self.execute("UPDATE data_source_registry s JOIN data_text t ON t.source_id=s.source_id "
+                         "JOIN output_delivery_batch b ON b.batch_id=t.batch_id SET s.pr_priority=0, "
+                         "s.repo_meta=JSON_SET(COALESCE(s.repo_meta,JSON_OBJECT()),'$.pr_productive',true,'$.pr_review_backlog',false) "
+                         "WHERE t.batch_id=%s AND t.kind='pr' AND t.content_status='selected' "
+                         "AND t.dedup_state='checked' AND b.status='internal_verified'", (batch_id,))
+            return True
+        except pymysql.MySQLError as exc:
+            # Read-only verification of an older five-table installation must
+            # still report the actual batch result. A later init/consumption
+            # refresh can recover this non-authoritative scheduling hint.
+            self._priority_feedback_error = str(exc)
+            return False
 
     def set_source_identity(self, source_id, *, github_repo_id=None, root_commit_sha=None):
         """Fill immutable repository identity after Git/GraphQL evidence is available."""
@@ -246,20 +461,22 @@ class Store:
             root_commit_sha = str(root_commit_sha).lower()
             if len(root_commit_sha) != 40 or any(c not in '0123456789abcdef' for c in root_commit_sha):
                 raise ValueError('root_commit_sha must be a 40-character hexadecimal Git commit')
-        self.execute('UPDATE data_source_registry SET github_repo_id=COALESCE(github_repo_id,%s), '
-                     'root_commit_sha=COALESCE(root_commit_sha,%s) WHERE source_id=%s',
-                     (github_repo_id, root_commit_sha, source_id))
+        try:
+            self.execute('UPDATE data_source_registry SET github_repo_id=COALESCE(github_repo_id,%s), '
+                         'root_commit_sha=COALESCE(root_commit_sha,%s) WHERE source_id=%s',
+                         (github_repo_id, root_commit_sha, source_id))
+        except pymysql.err.IntegrityError as exc:
+            if exc.args[0] == 1062 and 'uq_channel_repo_id' in str(exc):
+                raise RefillUnavailable('GitHub repository identity is already bound to another source') from exc
+            raise
 
     def _alias_add(self, source_id, project):
-        rows = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s', (source_id,))
-        current = json.loads(rows[0]['repo_meta'] or '{}') if rows else {}
-        aliases = current.get('aliases') if isinstance(current, dict) else None
-        aliases = list(aliases) if isinstance(aliases, list) else []
-        if project not in aliases:
-            aliases.append(project)
-            current['aliases'] = aliases
-            self.execute('UPDATE data_source_registry SET repo_meta=%s WHERE source_id=%s',
-                         (json.dumps(current, ensure_ascii=False), source_id))
+        self.execute("UPDATE data_source_registry SET repo_meta=JSON_SET("
+                     "COALESCE(repo_meta,JSON_OBJECT()),'$.aliases',JSON_ARRAY_APPEND("
+                     "COALESCE(JSON_EXTRACT(repo_meta,'$.aliases'),JSON_ARRAY()),'$',%s)) "
+                     "WHERE source_id=%s AND NOT JSON_CONTAINS(COALESCE("
+                     "JSON_EXTRACT(repo_meta,'$.aliases'),JSON_ARRAY()),JSON_QUOTE(%s))",
+                     (project, source_id, project))
 
     def _shard_for(self, channel, project, shard_ids):
         if len(shard_ids) == 1:
@@ -282,8 +499,10 @@ class Store:
         for channel, project in keys:
             repo, root = identities[(channel, project)]
             existing = self.query(
-                'SELECT source_id FROM data_source_registry WHERE channel=%s AND project=%s', (channel, project))
+                'SELECT source_id,github_repo_id FROM data_source_registry WHERE channel=%s AND project=%s', (channel, project))
             if existing:
+                if repo is not None and existing[0].get('github_repo_id') not in (None, repo):
+                    raise RefillUnavailable('Repository name is already bound to a different GitHub identity')
                 source_id = existing[0]['source_id']
                 result[(channel, project)] = source_id
                 if repo is not None or root is not None:
@@ -358,8 +577,9 @@ class Store:
         try:
             source_ids = self._resolve_sources(normalized_rows, shard_ids)
             all_sources = sorted(set(source_ids.values()))
-            self.query('SELECT source_id FROM data_source_registry WHERE source_id IN %s '
-                       'ORDER BY source_id FOR UPDATE', (all_sources,))
+            locked_sources = self.query('SELECT source_id,project FROM data_source_registry WHERE source_id IN %s '
+                                        'ORDER BY source_id FOR UPDATE', (all_sources,))
+            source_projects = {row['source_id']: row['project'] for row in locked_sources}
             ordered, unique = [], {}
             for identity, row in entries:
                 key = (source_ids[row['channel'], row['project']], row['kind'].encode(),
@@ -388,17 +608,28 @@ class Store:
                     if kind == b'repo' and row.get('_repo_inventory'):
                         note = json.dumps({'inventory': row['_repo_inventory']})
                     elif kind == b'pr':
-                        evidence = {k: row['_' + k] for k in ('repository_id', 'pull_counts', 'base_sha', 'head_sha')
+                        evidence = {k: row['_' + k] for k in ('repository_id', 'pull_counts', 'pull_signals', 'base_sha', 'head_sha')
                                     if row.get('_' + k)}
+                        if source_projects[source] != row['project']:
+                            evidence['canonical_project'] = row['project']
                         if evidence:
                             note = json.dumps(evidence)
+                    rejection = _note_object(row.get('_refill_rejection'))
+                    rejected = kind == b'pr' and rejection.get('reason_code') in ('over_limit', 'trivial_pr_change')
+                    if rejected:
+                        evidence = _note_object(note)
+                        evidence['inventory_rejection'] = rejection
+                        note = json.dumps(evidence)
                     values.append((source, kind, row['native_key'].encode(), row['url'], row.get('rights_url'),
                                    row.get('domain'), row.get('primary_language'), row.get('type'),
-                                   row.get('expected_bytes'), digest, note))
+                                   row.get('expected_bytes'), digest, note,
+                                   'rejected' if rejected else 'queued',
+                                   rejection['reason_code'] if rejected else None,
+                                   str(rejection.get('reason') or rejection['reason_code'])[:512] if rejected else None))
                 self.executemany(
                     'INSERT IGNORE INTO data_candidate(source_id,kind,native_key,url,rights_url,domain,'
-                    'primary_language,type,expected_bytes,native_key_sha256,boundary_note) '
-                    'VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                    'primary_language,type,expected_bytes,native_key_sha256,boundary_note,status,reason_code,reason) '
+                    'VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
                     values)
                 for row in self.query(
                         'SELECT source_id,kind,native_key_sha256,native_key,item_id FROM data_candidate '
@@ -407,11 +638,8 @@ class Store:
                     if row['native_key'] != unique[key]['native_key']:
                         raise ValueError('Source digest conflicts with original key')
                     ids[key] = row['item_id']
-            if inserted_sources:
-                self.execute(
-                    "UPDATE data_source_registry SET queue_state='active',"
-                    " queue_ready_at=LEAST(COALESCE(queue_ready_at,NOW(6)),NOW(6)) "
-                    'WHERE source_id IN %s', (sorted(inserted_sources),))
+            for source in sorted(inserted_sources):
+                self._refresh_source(source, refresh_priority=False)
             result = [ids[key] for key in ordered]
             for row in normalized_rows:
                 if row.get('_fork_unverified'):
@@ -476,11 +704,250 @@ class Store:
             'LEFT JOIN data_text t ON t.text_id=c.text_id' + where, ids or ())
         rows.sort(key=lambda r: r['item_id'])
         for row in rows:
+            if row.get('channel') == 'GitHub' and row.get('kind') == 'pr':
+                project = _note_object(row.get('boundary_note')).get('canonical_project')
+                if project:
+                    # The native URL keeps the verified name at registration,
+                    # while the registry retains its stable historical name.
+                    row.update(normalize(dict(row, project=project)))
             if row['text_id'] is None and row.get('processing_note'):
                 row.update(json.loads(row['processing_note']).get('screened_out', {}))
         return rows
 
     # ------------------------------------------------------------------ queue + ownership
+
+    def _refill_lock_name(self, source_id):
+        return f'dc:pr:{self.database[:32]}:{source_id}'
+
+    def _require_refill_owner(self, source_id, worker):
+        name = self._refill_lock_name(source_id)
+        owned = self.query('SELECT IS_USED_LOCK(%s)=CONNECTION_ID() AS owned', (name,))[0]['owned']
+        if owned != 1 or getattr(self, '_refill_owners', {}).get(source_id) != worker:
+            raise TaskOwnershipError('PR inventory is no longer owned by this collector')
+
+    def _release_refill_lock(self, source_id):
+        try:
+            self.query('SELECT RELEASE_LOCK(%s)', (self._refill_lock_name(source_id),))
+        except Exception as exc:
+            self._refill_cleanup_error = str(exc)
+
+    @staticmethod
+    def _refill_progress_state(meta):
+        progress = dict(_note_object(_note_object(meta).get('pr_inventory')))
+        if progress.get('direction') != 'DESC' and progress.get('exhausted') is not True:
+            progress.update(cursor=None, recent_cursors=[])
+        return progress
+
+    def claim_refill_source(self, source_id, worker):
+        """Own an empty inventory across I/O, without retaining InnoDB row locks."""
+        if source_id in getattr(self, '_refill_owners', {}):
+            return None
+        if self.query('SELECT GET_LOCK(%s,0) AS acquired', (self._refill_lock_name(source_id),))[0]['acquired'] != 1:
+            return None
+        acquired = False
+        try:
+            self.conn.begin()
+            rows = self.query('SELECT source_id,channel,project,github_repo_id,repo_meta '
+                              'FROM data_source_registry WHERE source_id=%s AND shard_id=%s '
+                              'FOR UPDATE', (source_id, self.shard_id))
+            state = None
+            if rows and rows[0]['channel'] == 'GitHub':
+                row = rows[0]
+                progress = self._refill_progress_state(row.get('repo_meta'))
+                if (progress.get('exhausted') is not True and progress.get('retry_at', 0) <= time.time()
+                        and not self.query("SELECT item_id FROM data_candidate FORCE INDEX (source_queue) "
+                            "WHERE source_id=%s AND kind='pr' AND status IN ('queued','working') LIMIT 1", (source_id,))):
+                    state = dict(source_id=source_id, channel=row['channel'], project=row['project'],
+                                 github_repo_id=row.get('github_repo_id'), cursor=progress.get('cursor'),
+                                 recent_cursors=progress.get('recent_cursors') or [], exhausted=False,
+                                 direction='DESC', failures=progress.get('failures', 0))
+            self.conn.commit()
+            if state is not None:
+                self._refill_owners = getattr(self, '_refill_owners', {})
+                self._refill_owners[source_id] = worker
+                acquired = True
+            return state
+        except BaseException:
+            try:
+                self.conn.rollback()
+            except Exception as exc:
+                self._refill_cleanup_error = str(exc)
+            raise
+        finally:
+            if not acquired:
+                self._release_refill_lock(source_id)
+                getattr(self, '_refill_owners', {}).pop(source_id, None)
+
+    def commit_refill_page(self, source_id, worker, expected_cursor, rows, next_cursor, exhausted,
+                           *, repo_id=None, project=None, total=None, direction='DESC'):
+        """Publish a replayable page before advancing its cursor.
+
+        Registration commits first. A crash between registration and the cursor
+        update replays the same page while keeping every existing candidate ID,
+        status, failure reason and attempt unchanged.
+        """
+        if direction != 'DESC':
+            raise ValueError('PR refill cursor direction must be DESC')
+        if type(exhausted) is not bool:
+            raise ValueError('exhausted must be boolean')
+        if next_cursor is not None and (not isinstance(next_cursor, str) or not next_cursor):
+            raise ValueError('next_cursor must be a nonempty string or None')
+        if not exhausted and (next_cursor is None or next_cursor == expected_cursor):
+            raise ValueError('A continuing PR page must advance its cursor')
+        self._require_refill_owner(source_id, worker)
+        state = self.query('SELECT channel,project,github_repo_id,repo_meta FROM data_source_registry '
+                           'WHERE source_id=%s', (source_id,))[0]
+        progress = self._refill_progress_state(state.get('repo_meta'))
+        if progress.get('cursor') != expected_cursor or progress.get('exhausted') is True:
+            raise TaskOwnershipError('PR inventory cursor has changed; replay from the saved cursor')
+        if not exhausted and next_cursor in (progress.get('recent_cursors') or []):
+            raise ValueError('PR inventory cursor cycle; saved cursor was not advanced')
+        if total is not None and (type(total) is not int or total < 0):
+            raise ValueError('total must be a nonnegative integer')
+        if repo_id is not None:
+            repo_id = str(repo_id)
+            if state.get('github_repo_id') and state['github_repo_id'] != repo_id:
+                raise RefillUnavailable('Refill repository identity changed')
+            self.set_source_identity(source_id, github_repo_id=repo_id)
+            actual = self.query('SELECT github_repo_id FROM data_source_registry WHERE source_id=%s',
+                                (source_id,))[0]['github_repo_id']
+            if actual != repo_id:
+                raise RefillUnavailable('Refill repository identity changed concurrently')
+            state['github_repo_id'] = actual
+        if project is not None and project != state['project']:
+            if repo_id is None or repo_id != state.get('github_repo_id'):
+                raise ValueError('A repository alias requires matching GitHub identity')
+            conflicts = self.query('SELECT source_id FROM data_source_registry WHERE channel=%s AND project=%s',
+                                   (state['channel'], project))
+            if conflicts and conflicts[0]['source_id'] != source_id:
+                raise RefillUnavailable('Repository alias is already bound to a different source')
+            self._alias_add(source_id, project)
+        rows = list(rows)
+        for row in rows:
+            identity, _ = self._repo_identity(row)
+            if (row.get('channel') != state['channel'] or row.get('kind') != 'pr'
+                    or (identity is not None and state.get('github_repo_id') is not None
+                        and identity != state['github_repo_id'])
+                    or (row.get('project') != state['project'] and
+                        (identity is None or identity != state.get('github_repo_id')))):
+                raise ValueError('Refill rows must belong to the claimed repository')
+        ids = self.register_group(rows, shard_ids=(self.shard_id,)) if rows else []
+        self.conn.begin()
+        try:
+            self._require_refill_owner(source_id, worker)
+            current = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s '
+                                 'FOR UPDATE', (source_id,))[0]
+            progress = self._refill_progress_state(current.get('repo_meta'))
+            if progress.get('cursor') != expected_cursor or progress.get('exhausted') is True:
+                raise TaskOwnershipError('PR inventory cursor has changed; replay from the saved cursor')
+            history = progress.get('recent_cursors') or []
+            if not exhausted and next_cursor in history:
+                raise ValueError('PR inventory cursor cycle; saved cursor was not advanced')
+            progress = dict(cursor=next_cursor, direction=direction, exhausted=exhausted, failures=0, checked_at=time.time(),
+                            recent_cursors=(history + ([expected_cursor] if expected_cursor else []))[-32:])
+            self._meta_set(source_id, 'pr_inventory', progress)
+            if total is not None:
+                self.set_repo_volume(source_id, total)
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+        return ids
+
+    def release_refill_source(self, source_id, worker, *, retry_after=0, error=None, unavailable=False, failure=True):
+        """Always clear local ownership; failed requests back off per repository."""
+        local_owner = getattr(self, '_refill_owners', {}).get(source_id)
+        if local_owner != worker:
+            return False
+        try:
+            try:
+                self._require_refill_owner(source_id, worker)
+            except TaskOwnershipError:
+                return False
+            if retry_after or error or unavailable:
+                self.conn.begin()
+                try:
+                    row = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s FOR UPDATE',
+                                     (source_id,))[0]
+                    progress = dict(_note_object(_note_object(row['repo_meta']).get('pr_inventory')))
+                    previous = progress.get('failures', 0)
+                    failures = (previous if type(previous) is int and previous >= 0 else 0) + int(failure)
+                    schedule = (60, 300, 1800, 21600, 86400)
+                    delay = max(float(retry_after), schedule[min(failures, len(schedule)) - 1] if failure else 1,
+                                21600 if unavailable else 0)
+                    progress.update(failures=failures, retry_at=time.time() + delay)
+                    if error:
+                        progress['error'] = str(error)[:512]
+                    self._meta_set(source_id, 'pr_inventory', progress)
+                    self.conn.commit()
+                    return delay
+                except BaseException:
+                    try:
+                        self.conn.rollback()
+                    except Exception as exc:
+                        self._refill_cleanup_error = str(exc)
+                    raise
+            return True
+        finally:
+            getattr(self, '_refill_owners', {}).pop(source_id, None)
+            self._release_refill_lock(source_id)
+
+    def _schedule_stream(self, lane, tier, start, *, kind, local_only, upper=None):
+        """One bounded keyset stream in exactly the order of its covering index."""
+        due = lane + '_at'
+        cursor = start
+        while True:
+            bounds, args = '', [self.shard_id, tier]
+            if cursor is not None:
+                bounds += f' AND ({due}>%s OR ({due}=%s AND source_id>%s))'
+                args.extend((cursor[0], cursor[0], cursor[1]))
+            if upper is not None:
+                bounds += f' AND ({due}<%s OR ({due}=%s AND source_id<=%s))'
+                args.extend((upper[0], upper[0], upper[1]))
+            matching = " AND channel='GitHub'" if lane == 'pr_refill' else ''
+            if local_only:
+                matching += (" AND EXISTS (SELECT 1 FROM data_candidate q FORCE INDEX (source_lane) "
+                             "WHERE q.source_id=data_source_registry.source_id AND q.kind=%s "
+                             "AND q.status='queued' AND q.next_run_at<=NOW(6)" + self._without_graphql + ')')
+                args.append(kind)
+            try:
+                rows = self.query(f'SELECT source_id,pr_priority,{due} AS schedule_at FROM data_source_registry '
+                    f'FORCE INDEX ({lane}) WHERE shard_id=%s AND pr_priority=%s AND {due}<=NOW(6)' +
+                    bounds + matching + f' ORDER BY {due},source_id LIMIT 32', tuple(args))
+            except pymysql.err.OperationalError as exc:
+                if exc.args[0] in (1054, 1176):
+                    raise ValueError('Run datacollect init to add repository scheduling hints; '
+                                     'existing five-table records are retained') from exc
+                raise
+            if not rows:
+                break
+            for row in rows:
+                yield dict(row, lane=lane)
+            cursor = rows[-1]['schedule_at'], rows[-1]['source_id']
+            if len(rows) < 32:
+                break
+
+    def _ranked_sources(self, kind, *, include_empty=False, local_only=False):
+        """Merge indexed due streams; rotate all tiers without scanning completed repositories."""
+        self._source_rank_turn = getattr(self, '_source_rank_turn', self.worker_index) + 1
+        first = 1 if self._source_rank_turn % 8 == 4 else 2 if self._source_rank_turn % 8 == 0 else 0
+        tiers = [first] + [tier for tier in (0, 1, 2) if tier != first]
+        lanes = ['pr_queue', 'pr_refill'] if include_empty else ['repo_queue' if kind == 'repo' else 'pr_queue']
+        positions = getattr(self, '_source_positions', {})
+        seen = set()
+        for tier in tiers:
+            start = positions.get((kind, tier))
+            phases = ((start, None), (None, start)) if start is not None else ((None, None),)
+            for lower, upper in phases:
+                streams = [self._schedule_stream(lane, tier, lower, upper=upper,
+                           kind=kind, local_only=local_only) for lane in lanes]
+                for row in heapq.merge(*streams, key=lambda row: (row['schedule_at'], row['source_id'])):
+                    source = row['source_id']
+                    positions[(kind, tier)] = row['schedule_at'], source
+                    self._source_positions = positions
+                    if source not in seen:
+                        seen.add(source)
+                        yield source
 
     _without_graphql = (" AND ((raw_location IS NOT NULL AND rights_location IS NOT NULL) OR "
                         "(kind='repo' AND raw_location IS NULL AND rights_location IS NULL AND "
@@ -490,103 +957,143 @@ class Store:
     def queued_delay(self, ids, *, local_only=False):
         if not ids:
             return None
+        kind = collection_kind()
         row = self.query(
             "SELECT TIMESTAMPDIFF(MICROSECOND,NOW(6),MIN(next_run_at)) AS remaining "
             "FROM data_candidate WHERE status='queued' AND item_id IN %s" +
-            (self._without_graphql if local_only else ''), (tuple(ids),))[0]
+            (' AND kind=%s' if kind else '') +
+            (self._without_graphql if local_only else ''),
+            (tuple(ids), *((kind,) if kind else ())))[0]
         return None if row['remaining'] is None else row['remaining'] / 1_000_000
 
     def claim(self, ids, worker):
         rows = self.claim_batch(ids, worker, bundle=False)
         return rows[0] if rows else None
 
-    def _ready_sources(self):
-        """Yield ready sources in by_shard_queue order with exact keyset pagination."""
+    def _ready_sources(self, *, prioritize=False, include_empty=False, local_only=False):
+        """Use global indexed tiers for either lane; preserve mixed custom queues."""
+        kind = collection_kind()
+        if kind:
+            yield from self._ranked_sources(kind, include_empty=include_empty and kind == 'pr', local_only=local_only)
+            return
         cursor_at, cursor_id = None, 0
-        page_size = 32
         while True:
-            if cursor_at is None:
-                hints = self.query(
-                    "SELECT source_id, queue_ready_at FROM data_source_registry FORCE INDEX (by_shard_queue) "
-                    "WHERE shard_id=%s AND queue_state='active' AND queue_ready_at<=NOW(6) "
-                    "ORDER BY queue_ready_at, source_id LIMIT %s",
-                    (self.shard_id, page_size))
-            else:
-                hints = self.query(
-                    "SELECT source_id, queue_ready_at FROM data_source_registry FORCE INDEX (by_shard_queue) "
-                    "WHERE shard_id=%s AND queue_state='active' AND queue_ready_at<=NOW(6) "
-                    "AND (queue_ready_at>%s OR (queue_ready_at=%s AND source_id>%s)) "
-                    "ORDER BY queue_ready_at, source_id LIMIT %s",
-                    (self.shard_id, cursor_at, cursor_at, cursor_id, page_size))
+            hints = self.query(
+                "SELECT source_id, queue_ready_at FROM data_source_registry FORCE INDEX (by_shard_queue) "
+                "WHERE shard_id=%s AND queue_state='active' AND queue_ready_at<=NOW(6)" +
+                (" AND EXISTS (SELECT 1 FROM data_candidate q FORCE INDEX (source_queue) "
+                 "WHERE q.source_id=data_source_registry.source_id AND q.status='queued' "
+                 "AND q.next_run_at<=NOW(6)" + self._without_graphql + ')' if local_only else '') +
+                (" AND (queue_ready_at>%s OR (queue_ready_at=%s AND source_id>%s))" if cursor_at is not None else '') +
+                " ORDER BY queue_ready_at, source_id LIMIT %s",
+                (self.shard_id, *((cursor_at, cursor_at, cursor_id) if cursor_at is not None else ()), 32))
             if not hints:
-                break
-            cursor_at = hints[-1]['queue_ready_at']
-            cursor_id = hints[-1]['source_id']
+                return
+            cursor_at, cursor_id = hints[-1]['queue_ready_at'], hints[-1]['source_id']
             offset = (self.worker_index + self._last_source) % len(hints) if len(hints) > 1 else 0
             for hint in hints[offset:] + hints[:offset]:
                 yield hint['source_id']
-            if len(hints) < page_size:
-                break
+            if len(hints) < 32:
+                return
 
-    def _source_pr_yield(self, source_id):
-        row = self.query(
-            "SELECT COUNT(*) AS finished, "
-            "SUM(CASE WHEN status IN ('passed','selected') THEN 1 ELSE 0 END) AS yielded "
-            "FROM data_candidate WHERE source_id=%s AND kind='pr' "
-            "AND status IN ('passed','selected','needs_review','rejected','quality_rejected','duplicate')",
-            (source_id,))[0]
-        return int(row['finished'] or 0), int(row['yielded'] or 0)
+    def _productive_sources(self, sources):
+        """Bounded recent internal package output, distinct from machine passes.
 
-    def deprioritize_low_yield_sources(self, *, min_finished=8, delay_seconds=3600):
+        Each source probes at most 32 selected texts via the existing index;
+        one batched query handles the ready page. An absent match is unknown,
+        never a rejection or a claim of customer acceptance.
+        """
+        if not sources:
+            return set()
+        rows = self.query(
+            'SELECT s.source_id FROM data_source_registry s JOIN LATERAL ('
+            'SELECT t.text_id,t.winner_item_id,t.batch_id,t.dedup_state FROM data_text t '
+            'FORCE INDEX (by_source_kind) WHERE t.source_id=s.source_id '
+            "AND t.kind='pr' AND t.content_status='selected' ORDER BY t.text_id DESC LIMIT 32"
+            ') recent ON TRUE '
+            'JOIN data_candidate c ON c.item_id=recent.winner_item_id AND c.text_id=recent.text_id '
+            "AND c.source_id=s.source_id AND c.kind='pr' AND c.status='selected' "
+            'JOIN output_delivery_batch b ON b.batch_id=recent.batch_id '
+            "AND b.status='internal_verified' WHERE s.source_id IN %s AND recent.dedup_state='checked' "
+            'GROUP BY s.source_id', (tuple(sources),))
+        return {row['source_id'] for row in rows}
+
+    def _source_pr_yield(self, source_id, *, details=False):
+        # At most 20 completed results per status, then <=140 records to merge.
+        # Inventory-only rejections are excluded before LIMIT so they cannot
+        # hide older actual completions. Very long runs of such rejections may
+        # require a longer indexed rejected-branch walk, only on completion feedback.
+        statuses = ('passed','selected','needs_review','pending_review','rejected','quality_rejected','duplicate')
+        branches = ["(SELECT item_id,text_id,status,processing_note,updated_at FROM data_candidate "
+                    "FORCE INDEX (source_recent) WHERE source_id=%s AND kind='pr' "
+                    f"AND status='{status}' " +
+                    ("AND JSON_EXTRACT(boundary_note,'$.inventory_rejection') IS NULL "
+                     "AND NOT (attempts=0 AND COALESCE(reason_code,'') IN ('over_limit','trivial_pr_change')) "
+                     if status == 'rejected' else '') +
+                    "ORDER BY updated_at DESC,item_id DESC LIMIT 20)" for status in statuses]
+        token = "JSON_EXTRACT(c.processing_note,'$.screened_out.token_count')"
+        row = self.query("SELECT COUNT(*) AS finished, SUM(CASE WHEN COALESCE(t.token_count, "
+            f"CASE WHEN JSON_TYPE({token}) IN ('INTEGER','UNSIGNED INTEGER') "
+            f"THEN CAST(JSON_UNQUOTE({token}) AS UNSIGNED) END,0)>=32000 THEN 1 ELSE 0 END) AS yielded, "
+            "SUM(c.status IN ('passed','selected')) AS passed, "
+            "SUM(c.status IN ('needs_review','pending_review')) AS pending "
+            "FROM (SELECT * FROM (" + ' UNION ALL '.join(branches) +
+            ") trials ORDER BY updated_at DESC,item_id DESC LIMIT 20) c "
+            "LEFT JOIN data_text t ON t.text_id=c.text_id", (source_id,) * len(statuses))[0]
+        result = dict(finished=int(row['finished'] or 0), reached=int(row['yielded'] or 0),
+                      passed=int(row['passed'] or 0), pending=int(row['pending'] or 0))
+        return result if details else (result['finished'], result['reached'])
+
+    def deprioritize_low_yield_sources(self, *, min_finished=20, delay_seconds=3600):
         """Push queued 0%-yield PR sources to the back of by_shard_queue without dropping candidates."""
         if min_finished < 1 or delay_seconds < 1:
             raise ValueError('min_finished and delay_seconds must be positive integers')
-        rows = self.query(
-            "SELECT c.source_id, COUNT(*) AS finished, "
-            "SUM(CASE WHEN c.status IN ('passed','selected') THEN 1 ELSE 0 END) AS yielded "
-            "FROM data_candidate c JOIN data_source_registry s ON s.source_id=c.source_id "
-            "WHERE c.kind='pr' AND s.queue_state='active' "
-            "AND c.status IN ('passed','selected','needs_review','rejected','quality_rejected','duplicate') "
-            "GROUP BY c.source_id "
-            "HAVING finished >= %s AND yielded = 0",
-            (int(min_finished),))
+        # Traverse active sources once; each outcome probe reads at most twenty
+        # completed rows. A future cooldown is left intact on repeated invocations.
+        rows = self.query("SELECT source_id FROM data_source_registry WHERE queue_state='active' "
+                          "AND queue_ready_at<=NOW(6)")
         deprioritized = []
         for row in rows:
             sid = row['source_id']
+            finished, reached = self._source_pr_yield(sid)
+            if finished < min_finished or reached:
+                continue
             self.execute(
                 "UPDATE data_source_registry "
-                "SET queue_ready_at=GREATEST(COALESCE(queue_ready_at,NOW(6)),TIMESTAMPADD(SECOND,%s,NOW(6))) "
-                "WHERE source_id=%s AND queue_state='active'",
+                "SET queue_ready_at=TIMESTAMPADD(SECOND,%s,NOW(6)) "
+                "WHERE source_id=%s AND queue_state='active' AND queue_ready_at<=NOW(6)",
                 (int(delay_seconds), sid))
             deprioritized.append(sid)
         return deprioritized
 
-    def _refresh_source(self, source):
-        """Recompute the active flag and earliest queued due time under the source row lock.
+    def _refresh_source(self, source, *, refresh_priority=None):
+        """Maintain both lane caches in the same short transaction as candidate state."""
+        if refresh_priority is None:
+            refresh_priority = collection_kind() == 'pr' and not getattr(self, '_explicit_claim', False)
+        row = self.query("SELECT COUNT(CASE WHEN status='queued' THEN 1 END) AS queued, "
+            "MIN(CASE WHEN status='queued' THEN next_run_at END) AS ready_at, "
+            "MIN(CASE WHEN kind='pr' AND status='queued' THEN next_run_at END) AS pr_at, "
+            "MIN(CASE WHEN kind='repo' AND status='queued' THEN next_run_at END) AS repo_at, "
+            "SUM(kind='pr' AND status='working') AS pr_working "
+            "FROM data_candidate WHERE source_id=%s AND status IN ('queued','working')", (source,))[0]
+        self.execute("UPDATE data_source_registry SET queue_state=%s,queue_ready_at=%s,"
+            "pr_queue_at=%s,repo_queue_at=%s,pr_refill_at=CASE WHEN %s OR %s THEN NULL ELSE " +
+            self._refill_due_sql() + ' END WHERE source_id=%s',
+            ('active' if row['queued'] else 'idle', row.get('ready_at'), row.get('pr_at'), row.get('repo_at'),
+             row.get('pr_at') is not None, bool(row.get('pr_working')), source))
+        if refresh_priority:
+            self.refresh_repo_priority([source])
 
-        In-flight ``working`` items are strictly exclusive and never auto-reclaimed, so
-        only ``queued`` items keep the repository active in ``by_shard_queue``.
-        """
-        row = self.query("SELECT COUNT(*) AS queued, MIN(next_run_at) AS ready_at "
-                         "FROM data_candidate WHERE source_id=%s AND status='queued'",
-                         (source,))[0]
-        if not int(row['queued'] or 0):
-            self.execute("UPDATE data_source_registry SET queue_state='idle',queue_ready_at=NULL "
-                         'WHERE source_id=%s', (source,))
-        else:
-            ready = row.get('ready_at')
-            if os.getenv('DATACOLLECT_SOURCE_YIELD_FEEDBACK', '0') == '1':
-                finished, yielded = self._source_pr_yield(source)
-                if finished >= 8 and yielded == 0:
-                    self.execute(
-                        "UPDATE data_source_registry SET queue_state='active',"
-                        "queue_ready_at=GREATEST(COALESCE(%s,NOW(6)),TIMESTAMPADD(SECOND,3600,NOW(6))) "
-                        'WHERE source_id=%s', (ready, source))
-                    return
-            self.execute("UPDATE data_source_registry SET queue_state='active',"
-                         "queue_ready_at=COALESCE(%s,NOW(6)) WHERE source_id=%s", (ready, source))
+    def claim_batch(self, ids, worker, bundle=True, *, local_only=False, pr_limit=1, refill=None):
+        try:
+            return self._claim_batch(ids, worker, bundle=bundle, local_only=local_only, pr_limit=pr_limit, refill=refill)
+        finally:
+            self._explicit_claim = False
 
-    def claim_batch(self, ids, worker, bundle=True, *, local_only=False, pr_limit=1):
+    def _claim_batch(self, ids, worker, bundle=True, *, local_only=False, pr_limit=1, refill=None):
+        """Claim one lane; optional continuation uses machine passes, not delivery acceptance."""
+        self._explicit_claim = False
+        self._refill_progress = False
         if ids is not None and not ids:
             return []
         adaptive = pr_limit is None
@@ -599,37 +1106,143 @@ class Store:
         # Strict working exclusivity: never auto-reclaim in-flight working rows.
         # Stuck working rows stay locked until explicitly audited and recovered via retry/recover.
         condition = "status='queued' AND next_run_at<=NOW(6)" + saved
+        kind = collection_kind()
+        if kind:
+            condition += ' AND kind=%s'
+        prioritize = bundle and os.getenv('DATACOLLECT_PR_PRIORITY', '0') == '1'
         explicit = ids is not None
+        refill = refill if not explicit and bundle and not local_only and kind == 'pr' else None
+        refill_budget = 4
+        self._explicit_claim = explicit
+        continuation = source_continue_limit() if bundle else 0
+        last = getattr(self, '_last_pr_batch', None) if continuation else None
+        preferred = yielded = None
+        feedback = None
+        if last and last['worker'] == worker:
+            yielded = last['source']
+            if last['count'] < continuation and kind != 'repo':
+                completed = self.query(
+                    'SELECT c.item_id,c.status,c.text_id,c.processing_note,t.winner_item_id,t.content_status '
+                    'FROM data_candidate c LEFT JOIN data_text t ON t.text_id=c.text_id '
+                    'WHERE c.item_id IN %s', (last['items'],))
+                feedback = segment_feedback(completed, last.get('covered', ()))
+                if feedback['novel']:
+                    preferred, yielded = yielded, None
+                    previous = last.get('segment')
+                    # Rotate after a declining segment. Keep normal batch sizes
+                    # for the next source; fetch faults are not output failures.
+                    if (previous and feedback['novel'] * previous['finished']
+                            < previous['novel'] * feedback['finished']):
+                        preferred, yielded = None, last['source']
         if explicit:
             sources = [r['source_id'] for r in self.query(
-                'SELECT DISTINCT source_id FROM data_candidate WHERE item_id IN %s', (tuple(ids),))]
+                'SELECT DISTINCT source_id FROM data_candidate WHERE item_id IN %s' +
+                (' AND kind=%s' if kind else ''), (tuple(ids), *((kind,) if kind else ())))]
+            if preferred not in sources:
+                preferred = None
+            if yielded not in sources:
+                yielded = None
             source_iter = iter(sources)
         else:
-            source_iter = self._ready_sources()
-        for source in source_iter:
+            source_iter = self._ready_sources(prioritize=prioritize, include_empty=refill is not None,
+                                               local_only=local_only)
+        def ordered_sources():
+            if preferred is not None:
+                yield preferred
+            for source in source_iter:
+                if source != preferred and source != yielded:
+                    yield source
+            if yielded is not None:
+                yield yielded
+        # Prefer another ready repository over waiting on a peer's Git fetch.lock.
+        # A second pass still visits busy sources: a stopped working item must
+        # not hide independently recoverable candidates or end a finite run early.
+        deferred = []
+        sources = chain(((source, False) for source in ordered_sources()),
+                        ((source, True) for source in deferred))
+        for source, revisit in sources:
             self.conn.begin()
             try:
+                check_schedule = not explicit and source in (preferred, yielded)
                 locked = self.query(
-                    'SELECT source_id FROM data_source_registry WHERE source_id=%s FOR UPDATE SKIP LOCKED',
-                    (source,))
+                    'SELECT source_id FROM data_source_registry WHERE source_id=%s' +
+                    ((" AND shard_id=%s AND (pr_queue_at<=NOW(6) OR pr_refill_at<=NOW(6))" if refill else
+                      " AND shard_id=%s AND queue_state='active' AND queue_ready_at<=NOW(6)")
+                     if check_schedule else '') + ' FOR UPDATE SKIP LOCKED',
+                    (source, *((self.shard_id,) if check_schedule else ())))
                 if not locked:
                     self.conn.rollback()
                     continue
+                if bundle and not revisit and self.query(
+                        "SELECT item_id FROM data_candidate FORCE INDEX (source_queue) "
+                        "WHERE source_id=%s AND status='working' AND raw_location IS NULL LIMIT 1",
+                        (source,)):
+                    self.conn.rollback()
+                    deferred.append(source)
+                    continue
+                take = min(pr_limit, continuation - last['count']) if source == preferred else pr_limit
                 sql = ('SELECT item_id,status,kind,raw_location,boundary_note FROM data_candidate ' +
-                       ('' if explicit else 'FORCE INDEX (source_queue) ') +
+                       ('' if explicit else 'FORCE INDEX (' +
+                        ('native_object' if kind == 'repo' else 'source_queue') + ') ') +
                        'WHERE source_id=%s AND ' + condition +
                        (' AND item_id IN %s' if explicit else '') +
                        ' ORDER BY item_id LIMIT %s FOR UPDATE SKIP LOCKED')
-                args = (source, *((tuple(ids),) if explicit else ()), pr_limit)
+                args = (source, *((kind,) if kind else ()), *((tuple(ids),) if explicit else ()),
+                        take * (2 if prioritize else 1))
                 rows = self.query(sql, args)
                 if not rows:
-                    self._refresh_source(source)
+                    if kind is None:
+                        self._refresh_source(source, refresh_priority=False)
+                    pending = refill and self.query(
+                        "SELECT item_id FROM data_candidate FORCE INDEX (source_queue) "
+                        "WHERE source_id=%s AND kind='pr' AND status IN ('queued','working') LIMIT 1",
+                        (source,))
                     self.conn.commit()
-                    continue
+                    if not refill or pending:
+                        continue
+                    # Never keep a source/candidate row lock while the callback
+                    # talks to GitHub. Each claim has a bounded request budget.
+                    if refill_budget <= 0:
+                        break
+                    refill_budget -= 1
+                    if not refill(source):
+                        if refill_budget == 0:
+                            break
+                        continue
+                    self._refill_progress = True
+                    self.conn.begin()
+                    locked = self.query('SELECT source_id FROM data_source_registry WHERE source_id=%s '
+                                        'FOR UPDATE SKIP LOCKED', (source,))
+                    if not locked:
+                        self.conn.rollback()
+                        if refill_budget == 0:
+                            break
+                        continue
+                    rows = self.query(sql, args)
+                    if not rows:
+                        self.conn.commit()
+                        if refill_budget == 0:
+                            break
+                        continue
                 if rows[0]['kind'] != 'pr' or rows[0]['raw_location'] is not None:
                     rows = rows[:1]
-                elif adaptive:
-                    rows = rows[:pr_batch_size(rows)]
+                else:
+                    if prioritize:
+                        # Do not move a Repo or a retained original behind fresh
+                        # downloads. Only sort the eligible leading PR window.
+                        end = next((i for i, r in enumerate(rows)
+                                    if r['kind'] != 'pr' or r['raw_location'] is not None), len(rows))
+                        window = rows[:end]
+                        rows = order_candidate_window(window, covered_paths=(
+                            feedback['covered'] if source == preferred and feedback else ()))
+                    actual_take = min(take, pr_batch_size(rows)) if adaptive else take
+                    if prioritize:
+                        # Apply the oldest-item floor after adaptive sizing so
+                        # a smaller real batch cannot cut the floor back off.
+                        oldest = window[0]
+                        if oldest not in rows[:actual_take]:
+                            rows.insert(max(0, actual_take - 1), rows.pop(rows.index(oldest)))
+                    rows = rows[:actual_take]
                 items = tuple(r['item_id'] for i, r in enumerate(rows)
                               if i == 0 or (r['kind'] == 'pr' and r['raw_location'] is None))
                 self.execute(
@@ -638,17 +1251,43 @@ class Store:
                     (worker, items))
                 attempts = {r['item_id']: r['attempts'] for r in self.query(
                     'SELECT item_id,attempts FROM data_candidate WHERE item_id IN %s', (items,))}
-                self._refresh_source(source)
+                self._refresh_source(source, refresh_priority=False)
                 claimed = self.items(items)
+                if prioritize:
+                    position = {item: i for i, item in enumerate(items)}
+                    claimed.sort(key=lambda r: position[r['item_id']])
                 for row in claimed:
                     row['attempt_id'] = attempts[row['item_id']]
                 self.conn.commit()
+                if continuation and rows[0]['kind'] == 'pr' and rows[0]['raw_location'] is None:
+                    count = (last['count'] if last and last['source'] == source
+                             and last['worker'] == worker and last['count'] < continuation else 0)
+                    self._last_pr_batch = dict(
+                        source=source, items=items, count=count + len(items), worker=worker,
+                        covered=(feedback['covered'] if source == preferred and feedback else set()),
+                        segment=(feedback if source == preferred else None))
+                else:
+                    self._last_pr_batch = None
                 if not explicit:
                     self._last_source = source
                 return claimed
             except BaseException:
                 self.conn.rollback()
                 raise
+        if refill and refill_budget == 0:
+            progressed = self._refill_progress
+            turn = self._source_rank_turn
+            # A bounded series of empty/failed pages must not hide inventory
+            # elsewhere in the database. This pass never performs network I/O.
+            try:
+                rows = self.claim_batch(ids, worker, bundle=bundle, local_only=local_only,
+                                        pr_limit=None if adaptive else pr_limit)
+            finally:
+                # This is one scheduling turn. Counting the inventory fallback
+                # again would skip every ordinary/low exploration turn.
+                self._source_rank_turn = turn
+            self._refill_progress = self._refill_progress or progressed
+            return rows
         return []
 
     def _owned(self, row):
@@ -706,9 +1345,17 @@ class Store:
 
     def record_traffic(self, row, requests, bytes_in, *, usage=None):
         """Write metering to structured JSONL logs; the queue table keeps no attempt history."""
-        record = dict(at=time.time(), item_id=row['item_id'], worker=row.get('worker'),
+        usage = dict(usage or {})
+        error = sys.exc_info()[1]
+        if error is not None:
+            usage.setdefault('status', 'interrupted' if isinstance(error, (KeyboardInterrupt, SystemExit)) else 'failed')
+            usage.setdefault('error_type', type(error).__name__)
+        record = dict(event_id=uuid.uuid4().hex, at=time.time(), item_id=row.get('item_id'), worker=row.get('worker'),
                       attempts=row.get('attempts'), requests=int(requests), bytes_in=int(bytes_in),
-                      usage=usage or {})
+                      usage=usage)
+        for key in ('source_id', 'stage', 'kind'):
+            if key in row:
+                record[key] = row[key]
         directory = self.work / 'logs'
         directory.mkdir(parents=True, exist_ok=True)
         line = (json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
@@ -745,7 +1392,8 @@ class Store:
             existing = self.query('SELECT * FROM data_text WHERE text_id=%s FOR SHARE', (plan['text_id'],))
             if not existing:
                 raise ValueError('Stale text id')
-            if buffer_signature and plan.get('sig_blob') and existing[0]['dedup_state'] == 'pending' \
+            if (row is None or existing[0]['winner_item_id'] == row['item_id']) and \
+                    buffer_signature and plan.get('sig_blob') and existing[0]['dedup_state'] == 'pending' \
                     and existing[0].get('sig_blob') is None:
                 self.execute('UPDATE data_text SET sig_blob=%s WHERE text_id=%s AND dedup_state=%s',
                              (plan['sig_blob'], plan['text_id'], 'pending'))
@@ -789,7 +1437,8 @@ class Store:
             for key in ('text_bytes', 'token_count', 'line_breaks', 'text_location'):
                 if row_existing[key] != payload[key]:
                     raise ValueError('Concurrent final text metadata differs')
-            if buffer_signature and payload.get('sig_blob') and row_existing['dedup_state'] == 'pending' \
+            if (row is None or row_existing['winner_item_id'] == row['item_id']) and \
+                    buffer_signature and payload.get('sig_blob') and row_existing['dedup_state'] == 'pending' \
                     and row_existing.get('sig_blob') is None:
                 self.execute('UPDATE data_text SET sig_blob=%s WHERE text_id=%s AND dedup_state=%s',
                              (payload['sig_blob'], row_existing['text_id'], 'pending'))
@@ -799,6 +1448,8 @@ class Store:
         """Upload content-addressed passed pre-screen proof BEFORE opening the DB transaction."""
         if not pre_review or pre_review[1] != 'passed' or not isinstance(pre_review[2], dict):
             return None
+        if pre_review[2].get('passed') is not True:
+            raise ValueError('Passed machine evidence must contain passed=true')
         proof = dict(pre_review[2], item_id=item_id)
         raw = json.dumps(proof, ensure_ascii=False, sort_keys=True).encode()
         digest = sha256(raw).digest()
@@ -846,6 +1497,31 @@ class Store:
                     status = 'rejected'
                 elif outcome == 'needs_review':
                     status = 'needs_review'
+            previous_text = None
+            if row.get('_recheck') and current.get('text_id'):
+                previous_text = self.query('SELECT * FROM data_text WHERE text_id=%s FOR UPDATE',
+                                           (current['text_id'],))[0]
+                if previous_text['content_status'] == 'selected' or previous_text.get('batch_id') is not None:
+                    raise ValueError('Selected or delivered text cannot be replaced by recheck')
+                if plan and previous_text['text_sha256'] != plan['text_sha256'] \
+                        and previous_text['winner_item_id'] == row['item_id'] and not plan.get('text_id'):
+                    # One winner owns one text row. Only an unmerged, unshared
+                    # deferral can replace its facts in place; the old object and
+                    # its complete binding remain in the recovery event.
+                    shared = self.query('SELECT item_id FROM data_candidate WHERE text_id=%s AND item_id<>%s LIMIT 1',
+                                        (previous_text['text_id'], row['item_id']))
+                    paired = self.query('SELECT task_id FROM data_pair_review_task WHERE '
+                                        'text_id_a=%s OR text_id_b=%s LIMIT 1',
+                                        (previous_text['text_id'], previous_text['text_id']))
+                    if previous_text['dedup_state'] != 'pending' or previous_text.get('sig_blob') or shared or paired:
+                        raise ValueError('Changed deferred text is already merged, shared or paired; preserve it for review')
+                    self.execute('UPDATE data_text SET text_sha256=%s,text_location=%s,text_bytes=%s,'
+                                 'line_breaks=%s,token_count=%s,primary_language=%s,domain=%s '
+                                 'WHERE text_id=%s',
+                                 (plan['text_sha256'], plan['text_location'], plan['text_bytes'],
+                                  plan['line_breaks'], plan['token_count'], merged['primary_language'],
+                                  merged['domain'], previous_text['text_id']))
+                    plan = dict(plan, text_id=previous_text['text_id'])
             duplicate = False
             text_id = None
             if plan:
@@ -857,7 +1533,7 @@ class Store:
                     content_status = 'pending_dedup' if status in ('passed', 'pending_dedup',
                                                                    'queued_for_dedup') else 'pending_review'
                 else:
-                    content_status = 'pending_review'
+                    content_status = 'held' if status == 'needs_review' else 'rejected'
                 # Prefer fields newly passed to finish over the older DB row values.
                 info = dict(merged)
                 info['item_id'] = row['item_id']
@@ -867,6 +1543,17 @@ class Store:
                 winner = self.query('SELECT winner_item_id FROM data_text WHERE text_id=%s',
                                     (text_id,))[0]['winner_item_id']
                 duplicate = duplicate or winner != row['item_id']
+                if row.get('_recheck') and previous_text and previous_text['text_id'] != text_id:
+                    if previous_text['winner_item_id'] == row['item_id']:
+                        self.execute("UPDATE data_text SET content_status='held',sig_blob=NULL WHERE text_id=%s",
+                                     (previous_text['text_id'],))
+                if row.get('_recheck') and winner == row['item_id']:
+                    # Rebuilt text always re-enters the ordinary merge. No retained
+                    # checked flag or prior machine pass can shortcut deduplication.
+                    self.execute('UPDATE data_text SET content_status=%s,dedup_state=%s,sig_blob=%s,'
+                                 'proof_location=%s,proof_sha256=%s WHERE text_id=%s',
+                                 (content_status, 'pending', plan.get('sig_blob') if status == 'passed' else None,
+                                  (proof_info or {}).get('location'), (proof_info or {}).get('sha256'), text_id))
                 if proof_info is not None and winner == row['item_id']:
                     self.execute('UPDATE data_text SET proof_location=COALESCE(proof_location,%s),'
                                  'proof_sha256=COALESCE(proof_sha256,%s) WHERE text_id=%s',
@@ -875,15 +1562,59 @@ class Store:
                     status = 'duplicate'
                     reason = 'Exact duplicate of text ' + str(text_id)
                 fields['text_id'] = text_id
+            elif row.get('_recheck') and previous_text:
+                if previous_text['winner_item_id'] == row['item_id']:
+                    self.execute("UPDATE data_text SET content_status='rejected',sig_blob=NULL WHERE text_id=%s",
+                                 (previous_text['text_id'],))
+                fields['text_id'] = None
             fields.setdefault('reason_code', self._reason_code(status, reason, pre_review))
             if status in ('failed', 'interrupted') and 'last_error' not in fields:
                 fields['last_error'] = (reason or '')[:512]
             assignments = ''.join(f',{key}=%s' for key in fields)
             self.execute('UPDATE data_candidate SET status=%s,reason=%s,lease_until=NULL' + assignments +
                          ' WHERE item_id=%s', (status, reason, *fields.values(), row['item_id']))
-            self._refresh_source(row['source_id'])
+            self._refresh_source(row['source_id'], refresh_priority=(row.get('kind') == 'pr' and status in (
+                'passed','selected','needs_review','pending_review','rejected','quality_rejected','duplicate')))
             self.conn.commit()
             return text_id
+        except BaseException:
+            self.conn.rollback()
+            raise
+
+    def begin_recheck(self, item_id, worker):
+        """Explicitly lease a deferred original under its existing business ID."""
+        rows = self.items([item_id])
+        if not rows:
+            raise ValueError('Unknown recheck object')
+        source_id = rows[0]['source_id']
+        self.conn.begin()
+        try:
+            self.query('SELECT source_id FROM data_source_registry WHERE source_id=%s FOR UPDATE', (source_id,))
+            current = self.query('SELECT * FROM data_candidate WHERE item_id=%s FOR UPDATE', (item_id,))[0]
+            if current['status'] != 'needs_review':
+                raise ValueError('Recheck only previous machine deferrals')
+            if not current.get('raw_location') or not current.get('rights_location'):
+                raise ValueError('Recheck requires retained original and licence')
+            if current.get('text_id'):
+                text = self.query('SELECT * FROM data_text WHERE text_id=%s FOR UPDATE', (current['text_id'],))[0]
+                if text['content_status'] not in ('held', 'pending_review') or text.get('batch_id') is not None:
+                    raise ValueError('Selected or delivered text cannot be rechecked')
+            # The immutable objects stay at their original locations. Preserve the
+            # prior conclusion and processing evidence before replacing current facts.
+            prior = {
+                key: current.get(key) for key in ('status', 'reason', 'reason_code', 'last_error',
+                                                 'text_id', 'processing_note', 'boundary_note')}
+            if current.get('text_id'):
+                prior['text_binding'] = {key: (value.hex() if isinstance(value, bytes) else value)
+                                         for key, value in text.items() if key != 'sig_blob'}
+            self.event(item_id, 'machine_recheck', 'started', json.dumps(prior, default=str))
+            self.execute("UPDATE data_candidate SET status='working',worker=%s,attempts=attempts+1,"
+                         "lease_until=NULL WHERE item_id=%s", (worker, item_id))
+            self._refresh_source(source_id, refresh_priority=False)
+            claimed = self.items([item_id])[0]
+            claimed.update(attempt_id=claimed['attempts'], _recheck=True)
+            self.conn.commit()
+            return claimed
         except BaseException:
             self.conn.rollback()
             raise
@@ -918,7 +1649,7 @@ class Store:
                              (status, reason, code, err_text, delays[item] or 0, item))
                 touched.add(row['source_id'])
             for source in sorted(touched):
-                self._refresh_source(source)
+                self._refresh_source(source, refresh_priority=False)
             self.conn.commit()
             return stale
         except BaseException:
@@ -948,7 +1679,7 @@ class Store:
                 raise ValueError('Retry only failed/interrupted objects')
             self.execute("UPDATE data_candidate SET status='queued',worker=NULL,lease_until=NULL,"
                          "next_run_at=NOW(6),reason=%s,reason_code='retry' WHERE item_id=%s", (reason, item_id))
-            self._refresh_source(rows[0]['source_id'])
+            self._refresh_source(rows[0]['source_id'], refresh_priority=False)
             self.conn.commit()
         except BaseException:
             self.conn.rollback()

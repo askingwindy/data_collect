@@ -294,7 +294,7 @@ class RepoEarlySkipAndTimeoutTests(unittest.TestCase):
                 seen_timeouts.append(timeout)
                 raise TimeoutError('Git fetch timed out')
 
-            def fake_ensure(commits, *, timeout=1800):
+            def fake_ensure(commits, *, timeout=1800, depth=1):
                 seen_timeouts.append(timeout)
                 raise TimeoutError('Git fetch timed out')
 
@@ -313,12 +313,16 @@ class RepoEarlySkipAndTimeoutTests(unittest.TestCase):
 
 
 class DeliveryAutoMixTests(unittest.TestCase):
-    def _fake_store(self, rows, open_pairs=()):
+    def _fake_store(self, rows, open_pairs=(), planning=()):
         class FakeStore:
             def query(self, sql, args=()):
+                if 'output_delivery_batch' in sql:
+                    return [dict(requested_ids=json.dumps(ids)) for ids in planning]
                 if 'data_pair_review_task' in sql:
                     return list(open_pairs)
-                return list(rows)
+                if 'FROM data_text t' in sql:
+                    return list(rows)
+                raise AssertionError(sql)
         return FakeStore()
 
     def test_select_balanced_ids_90_py_10_go_10_yaml(self):
@@ -353,10 +357,19 @@ class DeliveryAutoMixTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             delivery.select_balanced_ids(store, 2)
 
+    def test_select_balanced_ids_excludes_other_planning_reservations(self):
+        rows = [dict(item_id=i, text_id=i, primary_language='Python' if i < 5 else 'Go')
+                for i in range(1,7)]
+        selected = delivery.select_balanced_ids(self._fake_store(rows, planning=[[5]]), 6)
+        self.assertNotIn(5, selected)
+        self.assertIn(6, selected)
+        self.assertEqual(len(selected), 5)
+
 
 class FinalizeTextReasonTests(unittest.TestCase):
     def test_finalize_text_sets_reason(self):
         executed = []
+        refreshed_sources = []
 
         class FakeConn:
             def begin(self):
@@ -368,6 +381,7 @@ class FinalizeTextReasonTests(unittest.TestCase):
 
         class FakeStore:
             conn = FakeConn()
+            proof_location = 'proof/7.json'
             def query(self, sql, args=()):
                 return [{
                     'text_id': 7,
@@ -376,9 +390,12 @@ class FinalizeTextReasonTests(unittest.TestCase):
                     'dedup_state': 'checked',
                 }]
             def items(self, ids):
-                return [{'item_id': 42, 'text_id': 7, 'status': 'passed'}]
+                return [{'item_id': 42, 'text_id': 7, 'kind': 'pr', 'source_id': 12,
+                         'status': 'passed', 'proof_location': self.proof_location}]
             def execute(self, sql, args=()):
                 executed.append((sql, args))
+            def refresh_repo_priority(self, source_ids):
+                refreshed_sources.append(source_ids)
 
         store = FakeStore()
         with mock.patch('datacollect.selection.open_pair', return_value=False):
@@ -388,9 +405,21 @@ class FinalizeTextReasonTests(unittest.TestCase):
                     with mock.patch('datacollect.selection.validate_sample'):
                         res = selection.finalize_text(store, 7)
         self.assertEqual(res, {'text_id': 7, 'item_id': 42, 'status': 'selected'})
+        self.assertEqual(refreshed_sources, [[12]])
         cand_updates = [sql for sql, _ in executed if 'UPDATE data_candidate' in sql]
         self.assertEqual(len(cand_updates), 1)
         self.assertIn("reason='Selected after dedup and machine screen'", cand_updates[0])
+        # The same path must remain blocked before proof validation when no
+        # machine-screen proof exists, even with a passed candidate status.
+        executed.clear()
+        store.proof_location = None
+        with mock.patch('datacollect.selection.open_pair', return_value=False), mock.patch(
+                'datacollect.selection.checked_source') as checked:
+            self.assertEqual(selection.finalize_text(store, 7),
+                             {'text_id': 7, 'status': 'blocked', 'reasons': ['machine_proof_missing']})
+            checked.assert_not_called()
+        self.assertEqual(executed, [])
+        self.assertEqual(refreshed_sources, [[12]])
 
 
 if __name__ == '__main__':

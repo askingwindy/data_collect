@@ -11,7 +11,7 @@ if not __package__:
 
 from datacollect.store import Store
 from datacollect.supply_report import supply_report
-from datacollect.throughput import project_yield, throughput
+from datacollect.throughput import PROJECT_TRAFFIC, project_yield, throughput
 
 
 def main():
@@ -24,8 +24,12 @@ def main():
     window = parser.add_mutually_exclusive_group()
     window.add_argument('--hours', type=int, help='Hours of completed attempts for --throughput (default 24)')
     window.add_argument('--since-report', type=Path, help='Prior --throughput reading for net output and cost interval')
+    parser.add_argument('--traffic', type=Path, action='append',
+                        help='Traffic JSONL or log directory from this database (repeatable; copied events count once)')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
+    if args.traffic and not (args.throughput or args.project_yield):
+        parser.error('Use --traffic with --throughput or --project-yield')
     if not args.throughput and (args.hours is not None or args.since_report):
         parser.error('Use --hours or --since-report with --throughput')
     if args.hours is not None and args.hours <= 0:
@@ -39,14 +43,14 @@ def main():
             output = io.StringIO(newline='')
             writer = csv.DictWriter(output, ['project', 'kind', 'scope', 'registered', 'finished', 'failed',
                                              'pending_review', 'reached_min', 'reached_min_pct', 'machine_selected',
-                                             'internal_verified', 'internal_verified_pct', 'graphql_cost',
-                                             'graphql_unknown', 'unmetered_attempts', 'status_counts',
+                                             'internal_verified', 'internal_verified_pct', *PROJECT_TRAFFIC,
+                                             'traffic_note', 'machine_passed', 'status_counts',
                                              'reason_counts', 'machine_reason_counts',
                                              'machine_selected_languages'], lineterminator='\n')
             writer.writeheader()
-            writer.writerows(project_yield(store, args.project_yield))
+            writer.writerows(project_yield(store, args.project_yield, traffic_paths=args.traffic))
         elif args.throughput:
-            report = throughput(store, hours=args.hours or 24, previous=previous)
+            report = throughput(store, hours=args.hours or 24, previous=previous, traffic_paths=args.traffic)
         else:
             report = supply_report(store, args.discovery)
     finally:

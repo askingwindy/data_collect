@@ -7,7 +7,7 @@ import os
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from datacollect import delivery
 from datacollect.github_native import candidate
@@ -76,25 +76,65 @@ class AutoMixConcurrencyTests(unittest.TestCase):
                 self.db, self.counter, f'fixtures/{self.name}-go-{idx}', 'main.go', go_body))
 
         barrier = threading.Barrier(2)
+        optimistic_lists = threading.Barrier(2)
         batch_a = f'{self.name}-a'
         batch_b = f'{self.name}-b'
+        select = delivery.select_balanced_ids
+        selections = []
+
+        def overlapping_selection(store, *args, **kwargs):
+            result = select(store, *args, **kwargs)
+            selections.append(tuple(result))
+            if not getattr(store, '_first_mix_list', False):
+                store._first_mix_list = True
+                optimistic_lists.wait(timeout=30)
+            return result
 
         def run_worker(batch_name):
             with closing(Store()) as worker_store:
                 worker_counter = CounterTokens(WORK / 'models/qwen2.5.json')
-                barrier.wait(timeout=30)
-                stats = delivery.export_delivery(
-                    worker_store, batch_name, None, None, 5, worker_counter,
-                    fast=True, auto_mix=10)
-                verified = delivery.verify_delivery(
-                    worker_store, batch_name, worker_counter, fast=True)
-                return stats, verified
+                query = worker_store.query
+                worker_store._mix_lock_held = False
+                def measured_query(sql, args=()):
+                    result = query(sql, args)
+                    if args and isinstance(args[0], str) and args[0].startswith('dc:automix:'):
+                        if 'GET_LOCK' in sql and result[0]['acquired'] == 1:
+                            worker_store._mix_lock_held = True
+                        elif 'RELEASE_LOCK' in sql:
+                            worker_store._mix_lock_held = False
+                    return result
+                def assert_no_locked_io(method):
+                    def checked_io(*args, **kwargs):
+                        self.assertFalse(worker_store._mix_lock_held, 'Object I/O inside auto-mix lock')
+                        return method(*args, **kwargs)
+                    return checked_io
+                from contextlib import ExitStack
+                with ExitStack() as patches:
+                    patches.enter_context(patch.object(worker_store, 'query', side_effect=measured_query))
+                    for method in ('read', 'exists', 'names', 'put', 'publish_file', 'local'):
+                        patches.enter_context(patch.object(worker_store.objects, method,
+                                                           side_effect=assert_no_locked_io(getattr(worker_store.objects, method))))
+                    barrier.wait(timeout=30)
+                    stats = delivery.export_delivery(
+                        worker_store, batch_name, None, None, 5, worker_counter,
+                        fast=True, auto_mix=10)
+                    verified = delivery.verify_delivery(
+                        worker_store, batch_name, worker_counter, fast=True)
+                    # Same-batch continuation must use its frozen list even once
+                    # every remaining pool item belongs to the other batch.
+                    resumed = delivery.export_delivery(worker_store, batch_name, None, None, 5,
+                                                       worker_counter, fast=True, auto_mix=10)
+                    self.assertEqual(resumed['rows'], 10)
+                    return stats, verified
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_a = pool.submit(run_worker, batch_a)
-            fut_b = pool.submit(run_worker, batch_b)
-            stats_a, verified_a = fut_a.result()
-            stats_b, verified_b = fut_b.result()
+        with patch.object(delivery, 'select_balanced_ids', side_effect=overlapping_selection):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_a = pool.submit(run_worker, batch_a)
+                fut_b = pool.submit(run_worker, batch_b)
+                stats_a, verified_a = fut_a.result()
+                stats_b, verified_b = fut_b.result()
+        self.assertEqual(selections[0], selections[1])
+        self.assertGreaterEqual(len(selections), 5)  # 2 first reads + conflict retry + 2 resumes.
 
         self.assertEqual(stats_a['rows'], 10)
         self.assertEqual(stats_b['rows'], 10)
@@ -113,6 +153,69 @@ class AutoMixConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(ids_b), 10)
         self.assertFalse(ids_a & ids_b)
         self.assertEqual(ids_a | ids_b, set(items))
+
+    def test_failed_atomic_reservation_leaves_no_empty_batch_or_partial_assignment(self):
+        self.db.execute("UPDATE data_text SET batch_id=999999 WHERE batch_id IS NULL AND content_status='selected'")
+        self.addCleanup(lambda: self.db.execute("UPDATE data_text SET batch_id=NULL WHERE batch_id=999999"))
+        items = []
+        for idx, lang in enumerate(('py', 'go')):
+            body = f'# {self.name} failure {idx}\n' + ('alpha ' if lang == 'py' else 'beta ') * 33000
+            items.append(_register_lang_material(self.db, self.counter, f'fixtures/{self.name}-fail-{idx}',
+                                                f'main.{lang}', body))
+        with patch.object(self.db, 'executemany', side_effect=RuntimeError('injected allocation failure')):
+            with self.assertRaisesRegex(RuntimeError, 'injected allocation failure'):
+                delivery.export_delivery(self.db, self.name, None, None, 5, self.counter, auto_mix=2)
+        self.assertEqual(self.db.query('SELECT batch_id FROM output_delivery_batch WHERE name=%s',
+                                      (self.name.encode(),)), [])
+        self.assertTrue(all(row['batch_id'] is None for row in self.db.items(items)))
+
+    def test_atomic_reservation_rechecks_language_and_body_identity(self):
+        self.db.execute("UPDATE data_text SET batch_id=999999 WHERE batch_id IS NULL AND content_status='selected'")
+        self.addCleanup(lambda: self.db.execute("UPDATE data_text SET batch_id=NULL WHERE batch_id=999999"))
+        items = []
+        for idx, lang in enumerate(('py', 'go')):
+            body = f'# {self.name} mutation {idx}\n' + ('alpha ' if lang == 'py' else 'beta ') * 33000
+            items.append(_register_lang_material(self.db, self.counter, f'fixtures/{self.name}-mutate-{idx}',
+                                                f'main.{lang}', body))
+        query = self.db.query
+        mutated = False
+        def change_after_validation(sql, args=()):
+            nonlocal mutated
+            if 'GET_LOCK' in sql and args and str(args[0]).startswith('dc:automix:') and not mutated:
+                mutated = True
+                self.db.execute("UPDATE data_text SET primary_language='Python' WHERE winner_item_id=%s", (items[1],))
+            return query(sql, args)
+        with patch.object(self.db, 'query', side_effect=change_after_validation):
+            with self.assertRaisesRegex(ValueError, 'metadata differs|at least 2 programming languages'):
+                delivery.export_delivery(self.db, self.name, None, None, 5, self.counter, auto_mix=2)
+        self.assertEqual(self.db.query('SELECT batch_id FROM output_delivery_batch WHERE name=%s',
+                                      (self.name.encode(),)), [])
+        self.assertTrue(all(row['batch_id'] is None for row in self.db.items(items)))
+
+    def test_auto_mix_skips_bad_objects_and_other_frozen_planning_lists(self):
+        self.db.execute("UPDATE data_text SET batch_id=999999 WHERE batch_id IS NULL AND content_status='selected'")
+        self.addCleanup(lambda: self.db.execute("UPDATE data_text SET batch_id=NULL WHERE batch_id=999999"))
+        items = []
+        for idx, lang in enumerate(('py', 'go', 'py', 'go', 'py', 'go')):
+            body = f'# {self.name} frozen {idx}\n' + ('alpha ' if lang == 'py' else 'beta ') * 33000
+            items.append(_register_lang_material(self.db, self.counter, f'fixtures/{self.name}-frozen-{idx}',
+                                                f'main.{lang}', body))
+        frozen = self.name + '-held'
+        self.db.execute('INSERT INTO output_delivery_batch(name,directory,scope,rows_per_part,requested_ids,status) '
+                        "VALUES(%s,%s,'simulation',5,%s,'planning')",
+                        (frozen.encode(), ('delivery/' + frozen).encode(), json.dumps(items[:2])))
+        original = delivery.checked_source
+        def bad_object(store, row, *args, **kwargs):
+            if row['item_id'] == items[2]:
+                raise ValueError('Injected damaged original')
+            return original(store, row, *args, **kwargs)
+        with patch.object(delivery, 'checked_source', side_effect=bad_object):
+            stats = delivery.export_delivery(self.db, self.name, None, None, 5, self.counter, fast=True, auto_mix=2)
+        assigned = {row['item_id'] for row in delivery.mappings(self.db, delivery.batch_row(self.db, self.name)['batch_id'])}
+        self.assertEqual(stats['rows'], 2)
+        self.assertFalse(assigned.intersection(items[:3]))
+        self.assertEqual(json.loads(delivery.batch_row(self.db, frozen)['requested_ids']), items[:2])
+        self.assertEqual(delivery.batch_row(self.db, frozen)['status'], 'planning')
 
 
 if __name__ == '__main__':

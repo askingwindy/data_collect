@@ -456,6 +456,11 @@ class PullRequestTests(unittest.TestCase):
              ('tests/test_runner.py', '@@ -1 +1 @@\n+def test_ok(): assert True\n')],
             {'substantive': 2},
         ))
+        self.assertIsNone(trivial_pr_reason(
+            'ci: add integration test runner', 'maintainer',
+            [('.github/workflows/ci.yml', '@@ -1 +1 @@\n+run: pytest tests/integration\n')],
+            {'one_sided': 1},
+        ))
 
         # 3. Non-English (Chinese) typo/version/format PRs and quote/semicolon format-only PRs -> reject
         self.assertEqual(trivial_pr_reason(
@@ -475,13 +480,13 @@ class PullRequestTests(unittest.TestCase):
             'dev',
             [('src/index.ts', "@@ -1 +1 @@\n-const a = 'hello'\n+const a = \"hello\";\n")],
             {'tiny': 1},
-        ), 'trivial_format_only')
+        ), None)
         self.assertEqual(trivial_pr_reason(
             '代码格式化',
             'dev',
             [('src/a.js', "@@ -1,2 +1,4 @@\n-foo('a', 'b')\n+foo(\n+  \"a\",\n+  \"b\",\n+);\n")],
             {'substantive': 1},
-        ), 'trivial_format_only')
+        ), None)
         # Format title but actual logic changed -> KEEP
         self.assertIsNone(trivial_pr_reason(
             'style: run prettier',

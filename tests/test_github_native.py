@@ -475,6 +475,115 @@ class GitHubTests(unittest.TestCase):
             self.assertGreater(http_client.github_wait('graphql'), 0)
             opener.return_value.open.assert_called_once()
 
+    def test_slim_first_pages_use_existing_nested_budget_and_keep_unknowns(self):
+        unknown = gh._pull_fields(gh.first_pages([{}])[0], slim=True)
+        self.assertIn('reviewThreads(first:6)', unknown)
+        self.assertIn('closingIssuesReferences(first:1)', unknown)
+        self.assertIn('comments(first:10)', unknown)
+        self.assertIn('timelineItems(first:4,itemTypes:[CLOSED_EVENT])', unknown)
+        self.assertIn('comments(first:32)', unknown)
+        hints = dict(boundary_note=json.dumps(dict(pull_counts=dict(
+            commits=1, reviewThreads=0, closingIssuesReferences=0, review_comments=99))))
+        empty = gh._pull_fields(gh.first_pages([hints])[0], slim=True)
+        self.assertIn('reviewThreads(first:1){' + gh.PAGE + ' nodes{id}}', empty)
+        self.assertIn('closingIssuesReferences(first:1)', empty)
+        self.assertNotIn('timelineItems', empty)
+        # REST review-comment counts provide no thread boundary evidence.
+        rest_only = dict(boundary_note=json.dumps(dict(pull_counts=dict(review_comments=0))))
+        self.assertEqual(gh._pull_fields(gh.first_pages([rest_only])[0], slim=True), unknown)
+
+    def test_slim_missing_inventory_children_and_later_pages_match_full_material(self):
+        commit = dict(commit=dict(oid='b'*40, message='Change'))
+        file = dict(path='f.py', changeType='ADDED')
+        inline = comment('inline', path='f.py', originalCommit={'oid': 'b'*40}, diffHunk='+added')
+        thread = dict(id='thread', comments=page(inline))
+        issue = dict(id='I1', number=3, title='Bug', body='Details', author=None, url='fixture',
+                     repository=dict(nameWithOwner='Org/Fixture', isPrivate=False),
+                     timelineItems=page(dict(id='event1', closer={'id': 'P'})),
+                     comments=page(comment('issue1'), comment('issue2')))
+        issue2 = dict(issue, id='I2', number=4, comments=page())
+        full = dict(id='P', number=1, title='Change', body='Info', author=None, state='MERGED', merged=True,
+                    createdAt='2026-01-01', closedAt='2026-01-02', mergedAt='2026-01-02', headRefOid='b'*40,
+                    comments=page(comment('c1'), comment('c2')), reviews=page(), changedFiles=1,
+                    files=page(file), reviewThreads=page(thread), closingIssuesReferences=page(issue, issue2),
+                    commits=page(commit))
+        expected = gh.pull_material(full, {})
+        missing_issue_children = {k: v for k, v in issue.items() if k not in ('timelineItems', 'comments')}
+        slim = dict(full, commits={'totalCount': 1}, comments=page(comment('c1'), total=2, cursor='comments'),
+                    reviewThreads=page(dict(id='thread')),
+                    closingIssuesReferences=page(missing_issue_children, total=2, cursor='issues'))
+        del slim['files']
+        git = Mock()
+        git.reconstruct_pr.return_value = ([commit['commit']], [file])
+        replies = [dict(node=dict(id='P', comments=page(comment('c2'), total=2))),
+                   dict(node=dict(id='P', closingIssuesReferences=page(issue2, total=2))),
+                   dict(node=dict(id='I1', timelineItems=issue['timelineItems'])),
+                   dict(node=dict(id='I1', comments=page(comment('issue1'), total=2, cursor='child-comments'))),
+                   dict(node=dict(id='I1', comments=page(comment('issue2'), total=2))),
+                   dict(node=thread)]
+        counts = {}
+        with patch.object(gh, 'graphql', side_effect=replies) as api:
+            self.assertEqual(gh.pull_material(slim, counts, git=git, slim=True), expected)
+        self.assertEqual(api.call_count, 6)
+        self.assertEqual(counts['_git_reconstruct'], 'used')
+        self.assertEqual(api.call_args_list[4].kwargs, dict(id='I1', after='child-comments'))
+
+    def test_slim_combined_fallback_paginates_commits_and_files_independently(self):
+        first, last = [dict(commit=dict(oid=c*40, message=c)) for c in ('a', 'b')]
+        one, two = [dict(path=f'{c}.py', changeType='ADDED') for c in ('a', 'b')]
+        full = dict(id='P', number=1, title='Change', body='Info', author=None, state='MERGED', merged=True,
+                    createdAt='2026-01-01', closedAt='2026-01-02', mergedAt='2026-01-02', headRefOid='b'*40,
+                    comments=page(), reviews=page(), changedFiles=2, files=page(one, two),
+                    reviewThreads=page(), closingIssuesReferences=page(), commits=page(first, last))
+        expected = gh.pull_material(full, {})
+        slim = dict(full, commits={'totalCount': 2})
+        del slim['files']
+        replies = [dict(node=dict(id='P', headRefOid='b'*40, changedFiles=2,
+                                 commits=page(first, total=2, cursor='commits'),
+                                 files=page(one, total=2, cursor='files'))),
+                   dict(node=dict(id='P', commits=page(last, total=2))),
+                   dict(node=dict(id='P', files=page(two, total=2)))]
+        counts = {}
+        with patch.object(gh, 'graphql', side_effect=replies) as api:
+            self.assertEqual(gh.pull_material(slim, counts, slim=True), expected)
+        self.assertEqual(api.call_count, 3)
+        self.assertIn('commits(first:100)', api.call_args_list[0].args[0])
+        self.assertIn('files(first:100)', api.call_args_list[0].args[0])
+        self.assertEqual([c.kwargs.get('after') for c in api.call_args_list], [None, 'commits', 'files'])
+        self.assertEqual((counts['commits'], counts['files']), (2, 2))
+
+    def test_slim_combined_fallback_rejects_changed_identity_boundary_or_incomplete_pages(self):
+        commit = dict(commit=dict(oid='b'*40, message='Change'))
+        file = dict(path='f.py', changeType='ADDED')
+        pr = dict(id='P', number=1, title='Change', body='Info', author=None, state='MERGED', merged=True,
+                  createdAt='2026-01-01', closedAt='2026-01-02', mergedAt='2026-01-02', headRefOid='b'*40,
+                  comments=page(), reviews=page(), changedFiles=1, reviewThreads=page(),
+                  closingIssuesReferences=page(), commits={'totalCount': 1})
+        node = dict(id='P', headRefOid='b'*40, changedFiles=1, commits=page(commit), files=page(file))
+        for invalid, error in [(None, 'identity'), (dict(node, id='other'), 'identity'),
+                               (dict(node, headRefOid='c'*40), 'changed'),
+                               (dict(node, changedFiles=2), 'changed'),
+                               (dict(node, commits=page(commit, total=2)), 'changed'),
+                               (dict(node, commits=page()), 'changed'),
+                               (dict(node, files=page(total=1)), 'Incomplete files'),
+                               (dict(node, files=page(file, file)), 'Duplicate')]:
+            with (self.subTest(invalid=invalid), patch.object(gh, 'graphql', return_value=dict(node=invalid)),
+                  self.assertRaisesRegex(ValueError, error)):
+                gh.pull_material(pr, {}, slim=True)
+        # Type replacements may occupy two connection entries but one net path.
+        deleted = dict(file, changeType='DELETED')
+        with patch.object(gh, 'graphql', return_value=dict(node=dict(node, files=page(deleted, file)))):
+            material, _, paths = gh.pull_material(pr, {}, slim=True)
+        self.assertEqual(paths, [dict(file, changeType='MODIFIED')])
+        self.assertEqual(material['replaced_paths'], ['f.py'])
+        with patch.dict(os.environ, DATACOLLECT_GITHUB_TOKEN='fixture'), patch.object(gh, 'Opener') as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.headers = {}
+            response.read.return_value = json.dumps(dict(
+                data=dict(node=node), errors=[dict(message='file error', path=['node', 'files'])])).encode()
+            with self.assertRaisesRegex(ValueError, 'partial'):
+                gh.pull_material(pr, {}, slim=True)
+
     def test_nested_pages_verify_parent_identity_count_and_entries(self):
         first = dict(id='thread', comments=page(comment('one'), cursor='after', total=2))
         for parent, key, total, error in [('other', 'two', 2, 'identity'), ('thread', 'one', 2, 'Duplicate'),

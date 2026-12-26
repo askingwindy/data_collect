@@ -95,7 +95,7 @@ class TestGraphQLAndFastDelivery(unittest.TestCase):
     def test_slim_connections_inventory_ttl_and_repo_light_from_github_repo_id(self):
         self.assertEqual(
             gh.SLIM_FIRST,
-            {'comments': 30, 'reviews': 25, 'reviewThreads': 15, 'closingIssuesReferences': 5},
+            {'comments': 30, 'reviews': 25, 'reviewThreads': 6, 'closingIssuesReferences': 1},
         )
         self.assertIn('timelineItems', gh.SLIM_CONNECTIONS['closingIssuesReferences'])
         self.assertIn('comments(', gh.SLIM_CONNECTIONS['closingIssuesReferences'])
@@ -169,8 +169,8 @@ class TestGraphQLAndFastDelivery(unittest.TestCase):
             old = dict(native_key=f'pull/{n_small}', boundary_note=dict(base_sha=base, head_sha=head_small))
             self.assertEqual(git_obj.prescreen_pr_batch([old]), {})
             verdicts = git_obj.prescreen_pr_batch(rows, byte_limit=LOCAL_GIT_SHORT_BYTE_LIMIT)
-        self.assertTrue(verdicts[n_small]['reject'])
-        self.assertEqual(verdicts[n_small]['reason_code'], 'too_short')
+        self.assertFalse(verdicts[n_small]['reject'])
+        self.assertTrue(verdicts[n_small]['short_signal'])
         self.assertFalse(verdicts[n_large]['reject'])
         self.assertFalse(verdicts[n_audit]['reject'])
         self.assertTrue(verdicts[n_audit].get('audit'))

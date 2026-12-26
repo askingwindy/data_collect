@@ -9,7 +9,7 @@ from . import selection
 from .pair_review import open_pair, transaction
 from .signature_index import BUCKETS, POSTING, split
 from .sample import decode, validate_sample
-from .signatures import overlap, same_project_pr, signature
+from .signatures import overlap, same_project_pr, signature, pair_disposition
 
 
 class History:
@@ -17,6 +17,7 @@ class History:
 
     def __init__(self, roots):
         self.exact = set()
+        self.observed_matches = []
         self.identities = set()
         self.by_project_kind = defaultdict(list)
         self.by_bucket = [defaultdict(list) for _ in BUCKETS]
@@ -55,6 +56,7 @@ class History:
                 yield bucket, value
 
     def matches(self, row, text):
+        self.observed_matches = []
         if row['text_sha256'] in self.exact:
             return ['exact']
         if (row['project'].lower(), row['native_key']) in self.identities:
@@ -76,12 +78,17 @@ class History:
                 other = decode(stream.readline().decode('utf-8'))
             if sha256(other['text'].encode()).hexdigest() != digest:
                 raise ValueError('Historical comparison source has changed')
-            if overlap(text, other['text'])['duplicate']:
+            metrics = overlap(text, other['text'])
+            relation = pair_disposition(metrics, ([row], [source]), exact=text == other['text'])
+            if relation == 'cross_line_containment_observation':
+                self.observed_matches.append(dict(path=str(path), offset=offset, sha256=digest,
+                                                  metrics=metrics, reason=relation))
+            elif relation == 'duplicate':
                 return [digest]
         return []
 
 
-def candidates(store, limit, *, shards=1, shard=0, finalize_only=False):
+def _candidate_page(store, limit, *, shards=1, shard=0, finalize_only=False, after_text_id=0):
     """Return the winner item ids awaiting zero-ScanCode finalization or a review pass."""
     if not 0 <= shard < shards:
         raise ValueError('Expected a shard index in [0, shards)')
@@ -92,12 +99,17 @@ def candidates(store, limit, *, shards=1, shard=0, finalize_only=False):
     else:
         # The legacy unscreened path still exists for small manual runs.
         condition = "t.content_status='pending_review' AND t.dedup_state='checked' "
-    sql = ("SELECT t.winner_item_id FROM data_text t WHERE " + condition +
+    sql = ("SELECT t.winner_item_id,t.text_id FROM data_text t WHERE t.text_id>%s AND " + condition +
            "AND NOT EXISTS (SELECT 1 FROM data_pair_review_task p WHERE p.text_id_a=t.text_id AND p.status<>'done') "
            "AND NOT EXISTS (SELECT 1 FROM data_pair_review_task p WHERE p.text_id_b=t.text_id AND p.status<>'done') " +
            partition + "ORDER BY t.text_id LIMIT %s")
-    args = (shards, shard, limit) if partition else (limit,)
-    return [r['winner_item_id'] for r in store.query(sql, args)]
+    args = (after_text_id, shards, shard, limit) if partition else (after_text_id, limit)
+    return store.query(sql, args)
+
+
+def candidates(store, limit, *, shards=1, shard=0, finalize_only=False, after_text_id=0):
+    return [r['winner_item_id'] for r in _candidate_page(
+        store, limit, shards=shards, shard=shard, finalize_only=finalize_only, after_text_id=after_text_id)]
 
 
 def suspend_blocked(store):
@@ -111,15 +123,50 @@ def review_one(store, item, history=None, counter=None, *, apply=False, recheck=
     if not rows:
         return dict(item_id=item, status='not_found')
     source = rows[0]
+    if recheck:
+        from . import pipeline
+        if source.get('status') != 'needs_review':
+            return dict(item_id=item, status='ineligible')
+        if not source.get('raw_location') or not source.get('rights_location'):
+            return dict(item_id=item, status='blocked', reasons=['retained_original_required'])
+        if counter is None:
+            raise ValueError('Recheck requires the configured token counter')
+        if not apply:
+            outcome = pipeline.process(store, dict(source), counter, pipeline.fetch, recheck=True, preview=True)
+            return dict(outcome, item_id=item)
+        claimed = store.begin_recheck(item, 'machine-recheck')
+        try:
+            pipeline.process(store, claimed, counter, pipeline.fetch, recheck=True)
+        except Exception as exc:
+            # Keep the original evidence and allow another explicit recheck of
+            # a tool failure; a stopped process retains normal working ownership.
+            store.event(item, 'machine_recheck', 'failed', type(exc).__name__)
+            recovery = dict(claimed)
+            recovery.pop('_recheck', None)
+            store.finish(recovery, 'needs_review', source.get('reason') or 'Machine recheck failed',
+                         last_error=type(exc).__name__)
+            raise
+        current = store.items([item])[0]
+        store.event(item, 'machine_recheck', current['status'], json.dumps({
+            key: current.get(key) for key in ('text_id', 'reason', 'processing_note')}, default=str))
+        # Successful rechecks enqueue signatures. Merge and direct-pair CPU
+        # checks, then the normal finalizer, are the only route to selection.
+        return dict(item_id=item, text_id=current.get('text_id'), status=(
+            'queued_for_dedup' if current['status'] == 'passed' else current['status']))
     text_id = source.get('text_id')
     if not text_id:
         return dict(item_id=item, status='ineligible')
+    if source.get('winner_item_id') != item:
+        return dict(item_id=item, text_id=text_id, status='duplicate')
     if finalize_only and source.get('content_status') != 'pending_dedup':
         return dict(item_id=item, text_id=text_id, status='blocked', reasons=['pre_screen_required'])
     result = dict(item_id=item, text_id=text_id)
     if history is not None and history.counts:
         checked = selection.checked_source(store, source, None)
-        if hits := history.matches(source, checked.text):
+        hits = history.matches(source, checked.text)
+        if history.observed_matches:
+            result['historical_overlap_observations'] = list(history.observed_matches)
+        if hits:
             return dict(result, status='blocked', reasons=['historical_match:' + hits[0]])
     if not finalize_only and source.get('content_status') == 'pending_review':
         from . import machine_checks
@@ -129,6 +176,9 @@ def review_one(store, item, history=None, counter=None, *, apply=False, recheck=
         proof = machine_checks.assess(source, checked.text, checked.rights, checked.note, raw)
         proof['rights_sha256'] = checked.boundary.get('rights_sha256')
         proof['text_sha256'] = source['text_sha256'].hex()
+        proof['raw_sha256'] = checked.boundary.get('raw_sha256')
+        proof['rights_url'] = source['rights_url']
+        proof['token_count'] = source['token_count']
         if proof['passed'] is not True:
             disposition = proof.get('disposition') or 'needs_review'
             if apply:
@@ -138,6 +188,8 @@ def review_one(store, item, history=None, counter=None, *, apply=False, recheck=
                                   "AND content_status='pending_review'", (new_status, text_id))
                     store.execute('UPDATE data_candidate SET status=%s WHERE item_id=%s',
                                   ('rejected' if disposition == 'reject' else 'needs_review', item))
+                    if source['kind'] == 'pr':
+                        store.refresh_repo_priority([source['source_id']])
             return dict(result, status='rejected' if disposition == 'reject' else 'needs_review',
                         reasons=list(proof.get('reasons') or []))
         if not apply:
@@ -152,24 +204,29 @@ def review_one(store, item, history=None, counter=None, *, apply=False, recheck=
                           (key, digest, text_id))
             store.execute("UPDATE data_candidate SET status='passed' WHERE item_id=%s "
                           "AND status='pending_review'", (item,))
+            if source['kind'] == 'pr':
+                store.refresh_repo_priority([source['source_id']])
     if not apply:
         eligible = (source.get('content_status') == 'pending_dedup'
                     and source.get('dedup_state') == 'checked' and bool(source.get('proof_location')))
         return dict(result, status='would_select' if eligible else 'blocked')
     outcome = selection.finalize_text(store, text_id)
     if outcome.get('status') == 'selected':
-        return dict(result, status='selected', item_id=item)
-    return dict(result, status=outcome.get('status', 'blocked'), reasons=['not_ready'])
+        return dict(result, status='selected', item_id=outcome['item_id'])
+    return dict(result, status=outcome.get('status', 'blocked'),
+                reasons=outcome.get('reasons') or ['not_ready'],
+                **({'error': outcome['error']} if outcome.get('error') else {}))
 
 
 def run_batch(store, history, counter, stop, *, apply=False, items=None, limit=100, recheck=False,
-              shards=1, shard=0, finalize_only=False):
+              shards=1, shard=0, finalize_only=False, after_text_id=0):
     if (recheck and items is None) or (items is not None and (shard or shards != 1)) or not 0 <= shard < shards:
         raise ValueError('Rechecks require explicit items. Only queue scans can use shards.')
     if recheck and finalize_only:
         raise ValueError('Cannot combine --recheck with --finalize-only.')
-    ids = (candidates(store, limit, shards=shards, shard=shard, finalize_only=finalize_only)
-           if items is None else items)
+    page = (_candidate_page(store, limit, shards=shards, shard=shard, finalize_only=finalize_only,
+                            after_text_id=after_text_id) if items is None else None)
+    ids = [row['winner_item_id'] for row in page] if page is not None else items
     rows = []
     for item in ids:
         if stop.is_set():
@@ -178,8 +235,14 @@ def run_batch(store, history, counter, stop, *, apply=False, items=None, limit=1
             result = review_one(store, item, history, counter, apply=apply, recheck=recheck,
                                 finalize_only=finalize_only)
         except (selection.QualityHoldError, FileNotFoundError, ValueError) as exc:
-            result = dict(item_id=item, status='blocked', error=type(exc).__name__)
+            result = dict(item_id=item, status='blocked', error=type(exc).__name__,
+                          reasons=[getattr(exc, 'reason_code', 'source_validation_failed')])
         except Exception as exc:
             result = dict(item_id=item, status='error', error=type(exc).__name__)
         rows.append(result)
-    return dict(counts=Counter(row['status'] for row in rows), suspended=0, items=rows)
+    result = dict(counts=Counter(row['status'] for row in rows), suspended=0, items=rows)
+    if page is not None:
+        complete = len(page) < limit
+        result.update(scan_after_text_id=after_text_id, scan_complete=complete,
+                      next_text_id=page[len(rows)-1]['text_id'] if rows and not complete else 0)
+    return result

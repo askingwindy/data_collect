@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
+import ast
 import json
 from pathlib import PurePosixPath
 import re
@@ -131,9 +132,14 @@ def _day(value):
     return _time(value).date().isoformat() if value else None
 
 
-def _path(path):
+def _relative_path(path):
     if not path or any(p in ('', '.', '..') for p in path.split('/')) or re.search(r'[\x00-\x1f]', path):
         raise ValueError('Missing or invalid relative file path')
+    return path
+
+
+def _path(path):
+    _relative_path(path)
     # npm/patch-package filenames contain @scope@version and look like an
     # email to the generic detector.  Only those numeric version tokens are
     # ignored, and only under a patches/ directory ending in .patch.
@@ -156,6 +162,7 @@ class _AnonymizationPart:
     language: str | None = None
     fence: str | None = None
     prose: bool = False
+    workflow_paths: tuple = ()
 
 
 def _prose_part(text, original=None):
@@ -167,7 +174,7 @@ def _prose_part(text, original=None):
 
 def _anonymize_parts(lines, aliases):
     gate = reference.checks()
-    chunks, events, document_spans = [], [], []
+    chunks, events, document_spans, code_spans, workflow_spans = [], [], [], [], []
     offset, position, note = 0, 0, None
     for line in lines:
         part = line if isinstance(line, _AnonymizationPart) else _AnonymizationPart(line)
@@ -192,16 +199,29 @@ def _anonymize_parts(lines, aliases):
         for event in note['anonymization_events']:
             events.append(dict(event, line=event['line'] + start, end_line=event['end_line'] + start))
         rendered = value if part.fence is None else _fence(value, part.fence)
+        if part.workflow_paths and part.fence is not None:
+            begin = position + rendered.index('\n') + 1
+            if part.fence == 'diff':
+                headers = list(re.finditer(r'(?m)^diff --git a/(.+) b/(.+)$', value))
+                for i, header in enumerate(headers):
+                    if header[1] == header[2] and header[2] in part.workflow_paths:
+                        end = headers[i + 1].start() if i + 1 < len(headers) else len(value)
+                        workflow_spans.append([begin + header.start(), begin + end])
+            else:
+                workflow_spans.append([begin, begin + len(value)])
         if part.fence is not None and part.language in DOCUMENTS:
             begin = position + rendered.index('\n') + 1
             document_spans.append([begin, begin + len(value)])
+        elif part.fence is not None and part.fence != 'diff' and part.language:
+            begin = position + rendered.index('\n') + 1
+            code_spans.append([begin, begin + len(value), part.language])
         chunks.append(rendered)
         position += len(rendered) + 2
         offset += rendered.count('\n') + 2
     rendered = '\n\n'.join(chunks) + '\n'
     if '\x00' in rendered:
         raise ValueError('Invalid character in prose')
-    note.update(document_spans=document_spans, anonymization_events=events, semantic_change_review_required=any(
+    note.update(document_spans=document_spans, code_spans=code_spans, _workflow_spans=workflow_spans, anonymization_events=events, semantic_change_review_required=any(
         event['context'] == 'string' for event in events))
     return rendered, note
 
@@ -252,13 +272,12 @@ def _files(data):
         language = language_for(path)
         reason = path_reason(path, pr=pr) or f.get('why')
         if gate and not reason:
-            reason = gate.file_reject(path) or gate.file_reject(path, gate.C.clean(raw))
+            reason = reference.file_issue(gate, path) or reference.file_issue(gate, path, gate.C.clean(raw))
         if pr and size > PR_FILE_LIMIT:
             reason = 'oversize'
         if not reason:
             body = normalize(raw)
-            if language is None:
-                language = language_for(path, body)
+            language = language_for(path, body)
             reason = content_reason(path, body)
             if language in DOCUMENTS - {'HTML', 'Jupyter Notebook'}:
                 body = clean_prose(body, language=language)
@@ -288,14 +307,6 @@ def _files(data):
             stats['tests'] += 1
         else:
             stats['other'] += 1
-    if gate and included:
-        language, _ = gate.LANGS.dominant([f for _, f in included.values()])
-        if language in ('Verilog', 'Coq') and languages.get('V', 0) == max(languages.values(), default=0):
-            # The supplied ambiguous .v rule checks for Verilog hints first.
-            # V files contain "module" too, so its bytes must win after the
-            # content-aware language_for above.
-            language = 'V'
-        return included, skipped, sizes, language, dict(stats)
     language = max(languages, key=lambda name: (languages[name], name), default='Text')
     return included, skipped, sizes, language, dict(stats)
 
@@ -319,7 +330,8 @@ def _write_files(lines, files, parts, mentions, *, base=None):
         else:
             body = mentions.code(body, language)
         plain = language in {'Markdown', 'Text'} and _prose_part(body, f['text']).prose
-        lines.append(_AnonymizationPart(body, language, ext if re.fullmatch(r'[\w+-]+', ext) else '', plain))
+        lines.append(_AnonymizationPart(body, language, ext if re.fullmatch(r'[\w+-]+', ext) else '', plain,
+                                       (path,) if reference.workflow_source(path) else ()))
 
 
 def _repo(data, url, files, skipped, sizes, mentions):
@@ -474,7 +486,7 @@ _TRIVIAL_BADGE_TITLE = re.compile(
 _FORMAT_PUNCT_RE = re.compile(r'[\s;,"\'`]+')
 _COMMENT_LINE = re.compile(
     r'^\s*(?:///?!?|#(?![\[!]|(?:include|define|undef|ifdef|ifndef|if|elif|else|endif|'
-    r'pragma|error|warning|line|region|endregion)\b)|/\*|\*|\*/|--|<!--|"""|\'\'\'|;;|%|REM\b)',
+    r'pragma|error|warning|line|region|endregion)\b)|/\*|\*|\*/|--|<!--|;;|%|REM\b)',
     re.I,
 )
 
@@ -485,6 +497,8 @@ def _is_bot_author(author_key):
 
 def _is_housekeeping_file(path):
     lower = path.lower()
+    if reference.workflow_source(path):
+        return False
     if lower.startswith(_HOUSEKEEPING_PREFIXES) or lower in _HOUSEKEEPING_EXACT:
         return True
     name = PurePosixPath(lower).name
@@ -526,12 +540,46 @@ def _is_comment_only_diff(diff):
     return all(_COMMENT_LINE.match(line) for line in changed)
 
 
-def _is_format_only_diff(diff):
-    """True when the diff only changes whitespace, quotes, trailing commas or semicolons."""
+def _is_format_only_diff(diff, path=None):
+    """Reject formatting only with a syntax-aware proof, never stripped text."""
     plus, minus = _diff_changed_lines(diff)
     if not plus and not minus:
         return True
-    return _FORMAT_PUNCT_RE.sub('', ''.join(plus)) == _FORMAT_PUNCT_RE.sub('', ''.join(minus))
+    if plus == minus:
+        return True
+    # A diff is not the whole source. Multiple hunks and indented fragments
+    # cannot prove equivalence without their surrounding scopes.
+    language = language_for(path or '')
+    if sum(line.startswith('@@') for line in diff.splitlines()) != 1:
+        return False
+    if language != 'Python':
+        if language not in {'JavaScript', 'TypeScript', 'C', 'C++', 'Java', 'C#', 'Rust', 'Go', 'Groovy', 'Kotlin'}:
+            return False
+        # Keep line boundaries (ASI), literal bytes, and greedy operator tokens.
+        # Template/regex/JSX/preprocessor syntax needs a real parser, so abstain.
+        def signature(lines):
+            result = []
+            token = re.compile(r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[\w$]+|"
+                               r"===|!==|>>>|>>=|<<=|=>|==|!=|<=|>=|&&|\|\||\+\+|--|\+=|-=|\*=|"
+                               r"\*\*|\?\?|\?\.|<<|>>|::|->|[^\s])")
+            for line in lines:
+                if any(mark in line for mark in ('`', '/', '#', '<', '\"\"\"', chr(39) * 3)):
+                    return None
+                values = token.findall(line)
+                # Java/C# annotation-like strings and Rust raw strings can
+                # change meaning across whitespace. Do not classify those.
+                if re.search(r'''(?:[$@]|\b(?:r|b|br|rb))\s*["']''', line):
+                    return None
+                result.append(values)
+            return result
+        before, after = signature(minus), signature(plus)
+        return before is not None and before == after
+    try:
+        before = ast.parse('\n'.join(minus))
+        after = ast.parse('\n'.join(plus))
+    except (SyntaxError, ValueError):
+        return False
+    return ast.dump(before, include_attributes=False) == ast.dump(after, include_attributes=False)
 
 
 def _is_badge_only_diff(diff):
@@ -541,24 +589,8 @@ def _is_badge_only_diff(diff):
 
 
 def _is_minor_typo_diff(diff):
-    """True when code-file edits are comments or small spelling/link tweaks."""
-    if _is_comment_only_diff(diff):
-        return True
-    from difflib import SequenceMatcher
-    plus, minus = _diff_changed_lines(diff)
-    if not plus and not minus:
-        return True
-    if len(plus) != len(minus):
-        return False
-    for before, after in zip(minus, plus):
-        b, a = before.strip(), after.strip()
-        if b == a:
-            continue
-        if _COMMENT_LINE.match(b) and _COMMENT_LINE.match(a):
-            continue
-        if SequenceMatcher(None, b, a).ratio() < 0.72:
-            return False
-    return True
+    """Spelling similarity cannot distinguish identifier or literal changes."""
+    return _is_comment_only_diff(diff)
 
 
 def trivial_pr_reason(title, author, patches, changes):
@@ -568,18 +600,22 @@ def trivial_pr_reason(title, author, patches, changes):
     Never rejects solely on small diff size (`tiny`).
     """
     patch_list = list(patches)
-    if patch_list and changes and set(changes) <= {'no_diff', 'whitespace'}:
+    if patch_list and changes and set(changes) <= {'no_diff', 'whitespace'} and all(
+            _is_format_only_diff(diff, path) for path, diff in patch_list):
         return 'trivial_whitespace_or_empty'
 
     title_text = (title or '').strip()
     author_key = (author or '').strip().lower()
     paths = [path for path, _ in patch_list]
 
-    if _is_bot_author(author_key):
-        if (paths and all(_is_release_or_dep_file(p) for p in paths)) or _BOT_BUMP_TITLE.match(title_text):
-            return 'bot_dependency_or_release'
+    if reason := bot_pr_reason(title_text, author_key, paths):
+        return reason
 
     if paths and all(_is_housekeeping_file(p) for p in paths):
+        return 'ci_or_housekeeping_only'
+
+    if patch_list and all(_is_housekeeping_file(p) or (
+            reference.workflow_source(p) and _workflow_maintenance_diff(d)) for p, d in patch_list):
         return 'ci_or_housekeeping_only'
 
     if _RELEASE_TITLE.match(title_text) and paths and all(_is_release_or_dep_file(p) for p in paths):
@@ -590,7 +626,7 @@ def trivial_pr_reason(title, author, patches, changes):
                 _is_housekeeping_file(p) or _is_badge_only_diff(d) for p, d in patch_list):
             return 'ci_or_housekeeping_only'
         if _TRIVIAL_FORMAT_TITLE.match(title_text) and patch_list and all(
-                _is_format_only_diff(d) for _, d in patch_list):
+                _is_format_only_diff(d, p) for p, d in patch_list):
             return 'trivial_format_only'
         if _TRIVIAL_COMMENT_TITLE.match(title_text):
             if patch_list and all(_is_doc_or_typo_config(p) or _is_comment_only_diff(d) for p, d in patch_list):
@@ -600,6 +636,25 @@ def trivial_pr_reason(title, author, patches, changes):
                 return 'trivial_typo_or_comment'
 
     return None
+
+
+def bot_pr_reason(title, author, paths=()):
+    """The same author plus title/path rule at inventory, details and assembly."""
+    if _is_bot_author((author or '').strip().lower()) and (
+            (paths and all(_is_release_or_dep_file(p) for p in paths))
+            or _BOT_BUMP_TITLE.match((title or '').strip())):
+        return 'bot_dependency_or_release'
+
+
+def _workflow_maintenance_diff(diff):
+    plus, minus = _diff_changed_lines(diff)
+    if not plus and not minus:
+        return False
+    # Version-ref refreshes and comment/whitespace edits do not add workflow logic.
+    def values(lines):
+        return [re.sub(r'(?<!\w)v\d+(?:\.\d+)*(?!\w)', 'VERSION', line.strip())
+                for line in lines if line.strip() and not line.lstrip().startswith('#')]
+    return values(plus) == values(minus)
 
 
 def patch_inventory(data):
@@ -641,12 +696,16 @@ def _rounds(data, files, skipped, omissions, restore):
         patches = rounds[sha] = {}
         seen = set()
         for patch in commit['patches']:
-            path = _path(patch['path'])
+            # A verified import from the other parent is internal evidence only.
+            # Any rendered path, including a review on this import, still uses _path.
+            sync = patch.get('merge_parent_sync')
+            imported = bool(sync and sync == commit.get('second_parent') and _OID.fullmatch(sync))
+            path = _relative_path(patch['path']) if imported else _path(patch['path'])
             if path in seen:
                 raise ValueError('Duplicate file patch within a commit')
             seen.add(path)
-            if patch.get('merge_parent_sync'):
-                if path in final or not _OID.fullmatch(patch['merge_parent_sync']) or patch.get('diff'):
+            if sync:
+                if path in final or not _OID.fullmatch(sync) or patch.get('diff'):
                     raise ValueError('Invalid imported merge path evidence')
                 filtered.add(path)
                 continue
@@ -654,7 +713,7 @@ def _rounds(data, files, skipped, omissions, restore):
             diff = normalize(patch.get('diff') or '')
             why = skipped.get(path) or path_reason(path, pr=True) or patch.get('why')
             if not why and (gate := reference.checks()):
-                why = gate.file_reject(path)
+                why = reference.file_issue(gate, path)
             if (patch.get('size') or 0) > PR_FILE_LIMIT:
                 why = 'oversize'
             if not why:
@@ -708,7 +767,7 @@ def review_hunk_allowed(path, skipped, filtered, *, matched):
     if path in skipped or (path in filtered and not matched) or path_reason(path, pr=True):
         return False
     gate = reference.checks()
-    return not (gate and gate.file_reject(path))
+    return not (gate and reference.file_issue(gate, path))
 
 
 _BENIGN_OMISSION = frozenset({
@@ -721,15 +780,29 @@ def _check_omitted_context(data, files, skipped, sizes, omitted, rounds):
     """Distinguish benign asset/deletion omissions from omitted core source/patch context."""
     title_lower = (data.get('title') or '').lower()
     body_lower = (data.get('body') or '').lower()
-    omitted_patches = {entry['path'] for entry in omitted if entry.get('role') == 'patch' and 'path' in entry}
+    omitted_patches = {entry['path']: entry for entry in omitted if entry.get('role') == 'patch' and 'path' in entry}
+    # Deleted/reverted paths have no HEAD file and therefore never enter
+    # skipped. Their filtered patch still belongs to the context inventory.
+    omissions = dict(skipped)
+    context_sizes = dict(sizes)
+    for path, entry in omitted_patches.items():
+        if path not in files:
+            omissions.setdefault(path, entry['why'])
+        context_sizes[path] = max(context_sizes.get(path, 0), entry.get('size') or 0)
+    for commit in data.get('commits', []):
+        for patch in commit['patches']:
+            path = patch['path']
+            if path in omitted_patches:
+                context_sizes[path] = max(context_sizes.get(path, 0), patch.get('size') or
+                                          len((patch.get('diff') or '').encode()))
     key_candidates = []
     confirmed = []
     non_benign_total = sum(
-        sizes.get(path, 0) for path in sizes
-        if skipped.get(path) not in _BENIGN_OMISSION and not path_reason(path, pr=True)
+        context_sizes.get(path, 0) for path in context_sizes
+        if omissions.get(path) not in _BENIGN_OMISSION and not path_reason(path, pr=True)
     )
     retained_patches = any(rounds.values())
-    for path, why in skipped.items():
+    for path, why in omissions.items():
         if why in _BENIGN_OMISSION or path_reason(path, pr=True):
             continue
         if path not in omitted_patches:
@@ -737,11 +810,11 @@ def _check_omitted_context(data, files, skipped, sizes, omitted, rounds):
         base = PurePosixPath(path).name.lower()
         in_title = (path.lower() in title_lower) or (len(base) >= 4 and bool(re.search(r'(?<![\w.-])' + re.escape(base) + r'(?![\w.-])', title_lower)))
         in_body = path.lower() in body_lower
-        share = sizes.get(path, 0) / non_benign_total if non_benign_total else 0
+        share = context_sizes.get(path, 0) / non_benign_total if non_benign_total else 0
         if in_title or (not files and not retained_patches):
             confirmed.append(path)
         elif in_body or share >= 0.5:
-            key_candidates.append(dict(path=path, why=why, size=sizes.get(path, 0), byte_share=round(share, 4)))
+            key_candidates.append(dict(path=path, why=why, size=context_sizes.get(path, 0), byte_share=round(share, 4)))
     if confirmed:
         raise AssemblyRejected('Missing key PR context: ' + ', '.join(sorted(confirmed)))
     return key_candidates
@@ -850,7 +923,8 @@ def _pr(data, url, files, skipped, sizes, mentions, restore):
         if rounds[oid]:
             patches = [mentions.patch(path, diff) for path, diff in rounds[oid].items()]
             parts.append(dict(role='patch', path=oid, n=len(patches)))
-            lines.append(_AnonymizationPart('\n'.join(diff.rstrip('\n') for diff in patches), fence='diff'))
+            lines.append(_AnonymizationPart('\n'.join(diff.rstrip('\n') for diff in patches), fence='diff',
+                         workflow_paths=tuple(path for path in rounds[oid] if reference.workflow_source(path))))
         comments(grouped[oid], '#### 本轮评审')
     if files:
         lines.append('## 变更后的文件')
@@ -870,6 +944,7 @@ def _build(row, data):
     url, restore = _source(data, row)
     files, skipped, sizes, language, stats = _files(data)
     mentions, aliases = Mentions(data['project']), {}
+    mentions.learn_sources(data)
     if data['kind'] == 'repo':
         lines, fields = _repo(data, url, files, skipped, sizes, mentions)
         fields['retained_patches'] = []
@@ -882,19 +957,25 @@ def _build(row, data):
                   is_truncated=bool(fields['assembly'].get('omitted_parts')), file_stats=stats)
 
     text, note = _anonymize_parts(lines, aliases)
+    workflow_spans = note.pop('_workflow_spans', ())
     gate = reference.checks()
     for part in fields['assembly']['parts']:
         if part.get('desc'):
             desc = mentions.document(part['desc'], participants=mentions.participants)
             part['desc'] = anonymize(desc, aliases=aliases, plain_prose=True, equal_length=bool(gate))[0]
     if gate:
+        if include_context := reference.template_include_context(
+                files, max_unresolved=gate.Q.MAX_UNRESOLVED_INCLUDE):
+            note['context_review_required'] = True
+            note['template_include_context'] = include_context
         fields = gate.C._map_str(gate.C.neutralize_all(fields), lambda value: reference.mask(value, gate))
         part_sizes = [len(body.encode()) for body, _ in files.values()]
-        issue = reference.record_issue(gate, text, fields, part_sizes, len(text.encode()))
+        issue = reference.record_issue(gate, text, fields, part_sizes, len(text.encode()),
+                                       workflow_spans=workflow_spans)
         if issue:
             raise AssemblyRejected('Reference quality: ' + issue)
-        if data['kind'] == 'pr' and (shape := gate.observe_shape(text, part_sizes)):
-            note['observed_file_shape'] = shape
+        if signals := reference.review_signals(gate, text, fields, part_sizes):
+            note['observed_reference_signals'] = signals
         note['cleaning_status'] = reference.measured(fields, text, deduplicated=False)
         if not note['cleaning_status']['format_normalized'] or not note['cleaning_status']['denoised']:
             raise AssemblyRejected('Reference noise or format')

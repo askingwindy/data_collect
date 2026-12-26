@@ -148,7 +148,7 @@ class FiveTableFlowTests(unittest.TestCase):
 
     def test_project_yield_matches_daily_status_csv_columns(self):
         import csv, io
-        from datacollect.throughput import project_yield
+        from datacollect.throughput import PROJECT_TRAFFIC, project_yield
         item = self.collect(f'fixtures/{self.name}-py', self.body('py'))
         dedup.merge_pending(self.db, workers=1)
         machine_review.review_one(self.db, item, apply=True, finalize_only=True)
@@ -156,8 +156,8 @@ class FiveTableFlowTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         cols = ['project', 'kind', 'scope', 'registered', 'finished', 'failed',
                 'pending_review', 'reached_min', 'reached_min_pct', 'machine_selected',
-                'internal_verified', 'internal_verified_pct', 'graphql_cost',
-                'graphql_unknown', 'unmetered_attempts', 'status_counts',
+                'internal_verified', 'internal_verified_pct', *PROJECT_TRAFFIC,
+                'traffic_note', 'machine_passed', 'status_counts',
                 'reason_counts', 'machine_reason_counts', 'machine_selected_languages']
         buf = io.StringIO()
         writer = csv.DictWriter(buf, cols, lineterminator='\n')

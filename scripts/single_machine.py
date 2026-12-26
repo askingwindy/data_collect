@@ -27,6 +27,8 @@ from scripts import discover_github
 
 def _apply_defaults(args):
     os.environ.setdefault('DATACOLLECT_MODE', 'dev')
+    if getattr(args, 'line', None) is not None:
+        os.environ['DATACOLLECT_COLLECT_KIND'] = args.line
     if os.getenv('DATACOLLECT_MODE') == 'dev':
         work = Path(os.environ.setdefault('DATACOLLECT_WORK_ROOT', str(WORK / 'dev' / 'native'))).resolve()
         os.environ.setdefault('DATACOLLECT_HTTP_PACE_DIR', str(work / 'pace'))
@@ -288,6 +290,9 @@ def _export_and_verify(store: Store, args, counter, work: Path) -> dict:
 
 
 def run_round(args, work: Path, counter: CounterTokens, stop) -> dict:
+    if not hasattr(args, '_collection_scoped'):
+        args._collection_scoped = bool(args.project or args.projects_file or args.catalog or args.manifest
+                                      or args.repo_projects_file or args.pr_projects_file)
     worker = args.worker or f'single:{os.getpid()}'
     started = time.time()
     summary = dict(started_at=started, worker=worker, errors=[], stage_metrics={})
@@ -325,8 +330,9 @@ def run_round(args, work: Path, counter: CounterTokens, stop) -> dict:
         while not stop.is_set() and (args.max_batches is None or batches < args.max_batches):
             if stage_start is None:
                 stage_start, stage_before = time.perf_counter(), http_client.stats()
-            items = pipeline.run(store, None, worker, counter, once=True, stop=stop)
-            if not items:
+            items = pipeline.run(store, None, worker, counter, once=True, stop=stop,
+                                 refill=not (args._collection_scoped or args.no_pr_refill))
+            if not items and getattr(store, '_refill_progress', False) is not True:
                 break
             statuses.update(item['status'] for item in items)
             batches += 1
@@ -399,7 +405,9 @@ def build_parser():
     parser.add_argument('--pr-projects-file', type=Path, action='append', default=[], help='PR-only Codex project list; repeatable')
     parser.add_argument('--manifest', type=Path, help='With sources: append discovered candidates; alone: register candidate CSV')
     parser.add_argument('--state', type=Path, help='Cursor path; separate lists add -repo/-pr before the suffix')
-    parser.add_argument('--line', choices=['repo', 'pr', 'both'], default='both')
+    parser.add_argument('--line', choices=['repo', 'pr', 'both'], default=(
+        os.getenv('DATACOLLECT_COLLECT_KIND') or ('pr' if os.getenv('DATACOLLECT_MODE') == 'prod' else 'both')))
+    parser.add_argument('--no-pr-refill', action='store_true', help='Consume registered PR tasks without requesting further inventory')
     parser.add_argument('--zero-api', action='store_true')
     parser.add_argument('--verify-original', action='store_true', help='Zero-API repo discovery: verify public non-fork identity via GraphQL')
     parser.add_argument('--pages', type=int)

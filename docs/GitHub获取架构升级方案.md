@@ -1,14 +1,35 @@
 # GitHub 获取架构升级方案
 
+## 按仓发现与分线采集
+
+2026-12-26 起，[常规挖掘](../scripts/mining_daemon.py)只找仓库并记录可用的合并总量，保留旧候选。Repo 线固定提交取件，PR 线按仓消耗旧号，耗尽后才[按页发现已合并 PR](../datacollect/pr_refill.py)。历史归档仍可提供选仓线索。优先级只调领取顺序，两线共用质审和交付。见[运行手册](运行手册.md#仓库优先级与按需补页)。下文归档直接登记与独立 PR 盘点均为历史或专项操作。
+
 ## 预筛与实测预算
 
 **2026-12-26。** 以 18 天、324 有效小时、1,600 万条净成品为当前预算。每小时约需 49,383 条。前期 40 天、672 小时、11 表及六机方案仅作演变记录。现行实现为五表、按仓分片，见[上云复核](项目进度.md#上云判定与实测复核)。
 
-1. [归档登记](../datacollect/gharchive.py)保留已有 SHA 和 REST 计数。`review_comments` 不代表评审或评审线程。仅靠归档没有 `reviews`、`reviewThreads`、`closingIssuesReferences`、`body_bytes`，不能把未知填零。归档发现不耗 GraphQL 点数，仍需向原站取件。
-2. [本地预筛](../datacollect/git_material.py)要求单提交、描述字节数已知、评论和评审等四项明确为零。缺任一项就跳过这一步，包括纯 CI 早筛。[详情流程](../datacollect/pipeline.py)继续处理。PR 详情常规上限 10，slim 上限 20，未显式指定批量且首屏计数不足时缩至 5。
+1. [归档登记](../datacollect/gharchive.py)保留两端 SHA、已有 REST 计数、可获得的描述字节数与历史来源。缺失计数保持未知。归档不消耗 GraphQL 点数，仍需核原站当前状态。旧记录不自动回填。
+2. [采集端](../datacollect/pipeline.py)先按已有证据检查，再复用[详情首屏](../datacollect/github_native.py)的真实零讨论计数，核单提交唯一父与变更路径。第二次检查不单独请求，不能抵扣已经消耗的首屏点数。字节估计只作诊断，预筛不以此排除长文。常规详情上限 10、slim 上限 20，未指定批量且首屏计数不足时回落至 5。分线和同仓续领见[运行手册](运行手册.md#极简双阶段挖掘与采集端本地-git-预筛配置)。
 3. T7 两批 `candidates_detail.json` 中，A 有 62 件（59 短、3 杂项），B 有 28 件（短）命中旧 `local_git_prescreen`，这 90 件 `boundary_note` 均只有两个 SHA。相同输入在现规则下均无法据此提前退出。批查、缓存、续页和本地还原会改变实际请求，不能直接加 90 个请求或 90 点。
 4. [同批与新仓](项目进度.md#供给与工期)分别耗 40/18 和 42/10 点/入选条。若每份预算按 5,000 点/小时计算，10～16 份只能支持 1.0125～1.62 点/净条。按实际授权可用预算核算，同一主体多凭据不直接相加。同机 `DATACOLLECT_HTTP_PACE_DIR` 的文件锁不能跨机协调。
 5. 复测分别记归档发现、GraphQL 盘点、详情和重试。按[取件日志](运行手册.md#核对取件成本与回读净增)核算全程点耗，分出未知成本、Git 请求与字节数。旧盘点 30,004 PR/小时和回放吞吐都不能充当真网净入包速度。
+
+### PR 按需取件与补查
+
+[最新两批真网](项目进度.md#按需取件与新仓上云复核)同批冷采 112 点，首屏 62、补查 16、文件续页 4、讨论续页 30。新仓已知 102 点，四项分别为 60、10、7、25，另 1 次代理断连未知。同批每千点入包 500 条，新仓至多 98.04 条。实际下载、待核和出包损耗必须一起核算。
+
+- [取件](../datacollect/git_material.py)把 PR 部分对象与整仓裸库分开。提交和树用[过滤拉取](https://git-scm.com/docs/git-fetch)。从差异和目录树列出变更前后、末态、祖先许可、Cargo 清单及必要说明，再按对象号显式批取。缺失对象不触发隐式联网，断网重建只读留存材料。
+- 真网初试中，部分缓存已有提交却缺目标文件。对同一个缺失对象，去掉过滤仍只收到 32 字节空包。仅在显式取文件时使用 [`fetch.negotiationAlgorithm=noop`](https://git-scm.com/docs/git-config#Documentation/git-config.txt-fetchnegotiationAlgorithm)，同对象收到 507 字节包，解出 780 字节。普通提交和树继续协商，避免重复冷拉。命令失败的流量也要计入。
+- [首屏](../datacollect/github_native.py)直接核平台提交和文件清单，避免用浅历史推断合流成员。缺页时仅将首尾、数量和单父链均匹配的线性链定位到首提交的父项。重命名只在模式与内容对象相同且新旧路径一一对应时合并。复杂合流、歧义或计数不符保留原站补查。讨论和关联 Issue 独立翻页。
+- 按实际请求与响应点数核账。10 件一批时，增加两个清单且仍取 8 个评审线程，首屏实测 2 点。限制为 6 个线程后，后续线程由原有分页补齐。按同一授权主体汇总[GitHub 额度](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api)，多机不能直接相加凭据额度。
+
+### 优化前对照
+
+**大仓连续采集。** [六仓各 100 个 PR](项目进度.md#大仓连续采集与产能复核)，详情前检查 0 件，详情后具备条件并检查 37 件，两阶段提前退出均为 0。223 请求 223 点，其中首屏 60 点、Git 还原后补查提交和文件 135 点、文件续页 4 点、讨论续页 24 点。实际 49 条入包，4.55 点/条。135 次补查包括 111 次提交数不符、22 次文件数不符、1 次差异计算失败和 1 次提交数异常。22 次文件数不符中，Git 多出的路径数都正好等于平台标注的重命名数。需核对完整映射再评估可省点数。
+
+大仓的 PR 也有冷拉成本。6 个整仓均未领取，仍接收 2,628.67 MiB Git pack。最大仓首次 1,800 秒超时，延长单次时限人工重取同样 6 个提交成功。成功包中至少 99.02% 的字节属于图片。后续对照见上方按需取件记录。[部分克隆](https://git-scm.com/docs/partial-clone)会按需拉取缺失对象。无网实测，仅存 tree 时可列路径和对象号，`ls-tree -l` 缺少 blob 时大小显示 `BAD`。
+
+**收紧后真网复测。** [两轮新仓](项目进度.md#新仓分组压测与同批原件复核)各 100 条 PR，严格预筛均未提前跳过。新分组试验首屏 10 次 10 点，合并提交与文件首屏回退 5 点，讨论续页 3 点，另 10 个整仓 2 点。合计 20 点、机审入选 3 条，独立批配比未通过。历史 72 点包含 18 点重领，差额不全由查询调整产生。配置和计账见[运行手册](运行手册.md#极简双阶段挖掘与采集端本地-git-预筛配置)。
 
 ## 早期实测和架构提案
 
@@ -77,7 +98,7 @@
 | 模块 | 实现要点 | 兼容与安全边界 |
 | --- | --- | --- |
 | 令牌池与成本计量（[`github_auth.py`](../datacollect/github_auth.py)、[`http_client.py`](../datacollect/http_client.py)） | 支持单 `DATACOLLECT_GITHUB_TOKEN` 与多条目 `DATACOLLECT_GITHUB_TOKENS_FILE`（PAT / GitHub App RS256 JWT，基于已装 `cryptography` 签发并缓存安装令牌）。按剩余额度选令牌，暴露 `token_stats()` | 状态文件 `graphql.<hash>.json` 仅存额度与冷却时间，绝不落明文密钥；401/普通 403 权限拒绝不轮换；全部冷却时抛 `HostDeferred` |
-| PR 详情瘦身与本地 Git 还原（[`github_native.py`](../datacollect/github_native.py)、[`git_material.py`](../datacollect/git_material.py)） | `DATACOLLECT_PR_SLIM=1` 省略 `commits`/`files` 节点列表及猜测性 `timelineItems`/`comments`，改调 `reconstruct_pr()` 只取 base 和 head 还原，严格核对数量，避免额外请求未使用的 merge 对象；不一致抛 `ReconstructionMismatch` 自动单 PR 回退 GraphQL 分页 | 同仓 `REPO` 元数据缓存（TTL 默认 24h，`repository_id` 匹配时用 `REPO_LIGHT`）仅保存仓字段，不缓存 PR 列表，命中不刷新核验时间；PR 详情仍逐件取回和核对。盘点 502/504 降级标记 `lightweight_page=True` |
+| PR 详情瘦身与本地 Git 还原（[`github_native.py`](../datacollect/github_native.py)、[`git_material.py`](../datacollect/git_material.py)） | `DATACOLLECT_PR_SLIM=1` 先取最多 32 个提交和 32 个变更文件。两份清单完整时核验计数、唯一性和 HEAD，沿用平台顺序。缺页时尝试 Git 还原，无法核准则按单件补查。评审线程首屏至多 6 个，其余完整翻页 | 同仓 `REPO` 元数据缓存（TTL 默认 24h，`repository_id` 匹配时用 `REPO_LIGHT`）仅保存仓字段，不缓存 PR 列表，命中不刷新核验时间；PR 详情仍逐件取回和核对。盘点 502/504 降级标记 `lightweight_page=True` |
 | Repo 零 GraphQL 路径（[`discover_github.py`](../scripts/discover_github.py)、[`git_material.py`](../datacollect/git_material.py)） | `--line repo --zero-api` 用 `git ls-remote --symref` 固定默认分支 HEAD（`graphql_cost=0`）；`DATACOLLECT_REPO_TRANSPORT=codeload` 流式读取 `tar.gz` 并校尺寸上限、根前缀、符号链接与根许可 | 根构建清单 `Cargo.toml`/`pyproject.toml`/`package.json` 辅助本地领域推断；默认保留 `git` 传输 |
 | 生态离线目录（[`catalog_projects.py`](../scripts/catalog_projects.py)） | 除 Debian、Homebrew 外新增 `crates.io`、`PyPI`、`Go` 模块索引、`npm` JSON/NDJSON 解析与禁收词过滤 | 仅产出候选仓线索，实际来源与许可仍以固定提交原件为准 |
 
@@ -92,13 +113,13 @@
 
 两份清单首列均为 `project`（`owner/repo`）。同一仓可以推荐给两条线。清单中的历史 PR 号、推荐理由和许可提示只供选仓参考。单机入口分别用 `--repo-projects-file`、`--pr-projects-file` 接收清单，各线独立盘点；清单不直接交给取件进程。可选[六机分工](系统分析与设计.md#仓库发现与六机分工)由 1 号机分线盘点并登记，2～6 号机从共享队列按仓取件，共享 MySQL 与 OSS。两线共用全局判重与质量检查。采用云端扩展后，Mac 离线时服务器仍可处理已登记任务。
 
-**下一轮如何选仓。** 建议每天分线查看[按仓产出](运行手册.md#按仓和按页安排取件)，每周补充覆盖不足的语言和领域。对照已处理数、达长数、内部回读数、待核原因及实际扣点。`daily_status.py --project-yield repo|pr` 在同一 CSV 增加 `status_counts`、`reason_counts`、`machine_reason_counts`、`machine_selected_languages` 四列 JSON，分别汇总候选状态、已记录原因类别、当前正文最新机筛原因及机审入选样本的主语言分布；不导出异常和审核证据原文。详情费用另加盘点费用，缺测单列。优先继续盘点有稳定产出的仓，反复遇到同类许可或署名问题时先核已有原件，保留新仓抽样。该节奏尚未启用。受控小试用 `--pr-per-project N --pages 1 --prioritize`（N 为 1～100）将每仓限制为首屏预筛和排序后的最多 N 条，抽查件计入上限；选择范围先固定，去重或登记失败后不补位。不保存完整盘点游标，不声明整仓盘点完成。普通模式的排序和单批大小仍不限制每仓总取件数。
+**下一轮如何选仓。** 建议每天分线查看[按仓产出](运行手册.md#按仓和按页安排取件)，按实际净产出安排新仓探索，语言比例只在出包时处理。对照已处理数、达长数、内部回读数、待核原因及实际扣点。`daily_status.py --project-yield repo|pr` 在同一 CSV 增加 `status_counts`、`reason_counts`、`machine_reason_counts`、`machine_selected_languages` 四列 JSON，分别汇总候选状态、已记录原因类别、当前正文最新机筛原因及机审入选样本的主语言分布；不导出异常和审核证据原文。详情费用另加盘点费用，缺测单列。优先继续盘点有稳定产出的仓，反复遇到同类许可或署名问题时先核已有原件，保留新仓抽样。该节奏尚未启用。受控小试用 `--pr-per-project N --pages 1 --prioritize`（N 为 1～100）将每仓限制为首屏预筛和排序后的最多 N 条，抽查件计入上限；选择范围先固定，去重或登记失败后不补位。不保存完整盘点游标，不声明整仓盘点完成。普通模式的排序和单批大小仍不限制每仓总取件数。
 
-[本轮真实漏斗](项目进度.md#正式格式试跑与漏斗)按 8 仓首屏 800 条、预估过短 234 条、可选 566 条、实际选取 40 条 PR 分列。限额分支累计首屏预筛原因，抽查仅计实际选取项。因限额未选的 526 条可继续盘点。后续选仓先看实际机审入选语言与待核原因，再看变更模块，避免同一末态文件过度集中。
+[本轮真实漏斗](项目进度.md#正式格式试跑与漏斗)按 8 仓首屏 800 条、预估过短 234 条、可选 566 条、实际选取 40 条 PR 分列。限额分支累计首屏预筛原因，抽查仅计实际选取项。因限额未选的 526 条可继续盘点。后续选仓先看实际入选、待核原因与变更模块，同仓异号的高重合单列披露。
 
 ## 补充要求对选仓和取件的影响
 
-**2026-12-21 需求复核。** 两线、单仓和组织不设比例。选仓可优先补充低覆盖语言与领域，不因某仓样本多就直接拒收。80% 在最终交付批按样本条数判断。仓库主语言只能辅助推荐，不能替代实际纳入文件的主语言。GH Archive、Debian 和 Homebrew 可发现同一个 GitHub 项目，不能将这些入口计为多个正文来源。
+**2026-12-21 需求复核。** 两线、单仓和组织不设比例。按可复核的产出安排选仓，不因某仓样本多就直接拒收。语言比例只在出包时控制，80% 以最终纳入的样本及其实际主语言复算。GH Archive、Debian 和 Homebrew 可发现同一个 GitHub 项目，不能将这些入口计为多个正文来源。
 
 | 环节 | 当前代码与建议 |
 | --- | --- |

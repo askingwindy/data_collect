@@ -20,6 +20,31 @@ def _object(value):
     raise ValueError('Expected an event object')
 
 
+def _pull_counts(pr, event):
+    # Preserve each API's real count semantics; list lengths are not totals.
+    counts = {key: pr[key] for key in ('commits', 'changed_files', 'changedFiles', 'comments',
+                                      'review_comments', 'additions', 'deletions')
+              if type(pr.get(key)) is int and pr[key] >= 0}
+    if isinstance(pr.get('body'), str):
+        try:
+            counts['body_bytes'] = len(pr['body'].encode('utf-8'))
+        except UnicodeEncodeError:
+            pass  # Malformed text cannot prove a byte count, but the lead survives.
+    for key in ('commits', 'files', 'comments', 'reviews', 'reviewThreads', 'closingIssuesReferences'):
+        connection = pr.get(key)
+        if (isinstance(connection, dict) and type(connection.get('totalCount')) is int
+                and connection['totalCount'] >= 0):
+            counts[key] = connection['totalCount']
+    if counts:
+        # Merge-time archive evidence is historical, even if the body/count is zero.
+        counts['source'] = 'gharchive'
+        if isinstance(event.get('created_at'), str):
+            counts['observed_at'] = event['created_at']
+        if isinstance(pr.get('updated_at'), str):
+            counts['updated_at'] = pr['updated_at']
+    return counts
+
+
 def _lead(event, counts, whitelist=None, filter_invalid=False, pr_meta=None):
     kind = event.get('type')
     if kind not in ('PullRequestEvent', 'PushEvent', 'CreateEvent', 'ReleaseEvent'):
@@ -86,11 +111,8 @@ def _lead(event, counts, whitelist=None, filter_invalid=False, pr_meta=None):
         head_ref = pr.get('head')
         head_sha = head_ref.get('sha') if isinstance(head_ref, dict) else None
         info = {}
-        # Preserve REST field names. Inline comments do not count reviews,
-        # threads or linked issues. Missing values must stay unknown.
-        measures = {key: pr[key] for key in ('commits', 'changed_files', 'comments', 'review_comments',
-                                             'additions', 'deletions')
-                    if type(pr.get(key)) is int and pr[key] >= 0}
+        # REST review_comments never substitutes for complete review/thread/issue counts.
+        measures = _pull_counts(pr, event)
         if measures:
             info['pull_counts'] = measures
         if (isinstance(base_sha, str) and SHA.fullmatch(base_sha)

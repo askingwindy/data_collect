@@ -16,6 +16,10 @@ from .text_review import text_issues
 class QualityHoldError(ValueError):
     """This object needs a documented resolution and a fresh independent review."""
 
+    def __init__(self, message, *, reason_code='quality_hold'):
+        super().__init__(message)
+        self.reason_code = reason_code
+
 
 @dataclass(frozen=True)
 class CheckedSource:
@@ -154,6 +158,12 @@ def verify_proof(store, row):
     """Verify a pre-screen proof object when one was retained for this text."""
     location = row.get('proof_location')
     if not location:
+        note = decode(row.get('processing_note') or '{}')
+        metrics = (note.get('stage_metrics') or {}) if isinstance(note, dict) else {}
+        if (row.get('proof_sha256') is not None or row.get('status') == 'passed'
+                or row.get('reason_code') == 'machine_screen_passed' or 'pre_screen_s' in metrics
+                or row.get('reason') == 'Selected after dedup and machine screen'):
+            raise QualityHoldError('Missing required machine screen proof', reason_code='machine_proof_missing')
         return None
     data = store.objects.read(location)
     if sha256(data).digest() != row['proof_sha256']:
@@ -162,9 +172,16 @@ def verify_proof(store, row):
         proof = json.loads(data)
     except (ValueError, TypeError) as exc:
         raise ValueError('Stored proof is not valid JSON') from exc
-    if bool(proof.get('passed')) != (row.get('content_status') in ('pending_dedup', 'selected')):
-        # A pending human-review row may not carry a passed proof; this is checked by callers.
-        pass
+    if not isinstance(proof, dict) or proof.get('passed') is not True:
+        raise QualityHoldError('Stored machine screen did not pass', reason_code='machine_proof_not_passed')
+    boundary = decode(row.get('boundary_note') or '{}')
+    expected = dict(item_id=row['item_id'], text_sha256=row['text_sha256'].hex(),
+                    token_count=row['token_count'], rights_url=row['rights_url'],
+                    rights_sha256=boundary.get('rights_sha256'), raw_sha256=boundary.get('raw_sha256'))
+    if (type(proof.get('item_id')) is not int
+            or any(proof.get(key) != value or value is None for key, value in expected.items())):
+        raise QualityHoldError('Stored machine screen belongs to different source, body or licence',
+                               reason_code='machine_proof_binding_mismatch')
     return proof
 
 
@@ -247,11 +264,14 @@ def finalize_text(store, text_id):
     row = row[0]
     if row.get('text_id') != text_id or row.get('status') != 'passed':
         return dict(text_id=text_id, status='ineligible')
+    if not row.get('proof_location'):
+        return dict(text_id=text_id, status='blocked', reasons=['machine_proof_missing'])
     try:
         checked = checked_source(store, row, None)
         validate_sample(sample(row, checked.text))
-    except (ValueError, OSError):
-        return dict(text_id=text_id, status='blocked')
+    except (ValueError, OSError) as exc:
+        return dict(text_id=text_id, status='blocked', error=type(exc).__name__,
+                    reasons=[getattr(exc, 'reason_code', 'source_validation_failed')])
     with transaction(store):
         current = store.query('SELECT * FROM data_text WHERE text_id=%s FOR UPDATE', (text_id,))[0]
         if (current['content_status'] != 'pending_dedup' or current['dedup_state'] != 'checked'
@@ -260,6 +280,8 @@ def finalize_text(store, text_id):
         store.execute("UPDATE data_text SET content_status='selected' WHERE text_id=%s "
                       "AND content_status='pending_dedup'", (text_id,))
         store.execute("UPDATE data_candidate SET status='selected', reason='Selected after dedup and machine screen' WHERE item_id=%s", (winner,))
+        if row['kind'] == 'pr':
+            store.refresh_repo_priority([row['source_id']])
     return dict(text_id=text_id, item_id=winner, status='selected')
 
 
@@ -294,11 +316,15 @@ def record_quality(store, item_id, decision, reviewer, basis, counter=None, *, r
             store.execute("UPDATE data_text SET content_status='selected',winner_item_id=%s "
                           "WHERE text_id=%s", (item_id, text_id))
             store.execute("UPDATE data_candidate SET status='selected' WHERE item_id=%s", (item_id,))
+            if row['kind'] == 'pr':
+                store.refresh_repo_priority([row['source_id']])
             event = store.event(item_id, 'selection', 'selected', 'Explicit quality pass')
         return dict(review_id=event, selected_item_id=item_id, requires_delivery_correction=False)
     with transaction(store):
         text = store.query('SELECT * FROM data_text WHERE text_id=%s FOR UPDATE', (text_id,))[0]
         store.execute("UPDATE data_candidate SET status='quality_rejected' WHERE item_id=%s", (item_id,))
+        if row['kind'] == 'pr':
+            store.refresh_repo_priority([row['source_id']])
         correction = False
         if text.get('batch_id') is not None:
             store.execute("UPDATE output_delivery_batch SET status='correction_required',reason=%s "

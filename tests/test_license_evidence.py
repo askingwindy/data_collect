@@ -1,15 +1,18 @@
 """Local license evidence only. No Git cache or network is required."""
 from pathlib import Path
 import copy
+import json
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
 from datacollect.git_material import GitObjects
 from datacollect.machine_checks import _blob, _dual_license, _family, _scope
 from datacollect.repository_licenses import Grant, GRANTS, LICENSE_SOURCE, evaluate_spdx
-from tests.assembly_fixtures import material
+from tests.assembly_fixtures import material, row_for
+from datacollect.assembly import build
 from tests.test_machine_checks import CODE, MIT, PIN, evaluate
 
 
@@ -46,11 +49,82 @@ class LicenseEvidenceTests(unittest.TestCase):
         self.assertIn('license_conflict', evaluate(rights=terms, witness='COPYING', extra_licenses=[root, child],
                       extra_files=[dict(path='src/Cargo.toml', text='[package]\nlicense="GPL-2.0-only"\n')])['reasons'])
 
+    @patch('datacollect.machine_checks.scan_component', return_value=dict(status='defer', reason='unknown'))
+    def test_apache_without_extra_attribution_keeps_notice_and_license_boundaries(self, scan):
+        apache = (Path(__file__).parent / 'fixtures/licenses/Apache-2.0.txt').read_bytes()
+        self.assertEqual(_family(apache), 'Apache-2.0')
+        for kind in ('repo', 'pr'):
+            result = evaluate(rights=apache, kind=kind)
+            self.assertTrue(result['passed'], result)
+            self.assertFalse(result['metrics']['apache_attribution']['independent_copyright'])
+        notice = dict(path='src/NOTICE', text='Copyright 2025 Example Project')
+        self.assertTrue(evaluate(rights=apache, extra_licenses=[notice])['passed'])
+        missing = evaluate(rights=apache, proof_updates={'license_paths': ['LICENSE', 'src/NOTICE']})
+        self.assertIn('additional_license_review', missing['reasons'])
+        for value in (None, '', '   ', 'Copyright [yyyy] [name of copyright owner]',
+                      'Copyright 2025 Example Project\nAdditional terms apply.'):
+            result = evaluate(rights=apache, extra_licenses=[dict(notice, text=value)])
+            self.assertIn('additional_license_review', result['reasons'], result)
+        changed_blob = evaluate(rights=apache, extra_licenses=[dict(notice, blob='f' * 40)])
+        self.assertIn('additional_license_review', changed_blob['reasons'])
+        for body, reason in [('# No AI training\n', 'no_training_clause'),
+                             ('# SPDX-License-Identifier: GPL-3.0-only\n', 'license_conflict'),
+                             ('# Copied from https://github.com/other/library/blob/main/code.py\n',
+                              'unconfirmed_origin_or_third_party')]:
+            self.assertIn(reason, evaluate(rights=apache, text=CODE + body)['reasons'])
+        source = '# Copyright 2025 Example Person <holder@example.org>\n' + CODE
+        data = material('repo', text=source)
+        cleaned, note = build(row_for(data), json.dumps(data).encode())
+        self.assertIn('Copyright 2025 Example Person', cleaned)
+        self.assertNotIn('holder@example.org', cleaned)
+        self.assertTrue(evaluate(rights=apache, text=source)['passed'])
+
     def test_copied_foreign_symbol_needs_its_own_evidence(self):
         code = 'use widget::{Tool, Other};\n// Copied from Tool::render().\nfn render() {}\n'
         res = evaluate(key='src/output.rs', text=code)
         self.assertIn('unconfirmed_origin_or_third_party', res['reasons'])
         self.assertTrue(evaluate(key='src/output.rs', text=code.replace('widget::', 'crate::'))['passed'])
+
+    @patch('datacollect.machine_checks.scan_component', return_value=dict(status='defer', reason='unknown'))
+    def test_complete_apache_source_notice_allows_folding_but_not_extra_terms(self, scan):
+        apache = (Path(__file__).parent / 'fixtures/licenses/Apache-2.0.txt').read_bytes()
+        start = 'Licensed under the Apache License, Version 2.0 (the "License");'
+        notice = start + apache.decode().rsplit(start, 1)[1]
+        words = ' '.join(notice.split())
+        java = 'public final class Fixture {\n' + ''.join(
+            f'  public int compute{i}(int value) {{ return value + {i}; }}\n' for i in range(30)) + '}\n'
+
+        def source(body):
+            return '/*\n * ' + '\n * '.join(body.splitlines()) + '\n */\n' + java
+
+        for body in (words, textwrap.fill(words, 88), textwrap.fill(words, 57),
+                     textwrap.fill(words.replace('http://', 'https://'), 88),
+                     'Copyright 2025 Example Project\n' + textwrap.fill(words, 88)):
+            with self.subTest(body=body[:80]):
+                result = evaluate(rights=apache, key='src/Fixture.java', text=source(body))
+                self.assertTrue(result['passed'], result)
+        scan.assert_not_called()
+
+        # An intact standard paragraph is no waiver for adjacent text, whether
+        # in the same comment or a later, independent declaration.
+        for extra in ('Non-commercial use only.', 'Licensed under the MIT License.',
+                      'Permission is hereby granted to use only with written approval.',
+                      'No AI training.', 'License: LicenseRef-Unknown',
+                      'Additional license terms apply.'):
+            with self.subTest(extra=extra):
+                result = evaluate(rights=apache, key='src/Fixture.java', text=source(words + '\n' + extra))
+                self.assertFalse(result['passed'], result)
+        for body in (words + ' License: LicenseRef-Unknown',
+                     words.rsplit(' See the License', 1)[0],
+                     words.replace('except in compliance', 'without compliance'),
+                     words.replace('LICENSE-2.0', 'LICENSE-2.1')):
+            with self.subTest(incomplete_or_changed=body[-100:]):
+                self.assertFalse(evaluate(rights=apache, key='src/Fixture.java', text=source(body))['passed'])
+        for extra in ('License: LicenseRef-Unknown', 'SPDX-License-Identifier: GPL-3.0-only', 'No AI training.'):
+            result = evaluate(rights=apache, key='src/Fixture.java',
+                              text=source(words) + '/* ' + extra + ' */\n')
+            self.assertFalse(result['passed'], result)
+        self.assertFalse(evaluate(rights=MIT, key='src/Fixture.java', text=source(words))['passed'])
 
     def test_explicit_root_choices_and_independent_prohibitions(self):
         self.assertTrue(evaluate(rights=b'MIT OR SSPL-1.0')['passed'])
@@ -127,6 +201,47 @@ class LicenseEvidenceTests(unittest.TestCase):
         self.assertEqual(result['metrics']['component_templates']['src/LICENSE']['expression'], 'MIT')
         root_scan.assert_not_called()
         component_scan.assert_not_called()
+
+    @patch('datacollect.machine_checks.scan_license', return_value=dict(status='defer', reason='unknown'))
+    def test_mit_institutional_parentheses_are_names_not_additional_terms(self, scan):
+        for holder in (b'Crown Copyright (Ministry of Justice)',
+                       b'Example Project (Example Research Foundation)',
+                       b'Example Project (Department of Public Works)'):
+            rights = MIT.replace(b'Example Project', holder)
+            self.assertEqual(_family(rights), 'MIT')
+            result = evaluate(rights=rights)
+            self.assertTrue(result['passed'], result)
+        scan.assert_not_called()
+        restricted = (
+            b'Example Project (Ministry of Justice Internal Use Only)',
+            b'Example Project (Ministry of Justice Additional Terms)',
+            b'Example Project (Ministry of Justice Has Exclusive Rights)',
+            b'Example Project (Ministry of Justice Owns Everything)',
+            b'Example Project (Ministry of Justice Is Supreme)',
+            b'Example Project (Keeps It Private Foundation)',
+            b'Example Project (Ministry of Justice Additional Obligations)',
+            b'Example Project (Ministry of Justice Legal Purposes)',
+            b'Example Project (Ministry of Justice Requires Payment)',
+            b'Example Project (Ministry of Justice No AI Training)',
+            b'Example Project (Ministry of Justice All Rights Reserved)',
+            b'Example Project (Ministry of Justice This Statement Applies)',
+            b'Example Project (ministry of justice)',
+            b'Example Project (Another Person Name)',
+            b'Example Project (Ministry of Justice. Extra Terms)',
+            b'Example Project (Ministry of Justice) No Redistribution',
+            b'Example Project (Ministry of Justice) Additional Terms Apply',
+            b'Example Project (Ministry of Justice (Research))',
+        )
+        for holder in restricted:
+            rights = MIT.replace(b'Example Project', holder)
+            self.assertIsNone(_family(rights), holder)
+            self.assertFalse(evaluate(rights=rights)['passed'], holder)
+        valid = MIT.replace(b'Example Project', b'Example Project (Ministry of Justice)')
+        for rights in (valid.replace(b'free of charge', b'for a fee'),
+                       valid.replace(b'without restriction', b'for internal use only'),
+                       valid + b'\nNo AI training', valid + b'\nAdditional terms apply.'):
+            self.assertIsNone(_family(rights))
+            self.assertFalse(evaluate(rights=rights)['passed'])
 
     @patch('datacollect.machine_checks.scan_license', return_value=dict(status='defer', reason='unknown'))
     def test_attribution_changes_cannot_hide_extra_or_modified_terms(self, scan):
@@ -282,7 +397,8 @@ class LicenseEvidenceTests(unittest.TestCase):
             self.assertNotIn(path, result['license_attachments'])
             apache = (Path(__file__).parent / 'fixtures/licenses/Apache-2.0.txt').read_bytes()
             result = evaluate(rights=apache, extra_licenses=[dict(path=path, text=source)])
-            self.assertEqual(result['reasons'], ['attribution_missing'])
+            self.assertTrue(result['passed'], result)
+            self.assertFalse(result['metrics']['apache_attribution']['independent_copyright'])
             for item in (dict(path=path, text=source+'Other terms'), dict(path='src/LICENSE', text=source)):
                 self.assertIn('additional_license_review', evaluate(extra_licenses=[item])['reasons'])
         mixed = evaluate(rights=MIT+b'\n'+MIT)

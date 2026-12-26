@@ -27,7 +27,9 @@ class IndependentAuditTests(unittest.TestCase):
             ids, positions, identities = [], [], []
             list(records([path], ids, {}, {}, positions, identities))
             hits, report = _all_pairs(positions, identities, ids, set(), 2)
-            self.assertEqual(hits, {(0, 2)})
+            self.assertEqual(hits, set())
+            self.assertEqual(report['cross_line_observation_hits'], 1)
+            self.assertEqual(report['automatic_duplicate_hits'], 0)
             self.assertEqual(report['missed_by_minhash'], 1)
             self.assertEqual(report['exempt_threshold_hits'], 1)
             self.assertEqual(report['exempt_involved'], 2)
@@ -180,7 +182,7 @@ class IndependentAuditTests(unittest.TestCase):
             for folder in (a,b):
                 folder.mkdir()
                 (folder / ('part-1.jsonl' if folder == a else '原生代码长文_00002.jsonl')).touch()
-            report = dict(residual=dict(extra_rate=.01), invalid=True)
+            report = dict(exact_rate=.01, residual=dict(extra_rate=.01), invalid=True)
             with patch('scripts.verify_delivery_datatrove.verify', return_value=report) as verify:
                 code = main([str(a),str(out),'--also',str(a),'--also',str(b)])
             self.assertEqual(code, 1)

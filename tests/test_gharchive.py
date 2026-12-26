@@ -11,6 +11,7 @@ from unittest.mock import patch
 from pymysql import err
 
 from datacollect.github_native import candidate
+from datacollect.gharchive import scan_hour, pr_rows
 from datacollect.pipeline import manifest
 from scripts import discover_gharchive as discovery
 from scripts.discover_github import projects
@@ -62,6 +63,57 @@ class ArchiveTests(unittest.TestCase):
                          ['fresh/repo', 'org/repo', 'z/repo'])
         self.db.register_group.assert_not_called()
         self.opener.assert_not_called()
+
+    def test_registration_retains_utf8_body_counts_and_historical_time_without_archive_text(self):
+        body = '技术说明\n'
+        item = event(42, body=body, comments=0, review_comments=0, commits=2, changed_files=3,
+                     additions=20, deletions=1, updated_at='2025-01-02T03:00:00Z',
+                     base=dict(sha='a' * 40), head=dict(sha='b' * 40))
+        item['created_at'] = '2025-01-02T04:00:00Z'
+        (self.root / '2025-01-02-4.json.gz').write_bytes(archive(item))
+        self.db.register_group.return_value = [42]
+        self.invoke(self.args + ['--register'])
+        rows = self.db.register_group.call_args.args[0]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row['_pull_counts'], dict(body_bytes=len(body.encode('utf-8')), comments=0,
+            review_comments=0, commits=2, changed_files=3, additions=20, deletions=1,
+            source='gharchive', observed_at=item['created_at'], updated_at=item['payload']['pull_request']['updated_at']))
+        self.assertEqual((row['_base_sha'], row['_head_sha']), ('a' * 40, 'b' * 40))
+        for key in ('reviews', 'reviewThreads', 'closingIssuesReferences'):
+            self.assertNotIn(key, row['_pull_counts'])
+        self.assertNotIn(body, json.dumps(row, ensure_ascii=False))
+        self.opener.assert_not_called()
+
+    def test_only_explicit_body_strings_and_connection_totals_supply_discussion_evidence(self):
+        items = [event(1, body='', reviews=dict(totalCount=0), reviewThreads=dict(totalCount=2),
+                       closingIssuesReferences=dict(totalCount=1), comments=dict(totalCount=3),
+                       commits=dict(totalCount=4), files=dict(totalCount=5), changedFiles=6),
+                 event(2, body=None, reviews=[], reviewThreads=dict(nodes=[]), closingIssuesReferences=0,
+                       review_comments=0),
+                 event(3, body=False, comments=True, review_comments=-1, reviews=dict(totalCount=True),
+                       reviewThreads=dict(totalCount=-1), closingIssuesReferences=dict(totalCount='0')),
+                 event(4, body=7), event(5), event(6, body='\ud800')]
+        meta = {}
+        _, pulls, _ = scan_hour(io.BytesIO(archive(*items)), lambda *a: self.fail(a), pr_meta=meta)
+        rows = {r['native_key']: r for r in pr_rows(pulls, meta)}
+        self.assertEqual(rows['pull/1']['_pull_counts'], dict(body_bytes=0, reviews=0, reviewThreads=2,
+            closingIssuesReferences=1, comments=3, commits=4, files=5, changedFiles=6, source='gharchive'))
+        self.assertEqual(rows['pull/2']['_pull_counts'], dict(review_comments=0, source='gharchive'))
+        for number in range(3, 7):
+            self.assertNotIn('_pull_counts', rows[f'pull/{number}'])
+        self.assertEqual(len(rows), 6)
+
+    def test_duplicate_events_do_not_merge_discussion_snapshots_from_different_times(self):
+        first = event(1, body='', reviews=dict(totalCount=0))
+        first['created_at'] = '2025-01-02T03:00:00Z'
+        second = event(1, comments=2)
+        second['created_at'] = '2025-01-02T04:00:00Z'
+        meta = {}
+        _, pulls, counts = scan_hour(io.BytesIO(archive(first, second)), lambda *a: self.fail(a), pr_meta=meta)
+        row = next(pr_rows(pulls, meta))
+        self.assertEqual(counts['duplicates'], 1)
+        self.assertEqual(row['_pull_counts'], dict(comments=2, source='gharchive', observed_at=second['created_at']))
 
     def test_incomplete_gzip_never_publishes_valid_peers_survive_bad_records_and_retry_only_holes(self):
         first = self.root / '2026-01-01-23.json.gz'

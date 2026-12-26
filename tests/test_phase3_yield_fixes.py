@@ -123,19 +123,21 @@ class SourceFilterGeneratedAlignmentTests(unittest.TestCase):
 
 
 class _FakeStore(Store):
-    def __init__(self, *, queued=1, finished=0, yielded=0, rows=None):
+    def __init__(self, *, queued=1, finished=0, yielded=0, passed=0, pending=0, rows=None):
         self.queued = queued
         self.finished = finished
         self.yielded = yielded
+        self.passed, self.pending = passed, pending
         self.rows = rows or []
         self.executed = []
 
     def query(self, sql, args=()):
-        if 'COUNT(*) AS queued' in sql:
+        if 'AS queued' in sql:
             return [{'queued': self.queued, 'ready_at': '2026-12-25 00:00:00'}]
         if 'COUNT(*) AS finished' in sql and 'GROUP BY' not in sql:
-            return [{'finished': self.finished, 'yielded': self.yielded}]
-        if 'GROUP BY c.source_id' in sql:
+            return [{'finished': self.finished, 'yielded': self.yielded,
+                     'passed': self.passed, 'pending': self.pending}]
+        if 'SELECT source_id FROM data_source_registry' in sql:
             return list(self.rows)
         raise AssertionError(f'Unexpected query: {sql}')
 
@@ -153,11 +155,12 @@ class SourceYieldDeprioritizationTests(unittest.TestCase):
         self.assertNotIn('TIMESTAMPADD', store.executed[0][0])
 
     def test_refresh_source_deprioritizes_zero_yield_when_enabled(self):
-        store = _FakeStore(queued=2, finished=8, yielded=0)
+        store = _FakeStore(queued=2, finished=20, yielded=0)
         with patch.dict(os.environ, {'DATACOLLECT_SOURCE_YIELD_FEEDBACK': '1'}):
             store._refresh_source(42)
         self.assertEqual(len(store.executed), 1)
-        self.assertIn('TIMESTAMPADD(SECOND,3600,NOW(6))', store.executed[0][0])
+        self.assertIn('pr_queue_at=%s,repo_queue_at=%s,pr_refill_at=CASE', store.executed[0][0])
+        self.assertEqual(store.executed[0][1][:2], ('active', '2026-12-25 00:00:00'))
 
     def test_refresh_source_keeps_active_when_yield_positive(self):
         store = _FakeStore(queued=2, finished=12, yielded=1)
@@ -167,7 +170,7 @@ class SourceYieldDeprioritizationTests(unittest.TestCase):
         self.assertNotIn('TIMESTAMPADD', store.executed[0][0])
 
     def test_deprioritize_low_yield_sources_helper(self):
-        store = _FakeStore(rows=[{'source_id': 7, 'finished': 10, 'yielded': 0}])
+        store = _FakeStore(finished=20, yielded=0, rows=[{'source_id': 7}])
         ids = store.deprioritize_low_yield_sources(min_finished=8, delay_seconds=1800)
         self.assertEqual(ids, [7])
         self.assertEqual(len(store.executed), 1)

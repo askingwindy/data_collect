@@ -2,6 +2,7 @@
 import ast
 import html
 import re
+from itertools import chain
 from pathlib import PurePosixPath
 from urllib.parse import parse_qsl, quote
 
@@ -22,20 +23,32 @@ _EXTENSIONS = {
     'Assembly': 'asm s inc', 'CUDA': 'cu cuh', 'Kotlin': 'kt kts', 'Swift': 'swift',
     'JavaScript': 'js jsx mjs cjs', 'TypeScript': 'ts tsx mts cts', 'CSS': 'css scss less',
     'SQL': 'sql ddl psql', 'Ruby': 'rb', 'Perl': 'pl pm', 'Lua': 'lua', 'PHP': 'php',
-    'Shell': 'sh bash zsh', 'PowerShell': 'ps1 psm1', 'R': 'r', 'Julia': 'jl',
-    'Dart': 'dart', 'Elixir': 'ex exs', 'Erlang': 'erl hrl', 'Clojure': 'clj cljs',
-    'Haskell': 'hs', 'Fortran': 'f f90 f95', 'OCaml': 'ml mli', 'Zig': 'zig',
+    'Shell': 'sh bash zsh bats', 'PowerShell': 'ps1 psm1', 'R': 'r', 'Julia': 'jl',
+    'Dart': 'dart', 'Elixir': 'ex exs', 'Erlang': 'erl hrl', 'Clojure': 'clj cljc', 'ClojureScript': 'cljs',
+    'Haskell': 'hs lhs', 'Fortran': 'f for f77 f90 f95 f03 f08', 'OCaml': 'ml mli', 'Zig': 'zig',
+    'Groovy': 'groovy gvy gy gsh gradle', 'Ada': 'adb ads ada', 'Solidity': 'sol',
+    'F#': 'fs fsi fsx', 'Nim': 'nim nims', 'Crystal': 'cr', 'D': 'd di',
+    'Racket': 'rkt rktl', 'Scheme': 'scm ss', 'Common Lisp': 'lisp lsp cl',
+    'Emacs Lisp': 'el', 'Elm': 'elm', 'PureScript': 'purs', 'Gleam': 'gleam',
+    'Move': 'move', 'Haxe': 'hx', 'VHDL': 'vhd vhdl', 'Verilog': 'sv svh vh',
+    'Tcl': 'tcl', 'AWK': 'awk', 'Fish': 'fish', 'Nix': 'nix', 'Dhall': 'dhall',
+    'QML': 'qml', 'Pascal': 'pas pp', 'COBOL': 'cob cbl', 'Ballerina': 'bal',
     'Vue': 'vue', 'Svelte': 'svelte', 'XML': 'xml xsl', 'JSON': 'json jsonc',
     'YAML': 'yml yaml', 'TOML': 'toml', 'CMake': 'cmake', 'Makefile': 'mk',
     'Markdown': 'md mdx markdown mdown', 'reStructuredText': 'rst', 'AsciiDoc': 'adoc asciidoc',
     'TeX': 'tex latex', 'Org': 'org', 'HTML': 'htm html xhtml', 'Jupyter Notebook': 'ipynb',
-    'Text': 'txt text man 1 2 3 4 5 6 7 8 9', 'Protocol Buffer': 'proto',
+    'Text': 'txt text man 1 2 3 4 5 6 7 8 9', 'Protocol Buffer': 'proto', 'Thrift': 'thrift', 'Arduino': 'ino',
+    'Astro': 'astro', 'Batchfile': 'bat cmd', 'DreamMaker': 'dm', 'Jac': 'jac',
+    'Go Module': 'mod', 'Autoconf': 'ac', 'M4': 'm4', 'Linker Script': 'ld',
+    'Terraform': 'tf', 'JSON Lines': 'jsonl', 'INI': 'ini cfg conf',
+    'CSV': 'csv', 'TSV': 'tsv', 'Gettext': 'po pot', 'MATLAB': 'matlab',
+    'Prolog': 'pro prolog', 'Rebol': 'reb r3',
 }
 SUFFIXES = {ext: lang for lang, exts in _EXTENSIONS.items() for ext in exts.split()}
 _NAMES = {'dockerfile': 'Dockerfile', 'makefile': 'Makefile', 'gnumakefile': 'Makefile',
-          'cmakelists.txt': 'CMake', 'authors': 'Text', 'contributors': 'Text', 'readme': 'Text', 'kconfig': 'Kconfig'}
+          'cmakelists.txt': 'CMake', 'jenkinsfile': 'Groovy', 'authors': 'Text', 'contributors': 'Text', 'readme': 'Text', 'kconfig': 'Kconfig'}
 LANGUAGES = set(_EXTENSIONS) | set(_NAMES.values()) | DOCUMENTS
-LANGUAGES.add('V')
+LANGUAGES.update({'V', 'Coq'})
 
 _VLANG_FN = re.compile(r'(?m)^\s*(?:pub\s+)?fn\s+[A-Za-z_]\w*\s*\(')
 
@@ -55,10 +68,23 @@ def language_for(path, text=None):
         return 'C++'
     name = name.lower()
     language = _NAMES.get(name) or SUFFIXES.get(PurePosixPath(name).suffix[1:])
-    if language is None and name.endswith('.v') and text is not None and _VLANG_FN.search(text):
-        # .v is also Verilog/Coq.  V code is characterized here by its fn
-        # declarations; a path-only lookup deliberately stays unclassified.
-        return 'V'
+    if text is not None:
+        suffix = PurePosixPath(name).suffix
+        if suffix == '.h' and re.search(r'\b(?:namespace|template|class)\b|\bstd::', text):
+            return 'C++'
+        if suffix == '.m':
+            return 'Objective-C' if re.search(r'#import\s*<|@(?:interface|implementation)\b', text) else 'MATLAB'
+        if suffix == '.pl' and re.search(r'(?m)^\s*(?::-|[a-z]\w*\([^\n]*\)\s*:-)', text):
+            return 'Prolog'
+        if suffix == '.r' and re.match(r'(?i)\s*rebol\s*\[', text):
+            return 'Rebol'
+    if language is None and name.endswith('.v') and text is not None:
+        if _VLANG_FN.search(text):
+            return 'V'
+        if re.search(r'(?m)^\s*(?:module|endmodule|always(?:_comb|_ff|_latch)?)\b', text):
+            return 'Verilog'
+        if re.search(r'(?m)^\s*(?:Theorem|Lemma|Definition|Inductive|Require|Proof)\b', text):
+            return 'Coq'
     return language
 
 
@@ -293,6 +319,7 @@ _SIGNER = re.compile(r'([a-z-]+-by|Author|Committer):[ \t]+([^<>\n]+?)\s*<([^<>\
 _COPYRIGHT_LINE = re.compile(r'(?i)\bcopyright\b|版权所有|SPDX-FileCopyrightText')
 _NAME_ANCHOR = re.compile(
     r'(?P<prefix>(?:^|[ \t#*/*<!-]+)(?:'
+    r'(?:@author|authored[ \t]+by|written[ \t]+by|created[ \t]+by|maintained[ \t]+by)[ \t]+|'
     r'(?:@?author|authored[ \t]+by|written[ \t]+by|created[ \t]+by|maintainer|reviewed[ \t]+by|'
     r'committed[ \t]+by|signed-off-by|co-authored-by|acked-by|reported-by|tested-by|'
     r'suggested-by|helped-by|committer)[ \t]*[:：][ \t]*|'
@@ -303,6 +330,12 @@ _NAME_ANCHOR = re.compile(
     r'(?=(?:[ \t]*(?:<|[(（,，。.;；!！:/]|$|\b(?:for|about|in|on|to|and|or)\b)))',
     re.I,
 )
+_AUTHOR_BYLINE = re.compile(
+    r'(?i)^(?P<prefix>[ \t#/*<!-]*(?:@?author[ \t]*:?[ \t]+|'
+    r'(?:authored|written|created|maintained|reviewed)[ \t]+by[ \t]*:?[ \t]+|'
+    r'(?:作者|编写者|维护者)[ \t]*[:：][ \t]*))'
+    r'(?P<name>[A-Za-z][A-Za-z0-9_.-]{1,38})'
+    r'(?=[ \t]*(?:$|<[^>]*>[ \t]*(?:\*/|-->)?$|\*/$|-->$))')
 _EN_NAME_STOPWORDS = frozenset("""
 example project fixture contributor contributors author authors maintainer maintainers team group
 community foundation company corp inc ltd llc gmbh google microsoft amazon meta apple facebook
@@ -368,7 +401,14 @@ def find_residual_author_names(value, *, code_language=None):
             name = m.group('name')
             if _is_person_name(name):
                 hits.append(name)
+        if (m := _AUTHOR_BYLINE.search(line)) and _personal_byline_login(m['name']):
+            hits.append(m['name'])
     return hits
+
+
+def _personal_byline_login(name):
+    return (name.lower() not in _EN_NAME_STOPWORDS
+            and not re.fullmatch(r'(?i)ANON_USER_[1-9]\d*|x+', name))
 _NOREPLY = re.compile(r'(?:[0-9]+\+)?([\w-]+(?:\[bot\])?)@users\.noreply\.github\.com', re.I)
 _PROFILE = r'https?://(?:www\.)?github\.com/([\w-]+)/?(?:[?#][^\s"\'<>)]*)?'
 _LINK = re.compile(r'\[([^\[\]]+)\]\(' + _PROFILE + r'\)|'
@@ -436,25 +476,131 @@ _IR_SYMBOL_LINE = re.compile(
 )
 _CODE_TOKEN_LANGUAGES = frozenset({
     'JavaScript', 'TypeScript', 'Python', 'Go', 'Rust', 'Java', 'Kotlin',
-    'C', 'C++', 'C#', 'Ruby', 'PHP', 'Shell',
+    'C', 'C++', 'C#', 'Ruby', 'PHP', 'Shell', 'Groovy',
 })
+_CYPRESS_ALIAS = re.compile(
+    r'''\bcy\.(?:get|wait)\([ \t]*(?P<quote>["'])(?P<handle>@[A-Za-z_][\w-]*)(?P=quote)[ \t]*(?:,|\))''')
 
 
-def _code_line_handles_benign(line, language, participants):
+
+_PROTO_JSON_TYPE_FIELD = re.compile(
+    r'(?:^|[,{])[ \t]*"(?P<handle>@type)"[ \t]*:[ \t]*'
+    r'"type\.googleapis\.com/(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*"'
+    r'(?=[ \t]*(?:[,}]|$))')
+_JAVA_QUALIFIED_ANNOTATIONS = re.compile(
+    r'\s*@[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*\.[A-Z][A-Za-z0-9_]*'
+    r'(?:[ \t]+@[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*\.[A-Z][A-Za-z0-9_]*)+\s*')
+_JAVA_PARAMETER_ANNOTATION = re.compile(
+    r'[ \t]*@(?:[a-z_][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*'
+    r'\([ \t]*"[A-Za-z_][A-Za-z0-9_]*(?:[.-][A-Za-z0-9_]+)*"[ \t]*\)[ \t]+(?:final[ \t]+)?'
+    r'(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:\[\])*[ \t]+[A-Za-z_]\w*'
+    r'[ \t]*(?:,|\);?)[ \t]*')
+_XML_ATTRIBUTE = re.compile(
+    r'''[ \t]+(?P<name>[A-Za-z_:][\w:.-]*)[ \t]*=[ \t]*(?P<quote>["'])'''
+    r'(?P<value>(?:(?!(?P=quote))[^<>\n])*)(?P=quote)')
+_XML_TEMPLATE_LINE = re.compile(
+    r'[ \t]*<(?P<tag>tool|requirement|token)\b(?P<attrs>(?:' + _XML_ATTRIBUTE.pattern + r')*)'
+    r'[ \t]*(?:/>|>(?:[^<@\n]*</(?P=tag)>)?)[ \t]*')
+_XML_TEMPLATE_TOKEN = re.compile(r'@([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)@')
+_XML_TEMPLATE_VALUE = re.compile(
+    r'(?:[A-Za-z0-9_.+-]*@[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+@)+[A-Za-z0-9_.+-]*')
+
+
+def _xml_template_handles(line):
+    """Offsets of paired build variables in explicit XML macro/version attributes."""
+    tag = _XML_TEMPLATE_LINE.fullmatch(line)
+    if not tag:
+        return {}
+    positions = {}
+    for attr in _XML_ATTRIBUTE.finditer(tag['attrs']):
+        value = attr['value']
+        if ((tag['tag'] == 'token' and attr['name'] == 'name'
+             and _XML_TEMPLATE_TOKEN.fullmatch(value))
+                or (tag['tag'] in {'tool', 'requirement'} and attr['name'] == 'version'
+                    and _XML_TEMPLATE_VALUE.fullmatch(value))):
+            offset = tag.start('attrs') + attr.start('value')
+            # A variable after a literal prefix (e.g. +galaxy@VERSION_SUFFIX@)
+            # is not matched by the social-account boundary in _HANDLE.
+            positions.update((offset + m.start(), m[1].lower())
+                             for m in _XML_TEMPLATE_TOKEN.finditer(value))
+    return positions
+
+
+_PATCH_LITERAL_TOKENS = {
+    'XML': re.compile(r'<!--|<!\[CDATA\['),
+    'Java': re.compile(r'"""|/\*|//[^\n]*|"(?:\\.|[^"\\])*"' r"|'(?:\\.|[^'\\])*'"),
+}
+
+
+def _patch_literal_context(line, end, language):
+    """Track only comment/text-block context needed by the new template rules."""
+    pos, opaque = 0, bool(end)
+    while pos < len(line):
+        if end:
+            close = line.find(end, pos)
+            if close < 0:
+                return end, True
+            pos, end = close + len(end), ''
+            continue
+        token = _PATCH_LITERAL_TOKENS[language].search(line, pos)
+        if not token or token[0].startswith('//'):
+            break
+        pos = token.end()
+        terminator = {'<!--': '-->', '<![CDATA[': ']]>', '/*': '*/', '"""': '"""'}.get(token[0])
+        if terminator:
+            end, opaque = terminator, True
+    return end, opaque
+
+
+def _code_line_handles_benign(line, language, participants, *, template_context=True,
+                            annotation_types=(), annotation_wildcards=False, xml_tokens=()):
     """True only if the code line has no comment/name hint and every @handle is proven technical syntax."""
-    if language not in _CODE_TOKEN_LANGUAGES or _NAME_HINT.search(line):
-        return False
-    _, regions, _ = context_scan(line, language, include_masked=False)
-    if any(r['kind'] == 'comment' for r in regions):
+    if _NAME_HINT.search(line):
         return False
     handles = list(_HANDLE.finditer(line))
     if not handles:
         return False
+    # ProtoJSON Any carries a reserved key paired with a fully qualified type URL.
+    # Preserve that pair only, including in log fragments; inspect every other @.
+    type_keys = {m.start('handle') for m in _PROTO_JSON_TYPE_FIELD.finditer(line)}
+    xml_templates = _xml_template_handles(line) if language == 'XML' and template_context else {}
+    if language == 'XML' and xml_tokens:
+        xml_templates.update((m.start(), m[1].lower()) for m in re.finditer(r'@([A-Z][A-Z0-9_]*)@', line)
+                             if m[1] in xml_tokens)
+    if any(name in participants for name in xml_templates.values()):
+        return False
+    if language not in _CODE_TOKEN_LANGUAGES and not type_keys and not xml_templates:
+        return False
+    if language in _CODE_TOKEN_LANGUAGES:
+        _, regions, _ = context_scan(line, language, include_masked=False)
+        if any(r['kind'] == 'comment' and (_HANDLE.search(line[r['start_offset']:r['end_offset']])
+                                          or _NAME_HINT.search(line[r['start_offset']:r['end_offset']]))
+               for r in regions):
+            return False
+    annotations = language == 'Java' and (
+        _JAVA_QUALIFIED_ANNOTATIONS.fullmatch(line)
+        or (template_context and _JAVA_PARAMETER_ANNOTATION.fullmatch(line)))
+    typed_annotations = set()
+    if language in {'Java', 'Kotlin', 'Groovy'} and template_context and (annotation_types or annotation_wildcards):
+        masked, _, _ = context_scan(line, language)
+        typed_annotations = {m.start() for m in _HANDLE.finditer(masked)
+                             if m[1][0].isupper() and (m[1] in annotation_types or
+                                 (annotation_wildcards and re.search(r'(?:^|[(,<{])[ \t]*$', masked[:m.start()])))}
+    annotation_messages = ({m.start() for m in handles if m[1] in
+                           {'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'TRACE'}}
+                           if re.search(r'(?i)\bHTTP (?:method|verb) annotations?\b', line) else set())
+    cypress = ({m.start('handle') for m in _CYPRESS_ALIAS.finditer(line)}
+               if language in {'JavaScript', 'TypeScript'} else set())
     for m in handles:
         ident = m[1]
         if ident.lower() in participants:
             return False
         start, end = m.span()
+        if (start in type_keys or start in xml_templates or start in typed_annotations
+                or start in cypress or start in annotation_messages or annotations):
+            continue
+        if language not in _CODE_TOKEN_LANGUAGES:
+            return False
         # (a) Escaped scoped package path in regex/escaped string: @scope\/pkg
         if (re.fullmatch(r'[a-z0-9][a-z0-9._-]*', ident)
                 and re.match(r'\\/[a-z0-9][a-z0-9._-]*', line[end:])):
@@ -468,6 +614,8 @@ def _code_line_handles_benign(line, language, participants):
         # (c) Quoted bare email-domain suffix literal: '@admin.com', "@example.org"
         if start >= 1 and line[start - 1] in ('"', "'", '`'):
             quote_ch = line[start - 1]
+            if re.fullmatch(r'sha(?:256|384|512)', ident) and line[end:].startswith(':' + quote_ch):
+                continue
             if re.match(r'(\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,})' + re.escape(quote_ch), line[end:]):
                 continue
         return False
@@ -541,10 +689,10 @@ def anonymous_share(url):
 
 
 _NAME_HINT = re.compile(
-    r'(?i)(?:@?author|authored\s+by|written\s+by|created\s+by|maintainer|reviewed\s+by|'
+    r'(?i)(?<![A-Za-z0-9_])(?:@?author|authored\s+by|written\s+by|created\s+by|maintainer|reviewed\s+by|'
     r'committed\s+by|signed-off-by|co-authored-by|acked-by|reported-by|tested-by|'
     r'suggested-by|helped-by|committer|thanks\s+to|thank\s+you\s+to|\bask\b|\bcontact\b|\bping\b|'
-    r'作者|编写|维护者|评审|提交者|审核|贡献者|撰写|感谢|联系|咨询|请教)')
+    r'作者|编写|维护者|评审|提交者|审核|贡献者|撰写|感谢|联系|咨询|请教)(?![A-Za-z0-9_])')
 
 
 class Mentions:
@@ -554,6 +702,54 @@ class Mentions:
         self.owner = project.split('/')[0].lower()
         self.users = {}
         self.review_required = False
+        self.annotation_types = set()
+        self.annotation_wildcards = False
+        self.package_scopes = set()
+        self.xml_tokens = set()
+        self.event_names = set()
+        self.input_fixtures = set()
+
+    def learn_sources(self, data):
+        """Use actual same-sample imports/declarations as annotation syntax evidence."""
+        sources = chain(((f['path'], f.get('text') or '') for f in data.get('files', [])),
+                        ((p['path'], '\n'.join(line[1:] for line in (p.get('diff') or '').splitlines()
+                                            if line[:1] in ('+', '-', ' ') and
+                                            not line.startswith(('+++', '---'))))
+                         for commit in data.get('commits', []) for p in commit['patches']))
+        for path, body in sources:
+            language = language_for(path)
+            # Vue bindings and typed event tables provide actual syntax evidence,
+            # including for short inline references elsewhere in this sample.
+            if language in DOCUMENTS or path.endswith('.vue'):
+                self.event_names.update(re.findall(
+                    r'<[A-Za-z][^<>\n]*?[ \t]@([a-z][\w-]*)[ \t]*=', body))
+                self.event_names.update(re.findall(
+                    r'(?m)^\s*\|\s*`@([a-z][\w-]*)`\s*\|\s*`[A-Za-z][\w]*`'
+                    r'(?:\s*,\s*`[A-Za-z][\w]*`)*\s*\|\s*`\([^`\n]*\)', body))
+            if language in {'JavaScript', 'TypeScript'}:
+                masked, _, _ = context_scan(body, language)
+                for callback in re.findall(r'\bon([A-Z][A-Za-z0-9]*)\??\s*:', masked):
+                    self.event_names.add(re.sub(r'(?<!^)([A-Z])', r'-\1', callback).lower())
+                if re.search(r'(?:^|/)(?:[^/]*\.)?(?:test|spec)\.[cm]?[jt]sx?$', path):
+                    typed = set(re.findall(r'''\b\w+\.type\(("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')\)''', body))
+                    asserted = set(re.findall(r'''\bexpect\([^\n]*?\)\.toBe\(("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')\)''', body))
+                    self.input_fixtures.update(typed & asserted)
+            if language == 'XML':
+                xml = re.sub(r'(?s)<!--.*?-->|<!\[CDATA\[.*?\]\]>', '', body)
+                for token in re.finditer(r'<token\b(?P<attrs>(?:' + _XML_ATTRIBUTE.pattern + r')*)[ \t]*>', xml):
+                    for attr in _XML_ATTRIBUTE.finditer(token['attrs']):
+                        if attr['name'] == 'name' and (name := re.fullmatch(r'@([A-Z][A-Z0-9_]*)@', attr['value'])):
+                            self.xml_tokens.add(name[1])
+            if language in {'JavaScript', 'TypeScript', 'JSON'}:
+                self.package_scopes.update(re.findall(r'''["']@([a-z0-9][a-z0-9._-]*)/[a-z0-9][a-z0-9._/-]*["']''', body))
+            if language not in {'Java', 'Kotlin', 'Groovy'}:
+                continue
+            masked, _, _ = context_scan(body, language)
+            self.annotation_types.update(re.findall(
+                r'(?m)^[ \t]*import[ \t]+(?:static[ \t]+)?(?:[A-Za-z_]\w*\.)*([A-Z]\w*)[ \t]*;?[ \t]*$', masked))
+            self.annotation_types.update(re.findall(r'@interface[ \t]+([A-Z]\w*)\b', masked))
+            self.annotation_wildcards |= bool(re.search(
+                r'(?m)^[ \t]*import[ \t]+(?:[A-Za-z_]\w*\.)+\*[ \t]*;?[ \t]*$', masked))
 
     def author(self, login):
         if login:
@@ -582,7 +778,12 @@ class Mentions:
                 return match.group(0)
             return match.group('prefix') + self.author(name)
 
-        return _NAME_ANCHOR.sub(replace, line)
+        line = _NAME_ANCHOR.sub(replace, line)
+        # Strong comment bylines also carry bare usernames. Do not replace
+        # identifiers elsewhere in a source line or ordinary prose.
+        if (match := _AUTHOR_BYLINE.search(line)) and _personal_byline_login(match['name']):
+            line = line[:match.start('name')] + self.author(match['name']) + line[match.end('name'):]
+        return line
 
     def _prose(self, line, participants=None, language=None):
         if ('@' not in line and 'github.com/' not in line.lower() and participants is None
@@ -642,6 +843,12 @@ class Mentions:
                 return m[0]
             name = m[1].lower()
             before, after = m.string[:m.start()], m.string[m.end():]
+            if (m[1] in self.xml_tokens and name not in self.participants and after.startswith('@')):
+                return m[0]
+            if (name in self.package_scopes and name not in self.participants
+                    and re.search(r'(?i)\b(?:import|require|scope)\s*$', before)
+                    and re.match(r'(?i)\s+packages?\b', after)):
+                return m[0]
             if (re.fullmatch(r'anon_user_[1-9]\d*', name) or _ORGANIZATION.search(before.rstrip('['))
                     or re.match(r'(?i)\s+(?:organi[sz]ation|team)\b|\s*(?:组织|团队)', after)):
                 return m[0]
@@ -729,6 +936,10 @@ class Mentions:
                     token = token.replace(handle[0], '@' + self.author(handle[1]))
                 elif ts_description(handle[1], line[:part.start()], line[part.end():]):
                     pass
+                elif (handle[1].lower() not in self.participants
+                      and handle[1].lower() != self.owner
+                      and (_TS_NAME.fullmatch(handle[1]) or handle[1] in self.event_names)):
+                    pass
                 elif (handle[1].isidentifier() and handle[1].lower() not in self.participants
                       and _SYNTAX_ACTION.search(line[:part.start()])
                       and re.match(r'(?i)\s+(?:annotation|decorator)\b', line[part.end():])):
@@ -753,7 +964,8 @@ class Mentions:
                     # Package version dist-tags (`@latest`, `@v1`) and tsconfig path aliases (`@app-config`).
                     pass
                 elif (not (language == 'reStructuredText' and token.startswith('``'))
-                      and handle[1].lower() not in _ANNOTATIONS and not handle[1].lower().startswith('anon_user_')
+                      and handle[1].lower() not in _ANNOTATIONS and handle[1] not in self.annotation_types
+                      and not handle[1].lower().startswith('anon_user_')
                       and not handle[1].endswith(('Decorator', 'Annotation', 'Mapping'))
                       and not re.search(r'(?i)\b(?:example|annotation|decorator|syntax)\s*:?\s*$', line[:part.start()])):
                     self.review_required = True
@@ -883,7 +1095,12 @@ class Mentions:
                     lines[block_start:i] = self._fenced_comment(body).split('\n')
                 block_start = None
         unclosed = '\n'.join(lines[block_start:]) if (block and block_start is not None) else ''
-        if directives or (block and _HANDLE.search(unclosed)):
+        # A hunk may begin an inline code span at the apparent fence boundary.
+        # A complete CSS layer reference is still syntax; unknown inline accounts
+        # and the rest of the unclosed example retain review.
+        unclosed_probe = (re.sub(r'`@layer[ \t]+[A-Za-z_][\w.-]*`', '', unclosed)
+                          if 'layer' not in self.participants else unclosed)
+        if directives or (block and _HANDLE.search(unclosed_probe)):
             self.review_required = True
         return '\n'.join(lines)
 
@@ -902,6 +1119,19 @@ class Mentions:
             if not value or value[0] not in '+- ' or value.startswith(('+++ ', '--- ')):
                 continue
             prefix, line = value[0], value[1:]
+            template_context = True
+            if language in _PATCH_LITERAL_TOKENS:
+                # Keep old/new comment and text-block state separate. Continue
+                # the normal anonymization path even when templates are disabled.
+                opaque = False
+                for side in (('-', '+') if prefix == ' ' else (prefix,)):
+                    blocks[side], inside = _patch_literal_context(line, blocks[side], language)
+                    opaque = opaque or inside
+                template_context = not opaque
+                if (language == 'XML' and opaque and any(
+                        m[1] not in self.xml_tokens or m[1].lower() in self.participants
+                        for m in _XML_TEMPLATE_TOKEN.finditer(line))):
+                    self.review_required = True
             if language in DOCUMENTS:
                 # Old and new versions can enter and leave fenced blocks separately.
                 sides = ('-', '+') if prefix == ' ' else (prefix,)
@@ -917,6 +1147,49 @@ class Mentions:
             elif re.match(r'^\s*(?:#|//|/\*|\* |-- |<!--)', line):
                 lines[i] = prefix + self._comment(line)
             elif _HANDLE.search(line):
+                if (language in {'JavaScript', 'TypeScript'}
+                        and not _NAME_HINT.search(line)
+                        and not any(name.lower() in self.participants for name in _HANDLE.findall(line))):
+                    # An input fixture must be paired with an exact assertion in
+                    # the same test source; arbitrary account strings stay unknown.
+                    remainder = line
+                    if re.search(r'(?:^|/)(?:[^/]*\.)?(?:test|spec)\.[cm]?[jt]sx?$', path):
+                        for value in self.input_fixtures:
+                            if re.fullmatch(r'\s*(?:\w+\.type\(' + re.escape(value) + r'\)'
+                                            r'|expect\([^\n]+\)\.toBe\(' + re.escape(value)
+                                            + r'\))\s*;?\s*', line):
+                                remainder = line.replace(value, '""')
+                                break
+                        if remainder != line and not _HANDLE.search(remainder):
+                            continue
+                    # Complete CSS at-rule literals, including template expressions.
+                    # Every other @ on the line is still checked independently.
+                    for literal in re.finditer(r'''(`[^`\n]*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')''', line):
+                        css = literal[0][1:-1]
+                        if (re.fullmatch(r'\s*@(?:' + _CSS_AT_NAMES + r')\b[^@;{}]*\{[^@]*\}\s*', css)
+                                and css.count('{') == css.count('}')
+                                and len(_HANDLE.findall(line)) == 1):
+                            break
+                    else:
+                        literal = None
+                    if literal is not None:
+                        continue
+                if path.endswith('.capnp'):
+                    # Cap'n Proto ordinals are wire-format identifiers, not
+                    # social accounts. Parse the declaration, then inspect a
+                    # possible trailing comment independently.
+                    declaration, marker, comment = line.partition('#')
+                    if re.fullmatch(r'[ \t]*(?:[A-Za-z_]\w*[ \t]+@\d+'
+                                    r'(?:[ \t]*:[ \t]*[^@;#]+)?|@0x[0-9a-fA-F]+)'
+                                    r'[ \t]*;[ \t]*', declaration):
+                        if marker:
+                            lines[i] = prefix + declaration + marker + self._comment(comment)
+                        continue
+                if (language in {'Java', 'Kotlin'} and template_context
+                        and (annotation := re.fullmatch(r'[ \t]*@([A-Za-z_]\w*)[ \t]*\([ \t]*', line))
+                        and annotation[1].lower() in _ANNOTATIONS
+                        and annotation[1].lower() not in self.participants):
+                    continue
                 if language == 'Python' and set(_HANDLE.findall(line)) == {'font-face'}:
                     # A complete SVG literal can contain real CSS at-rules.
                     # Count only those tokens, so accounts elsewhere on this
@@ -980,7 +1253,11 @@ class Mentions:
                     sym_name = ir_sym[1] or ir_sym[2]
                     if sym_name.split('.')[0].lower() not in self.participants:
                         continue
-                if _code_line_handles_benign(line, language, self.participants):
+                if _code_line_handles_benign(line, language, self.participants,
+                                             template_context=template_context,
+                                             annotation_types=self.annotation_types,
+                                             annotation_wildcards=self.annotation_wildcards,
+                                             xml_tokens=self.xml_tokens):
                     continue
                 # An isolated patch may lack the context to classify a source string.
                 if not re.match(r'^\s*@[\w.]+(?:\(.*\))?\s*$', line):

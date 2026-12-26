@@ -124,6 +124,40 @@ def exempt_group(groups):
     return len(seen) > 1
 
 
+def cross_line_group(groups):
+    """One unambiguous Repo identity against one unambiguous PR identity."""
+    kinds = []
+    for aliases in groups:
+        if len(aliases) != 1:
+            return False
+        row = aliases[0]
+        project = row.get('project') or ''
+        key, kind = row.get('native_key') or '', row.get('kind')
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+', project):
+            return False
+        if not ((kind == 'repo' and key == 'repo') or
+                (kind == 'pr' and re.fullmatch(r'pull/[1-9][0-9]*', key))):
+            return False
+        kinds.append(kind)
+    return len(kinds) == 2 and set(kinds) == {'pr', 'repo'}
+
+
+def pair_disposition(metrics, groups, *, exact=False):
+    """Classify threshold evidence without changing the measured overlap."""
+    groups = list(groups)
+    if exact:
+        return 'duplicate'
+    if exempt_group(groups):
+        return 'same_project_pr'
+    if not metrics['duplicate']:
+        return 'independent'
+    union = metrics['left'] + metrics['right'] - metrics['shared']
+    jaccard_hit = metrics['shared'] * 100 >= 88 * union
+    if not jaccard_hit and cross_line_group(groups):
+        return 'cross_line_containment_observation'
+    return 'duplicate'
+
+
 def direct_decisions(edges, digests, history=(), protected=(), sources=None):
     """Keep by priority. Only an already kept direct neighbour may eliminate a sample."""
     history, protected = set(history), set(protected)

@@ -289,15 +289,17 @@ class Stage2Tests(unittest.TestCase):
         # Fallback GraphQL responses when reconstruct_pr raises ReconstructionMismatch.
         git = Mock()
         git.reconstruct_pr.side_effect = ReconstructionMismatch('count mismatch')
-        replies = [
-            {'node': {'id': 'P_1', 'commits': {'totalCount': 1, 'pageInfo': {'hasNextPage': False, 'endCursor': None},
-                                               'nodes': [{'commit': {'oid': sha, 'message': 'msg'}}]}}},
-            {'node': {'id': 'P_1', 'files': {'totalCount': 1, 'pageInfo': {'hasNextPage': False, 'endCursor': None},
-                                             'nodes': [{'path': 'a.py', 'changeType': 'MODIFIED'}]}}},
-        ]
+        replies = [{'node': {
+            'id': 'P_1', 'headRefOid': sha, 'changedFiles': 1,
+            'commits': {'totalCount': 1, 'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                        'nodes': [{'commit': {'oid': sha, 'message': 'msg'}}]},
+            'files': {'totalCount': 1, 'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                      'nodes': [{'path': 'a.py', 'changeType': 'MODIFIED'}]},
+        }}]
         counts = {}
-        with patch.object(gh, 'graphql', side_effect=replies):
+        with patch.object(gh, 'graphql', side_effect=replies) as api:
             detail, commits, files = gh.pull_material(pr, counts, git=git, slim=True)
+        api.assert_called_once()
         self.assertEqual(counts.get('_git_reconstruct'), 'fallback')
         self.assertEqual([c['oid'] for c in commits], [sha])
         self.assertEqual([f['path'] for f in files], ['a.py'])
@@ -316,8 +318,15 @@ class Stage2Tests(unittest.TestCase):
             merged = gh._repository('org/cached', [1], [row], cache_dir=self.work / 'meta', slim=True)
         self.assertIn('repositoryTopics', api.call_args_list[0].args[0])
         self.assertNotIn('repositoryTopics', api.call_args_list[1].args[0])
-        self.assertNotIn('files(', api.call_args_list[1].args[0])
-        self.assertIn('baseRefOid', api.call_args_list[1].args[0])
+        # REPO_LIGHT only trims repository metadata. Both metadata paths keep
+        # bounded flat PR evidence for complete short PRs without a fallback.
+        for call in api.call_args_list:
+            query = call.args[0]
+            self.assertIn('commits(first:32){' + gh.PAGE + ' nodes{commit{oid message}}}', query)
+            self.assertIn('files(first:32){' + gh.PAGE + ' nodes{path changeType}}', query)
+            self.assertNotIn('commits(first:100)', query)
+            self.assertNotIn('files(first:100)', query)
+            self.assertIn('baseRefOid', query)
         self.assertEqual(merged['description'], 'Cached desc')
 
         # Zero-API repo discovery + collect makes zero GraphQL calls.

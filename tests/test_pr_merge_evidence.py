@@ -12,6 +12,53 @@ from tests.assembly_fixtures import material, row_for
 
 
 class MergeEvidenceTests(unittest.TestCase):
+    def test_internal_merge_import_paths_do_not_reach_public_body_or_metadata(self):
+        data = material('pr')
+        commit = data['commits'][0]
+        commit['second_parent'] = 'b' * 40
+        expected, _ = build(row_for(data), json.dumps(data).encode())
+        sync = dict(path='assets/icon@1x.png', diff='', status='added', merge_parent_sync=commit['second_parent'])
+        commit['patches'].append(sync)
+        for path in ('assets/icon@1x.png', 'assets/icon@2x-1.png', 'assets/user@example.invalid'):
+            sync['path'] = path
+            body, note = build(row_for(data), json.dumps(data).encode())
+            self.assertEqual(body, expected)
+            self.assertNotIn(path, json.dumps(note))
+        data['review_comments'] = [dict(body='Review this file', author='member', created_at='2020-01-01',
+                                        path=sync['path'], originalCommit=dict(oid=data['sha']), diff_hunk='')]
+        with self.assertRaisesRegex(ValueError, 'Private file path'):
+            build(row_for(data), json.dumps(data).encode())
+        data['review_comments'] = []
+        for invalid in ('../bad', '/absolute', 'assets/./bad', 'assets/bad\nname'):
+            sync['path'] = invalid
+            with self.assertRaisesRegex(ValueError, 'invalid relative file path'):
+                build(row_for(data), json.dumps(data).encode())
+        sync['path'] = 'assets/icon@1x.png'
+        sync['diff'] = '+not a sync'
+        with self.assertRaisesRegex(ValueError, 'Invalid imported merge path evidence'):
+            build(row_for(data), json.dumps(data).encode())
+        sync['diff'] = ''
+        sync['path'] = data['files'][0]['path']
+        with self.assertRaisesRegex(ValueError, 'Duplicate file patch within a commit'):
+            build(row_for(data), json.dumps(data).encode())
+        sync['path'] = 'assets/plain.png'
+        # Existing non-second-parent evidence (e.g., an octopus merge) keeps
+        # its old handling, including its ordinary privacy path check.
+        sync['merge_parent_sync'] = 'c' * 40
+        self.assertEqual(build(row_for(data), json.dumps(data).encode())[0], expected)
+        sync['path'] = 'assets/icon@1x.png'
+        with self.assertRaisesRegex(ValueError, 'Private file path'):
+            build(row_for(data), json.dumps(data).encode())
+        sync['path'] = 'assets/plain.png'
+        del commit['second_parent']
+        self.assertEqual(build(row_for(data), json.dumps(data).encode())[0], expected)
+        sync['path'] = 'assets/icon@1x.png'
+        with self.assertRaisesRegex(ValueError, 'Private file path'):
+            build(row_for(data), json.dumps(data).encode())
+        del sync['merge_parent_sync']
+        with self.assertRaisesRegex(ValueError, 'Private file path'):
+            build(row_for(data), json.dumps(data).encode())
+
     @patch.dict('os.environ', GIT_ALLOW_PROTOCOL='file')
     def test_pre_merge_change_already_present_on_both_parents_keeps_its_patch(self):
         with TemporaryDirectory() as temp:

@@ -47,13 +47,14 @@ def main():
     with stop_on_signal() as stop:
         history = History(args.history_root)
         counter = CounterTokens(args.tokenizer)
+        after_text_id = 0
         while not stop.is_set():
             try:
                 with closing(Store()) as store:
                     result = run_batch(store, history, counter, stop, apply=args.apply,
                                        items=ids, limit=args.limit, recheck=args.recheck,
                                        shards=args.shards, shard=args.shard or 0,
-                                       finalize_only=args.finalize_only)
+                                       finalize_only=args.finalize_only, after_text_id=after_text_id)
             except Exception as exc:
                 if not args.continuous:
                     raise
@@ -61,10 +62,12 @@ def main():
             print(json.dumps(dict(result, applied=args.apply, at=time.time()), ensure_ascii=False), flush=True)
             if not args.continuous:
                 return int(bool(result['counts'].get('error')))
-            # Preview leaves every row in the queue. Never spin on a full
-            # preview, a failed batch, or a queue blocked by unresolved pairs.
-            if not (args.apply and len(result.get('items', ())) == args.limit
-                    and any(row.get('review_id') for row in result['items'])):
+            # A blocked head must not starve later texts. This cursor only lives
+            # in this worker; at the end of a sweep, wait then revisit old holds.
+            next_text_id = result.get('next_text_id', 0)
+            advanced = type(next_text_id) is int and next_text_id > after_text_id
+            after_text_id = next_text_id
+            if not (args.apply and advanced and len(result.get('items', ())) == args.limit):
                 stop.wait(args.interval)
 
 

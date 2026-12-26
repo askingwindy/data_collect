@@ -1,5 +1,6 @@
 """Unit tests for pre-GraphQL local Git fast PR prescreening."""
 from hashlib import sha256
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import unittest
 from unittest import mock
 
 from datacollect import pipeline
+from datacollect import github_native as gh
 from datacollect.git_material import GitObjects, LOCAL_GIT_SHORT_BYTE_LIMIT
 
 
@@ -110,6 +112,105 @@ class LocalGitPrescreenTest(unittest.TestCase):
             boundary_note=json.dumps(boundary_note) if isinstance(boundary_note, dict) else boundary_note,
         )
 
+    def _detail_row(self, item, number, head, **updates):
+        pr = dict(id=f'P{number}', number=number, merged=True, mergedAt='2026-01-01', state='MERGED',
+                  baseRefOid=self.base_sha, headRefOid=head, changedFiles=1, body='真实描述',
+                  commits=dict(totalCount=1))
+        pr.update({key: dict(totalCount=0, nodes=[], pageInfo=dict(hasNextPage=False, endCursor=None))
+                   for key in ('comments', 'reviews', 'reviewThreads', 'closingIssuesReferences')})
+        pr.update(updates)
+        repo = dict(id='R_fixture', nameWithOwner=self.project, isPrivate=False, isFork=False, isMirror=False,
+                    defaultBranchRef=dict(target=dict(oid=head)), description='Fixture',
+                    repositoryTopics=dict(nodes=[]))
+        row = self._row(item, number, dict(repository_id='R_fixture', pull_counts=dict(source='gharchive')))
+        row['_detail'] = (repo, pr)
+        return row
+
+    def test_live_details_reuse_current_counts_without_api_or_heavy_body_reads(self):
+        ci, code = _find_non_audit_numbers(self.project, 2)
+        ci_head = self._make_pr_branch(ci, [({'.github/dependabot.yml': 'name: ci\n'}, 'ci')])
+        code_head = self._make_pr_branch(code, [({'small.py': 'value = 2\n'}, 'x' * 100_000)])
+        self._sync_bare()
+        rows = [self._detail_row(1, ci, ci_head), self._detail_row(2, code, code_head)]
+        original = deepcopy(rows)
+        store = mock.Mock(work=self.work)
+        with (mock.patch.dict(os.environ, DATACOLLECT_LOCAL_GIT_PRESCREEN='1'),
+              mock.patch.object(gh, 'graphql', side_effect=AssertionError('extra API')),
+              mock.patch.object(self.git_obj, 'sizes', side_effect=AssertionError('unneeded sizes')),
+              mock.patch.object(self.git_obj, 'blobs', side_effect=AssertionError('unneeded blobs'))):
+            gh.prescreen_details(store, rows, git=self.git_obj)
+        self.assertTrue(rows[0]['_detail_prescreen']['reject'])
+        self.assertFalse(rows[1]['_detail_prescreen']['reject'])
+        for row, before in zip(rows, original, strict=True):
+            self.assertEqual(row['boundary_note'], before['boundary_note'])
+            self.assertEqual(row['_detail'], before['_detail'])
+        usage = store.record_traffic.call_args.kwargs['usage']
+        self.assertEqual([usage[k] for k in ('local_git_after_candidates', 'local_git_after_eligible',
+                                             'local_git_after_checked', 'local_git_after_rejected')], [2, 2, 2, 1])
+        self.assertTrue(all(type(v) is int for v in usage.values()))
+        self.assertEqual(self.git_obj.fetches, 0)
+        fresh = gh._live_prescreen_row(rows[1], *rows[1]['_detail'])
+        self.assertEqual(json.loads(fresh['boundary_note'])['pull_counts']['body_bytes'], len('真实描述'.encode()))
+
+    def test_missing_nonempty_inconsistent_or_historical_counts_never_become_live_zeros(self):
+        row = self._detail_row(1, 1, 'a' * 40)
+        for mutate in [lambda p: p.pop('body'), lambda p: p.update(body=None),
+                       lambda p: p['commits'].update(totalCount=2),
+                       lambda p: p['reviewThreads'].update(totalCount=1),
+                       lambda p: p['reviews'].pop('totalCount'),
+                       lambda p: p['comments'].update(totalCount=False),
+                       lambda p: p['comments'].update(nodes=[dict(id='new')]),
+                       lambda p: p['closingIssuesReferences']['pageInfo'].update(hasNextPage=True)]:
+            bad = deepcopy(row)
+            mutate(bad['_detail'][1])
+            self.assertIsNone(gh._live_prescreen_row(bad, *bad['_detail']))
+        unknown = deepcopy(row)
+        unknown['_detail'][1]['reviews'].pop('totalCount')
+        store = mock.Mock(work=self.work)
+        with (mock.patch.dict(os.environ, DATACOLLECT_LOCAL_GIT_PRESCREEN='1'),
+              mock.patch('datacollect.git_material.GitObjects') as reader):
+            gh.prescreen_details(store, [unknown])
+        reader.assert_not_called()
+        self.assertEqual(store.record_traffic.call_args.kwargs['usage']['local_git_after_candidates'], 1)
+        self.assertEqual(store.record_traffic.call_args.kwargs['usage']['local_git_after_eligible'], 0)
+        historical = self._row(1, 1, dict(base_sha=self.base_sha, head_sha='a' * 40,
+                                         pull_counts=dict(QUIET, source='gharchive')))
+        with mock.patch.object(self.git_obj, '_local_commits') as probe:
+            self.assertEqual(self.git_obj.prescreen_pr_batch([historical]), {})
+            probe.assert_not_called()
+
+    def test_advanced_live_base_uses_unique_parent_but_file_mismatch_fails_open(self):
+        n, = _find_non_audit_numbers(self.project, 1)
+        head = self._make_pr_branch(n, [({'.github/dependabot.yml': 'name: ci\n'}, 'ci')])
+        # Advance main independently; the PR still consists of the one pinned commit.
+        (self.src / 'unrelated.py').write_text('value = 7\n')
+        self._git(self.src, 'add', '.')
+        self._git(self.src, 'commit', '-m', 'advance main')
+        advanced = self._git(self.src, 'rev-parse', 'HEAD').strip()
+        self._sync_bare()
+        row = self._detail_row(1, n, head, baseRefOid=advanced)
+        fresh = gh._live_prescreen_row(row, *row['_detail'])
+        verdict = self.git_obj.prescreen_pr_batch([fresh], housekeeping_only=True)
+        self.assertTrue(verdict[n]['reject'])
+        row['_detail'][1]['changedFiles'] = 2
+        wrong = gh._live_prescreen_row(row, *row['_detail'])
+        self.assertEqual(self.git_obj.prescreen_pr_batch([wrong], housekeeping_only=True), {})
+
+    def test_first_screen_rejection_preserves_shared_graphql_metering(self):
+        row = self._detail_row(1, 1, 'a' * 40)
+        row['_detail_prescreen'] = dict(stage='after_details', applicable=True, reject=True,
+                                        reason_code='trivial_pr_change', reason='Trivial PR change (ci_only)')
+        row['_traffic'] = dict(requests=1, bytes_in=123, graphql_cost=2, graphql_requests=1, graphql_priced=1)
+        store = mock.Mock(work=self.work)
+        git = mock.Mock(fetches=0)
+        with (mock.patch('datacollect.git_material.GitObjects', return_value=git),
+              self.assertRaises(gh.LocalGitRejected)):
+            gh.collect(store, row)
+        git.reconstruct_pr.assert_not_called()
+        self.assertEqual(store.record_traffic.call_args.args[1:], (1, 123))
+        self.assertEqual(store.record_traffic.call_args.kwargs['usage'],
+                         dict(graphql_cost=2, graphql_requests=1, graphql_unknown=0))
+
     def test_default_disabled(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop('DATACOLLECT_LOCAL_GIT_PRESCREEN', None)
@@ -117,21 +218,66 @@ class LocalGitPrescreenTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {'DATACOLLECT_LOCAL_GIT_PRESCREEN': '1'}):
             self.assertTrue(pipeline.local_git_prescreen_enabled())
 
+    def test_metadata_only_bot_rule_runs_before_git_even_when_local_screen_disabled(self):
+        row = self._detail_row(1, 1, 'a' * 40, title='Bump requests from 1 to 2',
+                               author=dict(login='dependabot[bot]'))
+        store = mock.Mock(work=self.work)
+        with (mock.patch.dict(os.environ, DATACOLLECT_LOCAL_GIT_PRESCREEN='0'),
+              mock.patch('datacollect.git_material.GitObjects') as git):
+            gh.prescreen_details(store, [row])
+        git.assert_not_called()
+        self.assertEqual(row['_detail_prescreen']['reason_code'], 'trivial_pr_change')
+        self.assertEqual(row['_detail_prescreen']['stage'], 'details_metadata')
+
+    def test_path_metadata_requires_complete_single_commit_inventory(self):
+        nodes = [dict(path='Cargo.toml', changeType='MODIFIED')]
+        row = self._detail_row(1, 1, 'a' * 40, title='Update dependencies',
+                               author=dict(login='custom-bot'),
+                               files=dict(totalCount=1, nodes=nodes, pageInfo=dict(hasNextPage=False)))
+        self.assertTrue(gh.detail_rejection(row, *row['_detail'])['reject'])
+        for mutate in (lambda p: p['files']['pageInfo'].update(hasNextPage=True),
+                       lambda p: p['files'].update(totalCount=2),
+                       lambda p: p['commits'].update(totalCount=2),
+                       lambda p: p['files']['nodes'][0].update(path='src/parser.rs'),
+                       lambda p: p['files']['nodes'][0].update(path='.github/workflows/build.yml')):
+            changed = deepcopy(row)
+            mutate(changed['_detail'][1])
+            self.assertIsNone(gh.detail_rejection(changed, *changed['_detail']))
+        # Bot alone and a Stargate-like title remain observations.
+        changed = deepcopy(row)
+        changed['_detail'][1].update(title='Bumping version for next v2.0 release', files=None)
+        self.assertIsNone(gh.detail_rejection(changed, *changed['_detail']))
+        for change in (dict(raw_location='retained'),
+                       dict(boundary_note=json.dumps(dict(repository_id='different')))):
+            changed = dict(row, **change)
+            self.assertIsNone(gh.detail_rejection(changed, *changed['_detail']))
+
+    def test_new_workflow_logic_is_not_path_only_housekeeping(self):
+        n, = _find_non_audit_numbers(self.project, 1)
+        head = self._make_pr_branch(n, [({'.github/workflows/build.yml':
+              'name: integration\non: [push]\njobs:\n  tests:\n    runs-on: ubuntu-latest\n'
+              '    steps:\n      - run: pytest tests/integration\n'}, 'add integration job')])
+        self._sync_bare()
+        row = self._detail_row(1, n, head)
+        fresh = gh._live_prescreen_row(row, *row['_detail'])
+        verdict = self.git_obj.prescreen_pr_batch([fresh], housekeeping_only=True)
+        self.assertFalse(verdict[n]['reject'])
+
     def test_prescreen_all_cases(self):
         n_short, n_big_edit, n_ci, n_multi_known, n_multi_unknown = _find_non_audit_numbers(self.project, 5)
         n_audit = _find_audit_number(self.project)
 
-        # 1. Small 1-commit PR (post_bytes <= 56_000) -> rejected too_short
+        # 1. Small 1-commit PR is a size signal, never a byte-only rejection.
         self._make_pr_branch(n_short, [({'small.py': 'x = ' + '1' * 490 + '\n'}, 'small edit')])
 
         # 2. Small 1-line edit to 120 KB file -> KEPT
         orig_big = (self.src / 'big.py').read_text(encoding='utf-8')
         self._make_pr_branch(n_big_edit, [({'big.py': orig_big + '# one line\n'}, 'tiny edit on big file')])
 
-        # 3. Pure .github/workflows/ci.yml PR (> 60 KB) -> rejected trivial_pr_change
+        # 3. Pure .github/dependabot.yml PR (> 60 KB) -> rejected trivial_pr_change
         ci_body = 'name: ci\n' + ('# padding line for workflow yaml\n' * 2200)
         self.assertGreater(len(ci_body.encode('utf-8')), 60_000)
-        self._make_pr_branch(n_ci, [({'.github/workflows/ci.yml': ci_body}, 'ci update')])
+        self._make_pr_branch(n_ci, [({'.github/dependabot.yml': ci_body}, 'ci update')])
 
         # 4. Multi-commit PR with known base_sha & head_sha (commit 1 touches 100KB+, commit 2 touches 100B) -> KEPT
         head_multi_known = self._make_pr_branch(n_multi_known, [
@@ -161,9 +307,8 @@ class LocalGitPrescreenTest(unittest.TestCase):
 
         verdicts = self.git_obj.prescreen_pr_batch(rows, byte_limit=LOCAL_GIT_SHORT_BYTE_LIMIT)
 
-        # 1. Small 1-commit PR rejected as too_short
-        self.assertTrue(verdicts[n_short]['reject'])
-        self.assertEqual(verdicts[n_short]['reason_code'], 'too_short')
+        self.assertFalse(verdicts[n_short]['reject'])
+        self.assertTrue(verdicts[n_short]['short_signal'])
         self.assertLessEqual(verdicts[n_short]['post_bytes'], LOCAL_GIT_SHORT_BYTE_LIMIT)
 
         large_body = self._row(1, n_short, {'pull_counts': dict(QUIET, body_bytes=100_000)})
@@ -223,7 +368,7 @@ class LocalGitPrescreenTest(unittest.TestCase):
 
     def test_pipeline_run_prescreens_before_prefetch_details(self):
         n_short, n_long1, n_long2 = _find_non_audit_numbers(self.project, 3)
-        self._make_pr_branch(n_short, [({'small.py': 'x = 42\n'}, 'tiny')])
+        self._make_pr_branch(n_short, [({'.github/dependabot.yml': 'name: ci\n'}, 'tiny')])
         orig_big = (self.src / 'big.py').read_text(encoding='utf-8')
         self._make_pr_branch(n_long1, [({'big.py': orig_big + '# a\n'}, 'big1')])
         self._make_pr_branch(n_long2, [({'big.py': orig_big + '# b\n'}, 'big2')])
@@ -276,7 +421,7 @@ class LocalGitPrescreenTest(unittest.TestCase):
         # Short PR rejected without GraphQL prefetch_details; only surviving long PRs prefetched.
         self.assertEqual(finished[0][0], 101)
         self.assertEqual(finished[0][1], 'rejected')
-        self.assertEqual(finished[0][2], 'too_short')
+        self.assertEqual(finished[0][2], 'trivial_pr_change')
         self.assertEqual(prefetched_numbers, [f'pull/{n_long1}', f'pull/{n_long2}'])
         by_id = {r['item_id']: r['status'] for r in results}
         self.assertEqual(by_id, {101: 'rejected', 102: 'pending_review', 103: 'pending_review'})

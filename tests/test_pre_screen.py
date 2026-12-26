@@ -68,20 +68,22 @@ class PreScreenTests(unittest.TestCase):
         self.assertEqual(r_def['status'], 'needs_review')
         self.assertEqual(r_def['reason'], 'machine_screen: needs_review')
 
-        # Default mode: ONLY passed writes raw/, rights/, text/ and data_text/data_text_signature.
+        # Deferrals keep their complete originals for explicit same-ID rechecks.
         self.assertIsNotNone(r_pass['raw_location'])
         self.assertIsNotNone(r_pass['text_id'])
         self.assertIsNone(r_rej['raw_location'])
         self.assertIsNone(r_rej['rights_location'])
         self.assertIsNone(r_rej['text_id'])
-        self.assertIsNone(r_def['raw_location'])
-        self.assertIsNone(r_def['rights_location'])
-        self.assertIsNone(r_def['text_id'])
+        self.assertIsNotNone(r_def['raw_location'])
+        self.assertIsNotNone(r_def['rights_location'])
+        self.assertIsNotNone(r_def['text_id'])
+        self.assertEqual(r_def['content_status'], 'held')
 
         # Rejected/deferred retain boundary_note hashes and token_count in processing_note.
         self.assertIn('raw_sha256', json.loads(r_rej['boundary_note']))
         self.assertEqual(json.loads(r_rej['processing_note'])['screened_out']['token_count'], 32500)
-        self.assertEqual(json.loads(r_def['processing_note'])['screened_out']['token_count'], 32500)
+        self.assertEqual(r_def['token_count'], 32500)
+        self.assertIn('machine_screen_summary', json.loads(r_def['processing_note']))
 
         note_pass = json.loads(r_pass['processing_note'])
         self.assertIn('pre_screen_s', note_pass['stage_metrics'])
@@ -92,7 +94,8 @@ class PreScreenTests(unittest.TestCase):
         self.assertTrue(passed_text['proof_location'].startswith('proof/'))
         self.assertIsNotNone(passed_text['proof_sha256'])
         self.assertIsNone(r_rej['text_id'])
-        self.assertIsNone(r_def['text_id'])
+        self.assertFalse(self.db.query('SELECT text_id FROM data_text WHERE text_id=%s AND sig_blob IS NOT NULL',
+                                      (r_def['text_id'],)))
 
         # Supply report counts the token-qualified objects and keeps terminal states distinct.
         report = supply_report.supply_report(self.db)

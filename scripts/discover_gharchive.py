@@ -174,13 +174,13 @@ def coverage_start(state, day, bit):
 
 
 def _record_failure(state, state_path, hour, error, counts=None):
-    report_error(hour, error=error)
     if 'track1' in state:
         failure = state.setdefault('failed', {}).setdefault(hour, {})
         failure.update(error=error, attempts=failure.get('attempts', 0) + 1)
         if counts is not None:
             failure.update(acknowledged=counts['acknowledged'], pr=counts['pr'])
         save(state_path, state)
+    report_error(hour, error=error)
 
 
 def _record_hour_outcome(hour, path, date, bit, counts, done, state, state_path, totals, size=None):
@@ -243,11 +243,16 @@ def main(argv=None):
     parser.add_argument('--state', type=Path, help='JSON checkpoint of successfully published hours')
     parser.add_argument('--coverage-projects', type=Path, help='Track 1 ordered project list for hourly coverage')
     parser.add_argument('--expand-history', action='store_true', help='Include projects added after prior scans')
+    parser.add_argument('--rolling-days', type=int, default=0,
+                        help='Track 1 first pass across windows. Skip all recorded failures and completed hours')
     args = parser.parse_args(argv)
     if args.coverage_projects and not (args.state and args.register and args.whitelist_db and not args.output_dir):
         parser.error('Coverage requires --state --register --whitelist-db without CSV output')
     if args.expand_history and not args.coverage_projects:
         parser.error('--expand-history requires --coverage-projects')
+    if args.rolling_days < 0 or (args.rolling_days and
+            (not args.coverage_projects or not args.reverse or args.expand_history)):
+        parser.error('--rolling-days requires reverse Track 1 without --expand-history')
     if not (args.output_dir or args.register):
         parser.error('Use --output-dir or --register')
     if args.workers < 1:
@@ -292,13 +297,21 @@ def main(argv=None):
         elif 'track1' in state:
             parser.error('Managed Track 1 checkpoint requires --coverage-projects')
 
+        consecutive_failures = 0
+        paused = False
+
         def pending():
+            window_end = None
             for stamp, path in inputs:
+                if paused:
+                    break
+                if args.rolling_days and window_end is None:
+                    window_end = stamp.date()
                 day = str(stamp.date())
                 hour = f'{day}-{stamp.hour}'
                 bit = 1 << stamp.hour
                 failure = state.get('failed', {}).get(hour)
-                if failure and failure.get('deferred'):
+                if failure is not None and (args.rolling_days or failure.get('deferred')):
                     totals['deferred_hours'] += 1
                     continue
                 start = coverage_start(state, day, bit) if size is not None else None
@@ -310,6 +323,12 @@ def main(argv=None):
                         continue
                     done[day] &= ~bit
                     save(args.state, state)
+                if args.rolling_days:
+                    steps = (window_end - stamp.date()).days // args.rolling_days
+                    if steps:
+                        # One iterator and one bounded pool. Window changes never drain the pool.
+                        window_end -= timedelta(days=steps * args.rolling_days)
+                        print(json.dumps(dict(rolling_window=str(window_end), first_pending=hour)), flush=True)
                 yield hour, path, day, bit, start
 
         def consume(item, fetch):
@@ -326,6 +345,13 @@ def main(argv=None):
                 if start:
                     pulls = {k: v for k, v in pulls.items() if positions[k] >= start}
                     res['counts']['pr'] = sum(map(len, pulls.values()))
+                if args.rolling_days and pulls:
+                    # A single pool may outlive MySQL's idle timeout. Reconnect only
+                    # before the first write, never replay a partially committed hour.
+                    try:
+                        reg_store.conn.ping()
+                    except MySQLError:
+                        reg_store.conn.connect()
                 counts = publish_parsed(hour, res['projects'], pulls, res['counts'],
                                         args.output_dir, reg_store, batch_size=batch_size,
                                         pr_meta=res['pr_meta'])
@@ -336,10 +362,19 @@ def main(argv=None):
             # Checkpoint I/O errors must stop this child, never masquerade as missing archives.
             _record_hour_outcome(hour, path, day, bit, counts, done, state, args.state, totals, size)
 
+        def finish(item, fetch):
+            nonlocal consecutive_failures, paused
+            consume(item, fetch)
+            if args.rolling_days:
+                consecutive_failures = consecutive_failures + 1 if item[0] in state.get('failed', {}) else 0
+                # Bound a sustained outage. Drain only the already submitted work.
+                if consecutive_failures >= 24 * args.rolling_days:
+                    paused = True
+
         if args.workers <= 1:
             _init_worker(whitelist, args.filter_invalid)
             for item in pending():
-                consume(item, lambda: _fetch_hour_worker(item[0], item[1]))
+                finish(item, lambda: _fetch_hour_worker(item[0], item[1]))
         else:
             it = pending()
             in_flight = {}
@@ -353,8 +388,10 @@ def main(argv=None):
                         break
                     finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
                     for fut in finished:
-                        consume(in_flight.pop(fut), fut.result)
+                        finish(in_flight.pop(fut), fut.result)
     traffic = {key: n - before.get(key, 0) for key, n in stats().items()}
+    if paused:
+        totals['outage'] = 1
     print(json.dumps(dict(hourly_totals=totals, traffic=traffic)))
     return int(bool(totals['failed_hours']))
 

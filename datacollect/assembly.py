@@ -674,9 +674,12 @@ def _check_restore(data, missing, proof):
     merges = [c for c in data['commits'] if c.get('second_parent')]
     if not merges or not proof:
         raise MissingPRFile('Missing PR file at HEAD')
-    base = merges[-1]['second_parent']
+    base = proof['base']
+    merged_base = (_OID.fullmatch(proof.get('merge_sha') or '')
+                   and proof['merge_sha'] == data.get('merge_sha'))
     restored = proof['restored']
-    if (not _OID.fullmatch(base) or proof['base'] != base or proof['head'] != data['sha']
+    if (not _OID.fullmatch(base) or (not merged_base and base != merges[-1]['second_parent'])
+            or proof['head'] != data['sha']
             or proof['changes'] != {f['path']: f['status'] for f in data['files']}
             or set(restored) != set(missing)
             or any(not _OID.fullmatch(oid or '') or restored[path]['blob'] != oid

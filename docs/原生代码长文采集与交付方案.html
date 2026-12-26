@@ -197,14 +197,15 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
 
 <main class="wrap">
 <header id="summary">
-  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-26">2026 年 12 月 26 日 · 按仓分线采集</time></div>
+  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-27">2026 年 12 月 27 日 · 按仓分线采集</time></div>
   <p><b>先不上云，18 天目标缺乏产能依据。</b> 同批 56 条成品保持一致，独立新仓仅 10/600 入包，至客户格式复验 65.08 条/小时。仍缺指定 420 件逐条对照、真实 OSS 跨机读写、断机恢复和 24 小时净增证据。</p>
   <div class="milestones" aria-label="供给、采集与出包">
     <a href="#issues"><b>01　抽样时已有候选 ↘</b><strong>282.56 万件</strong><span>2,108 个大仓合计有 85.50 万条排队 PR</span></a>
     <a href="#issues"><b>02　新仓真网入包 ↘</b><strong>10 / 600 条</strong><span>至少 102 点，10.20 点/条起，Git 130.85 MiB</span></a>
     <a href="#capacity"><b>03　并发出包复测 ↘</b><strong>0.855 条/秒</strong><span>两路实出 382 条，含客户格式抽样验包</span></a>
   </div>
-  <p><b>挖掘和生产采集保持暂停。</b> 先清同仓库存，再按需补页。P0/P1 同号真网对照，四仓 120 号内部验包 3 → 12，用时增加 49.3%。六仓 600 号均入包 57，用时缩短 6.0%。两批正常路径合计均为 129 点。原库未迁移，未做 P2。<a href="项目进度.md#同仓同号真网实采对照">看实测边界 ↗</a>　<a href="#daily-schedule">查看按仓调度 ↓</a></p>
+  <p id="pr-replay"><b>生产暂停。720 号隔离回放，内部验包 69 → 70。</b> 同起点复测两批累计处理时间缩短 35.19%。重复超时 4 → 1 次，4 条仍待审。合并历史修复后新增 1 条，涉及同仓 13 对高重合。原 69 条正文一致，901 项回归通过。<a href="项目进度.md#同仓许可复用与非线性合并回放">查看口径与风险 ↗</a></p>
+  <p><b>上轮真网结果。</b> 先清同仓库存，再按需补页。P0/P1 同号真网对照，四仓 120 号内部验包 3 → 12，用时增加 49.3%。六仓 600 号均入包 57，用时缩短 6.0%。两批正常路径合计均为 129 点。原库未迁移，未做 P2。<a href="项目进度.md#同仓同号真网实采对照">看实测边界 ↗</a>　<a href="#daily-schedule">查看按仓调度 ↓</a></p>
   <p id="acceptance"><a href="../request/03_文本-原生代码长文_技术规范书.pdf#page=8">交付目标</a>　18 天交付至少 <b>1,600 万条</b>，每条至少 <b>32,000 Token</b>。按 324 有效小时计，需净入包 <b>13.72 条/秒</b>。自产库全文精确重复率 ≤2%，单一编程语言每批双分母均 ≤80%。</p>
   <p><a href="#capacity">按新仓与同批数据试算 ↓</a>　<a href="项目进度.md#按需取件与新仓上云复核">查证据和缺口 ↗</a>　<a href="运行手册.md#云端双机只读预检">双机预检 ↗</a>　<a href="#five-table-1224">现行五表 ↓</a></p>
 </header>
@@ -389,9 +390,9 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
   <h2><span>02</span>核心技术方案</h2>
   <div class="tech-grid">
     <article class="tech-card"><h3><b>T1</b>整仓如何界定</h3><p>同仓只计一次，固定一个 Git 提交。源码、测试、技术文档与构建配置按完整路径的 UTF-8 字节排序，逐项对应目录、原文与链接。记录省略项和覆盖率，缺关键上下文时整条退出。</p></article>
-    <article class="tech-card"><h3><b>T2</b>PR 如何取全</h3><p>以仓库全名和编号唯一定位。依次保留标题、已关闭的关联 Issue 与评论、变更说明、讨论、逐轮提交与补丁、评审和最终变更文件。无法定位的评审只进讨论一次。保留意见时不带回已过滤的片段。删除文件只保留合规补丁。</p></article>
-    <article class="tech-card"><h3><b>T3</b>哪些小改动值得继续取件</h3><p>先查变更行数、文件、提交、讨论及关联 Issue，再按固定提交批查文件大小。改动少也可能引用很长的文件。证据不全或仅删除时保留详情取件，对预判短件按 1% 概率稳定抽审。</p></article>
-    <article class="tech-card"><h3><b>T4</b>怎样核查许可与隐私</h3><p>版权行保留姓名并遮盖同行联系方式，普通作者、讨论与提交摘要统一代称，核心层一致拦截密钥。支持中英文禁训与限制性许可拦截、白名单及 AND/OR 判定，按固定提交核验 Cargo 声明及树内许可链接。ScanCode 核对未知根许可、附属声明与完整授权注释，保留路径和证据。明确禁收剔除该来源，未覆盖的实质条款待核。</p></article>
+    <article class="tech-card"><h3><b>T2</b>PR 如何取全</h3><p>以仓库全名和编号唯一定位。依次保留标题、已关闭的关联 Issue 与评论、变更说明、讨论、逐轮提交与补丁、评审和最终变更文件。无法定位的评审只进讨论一次。保留意见时不带回已过滤的片段。删除文件只保留合规补丁。交错提交按真实父边与 HEAD 可达性核对，匹配净变更后批查末态路径。</p></article>
+    <article class="tech-card"><h3><b>T3</b>哪些小改动值得继续取件</h3><p>先查变更行数、文件、提交、讨论及关联 Issue，再看本地固定提交已有的文件大小，未增加远程批查。改动少也可能引用很长的文件。证据不全或仅删除时保留详情取件，对预判短件按 1% 概率稳定抽审。</p></article>
+    <article class="tech-card"><h3><b>T4</b>怎样核查许可与隐私</h3><p>版权行保留姓名并遮盖同行联系方式，普通作者、讨论与提交摘要统一代称，核心层一致拦截密钥。支持中英文禁训与限制性许可拦截、白名单及 AND/OR 判定，按固定提交核验 Cargo 声明及树内许可链接。ScanCode 核对未知根许可、附属声明与完整授权注释。同仓同配置的相同材料可在连续采集时复用扫描尝试，仍逐件核对适用范围和署名。失败不放行，独立重审可重试。明确禁收剔除该来源，未覆盖的实质条款待核。</p></article>
     <article class="tech-card"><h3><b>T5</b>全等与近重如何区分</h3><p>最终正文按 SHA-256 查全等。归并与外加历史分片比对均补查同仓整仓与 PR，按整条连续 5 词片段集合核对。当前采用 Jaccard ≥ 88% 或包含率 ≥ 70%。同仓异号 PR 分别建档，仍须核查是否出现大规模高度相似的样本。</p></article>
     <article class="tech-card"><h3><b>T6</b>最终检查哪些文件</h3><p>UTF-8 JSONL 每行仅含 id、text、meta。逐行复算正文摘要和 Qwen2.5 Token，核对 12 个有序元数据键、来源清单与批次统计。另核 metadata.csv、质检抽检报告和数据集 README。</p></article>
   </div>
@@ -1147,6 +1148,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
     <p class="small">净合格率按跨批去重的成品除以全部候选。每个整仓只计一次，日产量按日历日均值填写。下列旧批仅作对照。</p>
     <p class="small">本次八仓并发试算同时填入产出率及已知最低点耗 0.30 点/候选。<button type="button" data-trial-rate="23.75" data-trial-cost="0.3">内部回读 38/160</button> <button type="button" data-trial-rate="22.5" data-trial-cost="0.3">仅 Jaccard 排重 36/160</button> <button type="button" data-trial-rate="10" data-trial-cost="0.3">双指标排重 16/160</button></p>
     <p class="small">按下列样本的 PR 入包率试算，其他参数保持当前值。各次选仓和限额不同，不能据此预测量产。<button type="button" data-trial-rate="0.8">首轮 4/500 · 0.8%</button> <button type="button" data-trial-rate="3.4">复验 17/500 · 3.4%</button> <button type="button" data-trial-rate="30">原包 12/40 · 30%</button> <button type="button" data-trial-rate="60">许可复测 24/40 · 60%</button> <button type="button" data-trial-rate="75">技术复核 30/40 · 75%</button> <button type="button" data-trial-rate="77.5">同批 PR 31/40 · 77.5%</button> <button type="button" data-trial-rate="42.5">新仓 PR 17/40 · 42.5%</button></p>
+    <p class="small">按本次 720 个原号的内部入包率试算，仅调整比例，不替代线上点耗或产能。<button type="button" data-trial-rate="9.583333333333334">修复前 69/720</button> <button type="button" data-trial-rate="9.722222222222221">修复后 70/720</button></p>
     <p class="small">固定批回放仅更新比例，不重置成本或吞吐假设。<button type="button" data-trial-rate="60">固定批回读 24/40</button> <button type="button" data-trial-rate="52.5">直接排重试算 21/40</button></p>
     <p class="small">前轮八仓同页对照仅调整比例。合并取件已知 22 点，另 2 次未知，不能用合并成本替代单组点耗。<button type="button" data-trial-rate="52.5">新排序回读 21/40</button> <button type="button" data-trial-rate="40">原排序排重试算 16/40</button> <button type="button" data-trial-rate="45">新排序排重试算 18/40</button></p>
     <p class="small"><button type="button" id="deep-batch">前轮四仓续页 21/40 · 52.5%</button> <button type="button" id="direct-overlap">直接重合排除试算 9/40 · 22.5%</button>　两项都填入每候选最低点耗 13/40，其他输入保留。后一项仅为离线估算。</p>

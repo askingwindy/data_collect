@@ -1,5 +1,6 @@
 """Real Git merges in a temporary repository; no network or database."""
 import json
+from copy import deepcopy
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -12,6 +13,133 @@ from tests.assembly_fixtures import material, row_for
 
 
 class MergeEvidenceTests(unittest.TestCase):
+    def nonlinear_history(self, *, merge_upstream):
+        """Two PR branches, plus an independently applied upstream change."""
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        local = Path(temp.name)
+
+        def git(*args):
+            return subprocess.check_output(
+                ['git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                 '-c', 'commit.gpgsign=false', *args], cwd=local, text=True).strip()
+
+        def commit(message, files):
+            for path, value in files.items():
+                (local / path).write_text(value)
+            git('add', '.')
+            git('commit', '-qm', message)
+            return git('rev-parse', 'HEAD')
+
+        git('init', '-qb', 'main')
+        base = commit('base', {'LICENSE': 'fixture terms\n', 'a.py': 'a = 0\n',
+                               'b.py': 'b = 0\n', 'c.py': 'c = 0\n'})
+        git('switch', '-qc', 'feature')
+        first = commit('shared work', {'a.py': 'a = 1\n'})
+        left = commit('feature work', {'b.py': 'b = 1\n'})
+        git('switch', '-qc', 'side', first)
+        right = commit('side work', {'c.py': 'c = 1\n'})
+        git('switch', '-q', 'feature')
+        git('merge', '-q', '--no-ff', '-m', 'merge side', 'side')
+        merged = git('rev-parse', 'HEAD')
+        git('switch', '-q', 'main')
+        upstream = commit('shared upstream work', {'a.py': 'a = 1\n'})
+        git('switch', '-q', 'feature')
+        shas = [first, left, right, merged]
+        if merge_upstream:
+            git('merge', '-q', '--no-ff', '-m', 'merge upstream', 'main')
+            shas.append(git('rev-parse', 'HEAD'))
+        head = shas[-1]
+        squash = git('commit-tree', head + '^{tree}', '-p', upstream, '-m', 'squash')
+        cache = GitObjects(local, 'demo/cache')
+        cache.root = local / '.git'
+        data = material('pr', sha=head)
+        data['merge_sha'] = squash
+        cache.read(data, [dict(oid=oid, message='round') for oid in shas],
+                   [dict(path=path, changeType='MODIFIED') for path in ('b.py', 'c.py')])
+        return cache, data, upstream, git
+
+    def test_nonlinear_rounds_authenticate_real_dag_and_reject_incomplete_or_wrong_edges(self):
+        cache, data, upstream, git = self.nonlinear_history(merge_upstream=True)
+        # Platform order interleaves side branches; it is not a first-parent walk.
+        self.assertNotEqual(data['commits'][2]['parent'], data['commits'][1]['sha'])
+        (cache.root / 'shallow').write_text(data['sha'] + '\n' + upstream + '\n')
+        with patch.object(cache, 'ensure', side_effect=AssertionError('offline evidence must not fetch')):
+            proof = cache.restore_evidence(data)
+        self.assertEqual(proof['base'], upstream)
+        row = row_for(data)
+        row['boundary_note'] = json.dumps({'upstream_restore': proof})
+        text, note = build(row, json.dumps(data).encode())
+        for commit, path in zip(data['commits'], ('a.py', 'b.py', 'c.py')):
+            self.assertIn([commit['sha'], path], note['retained_patches'])
+        self.assertIn('+a = 1', text)
+        for index in (0, 1, 2, 3):
+            invalid = deepcopy(data)
+            del invalid['commits'][index]
+            with self.subTest(missing=index), self.assertRaisesRegex(ValueError, 'ancestry|Missing PR file'):
+                cache.restore_evidence(invalid)
+        invalid = deepcopy(data)
+        invalid['commits'][3]['second_parent'] = upstream
+        with self.assertRaisesRegex(ValueError, 'ancestry'):
+            cache.restore_evidence(invalid)
+        # Native collection also freezes the platform's complete count before
+        # restore. Dropping an entire side branch cannot redefine that boundary.
+        invalid = deepcopy(data)
+        del invalid['commits'][1:3]
+        frozen_row = row_for(data)
+        frozen_row['boundary_note'] = json.dumps({'commit_count': len(data['commits'])})
+        with self.assertRaisesRegex(ValueError, 'fixed commit'):
+            build(frozen_row, json.dumps(invalid).encode())
+        orphan = git('commit-tree', data['sha'] + '^{tree}', '-m', 'unrelated root')
+        invalid = deepcopy(data)
+        invalid['commits'].insert(0, dict(sha=orphan, parent=None, patches=[]))
+        with self.assertRaisesRegex(ValueError, 'ancestry'):
+            cache.restore_evidence(invalid)
+        invalid = deepcopy(data)
+        invalid['commits'][0]['patches'][0]['after'] = 'f' * 40
+        with self.assertRaisesRegex(ValueError, 'final patch'):
+            cache.restore_evidence(invalid)
+        entries = cache.git('ls-tree', '-z', data['sha'], '--', 'a.py')
+        original_git = cache.git
+        for malformed in (b'', entries + entries, entries.replace(b'100644 blob', b'120000 blob'),
+                          entries.replace(b' blob ', b' tree '), entries.replace(b'a.py', b'unknown.py')):
+            def read(*args, **kwargs):
+                return malformed if args[0] == 'ls-tree' else original_git(*args, **kwargs)
+            with self.subTest(invalid_tree=malformed), patch.object(cache, 'git', side_effect=read):
+                with self.assertRaisesRegex(ValueError, 'Missing|duplicate|final patch'):
+                    cache.restore_evidence(data)
+
+    def test_internal_second_parent_uses_verified_platform_merge_base_only_when_needed(self):
+        cache, data, upstream, git = self.nonlinear_history(merge_upstream=False)
+        internal = data['commits'][-1]['second_parent']
+        self.assertNotEqual(internal, upstream)
+        proof = cache.restore_evidence(data)
+        self.assertEqual((proof['base'], proof['merge_sha']), (upstream, data['merge_sha']))
+        row = row_for(data)
+        row['boundary_note'] = json.dumps({'upstream_restore': proof})
+        self.assertIn('+a = 1', build(row, json.dumps(data).encode())[0])
+        invalid = deepcopy(data)
+        invalid['merge_sha'] = None
+        with self.assertRaisesRegex(ValueError, 'net change inventory'):
+            cache.restore_evidence(invalid)
+        invalid['merge_sha'] = git('commit-tree', upstream + '^{tree}', '-p', upstream, '-m', 'wrong tree')
+        with self.assertRaisesRegex(ValueError, 'net change inventory'):
+            cache.restore_evidence(invalid)
+        invalid = deepcopy(data)
+        invalid['files'][0]['path'] = 'different.py'
+        with self.assertRaisesRegex(ValueError, 'net change inventory'):
+            cache.restore_evidence(invalid)
+        bad_proof = dict(proof, merge_sha='f' * 40)
+        row['boundary_note'] = json.dumps({'upstream_restore': bad_proof})
+        with self.assertRaisesRegex(ValueError, 'Restored path evidence'):
+            build(row, json.dumps(data).encode())
+        # Unrelated merge metadata must not invalidate the existing valid
+        # upstream-parent route, including rebase/fast-forward platform heads.
+        cache, data, upstream, git = self.nonlinear_history(merge_upstream=True)
+        for merge in (data['commits'][0]['sha'], upstream, 'f' * 40):
+            with self.subTest(merge=merge):
+                self.assertEqual(cache.restore_evidence(dict(data, merge_sha=merge))['base'], upstream)
+
     def test_internal_merge_import_paths_do_not_reach_public_body_or_metadata(self):
         data = material('pr')
         commit = data['commits'][0]

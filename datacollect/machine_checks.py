@@ -1119,7 +1119,8 @@ def _short_str(value, limit=120):
     return text if len(text) <= limit else text[:limit - 3] + '...'
 
 
-def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, scancode_cache=None):
+def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, scancode_cache=None,
+           scan_window=None):
     """Assess one cleaned original. The caller verifies body identity and global duplication."""
     reasons = []
     diag_conflict_paths = []
@@ -1154,6 +1155,8 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     scancode_info = None
     selected_options, supplemental = [], []
     scan_options = dict(cache_dir=scancode_cache, runner=scancode_runner)
+    if scan_window is not None:
+        scan_options.update(scan_window=scan_window, project=row['project'])
     rights_text = rights.decode('utf-8-sig', errors='ignore')
     declaration = _root_declaration(rights_text) if not family else None
     if _training_clause(rights_text):
@@ -1232,8 +1235,8 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         reasons.append('additional_license_review')
     witness = proof['license_path'] if scope == 'root' else None
 
-    # This assessment owns these results, including transient failures. Later
-    # assessments retry failures; the persistent scanner cache stays evidence-only.
+    # Also reuse duplicate components within this assessment. Collection may
+    # supply a short cross-PR window; independent assessments retry failures.
     component_results = {}
 
     def component_result(raw_bytes):

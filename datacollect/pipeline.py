@@ -482,8 +482,12 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
         pre_started = time.perf_counter()
         assess_row = dict(row, token_count=plan['token_count'], **metadata,
                           boundary_note=row['_retained']['boundary_note'])
-        if parsed_raw is not None and getattr(assess, '__module__', None) == 'datacollect.machine_checks':
-            proof = assess(assess_row, text, rights, note, raw, parsed=parsed_raw)
+        if getattr(assess, '__module__', None) == 'datacollect.machine_checks':
+            scan_context = getattr(store, '_license_scan_window', None)
+            scan_window = (scan_context[1] if row['kind'] == 'pr' and not recheck
+                           and isinstance(scan_context, tuple) else None)
+            proof = assess(assess_row, text, rights, note, raw, parsed=parsed_raw,
+                           scan_window=scan_window)
         else:
             proof = assess(assess_row, text, rights, note, raw)
         del parsed_raw
@@ -568,6 +572,14 @@ def download_failed(store, rows, error):
 
 def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, refill=True):
     from . import pr_refill
+    from .repository_licenses import ScanWindow
+
+    # single_machine keeps this Store alive across inventory batches and refill.
+    # A fresh worker/store starts a fresh window; explicit rechecks bypass it.
+    scan_context = getattr(store, '_license_scan_window', None)
+    if not isinstance(scan_context, tuple) or scan_context[0] != worker:
+        scan_context = (worker, ScanWindow())
+        store._license_scan_window = scan_context
 
     results = []
     stop = stop or Event()

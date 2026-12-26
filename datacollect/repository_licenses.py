@@ -4,6 +4,7 @@ The reference commit locates the inspected root and accompanying notices. Reuse 
 conditional on the same Git blob contents and paths in the candidate's own tree.
 """
 from collections import OrderedDict
+from concurrent.futures import Future
 from hashlib import sha256
 import atexit
 import json
@@ -18,6 +19,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
@@ -349,6 +351,72 @@ _SCANCODE_MEMORY_LOCK = threading.Lock()
 _SCANCODE_MEMORY_MAX = 4096
 _SCANCODE_WORKER = None
 _SCANCODE_LOCK = threading.Lock()
+
+
+class ScanWindow:
+    """Short, bounded reuse of raw scan attempts during one collector's work.
+
+    A failed attempt remains uncertain and expires so a long-lived worker can
+    retry. Nothing here is persisted or represents a licensing decision.
+    """
+
+    def __init__(self, *, max_age=300, max_entries=128):
+        self.max_age = max_age
+        self.max_entries = max_entries
+        self._attempts = OrderedDict()
+        self._lock = threading.Lock()
+
+    def capture(self, key, scan):
+        with self._lock:
+            entry = self._attempts.get(key)
+            if entry is not None and entry.done() and time.monotonic() - entry.result()[0] >= self.max_age:
+                del self._attempts[key]
+                entry = None
+            leader = entry is None
+            if leader:
+                entry = Future()
+                self._attempts[key] = entry
+                while len(self._attempts) > self.max_entries:
+                    self._attempts.popitem(last=False)
+            else:
+                self._attempts.move_to_end(key)
+        if leader:
+            try:
+                try:
+                    payload, error = scan(), None
+                except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                    payload, error = None, type(exc).__name__
+                entry.set_result((time.monotonic(), payload, error))
+            except BaseException as exc:
+                # Release concurrent waiters; unexpected failures are retryable.
+                entry.set_exception(exc)
+                with self._lock:
+                    if self._attempts.get(key) is entry:
+                        del self._attempts[key]
+                raise
+        _, payload, error = entry.result()
+        return payload, error
+
+
+class _RunnerIdentity:
+    # Retain the callable to prevent id reuse, including unhashable callables.
+    def __init__(self, runner):
+        self.runner = runner
+
+    def __hash__(self):
+        return id(self.runner)
+
+    def __eq__(self, other):
+        return isinstance(other, _RunnerIdentity) and self.runner is other.runner
+
+
+def _capture_scan(window, key, scan):
+    if window is not None:
+        return window.capture(key, scan)
+    try:
+        return scan(), None
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return None, type(exc).__name__
 
 
 def clear_scan_cache():
@@ -696,7 +764,7 @@ def _scancode_result(payload, digest, rights_bytes):
     return result(ev['status'], expr, ev, matched_grants=grants)
 
 
-def scan_license(rights_bytes, *, cache_dir=None, runner=None, timeout=60):
+def scan_license(rights_bytes, *, cache_dir=None, runner=None, timeout=60, scan_window=None, project=None):
     """Scan exact license bytes; cache evidence, re-evaluate policy on each use."""
     digest = sha256(rights_bytes).hexdigest()
     if not rights_bytes.strip():
@@ -704,12 +772,15 @@ def scan_license(rights_bytes, *, cache_dir=None, runner=None, timeout=60):
                     reason='empty_license_material', sha256=digest)
     cache_path = None
     cache_key = None
+    # Repository identity is supplied by assessment, never inferred from a path.
+    window = scan_window if project else None
+    window_key = ((project or '').lower(), digest, timeout)
     if runner is not None:
-        try:
-            payload = runner(rights_bytes)
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        payload, error = _capture_scan(window, (*window_key, _RunnerIdentity(runner), str(cache_dir or '')),
+                                       lambda: runner(rights_bytes))
+        if error:
             return dict(status='error', expression=None, evaluation=None,
-                        reason=type(exc).__name__, sha256=digest)
+                        reason=error, sha256=digest)
     else:
         binary = os.getenv('DATACOLLECT_SCANCODE_BIN') or shutil.which('scancode')
         if not binary:
@@ -744,16 +815,27 @@ def scan_license(rights_bytes, *, cache_dir=None, runner=None, timeout=60):
             if from_disk:
                 _mem_cache_put(cache_key, cached)
             return _scancode_result(cached['payload'], digest, rights_bytes)
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / 'LICENSE'
-            output = Path(tmp) / 'scancode.json'
-            target.write_bytes(rights_bytes)
+        socket_path = os.getenv('DATACOLLECT_SCANCODE_SOCKET')
+        socket_identity = None
+        if socket_path:
             try:
+                stat = Path(socket_path).stat()
+                socket_identity = (socket_path, stat.st_dev, stat.st_ino, stat.st_mtime_ns)
+            except OSError:
+                socket_identity = (socket_path, None)
+
+        def scan():
+            with TemporaryDirectory() as tmp:
+                target = Path(tmp) / 'LICENSE'
+                output = Path(tmp) / 'scancode.json'
+                target.write_bytes(rights_bytes)
                 _run_scancode(binary_path, output, target, timeout, digest=digest)
-                payload = json.loads(output.read_text(encoding='utf-8'))
-            except (OSError, subprocess.SubprocessError, ValueError) as exc:
-                return dict(status='error', expression=None, evaluation=None,
-                            reason=type(exc).__name__, sha256=digest)
+                return json.loads(output.read_text(encoding='utf-8'))
+
+        payload, error = _capture_scan(window, (*window_key, cache_key, socket_identity), scan)
+        if error:
+            return dict(status='error', expression=None, evaluation=None,
+                        reason=error, sha256=digest)
     result = _scancode_result(payload, digest, rights_bytes)
     if runner is None and result['status'] != 'error':
         evidence = dict(sha256=digest, scanner=scanner, payload=payload)
@@ -771,7 +853,7 @@ def scan_license(rights_bytes, *, cache_dir=None, runner=None, timeout=60):
     return result
 
 
-def scan_component(component_bytes, *, cache_dir=None, runner=None, timeout=60):
+def scan_component(component_bytes, *, cache_dir=None, runner=None, timeout=60, scan_window=None, project=None):
     """Scan a complete licensing comment block from an actual component file.
 
     The caller must keep adjacent terms and every statement in the block. Never
@@ -779,7 +861,8 @@ def scan_component(component_bytes, *, cache_dir=None, runner=None, timeout=60):
     comment decoration is accepted; unrelated executable code stays outside the
     block, while any unrecognized extra words within it require review.
     """
-    return scan_license(component_bytes, cache_dir=cache_dir, runner=runner, timeout=timeout)
+    return scan_license(component_bytes, cache_dir=cache_dir, runner=runner, timeout=timeout,
+                        scan_window=scan_window, project=project)
 
 
 def _scancode_server_main(socket_path, workers=1, python_bin=None):

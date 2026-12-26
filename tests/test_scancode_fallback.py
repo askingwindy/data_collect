@@ -1,13 +1,16 @@
 """ScanCode uncertainty and exact-blob cache behavior, without executing ScanCode."""
 from hashlib import sha256
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import json
 from pathlib import Path
 import os
 import subprocess
 import sys
+import threading
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from datacollect import repository_licenses as licenses
 
@@ -171,6 +174,175 @@ class ScanCodeFallbackTests(unittest.TestCase):
                     self.assertEqual(licenses.scan_license(content, cache_dir=tmp)['status'], 'error')
                 with patch.object(licenses.subprocess, 'run', side_effect=run):
                     self.assertEqual(licenses.scan_license(content, cache_dir=tmp)['status'], 'allow')
+
+
+class ScanWindowTests(unittest.TestCase):
+    def test_failure_reuse_is_scoped_expiring_and_bounded(self):
+        runner = Mock(side_effect=subprocess.TimeoutExpired('scancode', 60))
+        window = licenses.ScanWindow(max_age=300, max_entries=2)
+        options = dict(runner=runner, project='example/repo', scan_window=window)
+        with patch.object(licenses.time, 'monotonic', return_value=10) as clock:
+            for _ in range(4):
+                self.assertEqual(licenses.scan_component(b'terms', **options)['status'], 'error')
+            self.assertEqual(runner.call_count, 1)
+            clock.return_value = 310
+            licenses.scan_component(b'terms', **options)
+            self.assertEqual(runner.call_count, 2)
+            licenses.scan_component(b'changed', **options)
+            licenses.scan_component(b'third', **options)
+            self.assertEqual(len(window._attempts), 2)
+            licenses.scan_component(b'terms', **options)
+            self.assertEqual(runner.call_count, 5)
+        # Independent review has no window and retries immediately.
+        licenses.scan_component(b'terms', runner=runner)
+        self.assertEqual(runner.call_count, 6)
+
+    def test_repository_runner_bytes_and_timeout_separate_attempts(self):
+        runner = Mock(side_effect=subprocess.TimeoutExpired('scancode', 60))
+        window = licenses.ScanWindow()
+        options = dict(runner=runner, project='example/repo', scan_window=window)
+        licenses.scan_license(b'terms', **options)
+        licenses.scan_license(b'terms', **dict(options, project='EXAMPLE/REPO'))
+        self.assertEqual(runner.call_count, 1)
+        licenses.scan_license(b'terms', **dict(options, project='example/other'))
+        licenses.scan_license(b'changed', **options)
+        licenses.scan_license(b'terms', timeout=61, **options)
+        licenses.scan_license(b'terms', cache_dir='different', **options)
+        self.assertEqual(runner.call_count, 5)
+        other = Mock(return_value=detection())
+        self.assertEqual(licenses.scan_license(b'terms', **dict(options, runner=other))['status'], 'allow')
+        other.assert_called_once()
+        class UnhashableRunner:
+            __hash__ = None
+            def __call__(self, raw):
+                return other(raw)
+        unhashable = UnhashableRunner()
+        for _ in range(2):
+            self.assertEqual(licenses.scan_license(b'terms', **dict(options, runner=unhashable))['status'], 'allow')
+        self.assertEqual(other.call_count, 2)
+
+    def test_raw_payload_is_reevaluated_and_scanner_failures_never_persist(self):
+        runner = Mock(return_value=detection())
+        options = dict(runner=runner, project='example/repo', scan_window=licenses.ScanWindow())
+        self.assertEqual(licenses.scan_license(b'terms', **options)['status'], 'allow')
+        with patch.object(licenses, 'ALLOWED_SPDX', frozenset()):
+            self.assertEqual(licenses.scan_license(b'terms', **options)['status'], 'defer')
+        runner.assert_called_once()
+        with TemporaryDirectory() as tmp:
+            binary = Path(tmp) / 'scanner'
+            binary.touch()
+            cache = Path(tmp) / 'cache'
+            options = dict(cache_dir=cache, project='example/repo', scan_window=licenses.ScanWindow())
+            with patch.dict(os.environ, DATACOLLECT_SCANCODE_BIN=str(binary)), \
+                 patch.object(licenses, '_run_scancode', side_effect=subprocess.TimeoutExpired('scan', 60)) as scan:
+                for _ in range(4):
+                    self.assertEqual(licenses.scan_license(b'terms', **options)['status'], 'error')
+                self.assertEqual(scan.call_count, 1)
+                self.assertFalse(cache.exists())
+                binary.write_text('different scanner')
+                licenses.scan_license(b'terms', **options)
+                self.assertEqual(scan.call_count, 2)
+                options['scan_window'] = licenses.ScanWindow()
+                licenses.scan_license(b'terms', **options)
+                self.assertEqual(scan.call_count, 3)
+                with patch.dict(os.environ, DATACOLLECT_SCANCODE_SOCKET=str(Path(tmp) / 'new.sock')):
+                    licenses.scan_license(b'terms', **options)
+                self.assertEqual(scan.call_count, 4)
+
+    def test_concurrent_same_input_shares_one_failed_attempt(self):
+        started, release = threading.Event(), threading.Event()
+        def fail(_):
+            started.set()
+            if not release.wait(5):
+                raise AssertionError('test did not release scanner')
+            raise subprocess.TimeoutExpired('scan', 60)
+        runner = Mock(side_effect=fail)
+        options = dict(runner=runner, project='example/repo', scan_window=licenses.ScanWindow())
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            first = pool.submit(licenses.scan_component, b'terms', **options)
+            self.assertTrue(started.wait(5))
+            rest = [pool.submit(licenses.scan_component, b'terms', **options) for _ in range(3)]
+            release.set()
+            self.assertTrue(all(f.result(timeout=5)['status'] == 'error' for f in [first, *rest]))
+        runner.assert_called_once()
+
+    def test_unexpected_failure_releases_waiters_and_allows_retry(self):
+        entered, release = threading.Event(), threading.Event()
+        window = licenses.ScanWindow()
+        def fail():
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('test did not release scanner')
+            raise RuntimeError('unexpected scanner failure')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(window.capture, 'key', fail)
+            self.assertTrue(entered.wait(5))
+            second = pool.submit(window.capture, 'key', fail)
+            release.set()
+            for attempt in (first, second):
+                with self.assertRaisesRegex(RuntimeError, 'unexpected scanner failure'):
+                    attempt.result(timeout=5)
+        self.assertEqual(window.capture('key', lambda: {'raw': 'evidence'}), ({'raw': 'evidence'}, None))
+
+    def test_assessments_repeat_scope_and_other_checks_while_reusing_failure(self):
+        from datacollect.machine_checks import assess
+        from tests.test_machine_checks import CODE, evaluate
+        runner = Mock(side_effect=subprocess.TimeoutExpired('scan', 60))
+        assess_with_window = partial(assess, scan_window=licenses.ScanWindow(), scancode_runner=runner)
+        with patch('tests.test_machine_checks.assess', side_effect=assess_with_window):
+            for native_key in ('pull/1', 'pull/2', 'pull/3', 'pull/4'):
+                result = evaluate(kind='pr', rights=b'Unrecognized grant.', native_key=native_key)
+                self.assertEqual(result['disposition'], 'review')
+                self.assertIn('license_unconfirmed', result['reasons'])
+            self.assertEqual(runner.call_count, 1)
+            result = evaluate(kind='pr', rights=b'Unrecognized grant.',
+                              text=CODE + '# License: SSPL-1.0\n')
+            self.assertEqual(result['disposition'], 'reject')
+            self.assertIn('prohibited_license', result['reasons'])
+            self.assertEqual(runner.call_count, 1)
+
+    def test_pipeline_worker_reuses_across_run_calls_and_recheck_bypasses(self):
+        from datacollect import pipeline
+        store = Mock()
+        rows = [dict(item_id=i, project='example/repo') for i in range(5)]
+        store.claim_batch.side_effect = [[row] for row in rows]
+        store.items.return_value = [dict(status='needs_review', token_count=32000)]
+        runner = Mock(side_effect=subprocess.TimeoutExpired('scan', 60))
+        def process(store, row, *args, **kwargs):
+            licenses.scan_component(b'terms', runner=runner, project=row['project'],
+                                    scan_window=store._license_scan_window[1])
+        with patch.object(pipeline, 'process', side_effect=process), patch('builtins.print'):
+            for _ in range(4):
+                pipeline.run(store, None, 'worker-a', None, fetcher=Mock(), once=True, refill=False)
+            self.assertEqual(runner.call_count, 1)
+            pipeline.run(store, None, 'worker-b', None, fetcher=Mock(), once=True, refill=False)
+            self.assertEqual(runner.call_count, 2)
+        self.assertTrue(all(set(row) == {'item_id', 'project'} for row in rows))
+
+    def test_pipeline_passes_window_only_for_collection_prs(self):
+        from datacollect import machine_checks, pipeline
+        store = Mock()
+        window = licenses.ScanWindow()
+        store._license_scan_window = ('worker', window)
+        note = dict(domain='test', primary_language='Python', type='test', author='test', public_date=None)
+        seen = []
+        class ReachedAssessment(Exception):
+            pass
+        def assess(*args, **kwargs):
+            seen.append(kwargs['scan_window'])
+            raise ReachedAssessment()
+        assess.__module__ = 'datacollect.machine_checks'
+        with patch.dict(os.environ, DATACOLLECT_PRE_SCREEN='1'), \
+             patch('datacollect.assembly.build', return_value=('body', note)), \
+             patch.object(pipeline, 'build_boundary', return_value=dict(rights_url='test', boundary_note='{}')), \
+             patch.object(pipeline, 'prepare', return_value=(
+                 'pending_review', '', {'token_count': 32000}, {'stage_metrics': {}})), \
+             patch.object(machine_checks, 'assess', assess):
+            for kind, recheck in (('pr', False), ('repo', False), ('pr', True)):
+                with self.assertRaises(ReachedAssessment):
+                    pipeline.process(store, dict(kind=kind, project='example/repo'), None,
+                                     lambda *_: (b'{}', b'terms', {}), recheck=recheck)
+        self.assertEqual(seen, [window, None, None])
 
 
 class ScanCodeProcessTests(unittest.TestCase):

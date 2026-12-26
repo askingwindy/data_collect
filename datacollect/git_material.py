@@ -762,26 +762,55 @@ class GitObjects:
         if index is None or not missing or commits[-1]['sha'] != head:
             raise ValueError('Missing PR file at HEAD')
         base = commits[index]['second_parent']
+        bases = [(base, {})]
+        # A PR-internal merge can import another feature branch rather than
+        # the upstream comparison base. The platform's actual merge first
+        # parent is usable when its link to this HEAD is verifiable locally.
+        merge_sha = data.get('merge_sha')
+        if SHA.fullmatch(merge_sha or '') and merge_sha in self._local_commits([merge_sha]):
+            merge_raw, head_raw = self._contents([merge_sha, head], 'commit')
+            merge_header = merge_raw.partition(b'\n\n')[0].splitlines()
+            merge_parents = [line[7:].decode() for line in merge_header if line.startswith(b'parent ')]
+            same_tree = merge_header[0] == head_raw.partition(b'\n\n')[0].splitlines()[0]
+            if ((len(merge_parents) == 1 and same_tree)
+                    or (len(merge_parents) == 2 and merge_parents[1] == head)):
+                bases.append((merge_parents[0], dict(merge_sha=merge_sha)))
         later = {p['path'] for c in commits[index+1:] for p in c['patches']}
         earlier = missing.keys() - later
         if not SHA.fullmatch(base) or (earlier and (
                 not earlier <= {p['path'] for c in commits[:index] for p in c['patches']}
                 or any(p['path'] in earlier for p in commits[index]['patches']))):
             raise ValueError('Missing PR file at HEAD')
-        # A change already present on both parents can disappear from the net
-        # inventory at the merge. Require the actual first-parent chain back
-        # through the original rounds in this case, including the merge itself.
-        start = 0 if earlier else index
-        headers = self._contents([c['sha'] for c in commits[start:]], 'commit')
-        for n, raw in enumerate(headers, start):
+        # Platform order can interleave both sides of a merge. Authenticate
+        # the actual DAG instead of requiring adjacent first-parent commits.
+        shas = [c['sha'] for c in commits]
+        if len(set(shas)) != len(shas) or any(not SHA.fullmatch(oid) for oid in shas):
+            raise ValueError('Restored path merge ancestry disagrees with Git')
+        edges = {}
+        headers = self._contents(shas, 'commit')
+        for commit, raw in zip(commits, headers, strict=True):
             parents = [line[7:].decode() for line in raw.partition(b'\n\n')[0].splitlines()
                        if line.startswith(b'parent ')]
-            first = commits[n]['parent']
-            # Prior rounds can also be two-parent merges. Check each against
-            # its own recorded upstream, keeping the last merge as the net base.
-            second = commits[n].get('second_parent')
+            first, second = commit.get('parent'), commit.get('second_parent')
             expected = [first, second] if second else ([first] if first else [])
-            if parents != expected or (n > start and first != commits[n-1]['sha']):
+            if parents != expected:
+                raise ValueError('Restored path merge ancestry disagrees with Git')
+            edges[commit['sha']] = parents
+        reachable, todo = set(), [head]
+        while todo:
+            oid = todo.pop()
+            if oid not in reachable:
+                reachable.add(oid)
+                todo.extend(edges.get(oid, ()))
+        if not edges.keys() <= reachable:
+            raise ValueError('Restored path merge ancestry disagrees with Git')
+        # A missing branch tip can leave the other side connected to HEAD.
+        # Its already-cached header must not reconnect to a retained PR round;
+        # that would be an omitted internal commit, not an upstream boundary.
+        boundary = sorted({oid for parents in edges.values() for oid in parents} - edges.keys())
+        for raw in self._contents(boundary, 'commit'):
+            if any(line[7:].decode() in edges for line in raw.partition(b'\n\n')[0].splitlines()
+                   if line.startswith(b'parent ')):
                 raise ValueError('Restored path merge ancestry disagrees with Git')
         if earlier:
             changed = self.git('diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none',
@@ -789,27 +818,38 @@ class GitObjects:
             if earlier.intersection(path.decode() for path in changed):
                 raise ValueError('Pre-merge path differs from first parent')
 
-        changes = {}
-        fields = self.git('diff', '--raw', '-z', '--no-renames', '--no-abbrev',
-                          '--ignore-submodules=none', base, head, '--').split(b'\0')[:-1]
-        for meta, path in zip(fields[::2], fields[1::2], strict=True):
-            status = meta.split()[-1]
-            changes[path.decode()] = {b'A': 'added', b'D': 'removed', b'M': 'modified'}.get(status)
-        if None in changes.values() or changes != {f['path']: f['status'] for f in data['files']}:
+        expected_changes = {f['path']: f['status'] for f in data['files']}
+        for base, merge_proof in bases:
+            if base in edges or not SHA.fullmatch(base):
+                continue
+            changes = {}
+            fields = self.git('diff', '--raw', '-z', '--no-renames', '--no-abbrev',
+                              '--ignore-submodules=none', base, head, '--').split(b'\0')[:-1]
+            for meta, path in zip(fields[::2], fields[1::2], strict=True):
+                status = meta.split()[-1]
+                changes[path.decode()] = {b'A': 'added', b'D': 'removed', b'M': 'modified'}.get(status)
+            if None not in changes.values() and changes == expected_changes:
+                break
+        else:
             raise ValueError('PR net change inventory disagrees with Git')
 
         # Absence from the full diff proves identical mode and object in both trees.
-        restored = {}
-        for path, oid in missing.items():
-            entry = self.git('ls-tree', '-z', head, '--', path)
-            meta, _, name = entry.partition(b'\t')
-            if name != path.encode() + b'\0':
+        restored, paths = {}, sorted(missing)
+        for start in range(0, len(paths), 128):
+            group = paths[start:start + 128]
+            entries = self.git('ls-tree', '-z', head, '--', *group).split(b'\0')[:-1]
+            for entry in entries:
+                meta, _, name = entry.partition(b'\t')
+                path = name.decode()
+                if path not in group or path in restored:
+                    raise ValueError('Missing or duplicate restored path at HEAD')
+                mode, kind, blob = meta.decode().split()
+                if mode not in ('100644', '100755') or kind != 'blob' or blob != missing[path]:
+                    raise ValueError('Restored path differs from final patch')
+                restored[path] = dict(mode=mode, blob=blob)
+            if not set(group) <= restored.keys():
                 raise ValueError('Missing PR file at HEAD')
-            mode, kind, blob = meta.decode().split()
-            if mode not in ('100644', '100755') or kind != 'blob' or blob != oid:
-                raise ValueError('Restored path differs from final patch')
-            restored[path] = dict(mode=mode, blob=blob)
-        return dict(head=head, base=base, changes=changes, restored=restored)
+        return dict(head=head, base=base, changes=changes, restored=restored, **merge_proof)
 
     def reconstruct_pr(self, base_oid, head_oid, merge_oid, expected_commits, expected_files, *, first_commit=None):
         """Reconstruct PR commit list and net changed files from local Git with strict count verification."""

@@ -154,7 +154,36 @@ def publish(hour, path, output, store, *, whitelist=None, filter_invalid=False, 
     return publish_parsed(hour, projects, pulls, counts, output, store, batch_size=batch_size, pr_meta=pr_meta)
 
 
-def _record_hour_outcome(hour, path, date, bit, counts, done, state, state_path, totals):
+def archive_scope(local_dir=None, output_dir=None, register=True, whitelist_db=True):
+    scope = dict(source=str(local_dir.resolve()) if local_dir else 'https://data.gharchive.org',
+                 output=str(output_dir.resolve()) if output_dir else None)
+    if register:
+        scope['mysql'] = {k: os.getenv('DATACOLLECT_' + k)
+                          for k in ('MODE', 'DB_NAME', 'DB_HOST', 'DB_PORT', 'DB_SOCKET')}
+    if whitelist_db:
+        scope['whitelist_db'] = True
+    return scope
+
+
+def coverage_start(state, day, bit):
+    """Return the number of project slots already checked, or None for unbound hours."""
+    for size, days in state.get('coverage', {}).items():
+        if days.get(day, 0) & bit:
+            return int(size)
+    return None
+
+
+def _record_failure(state, state_path, hour, error, counts=None):
+    report_error(hour, error=error)
+    if 'track1' in state:
+        failure = state.setdefault('failed', {}).setdefault(hour, {})
+        failure.update(error=error, attempts=failure.get('attempts', 0) + 1)
+        if counts is not None:
+            failure.update(acknowledged=counts['acknowledged'], pr=counts['pr'])
+        save(state_path, state)
+
+
+def _record_hour_outcome(hour, path, date, bit, counts, done, state, state_path, totals, size=None):
     totals.update(counts)
     # A local file can be corrected. Re-fetching the same public
     # archive for an isolated bad record would replay all its peers.
@@ -165,8 +194,35 @@ def _record_hour_outcome(hour, path, date, bit, counts, done, state, state_path,
             state.setdefault('excluded_lines', {})[hour] = counts['invalid']
         else:
             state.get('excluded_lines', {}).pop(hour, None)
+        if size is not None:
+            ledger = state['track1']
+            previous = coverage_start(state, date, bit)
+            if done.get(date, 0) & bit:
+                ledger['rescanned_hours'] += 1
+            else:
+                ledger['completed_hours'] += 1
+            if previous is None and done.get(date, 0) & bit:
+                # Earlier scans did not record which projects they covered.
+                ledger['legacy_recheck_ack'] += counts['acknowledged']
+                ledger['legacy_recheck_prs'] += counts['pr']
+            else:
+                ledger['total_acknowledged'] += counts['acknowledged']
+                ledger['total_prs'] += counts['pr']
+            if previous is not None:
+                old = state['coverage'][str(previous)]
+                old[date] &= ~bit
+                if not old[date]:
+                    del old[date]
+                if not old:
+                    del state['coverage'][str(previous)]
+            days = state.setdefault('coverage', {}).setdefault(str(size), {})
+            days[date] = days.get(date, 0) | bit
+            state.get('failed', {}).pop(hour, None)
         done[date] = done.get(date, 0) | bit
         save(state_path, state)
+    elif size is not None:
+        _record_failure(state, state_path, hour,
+                        f"invalid={counts['invalid']} registration_errors={counts['registration_errors']}", counts)
     totals['completed_hours' if complete else 'failed_hours'] += 1
     print(json.dumps(dict(hour=hour, complete=complete, **counts)), flush=True)
 
@@ -185,7 +241,13 @@ def main(argv=None):
     parser.add_argument('--register', action='store_true', help='Register PR leads only, using MySQL business keys')
     parser.add_argument('--shard-ids', default='', help='Comma-separated collection shard ids assigned to new sources (default 1)')
     parser.add_argument('--state', type=Path, help='JSON checkpoint of successfully published hours')
+    parser.add_argument('--coverage-projects', type=Path, help='Track 1 ordered project list for hourly coverage')
+    parser.add_argument('--expand-history', action='store_true', help='Include projects added after prior scans')
     args = parser.parse_args(argv)
+    if args.coverage_projects and not (args.state and args.register and args.whitelist_db and not args.output_dir):
+        parser.error('Coverage requires --state --register --whitelist-db without CSV output')
+    if args.expand_history and not args.coverage_projects:
+        parser.error('--expand-history requires --coverage-projects')
     if not (args.output_dir or args.register):
         parser.error('Use --output-dir or --register')
     if args.workers < 1:
@@ -207,13 +269,7 @@ def main(argv=None):
         parser.error(str(exc))
     if args.output_dir:
         args.output_dir.mkdir(parents=True, exist_ok=True)
-    scope = dict(source=str(args.local_dir.resolve()) if args.local_dir else 'https://data.gharchive.org',
-                 output=str(args.output_dir.resolve()) if args.output_dir else None)
-    if args.register:
-        scope['mysql'] = {k: os.getenv('DATACOLLECT_' + k)
-                          for k in ('MODE', 'DB_NAME', 'DB_HOST', 'DB_PORT', 'DB_SOCKET')}
-    if args.whitelist_db:
-        scope['whitelist_db'] = True
+    scope = archive_scope(args.local_dir, args.output_dir, args.register, args.whitelist_db)
     state = json.loads(args.state.read_text()) if args.state and args.state.exists() else dict(scope=scope)
     if state.get('scope') != scope:
         parser.error('Checkpoint belongs to another input or output scope')
@@ -225,81 +281,79 @@ def main(argv=None):
     with closing(Store()) if need_store else nullcontext() as store:
         reg_store = store if args.register else None
         whitelist = load_db_whitelist(store) if args.whitelist_db else None
-        if args.workers <= 1:
+        size = None
+        if args.coverage_projects:
+            slots = json.loads(args.coverage_projects.read_text())
+            positions = {name: i for i, name in enumerate(slots) if name}
+            size = len(slots)
+            if not positions or not positions.keys() <= whitelist or 'track1' not in state:
+                parser.error('Track 1 project list is empty, stale or uninitialized')
+            whitelist = frozenset(positions)
+        elif 'track1' in state:
+            parser.error('Managed Track 1 checkpoint requires --coverage-projects')
+
+        def pending():
             for stamp, path in inputs:
-                date = str(stamp.date())
-                hour = f'{date}-{stamp.hour}'
+                day = str(stamp.date())
+                hour = f'{day}-{stamp.hour}'
                 bit = 1 << stamp.hour
-                try:
-                    if done.get(date, 0) & bit:
-                        if not args.output_dir or published(args.output_dir, hour):
-                            totals['skipped_hours'] += 1
-                            excluded = state.get('excluded_lines', {}).get(hour)
-                            if excluded:
-                                totals['previously_excluded_lines'] += excluded
-                            continue
-                        done[date] &= ~bit
-                        save(args.state, state)
-                    counts = publish(hour, path, args.output_dir, reg_store,
-                                     whitelist=whitelist, filter_invalid=args.filter_invalid,
-                                     batch_size=batch_size)
-                    _record_hour_outcome(hour, path, date, bit, counts, done, state, args.state, totals)
-                except (OSError, EOFError, ValueError, zlib.error, MySQLError) as exc:
-                    report_error(hour, error=f'{type(exc).__name__}: {str(exc)[:300]}')
+                failure = state.get('failed', {}).get(hour)
+                if failure and failure.get('deferred'):
+                    totals['deferred_hours'] += 1
+                    continue
+                start = coverage_start(state, day, bit) if size is not None else None
+                if not failure and done.get(day, 0) & bit and (not args.expand_history or start == size):
+                    if not args.output_dir or published(args.output_dir, hour):
+                        totals['skipped_hours'] += 1
+                        if hour in state.get('excluded_lines', {}):
+                            totals['previously_excluded_lines'] += state['excluded_lines'][hour]
+                        continue
+                    done[day] &= ~bit
+                    save(args.state, state)
+                yield hour, path, day, bit, start
+
+        def consume(item, fetch):
+            hour, path, day, bit, start = item
+            try:
+                res = fetch()
+                for line, msg in res['errors']:
+                    report_error(hour, line=line, error=msg)
+                if res['exc'] is not None:
+                    _record_failure(state, args.state, hour, res['exc'])
                     totals['failed_hours'] += 1
+                    return
+                pulls = res['pulls']
+                if start:
+                    pulls = {k: v for k, v in pulls.items() if positions[k] >= start}
+                    res['counts']['pr'] = sum(map(len, pulls.values()))
+                counts = publish_parsed(hour, res['projects'], pulls, res['counts'],
+                                        args.output_dir, reg_store, batch_size=batch_size,
+                                        pr_meta=res['pr_meta'])
+            except (OSError, EOFError, ValueError, zlib.error, MySQLError) as exc:
+                _record_failure(state, args.state, hour, f'{type(exc).__name__}: {str(exc)[:300]}')
+                totals['failed_hours'] += 1
+                return
+            # Checkpoint I/O errors must stop this child, never masquerade as missing archives.
+            _record_hour_outcome(hour, path, day, bit, counts, done, state, args.state, totals, size)
+
+        if args.workers <= 1:
+            _init_worker(whitelist, args.filter_invalid)
+            for item in pending():
+                consume(item, lambda: _fetch_hour_worker(item[0], item[1]))
         else:
-            max_in_flight = max(2, 2 * args.workers)
-            it = iter(inputs)
-            exhausted = False
+            it = pending()
             in_flight = {}
-            with ProcessPoolExecutor(
-                max_workers=args.workers,
-                initializer=_init_worker,
-                initargs=(whitelist, args.filter_invalid),
-            ) as executor:
-                while in_flight or not exhausted:
-                    while not exhausted and len(in_flight) < max_in_flight:
-                        try:
-                            stamp, path = next(it)
-                        except StopIteration:
-                            exhausted = True
-                            break
-                        date = str(stamp.date())
-                        hour = f'{date}-{stamp.hour}'
-                        bit = 1 << stamp.hour
-                        if done.get(date, 0) & bit:
-                            if not args.output_dir or published(args.output_dir, hour):
-                                totals['skipped_hours'] += 1
-                                excluded = state.get('excluded_lines', {}).get(hour)
-                                if excluded:
-                                    totals['previously_excluded_lines'] += excluded
-                                continue
-                            done[date] &= ~bit
-                            save(args.state, state)
-                        fut = executor.submit(_fetch_hour_worker, hour, str(path) if path is not None else None)
-                        in_flight[fut] = (stamp, path, date, hour, bit)
+            with ProcessPoolExecutor(max_workers=args.workers, initializer=_init_worker,
+                                     initargs=(whitelist, args.filter_invalid)) as executor:
+                while True:
+                    for item in islice(it, 2 * args.workers - len(in_flight)):
+                        fut = executor.submit(_fetch_hour_worker, item[0], str(item[1]) if item[1] else None)
+                        in_flight[fut] = item
                     if not in_flight:
                         break
-                    finished, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
                     for fut in finished:
-                        stamp, path, date, hour, bit = in_flight.pop(fut)
-                        try:
-                            res = fut.result()
-                            for line, msg in res['errors']:
-                                report_error(hour, line=line, error=msg)
-                            if res['exc'] is not None:
-                                report_error(hour, error=res['exc'])
-                                totals['failed_hours'] += 1
-                                continue
-                            counts = publish_parsed(
-                                hour, res['projects'], res['pulls'], res['counts'],
-                                args.output_dir, reg_store, batch_size=batch_size,
-                                pr_meta=res.get('pr_meta'),
-                            )
-                            _record_hour_outcome(hour, path, date, bit, counts, done, state, args.state, totals)
-                        except (OSError, EOFError, ValueError, zlib.error, MySQLError) as exc:
-                            report_error(hour, error=f'{type(exc).__name__}: {str(exc)[:300]}')
-                            totals['failed_hours'] += 1
+                        consume(in_flight.pop(fut), fut.result)
     traffic = {key: n - before.get(key, 0) for key, n in stats().items()}
     print(json.dumps(dict(hourly_totals=totals, traffic=traffic)))
     return int(bool(totals['failed_hours']))

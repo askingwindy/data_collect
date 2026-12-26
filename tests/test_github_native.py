@@ -509,6 +509,15 @@ class GitHubTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, DATACOLLECT_HTTP_PACE_DIR=str(self.work / 'pace'),
                                      DATACOLLECT_GRAPHQL_INTERVAL='0'))
 
+    def test_inventory_keeps_discussion_and_body_size_for_local_screen(self):
+        info = {}
+        counts = dict(commits=1, comments=0, reviews=0, reviewThreads=0, closingIssuesReferences=0)
+        pr = dict(number=1, mergedAt='2021-01-01', headRefOid='a'*40, body='中文',
+                  **{key: dict(totalCount=value) for key, value in counts.items()})
+        with patch.object(gh, 'graphql', return_value=dict(repository=repo(pullRequests=page(pr)))):
+            gh.inventory('org/fixture', None, 'pr', page_info=info)
+        self.assertEqual(info['pull_counts'][1], dict(counts, body_bytes=6))
+
     def test_timeout_keeps_counts_without_using_them_to_skip_prs(self):
         pr = dict(number=1, mergedAt='2021-01-01', headRefOid='a'*40)
         hints = {k: i for i, k in enumerate(gh.FIRST, 1)}

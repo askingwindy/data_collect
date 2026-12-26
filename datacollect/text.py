@@ -693,12 +693,57 @@ def _pii_spans(value):
     return found
 
 
+# Only the local account segment can be identifying. Never scan a relative
+# repository path or a URL as an absolute path. Accept JSON-escaped backslashes.
+_HOME_PATH = re.compile(
+    r'(?<![\w./\\~%-])(?:(?i:file://(?:localhost)?)(?:/(?=[a-zA-Z]:)|(?=/)))?'
+    r'(?:/(?:home|Users)/|(?i:[a-z]:[/\\]{1,2}Users[/\\]{1,2}))'
+    r'(?P<login>[\w.-]{0,63}[\w-])(?=$|\.(?=\s|$)|[/\\\s"\x27`)>\]},;:!?])'
+)
+_NONPERSONAL_HOME = frozenset({
+    'runner', 'runneradmin', 'build', 'builder', 'ci', 'jenkins', 'travis', 'ubuntu',
+    'root', 'admin', 'administrator', 'public', 'shared', 'default', 'user', 'username',
+    'yourname', 'yourusername', 'example', 'test', 'testuser', 'vagrant', 'vscode', 'node',
+})
+
+
+def home_paths(value):
+    if not any(k in value for k in ('/home/', '/Users/', ':\\', ':/')):
+        return
+    for match in _HOME_PATH.finditer(value):
+        if re.fullmatch(r'ANON_USER_[1-9]\d*', match['login']):
+            continue
+        prefix = value[max(0, match.start()-256):match.start()]
+        if re.search(r'://[^\s<>"\x27]*$', prefix):
+            continue
+        yield match
+
+
+def residual_home_path(value):
+    # Without participant identities a bare home path is ambiguous. Require
+    # a traceback frame, keeping generic CI/service and example homes intact.
+    for match in home_paths(value):
+        if match['login'].lower() in _NONPERSONAL_HOME:
+            continue
+        before = value[max(0, match.start()-80):match.start()]
+        after = value[match.end():match.end()+1024]
+        if (re.search(r'\bFile\s+\\?["\x27]$', before)
+                and re.match(r'[^\n]*?["\x27],\s*line\s+\d+', after)
+                or re.search(r'\bat\s+(?:[^\n(]*\()?$|\bin $', before)
+                and re.match(r'[^\n]*?:(?:line )?\d+', after)):
+            return True
+    return False
+
+
 def find_pii_candidates(value):
     """Recognized categories only; labelled numbers need contact context, never bare constants."""
     if not isinstance(value, str):
         return set()
-    return {('encoded_' if encoded else '') + category
-            for _, _, category, _, encoded in _pii_spans(value)}
+    categories = {('encoded_' if encoded else '') + category
+                  for _, _, category, _, encoded in _pii_spans(value)}
+    if residual_home_path(value):
+        categories.add('home_path')
+    return categories
 
 
 def clean(raw, language=None):

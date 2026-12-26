@@ -14,8 +14,8 @@ from .git_material import LICENSE
 from .repository_licenses import (GRANTS, LICENSE_SOURCE, PROHIBITED_LICENSE_NAME, canonical_spdx,
                                   evaluate_spdx, license_hint, scan_component, scan_license)
 from .selection import checked_boundary
-from .source_filter import (DOCUMENTS, Mentions, clean_prose, find_residual_author_names,
-                            language_for, normalize, path_reason)
+from .source_filter import (DOCUMENTS, Mentions, _is_person_name, clean_prose,
+                            find_residual_author_names, language_for, normalize, path_reason)
 from .pipeline import screen
 from .text import EMAIL, anonymize, context_scan, find_pii_candidates, length_status, unexplained_replacement
 
@@ -550,6 +550,63 @@ _DOC_REFERENCE = re.compile(
     r'(?m)(?:created by recording rules\]\(|author\. More info: )'
     r'(?P<url>https://(?P<site>[a-z0-9-]+)\.[a-z]{2,}/docs/[-a-z0-9_/]+#[-a-z0-9_]+)(?=\)\.?$|",?$)')
 _PROJECT_SITE = re.compile(r'site at ((?:[a-z0-9-]+\.){2,}[a-z]{2,})(?= )')
+_BOT_ATTRIBUTION = re.compile(
+    r'(?i)(?:written|created|authored)[ \t]+by[ \t]+'
+    r'\[(?P<label>[A-Za-z0-9_ .:-]{1,60}(?:\[bot\]|\b(?:bot|ci|action|agent)\b)[A-Za-z0-9_ .:-]{0,30}'
+    r'|(?P<vendor>[\w-]+) (?P<tool>(?:bug|review|code|build)bot))\]'
+    r'\((?P<url>https?://(?!(?:www\.)?(?:twitter\.com|x\.com|t\.me|linkedin\.com)\b)'
+    r'[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[^\s()<>]*)?)\)'
+)
+_MANIFEST_AUTHOR_STR = re.compile(
+    r'author"[ \t]*:[ \t]*"(?P<holder>[^"<>()\n]{1,60}?)'
+    r'[ \t]+<(?:ANON_EMAIL_[1-9]\d*|x{6,})>'
+    r'[ \t]+\((?P<url>https?://(?:www\.)?(?P<host>[a-z0-9-]+(?:\.[a-z0-9-]+)+)/?)\)"'
+)
+_ORG_HOLDER_RE = re.compile(
+    r'(?i)\b(?:inc|ltd|llc|corp|gmbh|foundation|technologies|technology|labs|studio|'
+    r'team|project|contributors|company|organization|organisation|systems|software)\b|'
+    r'公司|团队|基金会|社区'
+)
+_MULTI_PART_SLD = frozenset({'co', 'com', 'org', 'net', 'gov', 'edu', 'ac'})
+
+
+def _norm_slug(value: str) -> str:
+    return re.sub(r'[^a-z0-9]+', '', value.lower())
+
+
+def _registrable_label(host: str) -> str:
+    labels = [p for p in host.lower().split('.') if p]
+    if len(labels) >= 3 and labels[-2] in _MULTI_PART_SLD and len(labels[-1]) == 2:
+        return labels[-3]
+    return labels[-2] if len(labels) >= 2 else (labels[0] if labels else '')
+
+
+def _manifest_org_author_ok(text: str, start: int, prefix: str, project: str) -> bool:
+    if not prefix.rstrip(' \t').endswith('"'):
+        return False
+    m = _MANIFEST_AUTHOR_STR.match(text, start)
+    if not m or _CONTACT.search(m['url']):
+        return False
+    host = m['host'].lower()
+    labels = host.split('.')
+    expected = 3 if labels[-2] in _MULTI_PART_SLD and len(labels[-1]) == 2 else 2
+    if len(labels) != expected:
+        return False
+    if re.search(r'(?:^|\.)(?:github|gitlab|twitter|x|linkedin)\.com$|^t\.me$', host):
+        return False
+    holder = m['holder'].strip()
+    if not holder or _is_person_name(holder):
+        return False
+    owner, _, repo = project.lower().partition('/')
+    owner_slug, repo_slug = _norm_slug(owner), _norm_slug(repo)
+    holder_slug = _norm_slug(holder)
+    site_slug = _norm_slug(_registrable_label(host))
+    if not site_slug or site_slug not in {owner_slug, repo_slug}:
+        return False
+    if _ORG_HOLDER_RE.search(holder):
+        return True
+    # Project/product name in a non-eponymous repository (e.g., "Payload" in payloadcms/payload).
+    return bool(repo_slug and owner_slug != repo_slug and holder_slug == repo_slug)
 
 
 def _generated_file(path, content):
@@ -616,6 +673,19 @@ def _text_contact(text, project):
         site = _PROJECT_SITE.match(text, start)
         if (site and re.fullmatch(r'The [A-Za-z0-9-]+ project ', prefix)
                 and re.search(r'\]\(https://' + re.escape(site[1]) + r'/[a-z-]+/\)', text)):
+            continue
+        bot = _BOT_ATTRIBUTION.match(text, start)
+        if (bot and not _CONTACT.search(bot['url'])
+                and not re.search(r'/(?:~|@|users?/|u/|in/|profiles?/)', bot['url'], re.I)):
+            if bot['vendor']:
+                # A title-cased product label requires independent URL evidence.
+                host = bot['url'].split('/')[2]
+                if (_registrable_label(host) == bot['vendor'].lower()
+                        and bot['tool'].lower() in bot['url'].lower().split('/', 3)[-1]):
+                    continue
+            elif not _is_person_name(bot['label']):
+                continue
+        if _manifest_org_author_ok(text, start, prefix, project):
             continue
         return True
     return False
@@ -736,11 +806,6 @@ def _residual_mentions(text, note, project, documents):
         if _TEMPLATE_DECORATOR.match(text, match.start()):
             continue
         line = match[0]
-        directive = re.match(r'^[+ -]?[ \t]*//[ \t]*@ts-expect-error(?=[ \t]|$)', line)
-        if directive:
-            # Ignore just the compiler directive during this residual check;
-            # its explanation can still contain a real account or author name.
-            line = line[:directive.end()].replace('@ts-expect-error', '', 1) + line[directive.end():]
         if mentions.document(line) != line or mentions.review_required:
             return True
     for (begin, end), language in zip(spans, documents):

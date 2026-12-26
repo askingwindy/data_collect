@@ -6,8 +6,8 @@ import unittest
 from unittest.mock import patch
 
 from datacollect.git_material import GitObjects, _prescreen_timeout
-from datacollect.machine_checks import _copyright, _family
-from datacollect.source_filter import content_reason
+from datacollect.machine_checks import _copyright, _family, _residual_mentions, _text_contact
+from datacollect.source_filter import Mentions, content_reason
 from datacollect.store import Store
 
 
@@ -173,6 +173,173 @@ class SourceYieldDeprioritizationTests(unittest.TestCase):
         self.assertEqual(len(store.executed), 1)
         self.assertIn('TIMESTAMPADD(SECOND,%s,NOW(6))', store.executed[0][0])
         self.assertEqual(store.executed[0][1], (1800, 7))
+
+
+class PrivacySignalGenericFalsePositiveTests(unittest.TestCase):
+    def test_bot_attribution_allowed_but_personal_websites_blocked(self):
+        bot_line = (
+            '> <sup>Written by [Cursor Bugbot](https://cursor.com/dashboard?tab=bugbot) '
+            'for commit c61e6c4458ad. Configure [here](https://cursor.com/dashboard?tab=bugbot).</sup>'
+        )
+        self.assertFalse(_text_contact(bot_line, 'temporalio/temporal'))
+        self.assertFalse(
+            _text_contact('Created by [github-actions[bot]](https://ci.example.org/runs/42)', 'org/repo')
+        )
+        for bad in (
+            'Written by [John Smith](https://johnsmith.dev)',
+            'Written by [Cursor Bugbot](https://x.com/cursor_ai)',
+            'Written by [Cursor Bugbot](https://cursor.com/@johnsmith)',
+            'Written by [Cursor Bugbot](https://cursor.com/users/johnsmith)',
+            bot_line + '\nContact: https://johnsmith.me',
+            '# Author: https://someone.example.org',
+        ):
+            self.assertTrue(_text_contact(bad, 'temporalio/temporal'), bad)
+
+    def test_manifest_org_author_allowed_but_personal_author_blocked(self):
+        for ok_line, proj in (
+            ('  "author": "Payload <xxxxxxxxxxxxxxxxxx> (https://payloadcms.com)",', 'payloadcms/payload'),
+            ('  "author": "Payload <ANON_EMAIL_1> (https://payloadcms.com)",', 'payloadcms/payload'),
+            ('  "author": "Temporal Technologies Inc. <ANON_EMAIL_1> (https://temporal.io/)",', 'temporalio/temporal'),
+            ('  "author": "Acme UK Ltd <ANON_EMAIL_1> (https://acme.co.uk)",', 'acme/toolkit'),
+        ):
+            self.assertFalse(_text_contact(ok_line, proj), (ok_line, proj))
+        for bad_line, proj in (
+            ('  "author": "Sindre Sorhus <xxxxxxxxxxxxxxxxxx> (https://sindresorhus.com)",', 'sindresorhus/got'),
+            ('  "author": "Jordan Harband <ANON_EMAIL_1> (https://ljharb.com)",', 'ljharb/qs'),
+            ('  "author": "ljharb <xxxxxxxxxxxxxxxxxx> (https://ljharb.com)",', 'ljharb/qs'),
+            ('  "author": "johndoe <xxxxxxxxxxxxxxxxxx> (https://johndoe.com)",', 'johndoe/johndoe'),
+            ('  "author": "Payload <info@payloadcms.com> (https://payloadcms.com)",', 'payloadcms/payload'),
+            ('  "author": "Payload <ANON_EMAIL_1> (https://payloadcms.com/~founder)",', 'payloadcms/payload'),
+            ('  "author": "Payload <ANON_EMAIL_1> (https://personalblog.dev)",', 'payloadcms/payload'),
+        ):
+            self.assertTrue(_text_contact(bad_line, proj), (bad_line, proj))
+
+    def test_backtick_dist_tags_and_tsconfig_alias_vs_ambiguous_handles(self):
+        note = dict(document_spans=[[0, 29]], assembly={'parts': []})
+        doc = 'still advertises `@latest`.\n\n'
+        self.assertFalse(_residual_mentions(doc, note, '49115566/opencode-framework', ['Markdown']))
+        for ok_doc in (
+            'still advertises `@latest`.',
+            '  for `@latest`.',
+            'Playwright MCP pinned `@latest` → `@0.0.83`',
+            'Install the `@canary` dist-tag from npm.',
+            'Pinned action to `@v4`.',
+            '// Add `@payload-config` to tsconfig.json `paths`',
+            '// Check that `@payload-config` path is added to tsconfig',
+        ):
+            m = Mentions('org/payload')
+            self.assertEqual(m.document(ok_doc, language='Markdown'), ok_doc)
+            self.assertFalse(m.review_required, ok_doc)
+        for hold_doc in (
+            'See `@someone`.',
+            'Add `@payload-config` annotation.',
+            'Check `@canary` in the meeting.',
+        ):
+            m = Mentions('org/payload')
+            m.document(hold_doc, language='Markdown')
+            self.assertTrue(m.review_required, hold_doc)
+        # Repo owner named `latest` must not bypass owner ambiguity review
+        m_owner = Mentions('latest/framework')
+        m_owner.document('See `@latest`.', language='Markdown')
+        self.assertTrue(m_owner.review_required)
+        # Addressed `@latest` or participant named `latest` must still be anonymized
+        m_addr = Mentions('org/payload')
+        self.assertIn('@ANON_USER_1', m_addr.document('Contact `@latest` for help.', language='Markdown'))
+        m_part = Mentions('org/payload')
+        m_part.participants = {'latest'}
+        self.assertIn('@ANON_USER_1', m_part.document('See `@latest`.', participants={'latest'}))
+
+    def test_jsdoc_fenced_code_blocks_close_cleanly_without_hiding_mentions(self):
+        jsdoc = (
+            'export type Config = {\n'
+            '  /**\n'
+            '   * @example\n'
+            '   * ```ts\n'
+            '   * const x = 1\n'
+            '  ```\n'
+            '   */\n'
+            '  field?: string\n'
+            '}\n'
+        )
+        m = Mentions('payloadcms/payload')
+        self.assertEqual(m.code(jsdoc, 'TypeScript'), jsdoc)
+        self.assertFalse(m.review_required)
+        # Unclosed fence inside JSDoc with @handle inside the unclosed block must still require review
+        unclosed_with_handle = jsdoc.replace('   * const x = 1\n  ```\n', '   * const x = "@someone"\n')
+        m_bad = Mentions('payloadcms/payload')
+        m_bad.code(unclosed_with_handle, 'TypeScript')
+        self.assertTrue(m_bad.review_required)
+        # Unclosed fence inside JSDoc with zero handles inside the unclosed region is benign
+        unclosed_benign = jsdoc.replace('  ```\n', '')
+        m_benign = Mentions('payloadcms/payload')
+        m_benign.code(unclosed_benign, 'TypeScript')
+        self.assertFalse(m_benign.review_required)
+        # Real mention after closed JSDoc fence must still be anonymized
+        with_contact = jsdoc.replace('   */', '   * Contact @alice for details.\n   */')
+        m_contact = Mentions('payloadcms/payload')
+        masked = m_contact.code(with_contact, 'TypeScript')
+        self.assertNotIn('@alice', masked)
+        self.assertIn('@ANON_USER_1', masked)
+        # ASCII tilde divider in comment must not open an unclosed fence
+        banner = '# ~~~~~~~~~~~~~~~~\n# @param x value\ndef f(x): pass\n'
+        m_banner = Mentions('org/demo')
+        m_banner.code(banner, 'Python')
+        self.assertFalse(m_banner.review_required)
+
+    def test_scss_and_css_at_rules_vs_comment_leaks(self):
+        diff = "+@import '../../../../scss/styles';\n+\n+@layer payload-default {\n"
+        m = Mentions('payloadcms/payload')
+        m.patch('packages/ui/index.scss', diff)
+        self.assertFalse(m.review_required)
+        for bad_path, bad_diff in (
+            ('style.scss', '+@layer base { // @alice'),
+            ('style.scss', '+@import "https://cdn.example.com/@alice/x.css";'),
+            ('style.scss', '+@someone {'),
+        ):
+            m_bad = Mentions('payloadcms/payload')
+            m_bad.patch(bad_path, bad_diff)
+            self.assertTrue(m_bad.review_required, (bad_path, bad_diff))
+
+    def test_multiline_dotted_python_decorator_with_opening_args(self):
+        diff = (
+            '+@pytest.mark.parametrize("BLOCK_M, BLOCK_N", [(128, 128),\n'
+            '+                                              (64, 64)])\n'
+        )
+        m = Mentions('triton-lang/triton')
+        m.patch('python/test/test_core.py', diff)
+        self.assertFalse(m.review_required)
+        for bad_diff in (
+            '+@person("BLOCK_M",\n',
+            '+@pytest.mark.parametrize("user", ["@someone",\n',
+            '+@pytest.mark.parametrize("x", [1,  # ask @someone\n',
+        ):
+            m_bad = Mentions('triton-lang/triton')
+            m_bad.patch('python/test/test_core.py', bad_diff)
+            self.assertTrue(m_bad.review_required, bad_diff)
+
+    def test_mlir_symbols_and_code_tokens_vs_mentions(self):
+        for path, diff in (
+            ('test/op.mlir', '   tt.func @join_cat(%arg0: !tt.ptr<bf16>) {'),
+            ('test_frontend.py', '+    %0 = tt.call @triton.std.sum(%cst) : (tensor<16xf32>) -> f32'),
+            ('test_frontend.py', '+  tt.func private @triton.std._sum(%arg0: f32) -> f32 attributes {noinline = false} {'),
+            ('access.spec.ts', "+        return req.user.email.endsWith('@admin.com')"),
+            ('config.spec.ts', '+    expect(text).toMatch(/import.*from.*@payloadcms\\/db-mongodb/)'),
+            ('init-next.ts', '+    packagesToInstall.push(`@payloadcms/db-${dbType}@latest`)'),
+        ):
+            m = Mentions('org/repo')
+            m.patch(path, diff)
+            self.assertFalse(m.review_required, (path, diff))
+        for path, bad_diff in (
+            ('test/op.mlir', '   tt.func @join_cat(%arg0: !tt.ptr<bf16>) { // @alice'),
+            ('test_frontend.py', '+    msg = "Please call @alice(reviewer)"'),
+            ('access.spec.ts', "+        return req.user.email.endsWith('@admin.com') // @alice"),
+            ('access.spec.ts', '+        const s = "@alice. Ask immediately"'),
+            ('config.spec.ts', '+    expect(text).toMatch(/import.*from.*@payloadcms\\/db-mongodb/) // @bob'),
+            ('init-next.ts', '+    const msg = `Ask ${role} @latest`'),
+        ):
+            m_bad = Mentions('org/repo')
+            m_bad.patch(path, bad_diff)
+            self.assertTrue(m_bad.review_required, (path, bad_diff))
 
 
 if __name__ == '__main__':

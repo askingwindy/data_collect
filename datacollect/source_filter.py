@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, quote
 from . import reference
 from .cleaning import normalize_chars
 from .generated import generated_header
-from .text import EMAIL, context_scan, find_pii_candidates, unexplained_replacement
+from .text import EMAIL, context_scan, find_pii_candidates, home_paths, unexplained_replacement
 
 
 PR_FILE_LIMIT = 500_000
@@ -273,9 +273,11 @@ def clean_prose(value, *, discussion=False, language=None):
 
 
 _HANDLE = re.compile(r'(?<![A-Za-z0-9_.%+@/\\])@([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_/-])')
-_ADDRESS = re.compile(r'(?i)\b(?:thanks(?: to)?|ask|contact|ping|cc|consult|reviewed by|discuss(?: this)? with)'
+_ADDRESS = re.compile(r'(?i)\b(?:thanks(?: to)?|ask|contact|ping|cc|consult|users?|reviewers?|maintainers?|'
+                      r'contributors?|authors?|reviewed by|discuss(?: this)? with)'
                       r'\s*[:：,]?\s*$|(?:联系|感谢|咨询|请教)\s*$')
-_PERSON_ROLE = re.compile(r'(?i)\s*(?:in the (?:review thread|discussion)\b|\((?:lead |core )?'
+_PERSON_ROLE = re.compile(r'(?i)\s*(?:(?:approved|reviewed|commented|reported|replied)\b|'
+                          r'in the (?:review thread|discussion)\b|\((?:lead |core )?'
                           r'(?:reviewer|maintainer|contributor|author|维护者|作者)\))')
 _ANNOTATIONS = set('param params return returns throws throw see deprecated override example type author link '
                    'todo license flow interface implements test property classmethod staticmethod dataclass '
@@ -379,7 +381,25 @@ _BYLINE = re.compile(r'(?i)\b(?:by|thanks(?: to)?|author)\s*[:,-]?\s*\[@[\w-]+\]
 _LITERAL_SPAN = re.compile(r'`+[^`\n]+`+|<(code|pre|script|style)\b[^>]*>.*?</\1>', re.I)
 _SYNTAX_ACTION = re.compile(r'(?i)\b(?:support(?:s|ed|ing)?|add(?:s|ed|ing)?|use[sd]?|using|revert(?:s|ed|ing)?)'
                             r'\s+(?:(?:the|an?)\s+)?$')
-_PY_DECORATOR_OPEN = re.compile(r'[ \t]*@[^\W\d]\w*(?:\.[^\W\d]\w*)+\([ \t]*')
+_DIST_TAGS = frozenset({
+    'latest', 'next', 'canary', 'nightly', 'beta', 'alpha', 'rc', 'stable', 'experimental', 'dev',
+})
+_PKG_TAG_CONTEXT = re.compile(
+    r'(?i)\b(?:dist-tag|tag|version|pin(?:ned)?|npm|npx|pnpm|yarn|bunx?|docker|package|release|semver|registry|mcp)\b|→|->'
+)
+_ALIAS_PREFIX = re.compile(r'(?i)\b(?:import|path)\s+alias\s*:?\s*$')
+_ALIAS_SUFFIX = re.compile(
+    r'(?i)\s+(?:path\s+(?:is\s+)?(?:added|mapped)\s+to|to)\s+[tj]sconfig(?:\.json)?\b'
+)
+_TS_NAME = re.compile(r'ts-(?:ignore|expect-error|check|nocheck)')
+_TS_DIRECTIVE = re.compile(r'^[+ -]?[ \t]*//[ \t]*@' + _TS_NAME.pattern + r'(?=[ \t]|$)')
+_TS_DESCRIPTION = re.compile(r'''(?i)["']?\s+(?:directive|pragma)s?\b''')
+_COMMENT_GUTTER = re.compile(r'^[ \t]*(?:\*(?!/)|///?!?|#|--)[ \t]*')
+_COMMENT_BACKTICK_FENCE = re.compile(r'^ {0,3}(`{3,})')
+_PY_DECORATOR_OPEN = re.compile(
+    r'[ \t]*@([^\W\d]\w*)(?:\.[^\W\d]\w*)+\('
+    r'(?:[^@\n#"\']|"(?:\\.|[^"\\@\n])*"|\'(?:\\.|[^\'\\@\n])*\')*'
+)
 _PY_SIMPLE_CALL = re.compile(r'[ \t]*@([^\W\d]\w*)\([ \t]*')
 _PY_TYPED_DECORATOR = re.compile(
     r'([ \t]*)@[^\W\d]\w*(?:\.[^\W\d]\w*)*[ \t]+#[ \t]*type:[ \t]*ignore(?:\[[\w-]+(?:, *[\w-]+)*\])?[ \t]*')
@@ -393,7 +413,65 @@ _GRAMMAR_DECL = re.compile(
     r'"\.[\w./-]+"\s*\{[\w ,}]*)\s*')
 _SERIES_TIMES = re.compile(r'\s*[\w:]+\{[^@{}\n]*\}@st(?:[ \t]+(?:_|-?\d+(?:ms|s|m|h)))+\s*')
 _BATS_TEST = re.compile(r'\s*@test\s+"[^"@\n]+"\s*\{\s*')
-_CSS_RULE = re.compile(r'\s*@(?:font-face|media\s+\([a-z-]+:\s*[\w.-]+\))\s*\{\s*')
+_CSS_AT_NAMES = (
+    r'import|use|forward|charset|namespace|layer|media|supports|container|scope|'
+    r'keyframes|-webkit-keyframes|-moz-keyframes|font-face|font-feature-values|'
+    r'font-palette-values|page|property|counter-style|starting-style|view-transition|'
+    r'custom-media|tailwind|apply|config|plugin|variants|responsive|screen|'
+    r'mixin|include|function|extend|at-root|error|warn|debug|return|'
+    r'if|else(?:\s+if)?|each|for|while'
+)
+_CSS_RULE = re.compile(
+    rf'[ \t]*@(?:{_CSS_AT_NAMES})\b(?![-\w])'
+    r'(?:[ \t]+(?:[^@\n;/*{}"\']|"(?:\\.|[^"\\@\n])*"|\'(?:\\.|[^\'\\@\n])*\'|/(?![/*]))*)?'
+    r'[ \t]*[;{][ \t]*'
+)
+_IR_SYMBOL_LINE = re.compile(
+    r'[ \t]*(?:'
+    r'(?:%[A-Za-z0-9_.$]+(?::\d+)?[ \t]*=[ \t]*)?[A-Za-z_]\w*\.(?:func|call)\b'
+    r'(?:[ \t]+(?:public|private|nested))?[ \t]+@([A-Za-z_.$][\w.$]*)\((?:[^@\n;/]|/(?![/*]))*'
+    r'(?:\{[ \t]*|:[ \t]*\([^@\n]*\)[ \t]*->[ \t]*(?:[^@\n;/]|/(?![/*]))+)'
+    r'|(?:define|declare)\b[^@\n"{};]*@([A-Za-z_.$][\w.$]*)\([^@\n;]*'
+    r')'
+)
+_CODE_TOKEN_LANGUAGES = frozenset({
+    'JavaScript', 'TypeScript', 'Python', 'Go', 'Rust', 'Java', 'Kotlin',
+    'C', 'C++', 'C#', 'Ruby', 'PHP', 'Shell',
+})
+
+
+def _code_line_handles_benign(line, language, participants):
+    """True only if the code line has no comment/name hint and every @handle is proven technical syntax."""
+    if language not in _CODE_TOKEN_LANGUAGES or _NAME_HINT.search(line):
+        return False
+    _, regions, _ = context_scan(line, language, include_masked=False)
+    if any(r['kind'] == 'comment' for r in regions):
+        return False
+    handles = list(_HANDLE.finditer(line))
+    if not handles:
+        return False
+    for m in handles:
+        ident = m[1]
+        if ident.lower() in participants:
+            return False
+        start, end = m.span()
+        # (a) Escaped scoped package path in regex/escaped string: @scope\/pkg
+        if (re.fullmatch(r'[a-z0-9][a-z0-9._-]*', ident)
+                and re.match(r'\\/[a-z0-9][a-z0-9._-]*', line[end:])):
+            continue
+        # (b) Template interpolation before package dist-tag/version: ${pkg}@latest or $(pkg)@latest
+        if (start >= 3
+                and ((line[start - 1] == '}' and '${' in line[:start - 1])
+                     or (line[start - 1] == ')' and '$(' in line[:start - 1]))
+                and (ident in _DIST_TAGS or re.fullmatch(r'v?\d+(?:[._-]\d+)*', ident))):
+            continue
+        # (c) Quoted bare email-domain suffix literal: '@admin.com', "@example.org"
+        if start >= 1 and line[start - 1] in ('"', "'", '`'):
+            quote_ch = line[start - 1]
+            if re.match(r'(\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,})' + re.escape(quote_ch), line[end:]):
+                continue
+        return False
+    return True
 _INSTA_SNAPSHOT = re.compile(
     r'\s*insta::assert_(?:json_|debug_)?snapshot!\([^@\n]+,\s*@r#+"\s*')
 _MAKE_LOOP = re.compile(r'\t@for\s+[a-zA-Z_]\w*\s+in\s+\$\([\w.-]+\);\s*do\s*\\?')
@@ -537,13 +615,39 @@ class Mentions:
                 return word[0]
             return re.sub(r'[\w-]+', account, m[0])
 
+        def ts_description(name, before, after):
+            if (not _TS_NAME.fullmatch(name) or name == self.owner or name in self.participants
+                    or name in (participants or ()) or _ADDRESS.search(before.rstrip('"\''))
+                    or _PERSON_ROLE.match(after.lstrip('"\''))):
+                return False
+            if _TS_DESCRIPTION.match(after):
+                return True
+            # A comparison or repeated reference needs an explicit directive
+            # in the same sentence, never just a keyword somewhere on the line.
+            prior = re.split(r'[.!?;\n]', before[-192:])[-1]
+            for handle in _HANDLE.finditer(prior):
+                description = _TS_DESCRIPTION.match(prior, handle.end())
+                if not description or not _TS_NAME.fullmatch(handle[1]):
+                    continue
+                if re.fullmatch(r'(?i)\s+(?:in favou?r of|instead of|rather than)\s+(?:the\s+)?'
+                                r'(?:(?:more |less )?strict(?:er)?\s+)?', prior[description.end():]):
+                    return True
+                if handle[1] == name and re.search(r'(?i)\bthe\s+$', prior):
+                    return True
+            return False
+
         def plain(m):
+            # Keep only the compiler directive itself, scanning its explanation.
+            if m[1].startswith('ts-') and (directive := _TS_DIRECTIVE.match(m.string)) and directive.end() == m.end():
+                return m[0]
             name = m[1].lower()
             before, after = m.string[:m.start()], m.string[m.end():]
             if (re.fullmatch(r'anon_user_[1-9]\d*', name) or _ORGANIZATION.search(before.rstrip('['))
                     or re.match(r'(?i)\s+(?:organi[sz]ation|team)\b|\s*(?:组织|团队)', after)):
                 return m[0]
             addressed = _ADDRESS.search(before) or _PERSON_ROLE.match(after)
+            if name.startswith('ts-') and ts_description(m[1], before, after):
+                return m[0]
             issue_credit = False
             if name == self.owner and line.endswith(m.string):
                 credit = _ISSUE_CREDIT.search(m.string)
@@ -615,12 +719,16 @@ class Mentions:
             chunks.append(prose(line[pos:part.start()]))
             token = part[0]
             if token.startswith('`') and (handle := _HANDLE.fullmatch(token.strip('`'))):
-                if (_ADDRESS.search(line[:part.start()]) or _PERSON_ROLE.match(line[part.end():])
+                if re.fullmatch(r'ANON_USER_[1-9]\d*', handle[1]):
+                    pass
+                elif (_ADDRESS.search(line[:part.start()]) or _PERSON_ROLE.match(line[part.end():])
                         or (participants is not None and handle[1].lower() in participants
                             and not re.match(r'(?i)\s+(?:annotation|decorator)\b', line[part.end():])
                             and not re.search(r'(?i)\b(?:example|annotation|decorator|syntax)\s*:?\s*$',
                                               line[:part.start()]))):
                     token = token.replace(handle[0], '@' + self.author(handle[1]))
+                elif ts_description(handle[1], line[:part.start()], line[part.end():]):
+                    pass
                 elif (handle[1].isidentifier() and handle[1].lower() not in self.participants
                       and _SYNTAX_ACTION.search(line[:part.start()])
                       and re.match(r'(?i)\s+(?:annotation|decorator)\b', line[part.end():])):
@@ -633,6 +741,16 @@ class Mentions:
                         or (handle[1] == 'this' and re.match(
                             r'\s+(?:tag\b|in (?:its|the) (?:leading )?comments\b)', line[part.end():])))):
                     # Preserve only the documented decorator / JSDoc tag token.
+                    pass
+                elif (handle[1].lower() not in self.participants
+                      and handle[1].lower() != self.owner
+                      and (handle[1] == 'latest'
+                           or re.fullmatch(r'v\d+(?:[._-]\d+)*', handle[1])
+                           or (handle[1] in _DIST_TAGS and _PKG_TAG_CONTEXT.search(line))
+                           or (re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)+', handle[1])
+                               and (_ALIAS_PREFIX.search(line[:part.start()])
+                                    or _ALIAS_SUFFIX.match(line[part.end():]))))):
+                    # Package version dist-tags (`@latest`, `@v1`) and tsconfig path aliases (`@app-config`).
                     pass
                 elif (not (language == 'reStructuredText' and token.startswith('``'))
                       and handle[1].lower() not in _ANNOTATIONS and not handle[1].lower().startswith('anon_user_')
@@ -647,7 +765,7 @@ class Mentions:
     def _comment(self, text):
         if self.participants:
             text = _ASSIGNEE.sub(lambda m: m[1] + self.author(m[2]) if m[2].lower() in self.participants else m[0], text)
-        return self.document(text)
+        return self.document(text, _comment_gutter=True)
 
     def code(self, text, language):
         if not (('@' in text and _HANDLE.search(text)) or 'github.com/' in text.lower()
@@ -662,10 +780,39 @@ class Mentions:
                 pos = end
         return ''.join(chunks) + text[pos:]
 
-    def _line(self, line, block, participants=None, language=None, directives=None):
+    def _fenced_comment(self, body):
+        # Parse the entire example so a // inside a multiline template literal
+        # is never mistaken for a trailing comment on the next source line.
+        if '@' not in body:
+            return body
+        _, regions, _ = context_scan(body, 'TypeScript', include_masked=False)
+
+        def addresses(fragment):
+            def replace(m):
+                before, after = fragment[max(0, m.start()-80):m.start()], fragment[m.end():m.end()+80]
+                if (_ADDRESS.search(before) or _PERSON_ROLE.match(after)) and not re.fullmatch(
+                        r'ANON_USER_[1-9]\d*', m[1]):
+                    return '@' + self.author(m[1])
+                return m[0]
+            return _HANDLE.sub(replace, fragment)
+
+        chunks, pos = [], 0
+        for region in regions:
+            start, end = region['start_offset'], region['end_offset']
+            chunks.append(addresses(body[pos:start]))
+            token = body[start:end]
+            if region['kind'] == 'comment':
+                token = self._prose(token)
+            chunks.append(token)
+            pos = end
+        return ''.join(chunks) + addresses(body[pos:])
+
+    def _line(self, line, block, participants=None, language=None, directives=None, comment_gutter=False):
+        probe = _COMMENT_GUTTER.sub('', line, count=1) if comment_gutter else line
         if block:
             if block.startswith(('`', '~')):
-                closed = line.strip().startswith(block) and not line.strip().strip(block[0])
+                target = probe.strip() if (comment_gutter and block.startswith('`')) else line.strip()
+                closed = target.startswith(block) and not target.strip(block[0])
             else:
                 end = line.lower().find(block)
                 closed = end >= 0
@@ -673,7 +820,9 @@ class Mentions:
                     pos = end + len(block)
                     line = line[:pos] + self._prose(line[pos:])
             return line, '' if closed else block
-        marker = language != 'reStructuredText' and _FENCE.match(line)
+        marker = language != 'reStructuredText' and (
+            _FENCE.match(line) or (_COMMENT_BACKTICK_FENCE.match(probe) if comment_gutter else None)
+        )
         if marker:
             return line, marker[1]
         if (line.startswith(('    ', '\t')) and language != 'Text'
@@ -701,7 +850,17 @@ class Mentions:
             return line, ''
         return self._prose(line, participants, language), ''
 
-    def document(self, text, *, language=None, participants=None):
+    def document(self, text, *, language=None, participants=None, _comment_gutter=False):
+        if participants:
+            # Discussion logs may be indented or fenced. Resolve paths before
+            # skipping literal code, using the same aliases as the review bylines.
+            chunks, pos = [], 0
+            for match in home_paths(text):
+                if match['login'].lower() in participants:
+                    chunks.extend((text[pos:match.start('login')], self.author(match['login'])))
+                    pos = match.end('login')
+            if pos:
+                text = ''.join(chunks) + text[pos:]
         if '@' not in text and participants is None and 'github.com/' not in text.lower() and not _NAME_HINT.search(text):
             return text
         # Some projects store reStructuredText as .txt. A tilde underline
@@ -710,10 +869,21 @@ class Mentions:
                 and any(len(title) == len(rule) and any(c.isalpha() for c in title)
                         for title, rule in re.findall(r'(?m)^(\S[^\n]*)\n(~{5,})$', text))):
             language = 'reStructuredText'
-        lines, block, directives = text.split('\n'), '', []
+        lines, block, directives, block_start = text.split('\n'), '', [], None
         for i, line in enumerate(lines):
-            lines[i], block = self._line(line, block, participants, language, directives)
-        if directives or (block and _HANDLE.search(text)):
+            previous_block = block
+            lines[i], block = self._line(
+                line, block, participants, language, directives, comment_gutter=_comment_gutter
+            )
+            if block and not previous_block:
+                block_start = i + 1
+            elif not block:
+                if _comment_gutter and previous_block.startswith(('`', '~')) and block_start < i:
+                    body = '\n'.join(lines[block_start:i])
+                    lines[block_start:i] = self._fenced_comment(body).split('\n')
+                block_start = None
+        unclosed = '\n'.join(lines[block_start:]) if (block and block_start is not None) else ''
+        if directives or (block and _HANDLE.search(unclosed)):
             self.review_required = True
         return '\n'.join(lines)
 
@@ -770,7 +940,8 @@ class Mentions:
                         continue
                 # A diff hunk may end before a Python decorator's closing parenthesis.
                 # Match only the opening line and keep scanning subsequent arguments.
-                if language == 'Python' and _PY_DECORATOR_OPEN.fullmatch(line):
+                if (language == 'Python' and (dec_open := _PY_DECORATOR_OPEN.fullmatch(line))
+                        and dec_open[1].lower() not in self.participants):
                     continue
                 if language == 'Python':
                     # A bare @name( at a hunk boundary is still ambiguous.
@@ -795,12 +966,21 @@ class Mentions:
                     continue
                 if path.endswith('.bats') and _BATS_TEST.fullmatch(line):
                     continue
-                if path.endswith(('.css', '.ts')) and _CSS_RULE.fullmatch(line):
+                if (language == 'CSS' or path.endswith(('.ts', '.tsx'))) and _CSS_RULE.fullmatch(line):
                     continue
                 if path.endswith('.rs') and _INSTA_SNAPSHOT.fullmatch(line):
                     continue
                 if (_MAKE_LOOP.fullmatch(line) and (language == 'Makefile' or
                         (language is None and PurePosixPath(path).name.lower().startswith('makefile.')))):
+                    continue
+                if ((path.endswith(('.mlir', '.ll', '.td'))
+                     or language in {'Python', 'C', 'C++', 'Rust', 'CUDA'})
+                        and not _NAME_HINT.search(line)
+                        and (ir_sym := _IR_SYMBOL_LINE.fullmatch(line))):
+                    sym_name = ir_sym[1] or ir_sym[2]
+                    if sym_name.split('.')[0].lower() not in self.participants:
+                        continue
+                if _code_line_handles_benign(line, language, self.participants):
                     continue
                 # An isolated patch may lack the context to classify a source string.
                 if not re.match(r'^\s*@[\w.]+(?:\(.*\))?\s*$', line):

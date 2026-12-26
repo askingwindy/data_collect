@@ -343,6 +343,20 @@ class TestVerifyPackage(unittest.TestCase):
             g_bad, _ = verify_directory(pkg_bad, recount_sample=0, max_lang_share=1.0)
             self.assertTrue(any("反向闸门" in r[1] for r in g_bad.failed))
 
+    def test_local_stack_frames_are_detected_without_original_participant_names(self):
+        for location in ("text", "meta", "masked"):
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as tmp:
+                frame = 'File "/home/sample-reviewer/app/run.py", line 19'
+                if location == "masked":
+                    frame = frame.replace("sample-reviewer", "ANON_USER_4")
+                rec = _make_pr_record(body_extra=(frame if location != "meta" else "") + "\n" + "fn f() {}\n" * 6000)
+                if location == "meta":
+                    rec["meta"]["assembly"]["description"] = frame
+                pkg = _write_customer_package(tmp, [rec], with_manifest=False)
+                g, _ = verify_directory(pkg, recount_sample=0, max_lang_share=1.0)
+                self.assertEqual(any("明文 PII/凭据" in r[1] for r in g.failed), location != "masked")
+                self.assertNotIn("sample-reviewer", g.render_markdown())
+
     def test_pii_and_secrets_in_text_and_nested_meta(self):
         with tempfile.TemporaryDirectory() as tmp:
             rec = _make_repo_record(

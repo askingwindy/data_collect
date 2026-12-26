@@ -189,6 +189,102 @@ class EngineTests(unittest.TestCase):
         meta.write_bytes(original_meta)
         self.assertEqual(verify_delivery(self.db, self.name, self.counter)['rows'], 2)
 
+    def test_archive_counts_reach_boundary_note_without_inventing_graphql_totals(self):
+        import io
+        from datacollect.gharchive import scan_hour, pr_rows
+        from tests.test_gharchive import archive, event
+        measures = dict(commits=2, changed_files=1, comments=0, review_comments=3)
+        source = event(17, 'fixtures/' + self.name, base=dict(sha='a'*40), head=dict(sha='b'*40),
+                       additions=False, deletions=-1, **measures)
+        meta = {}
+        _, pulls, _ = scan_hour(io.BytesIO(archive(source)), self.fail, pr_meta=meta)
+        item, = self.db.register_group(pr_rows(pulls, meta))
+        note = json.loads(self.db.items([item])[0]['boundary_note'])
+        self.assertEqual(note, dict(base_sha='a'*40, head_sha='b'*40, pull_counts=measures))
+
+    def test_auto_mix_resumes_fully_reserved_planning_batch(self):
+        from datacollect.delivery import select_balanced_ids
+        item = self.fixture(1)
+        self.quality(item)
+        original = self.db.execute
+
+        def interrupt(sql, args=()):
+            if "SET status='writing'" in sql:
+                raise RuntimeError('after assignment')
+            return original(sql, args)
+
+        with patch.object(self.db, 'execute', side_effect=interrupt), self.assertRaises(RuntimeError):
+            export_delivery(self.db, self.name, [item], None, 1, self.counter, enforce_language_share=False)
+        self.assertEqual(batch_row(self.db, self.name)['status'], 'planning')
+        ids = select_balanced_ids(self.db, 20, batch_name=self.name)
+        self.assertEqual(ids, [item])
+        with self.assertRaises(ValueError):
+            export_delivery(self.db, self.name, ids, None, 1, self.counter)
+        stats = export_delivery(self.db, self.name, None, None, 1, self.counter, auto_mix=20,
+                                enforce_language_share=False)
+        self.assertEqual(stats['rows'], 1)
+        self.assertEqual(select_balanced_ids(self.db, 20, batch_name=self.name), [item])
+
+    def test_sampling_bound_before_documents_and_verify_supplement_is_read_only(self):
+        import csv
+        from datacollect.sampling import FIELDS
+        item = self.fixture(1)
+        self.quality(item)
+        sample_id = self.db.items([item])[0]['text_sha256'].hex()
+        path = self.db.work / (self.name + '.csv')
+
+        def write(reviewer):
+            with path.open('w', encoding='utf-8', newline='') as stream:
+                writer = csv.writer(stream)
+                writer.writerow(FIELDS)
+                writer.writerow([self.name, sample_id, 'random', reviewer, 'fixture', 1, 0, 0, '', 'pass', '', ''])
+
+        def export():
+            return export_delivery(self.db, self.name, [item], None, 1, self.counter,
+                                   sampling_records=path, enforce_language_share=False)
+
+        write('reviewer1')
+        with patch('datacollect.delivery.documents', side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            export()
+        saved = batch_row(self.db, self.name)['sampling_records']
+        self.assertEqual(json.loads(saved)[0]['reviewer'], 'reviewer1')
+        write('reviewer2')
+        with self.assertRaisesRegex(ValueError, 'original sampling'):
+            export()
+        write('reviewer1')
+        stats = export()
+        self.assertEqual(stats['sampling']['random']['rows'], 1)
+        self.assertEqual(verify_delivery(self.db, self.name, self.counter), stats)
+        write('reviewer2')
+        with self.assertRaisesRegex(ValueError, 'original sampling'):
+            export()
+        result = verify_delivery(self.db, self.name, self.counter, sampling_records=path)
+        self.assertEqual(result['supplemental_sampling']['random']['rows'], 1)
+        self.assertEqual(batch_row(self.db, self.name)['sampling_records'], saved)
+
+    def test_later_pair_does_not_rewrite_report_or_bypass_live_checks(self):
+        ids = [self.fixture(n, word) for n, word in enumerate(['alpha', 'bravo'], 1)]
+        for item in ids:
+            self.quality(item)
+        stats = export_delivery(self.db, self.name, ids[:1], None, 1, self.counter, enforce_language_share=False)
+        a, b = sorted(self.db.items(ids), key=lambda row: row['text_id'])
+        task = self.db.execute("INSERT INTO data_pair_review_task(text_id_a,text_id_b,sha_a,sha_b) "
+                               "VALUES(%s,%s,%s,%s)", (a['text_id'], b['text_id'], a['text_sha256'], b['text_sha256']))
+        with self.assertRaisesRegex(ValueError, 'Open pair'):
+            verify_delivery(self.db, self.name, self.counter)
+        self.db.execute("UPDATE data_pair_review_task SET status='done',decision='independent' WHERE task_id=%s",
+                        (task,))
+        self.assertEqual(verify_delivery(self.db, self.name, self.counter), stats)
+        report = self.db.work / 'delivery' / self.name / '质检抽检报告.md'
+        old = report.read_bytes()
+        report.write_bytes(old.replace('配对决定 '.encode(), '配对决定 1'.encode()))
+        with self.assertRaisesRegex(ValueError, 'Report differs'):
+            verify_delivery(self.db, self.name, self.counter)
+        report.write_bytes(old)
+        self.db.execute("UPDATE output_delivery_batch SET sampling_summary=NULL,updated_at=updated_at WHERE name=%s",
+                        (self.name.encode(),))
+        self.assertEqual(verify_delivery(self.db, self.name, self.counter), stats)
+
     def test_digest_bound_current_batch_does_not_reread_history(self):
         a, b = self.fixture(1, 'alpha'), self.fixture(2, 'bravo')
         for item in (a, b):

@@ -12,6 +12,9 @@ from datacollect import pipeline
 from datacollect.git_material import GitObjects, LOCAL_GIT_SHORT_BYTE_LIMIT
 
 
+QUIET = dict(commits=1, comments=0, reviews=0, reviewThreads=0, closingIssuesReferences=0, body_bytes=0)
+
+
 def _find_audit_number(project):
     for n in range(1, 5000):
         if int(sha256(f'{project}#{n}'.encode()).hexdigest(), 16) % 100 == 0:
@@ -148,12 +151,12 @@ class LocalGitPrescreenTest(unittest.TestCase):
         self._sync_bare()
 
         rows = [
-            self._row(1, n_short, {'pull_counts': {'commits': 1}}),
-            self._row(2, n_big_edit, {'pull_counts': {'commits': 1}}),
-            self._row(3, n_ci, {'pull_counts': {'commits': 1}}),
-            self._row(4, n_multi_known, {'base_sha': self.base_sha, 'head_sha': head_multi_known, 'pull_counts': {'commits': 2}}),
-            self._row(5, n_multi_unknown, {'pull_counts': {'commits': 2}}),
-            self._row(6, n_audit, {'pull_counts': {'commits': 1}}),
+            self._row(1, n_short, {'pull_counts': QUIET}),
+            self._row(2, n_big_edit, {'pull_counts': QUIET}),
+            self._row(3, n_ci, {'pull_counts': QUIET}),
+            self._row(4, n_multi_known, {'base_sha': self.base_sha, 'head_sha': head_multi_known, 'pull_counts': dict(QUIET, commits=2)}),
+            self._row(5, n_multi_unknown, {'pull_counts': dict(QUIET, commits=2)}),
+            self._row(6, n_audit, {'pull_counts': QUIET}),
         ]
 
         verdicts = self.git_obj.prescreen_pr_batch(rows, byte_limit=LOCAL_GIT_SHORT_BYTE_LIMIT)
@@ -163,6 +166,9 @@ class LocalGitPrescreenTest(unittest.TestCase):
         self.assertEqual(verdicts[n_short]['reason_code'], 'too_short')
         self.assertLessEqual(verdicts[n_short]['post_bytes'], LOCAL_GIT_SHORT_BYTE_LIMIT)
 
+        large_body = self._row(1, n_short, {'pull_counts': dict(QUIET, body_bytes=100_000)})
+        self.assertFalse(self.git_obj.prescreen_pr_batch([large_body])[n_short]['reject'])
+
         # 2. Small edit on 120 KB file kept
         self.assertFalse(verdicts[n_big_edit]['reject'])
         self.assertGreater(verdicts[n_big_edit]['post_bytes'], 100_000)
@@ -171,9 +177,8 @@ class LocalGitPrescreenTest(unittest.TestCase):
         self.assertTrue(verdicts[n_ci]['reject'])
         self.assertEqual(verdicts[n_ci]['reason_code'], 'trivial_pr_change')
 
-        # 4. Multi-commit PR with known base_sha & head_sha sees commit 1's 120 KB file -> KEPT
-        self.assertFalse(verdicts[n_multi_known]['reject'])
-        self.assertGreater(verdicts[n_multi_known]['post_bytes'], 100_000)
+        # 4. Multiple commits require full collection, even with pinned endpoints.
+        self.assertNotIn(n_multi_known, verdicts)
 
         # 5. Multi-commit PR with unknown base_sha fails open (not rejected)
         self.assertNotIn(n_multi_unknown, verdicts)
@@ -181,6 +186,27 @@ class LocalGitPrescreenTest(unittest.TestCase):
         # 6. Deterministic 1% audit PR kept with audit=True
         self.assertFalse(verdicts[n_audit]['reject'])
         self.assertTrue(verdicts[n_audit]['audit'])
+
+    def test_unknown_or_nonempty_context_bypasses_git_before_fetch(self):
+        counts = [{}, {'commits': 1}, dict(commits=1, comments=0, review_comments=0)]
+        for key in QUIET:
+            counts.extend([{k: v for k, v in QUIET.items() if k != key}, dict(QUIET, **{key: False}),
+                           dict(QUIET, **{key: -1}), dict(QUIET, **{key: None})])
+        counts.extend([dict(QUIET, comments=1), dict(QUIET, reviews=1), dict(QUIET, reviewThreads=1),
+                       dict(QUIET, closingIssuesReferences=1), dict(QUIET, commits=2)])
+        rows = [self._row(n, n, dict(base_sha=self.base_sha, head_sha='b' * 40, pull_counts=hints))
+                for n, hints in enumerate(counts, 1)]
+        with mock.patch.object(self.git_obj, '_local_commits') as probe:
+            self.assertEqual(self.git_obj.prescreen_pr_batch(rows), {})
+            probe.assert_not_called()
+
+    def test_small_post_file_large_deletion_fails_open(self):
+        n, = _find_non_audit_numbers(self.project, 1)
+        self._make_pr_branch(n, [({'big.py': 'x = 42\n'}, 'replace')])
+        self._sync_bare()
+        result = self.git_obj.prescreen_pr_batch([self._row(1, n, {'pull_counts': QUIET})])
+        self.assertFalse(result[n]['reject'])
+        self.assertGreater(result[n]['diff_bytes'], 100_000)
 
     def test_large_discussion_fails_open(self):
         (n_disc,) = _find_non_audit_numbers(self.project, 1)
@@ -204,9 +230,9 @@ class LocalGitPrescreenTest(unittest.TestCase):
         self._sync_bare()
 
         rows = [
-            self._row(101, n_short, {'pull_counts': {'commits': 1}}),
-            self._row(102, n_long1, {'pull_counts': {'commits': 1}}),
-            self._row(103, n_long2, {'pull_counts': {'commits': 1}}),
+            self._row(101, n_short, {'pull_counts': QUIET}),
+            self._row(102, n_long1, {'pull_counts': QUIET}),
+            self._row(103, n_long2, {'pull_counts': QUIET}),
         ]
         state = {r['item_id']: dict(status='queued', token_count=None) for r in rows}
         finished = []

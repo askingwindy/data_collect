@@ -298,9 +298,10 @@ class RepoEarlySkipAndTimeoutTests(unittest.TestCase):
                 seen_timeouts.append(timeout)
                 raise TimeoutError('Git fetch timed out')
 
+            quiet = dict(commits=1, comments=0, reviews=0, reviewThreads=0, closingIssuesReferences=0, body_bytes=0)
             rows = [
-                {'native_key': 'pull/1', 'boundary_note': json.dumps({'pull_counts': {'commits': 1}})},
-                {'native_key': 'pull/2', 'boundary_note': json.dumps({'base_sha': 'b' * 40, 'head_sha': 'c' * 40})},
+                {'native_key': 'pull/1', 'boundary_note': json.dumps({'pull_counts': quiet})},
+                {'native_key': 'pull/2', 'boundary_note': json.dumps({'base_sha': 'b' * 40, 'head_sha': 'c' * 40, 'pull_counts': quiet})},
             ]
             with mock.patch.dict(os.environ, {'DATACOLLECT_LOCAL_GIT_PRESCREEN_TIMEOUT': '7.5'}):
                 with mock.patch.object(git, '_local_commits', return_value={}):

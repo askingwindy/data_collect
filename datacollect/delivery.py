@@ -63,10 +63,18 @@ def require_language_share(report):
     raise ValueError('Delivery batch exceeds single programming language 80% limit: ' + ', '.join(parts))
 
 
-def select_balanced_ids(store, limit):
+def select_balanced_ids(store, limit, *, batch_name=None):
     """Select up to `limit` unassigned, dedup-checked selected item_ids satisfying the 80% cap."""
     if type(limit) is not int or limit < 1:
         raise ValueError('Auto-mix limit must be a positive integer')
+    if batch_name is not None:
+        existing = store.query('SELECT requested_ids FROM output_delivery_batch WHERE name=%s',
+                               (batch_name.encode(),))
+        if existing:
+            ids = json.loads(existing[0]['requested_ids'] or 'null')
+            if not isinstance(ids, list) or not ids or any(type(i) is not int or i < 1 for i in ids):
+                raise ValueError('Cannot resume without the original delivery list')
+            return ids
     rows = store.query(
         'SELECT c.item_id, t.text_id, t.primary_language '
         'FROM data_text t '
@@ -282,9 +290,7 @@ def reserve(store, batch, ids, counter, *, enforce_language_share=True):
                 continue
             seen.add(text_id)
             eligible.append(row)
-    if not eligible:
-        if existing:
-            return
+    if not eligible and not existing:
         raise ValueError('No qualified unassigned objects in the limited list')
     if enforce_language_share:
         preview = Counter(base_lang_counts)
@@ -322,9 +328,7 @@ def reserve(store, batch, ids, counter, *, enforce_language_share=True):
         except BaseException:
             store.conn.rollback()
             raise
-    if number == existing:
-        if existing:
-            return
+    if not number:
         raise ValueError('No qualified unassigned objects in the limited list')
     if enforce_language_share:
         require_language_share(language_share_report(assigned_lang))
@@ -363,7 +367,7 @@ def monitor_text(text):
                 news_log_lines=int(bool(news_log)))
 
 
-def monitor_summary(monitor, rows, store=None, batch_id=None):
+def monitor_summary(monitor, rows, store=None, batch_id=None, *, decisions=None, cutoff=None):
     chars = monitor.get('chars', 0) or 0
     gen = monitor.get('generated_chars', 0)
     news = monitor.get('news_log_chars', 0)
@@ -381,12 +385,17 @@ def monitor_summary(monitor, rows, store=None, batch_id=None):
         external_public_corpus_overlap='not_measured: no approved external corpus provided',
         finished_prompt_dataset_ingest='none: this batch does not collect published prompt datasets',
     )
-    if store is not None and batch_id is not None:
+    if decisions is not None:
+        summary['pair_decisions'] = decisions
+    elif store is not None and batch_id is not None:
+        # Batches published before the report totals were recorded have only the
+        # batch timestamp as a cutoff. Never derive expected totals from the file.
+        window = " AND p.updated_at<=%s" if cutoff is not None else ""
         rows_p = store.query(
             "SELECT p.decision,COUNT(DISTINCT p.task_id) AS n FROM data_pair_review_task p "
             "JOIN data_text t ON (t.text_id=p.text_id_a OR t.text_id=p.text_id_b) "
-            "WHERE t.batch_id=%s GROUP BY p.decision",
-            (batch_id,))
+            f"WHERE t.batch_id=%s{window} GROUP BY p.decision",
+            (batch_id, cutoff) if cutoff is not None else (batch_id,))
         summary['pair_decisions'] = {r['decision'] or 'pending': int(r['n']) for r in rows_p}
     return summary
 
@@ -418,7 +427,8 @@ def _fast_delivery(fast=None):
     return os.getenv('DATACOLLECT_FAST_DELIVERY', '0') == '1'
 
 
-def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=None, fast=None):
+def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=None, fast=None,
+         supplemental=True):
     """Validate every physical JSONL row and verify token count (recount or SHA-256 bound fast mode)."""
     is_fast = _fast_delivery(fast)
     inventory = _part_inventory(store, batch['batch_id'])
@@ -521,20 +531,31 @@ def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=Non
     stats['sampling'] = audit.summary()
     if audit.errors:
         raise ValueError('Recorded sampling evidence could not be verified')
+    recorded = json.loads(batch['sampling_summary']) if batch.get('sampling_summary') else None
+    if recorded is not None and recorded['sampling'] != stats['sampling']:
+        raise ValueError('Recorded sampling totals differ from verified evidence')
     if extra is not None:
         result = extra.summary()
-        if part_totals is not None:
-            if audit.accepted and extra.accepted != audit.accepted:
-                raise ValueError('Resuming a batch requires the original sampling records')
-            if not audit.accepted:
-                extra.save(store)
-                stats['sampling'] = result
-        else:
+        if supplemental:
             stats['supplemental_sampling'] = result
-        stats['sampling_errors'] = extra.errors
+        elif recorded is not None or batch.get('sampling_records') or batch.get('status') == 'internal_verified':
+            if extra.accepted != audit.accepted:
+                raise ValueError('Resuming a batch requires the original sampling records')
+        else:
+            stats['sampling'] = result
+        if extra.errors or supplemental:
+            stats['sampling_errors'] = extra.errors
     stats['quality'] = dict(machine_quality=stats['rows'], independent_quality=0)
     monitor['news_log_lines'] = monitor_lines
-    stats['monitoring'] = monitor_summary(monitor, stats['rows'], store, batch['batch_id'])
+    legacy = recorded is None and batch.get('status') == 'internal_verified'
+    stats['monitoring'] = monitor_summary(
+        monitor, stats['rows'], store, batch['batch_id'],
+        decisions=recorded['pair_decisions'] if recorded is not None else None,
+        cutoff=batch['updated_at'] if legacy else None)
+    if not legacy:
+        # MySQL JSON does not preserve object key order across reads.
+        pairs = stats['monitoring']['pair_decisions']
+        stats['monitoring']['pair_decisions'] = dict(sorted(pairs.items()))
     return stats, dimensions
 
 
@@ -668,7 +689,7 @@ def verify_documents(store, batch, stats, dimensions):
 
 
 def verify_delivery(store, name, counter, check_documents=True, *, sampling_records=None, output_part=None,
-                    fast=None):
+                    fast=None, supplemental=True):
     batch = batch_row(store, name)
     if batch['status'] == 'correction_required':
         raise ValueError('Batch has an outstanding quality correction')
@@ -678,7 +699,8 @@ def verify_delivery(store, name, counter, check_documents=True, *, sampling_reco
             or batch['scope'] != ('simulation' if store.simulation else 'real')):
         raise ValueError('Batch directory or scope differs from the requested environment')
     extra = sampling.Sampling.read(batch, sampling_records) if sampling_records else None
-    stats, dimensions = scan(store, batch, counter, extra=extra, output_part=output_part, fast=fast)
+    stats, dimensions = scan(store, batch, counter, extra=extra, output_part=output_part, fast=fast,
+                             supplemental=supplemental)
     if check_documents:
         verify_documents(store, batch, stats, dimensions)
     if batch_row(store, name)['status'] != 'internal_verified':
@@ -687,48 +709,76 @@ def verify_delivery(store, name, counter, check_documents=True, *, sampling_reco
 
 
 def export_delivery(store, name, ids, directory, rows_per_part, counter, after_part=None, *,
-                    sampling_records=None, enforce_language_share=True, fast=None):
-    ids = sorted(set(ids))
+                    sampling_records=None, enforce_language_share=True, fast=None, auto_mix=None):
+    if auto_mix is not None:
+        if ids is not None:
+            raise ValueError('Cannot specify both ids and auto_mix')
+        if type(auto_mix) is not int or auto_mix < 1:
+            raise ValueError('Auto-mix limit must be a positive integer')
+    else:
+        ids = sorted(set(ids))
     if '/' in name:
         raise ValueError('Batch name cannot contain a path')
     directory_key = 'delivery/' + checked(name)
     directory = Path(directory).resolve() if directory else store.work / directory_key
     if directory != store.work / directory_key:
         raise ValueError('Use the fixed batch directory below delivery/')
-    if not name or len(name.encode()) > 128 or not ids or rows_per_part < 1:
+    if not name or len(name.encode()) > 128 or (auto_mix is None and not ids) or rows_per_part < 1:
         raise ValueError('Batch requires stable name, nonempty limited IDs and positive rows per part')
     if not directory.is_relative_to(store.work) or directory == store.work:
         raise ValueError('Batch directory must be below the configured work root')
-    existing = store.query('SELECT name FROM output_delivery_batch WHERE name=%s', (name.encode(),))
-    if not existing:
-        if store.objects.names(directory_key):
-            raise ValueError('New delivery requires an empty directory separate from earlier previews')
-        for offset in range(0, len(ids), 1000):
-            page = ids[offset:offset + 1000]
-            found = store.query('SELECT item_id FROM data_candidate WHERE item_id IN (' +
-                                ','.join(['%s'] * len(page)) + ')', page)
-            if len(found) != len(page):
-                raise ValueError('Unknown object in delivery list')
-    scope = 'simulation' if store.simulation else 'real'
-    store.execute('INSERT INTO output_delivery_batch(name,directory,scope,rows_per_part,requested_ids,status) '
-                  "VALUES(%s,%s,%s,%s,%s,'planning') ON DUPLICATE KEY UPDATE batch_id=LAST_INSERT_ID(batch_id)",
-                  (name.encode(), directory_key.encode(), scope, rows_per_part, json.dumps(ids)))
-    batch = batch_row(store, name)
-    if (batch['directory'] != directory_key or batch['scope'] != scope or batch['rows_per_part'] != rows_per_part
-            or (batch.get('requested_ids') and json.loads(batch['requested_ids']) != ids)):
-        raise ValueError('Resume requires the same limited list, directory and part size')
-    lock = f'dc:batch:{store.database}:{batch["batch_id"]}'
-    if store.query('SELECT GET_LOCK(%s,30) AS acquired', (lock,))[0]['acquired'] != 1:
-        raise ValueError('Same batch is already being exported')
+    automix_lock = None
+    batch = None
+    batch_lock = None
     try:
+        if auto_mix is not None:
+            automix_lock = f'dc:automix:{store.database}'
+            if store.query('SELECT GET_LOCK(%s, 60) AS acquired', (automix_lock,))[0]['acquired'] != 1:
+                automix_lock = None
+                raise ValueError('Timed out waiting for auto-mix reservation lock')
+            ids = sorted(set(select_balanced_ids(store, auto_mix, batch_name=name)))
+            if not ids:
+                raise ValueError('Batch requires stable name, nonempty limited IDs and positive rows per part')
+        existing = store.query('SELECT name FROM output_delivery_batch WHERE name=%s', (name.encode(),))
+        if not existing:
+            if store.objects.names(directory_key):
+                raise ValueError('New delivery requires an empty directory separate from earlier previews')
+            for offset in range(0, len(ids), 1000):
+                page = ids[offset:offset + 1000]
+                found = store.query('SELECT item_id FROM data_candidate WHERE item_id IN (' +
+                                    ','.join(['%s'] * len(page)) + ')', page)
+                if len(found) != len(page):
+                    raise ValueError('Unknown object in delivery list')
+        scope = 'simulation' if store.simulation else 'real'
+        store.execute('INSERT INTO output_delivery_batch(name,directory,scope,rows_per_part,requested_ids,status) '
+                      "VALUES(%s,%s,%s,%s,%s,'planning') ON DUPLICATE KEY UPDATE batch_id=LAST_INSERT_ID(batch_id)",
+                      (name.encode(), directory_key.encode(), scope, rows_per_part, json.dumps(ids)))
+        batch = batch_row(store, name)
+        if (batch['directory'] != directory_key or batch['scope'] != scope or batch['rows_per_part'] != rows_per_part
+                or (batch.get('requested_ids') and json.loads(batch['requested_ids']) != ids)):
+            raise ValueError('Resume requires the same limited list, directory and part size')
+        lock = f'dc:batch:{store.database}:{batch["batch_id"]}'
+        if store.query('SELECT GET_LOCK(%s,30) AS acquired', (lock,))[0]['acquired'] != 1:
+            raise ValueError('Same batch is already being exported')
+        batch_lock = lock
         batch = batch_row(store, name)
         if batch['status'] == 'correction_required':
             raise ValueError('Assigned quality decision changed; correction required')
         if batch['status'] == 'internal_verified':
-            return verify_delivery(store, name, counter, sampling_records=sampling_records, fast=fast)
+            if automix_lock is not None:
+                store.query('SELECT RELEASE_LOCK(%s)', (automix_lock,))
+                automix_lock = None
+            return verify_delivery(store, name, counter, sampling_records=sampling_records, fast=fast,
+                                   supplemental=False)
         extra = sampling.Sampling.read(batch, sampling_records) if sampling_records else None
         if batch['status'] == 'planning':
             reserve(store, batch, ids, counter, enforce_language_share=enforce_language_share)
+            batch = batch_row(store, name)
+        if automix_lock is not None:
+            store.query('SELECT RELEASE_LOCK(%s)', (automix_lock,))
+            automix_lock = None
+        if batch['status'] != 'writing':
+            raise ValueError('Batch is not writable')
         inventory = _part_inventory(store, batch['batch_id'])
         for part in inventory:
             part_no = int(part['part_no'])
@@ -745,9 +795,21 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
                     store.objects.publish_file(key, Path(stream.name))
             if after_part:
                 after_part(part_no)
-        stats, dimensions = scan(store, batch, counter, extra=extra, fast=fast)
+        stats, dimensions = scan(store, batch, counter, extra=extra, fast=fast, supplemental=False)
         if enforce_language_share:
             require_language_share(stats['language_share'])
+        if not batch.get('sampling_summary'):
+            # Record both report inputs before publishing immutable companion files.
+            summary = dict(sampling=stats['sampling'], pair_decisions=stats['monitoring']['pair_decisions'])
+            if extra is not None and not batch.get('sampling_records'):
+                extra.save(store, summary=summary)
+            else:
+                store.execute("UPDATE output_delivery_batch SET sampling_summary=%s "
+                              "WHERE batch_id=%s AND status='writing'",
+                              (json.dumps(summary), batch['batch_id']))
+            batch = batch_row(store, name)
+            if batch['status'] != 'writing' or json.loads(batch['sampling_summary']) != summary:
+                raise ValueError('Batch changed during export')
         documents(store, batch, stats, dimensions)
         verify_documents(store, batch, stats, dimensions)
         store.execute(
@@ -755,19 +817,23 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
             "file_bytes=%s,total_tokens=%s,lang_distribution=%s WHERE batch_id=%s AND status='writing'",
             (stats['rows'], stats['parts'], stats['file_bytes'], stats['total_tokens'],
              json.dumps(stats['language_share'], ensure_ascii=False), batch['batch_id']))
-        if extra is not None and extra.accepted and not sampling.Sampling.from_ledger(store, batch).accepted:
-            extra.save(store)
         if batch_row(store, name)['status'] != 'internal_verified':
             raise ValueError('Quality decision changed during export; correction required')
         return stats
     except BaseException as exc:
-        store.execute("UPDATE output_delivery_batch SET reason=%s WHERE batch_id=%s "
-                      "AND status<>'correction_required'",
-                      (type(exc).__name__ + ': ' + str(exc)[:500], batch['batch_id']))
-        assigned = mappings(store, batch['batch_id'])
-        if assigned:
-            store.event(assigned[0]['item_id'], 'delivery_batch', 'interrupted_or_failed',
-                        f'Batch {batch["batch_id"]}: {type(exc).__name__}: {str(exc)[:500]}')
+        if batch is not None and batch_lock is not None:
+            store.execute("UPDATE output_delivery_batch SET reason=%s WHERE batch_id=%s "
+                          "AND status IN ('planning','writing')",
+                          (type(exc).__name__ + ': ' + str(exc)[:500], batch['batch_id']))
+            assigned = mappings(store, batch['batch_id'])
+            if assigned:
+                store.event(assigned[0]['item_id'], 'delivery_batch', 'interrupted_or_failed',
+                            f'Batch {batch["batch_id"]}: {type(exc).__name__}: {str(exc)[:500]}')
         raise
     finally:
-        store.query('SELECT RELEASE_LOCK(%s)', (lock,))
+        try:
+            if automix_lock is not None:
+                store.query('SELECT RELEASE_LOCK(%s)', (automix_lock,))
+        finally:
+            if batch_lock is not None:
+                store.query('SELECT RELEASE_LOCK(%s)', (batch_lock,))

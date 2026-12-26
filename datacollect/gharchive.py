@@ -85,9 +85,19 @@ def _lead(event, counts, whitelist=None, filter_invalid=False, pr_meta=None):
         base_sha = base_ref.get('sha')
         head_ref = pr.get('head')
         head_sha = head_ref.get('sha') if isinstance(head_ref, dict) else None
+        info = {}
+        # Preserve REST field names. Inline comments do not count reviews,
+        # threads or linked issues. Missing values must stay unknown.
+        measures = {key: pr[key] for key in ('commits', 'changed_files', 'comments', 'review_comments',
+                                             'additions', 'deletions')
+                    if type(pr.get(key)) is int and pr[key] >= 0}
+        if measures:
+            info['pull_counts'] = measures
         if (isinstance(base_sha, str) and SHA.fullmatch(base_sha)
                 and isinstance(head_sha, str) and SHA.fullmatch(head_sha)):
-            pr_meta[(project, number)] = {'base_sha': base_sha, 'head_sha': head_sha}
+            info.update(base_sha=base_sha, head_sha=head_sha)
+        if info:
+            pr_meta[(project, number)] = info
     # Even a one-line edit can include a long post-file. Size, bot status and
     # issue evidence are incomplete here, so leave eligibility to native collection.
     return project, number
@@ -138,6 +148,8 @@ def pr_rows(pulls, meta=None):
             if meta is not None:
                 info = meta.get((project, number))
                 if info:
+                    if info.get('pull_counts'):
+                        row['_pull_counts'] = info['pull_counts']
                     if info.get('base_sha'):
                         row['_base_sha'] = info['base_sha']
                     if info.get('head_sha'):

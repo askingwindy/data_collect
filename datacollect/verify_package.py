@@ -16,6 +16,7 @@ import sys
 import time
 
 from .assembly import DOMAINS, TYPES
+from .text import residual_home_path
 from .sample import META_FIELDS as META_ORDER, validate_assembly
 from .source_filter import CONFIG_FORMATS, DOCUMENTS, LANGUAGES
 
@@ -772,6 +773,8 @@ def verify_directory(
 
         # PII & secrets across text + meta
         blob = text + "\n" + json.dumps(meta, ensure_ascii=False)
+        if residual_home_path(blob):
+            pii["本机用户目录"] += 1
         if "@" in blob:
             for m in _REAL_EMAIL_RE.finditer(blob):
                 if not (_NON_X_LETTER_RE.search(m.group(1)) and _NON_X_LETTER_RE.search(m.group(2))):

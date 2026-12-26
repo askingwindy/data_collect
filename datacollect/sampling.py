@@ -93,14 +93,16 @@ class Sampling:
             result[method]['strata'] = dict(strata)
         return result
 
-    def save(self, store):
+    def save(self, store, *, summary=None):
         """Persist the validated records on the batch row (the old per-row review ledger is gone)."""
         name = self.batch if isinstance(self.batch, str) else self.batch.get('name')
         rows = [row for _, row, _, _ in self.accepted.values()]
         store.conn.begin()
         try:
-            store.execute('UPDATE output_delivery_batch SET sampling_records=%s WHERE name=%s',
-                          (json.dumps(rows, ensure_ascii=False), name.encode()))
+            store.execute("UPDATE output_delivery_batch SET sampling_records=%s,sampling_summary=%s "
+                          "WHERE name=%s AND status='writing' AND sampling_summary IS NULL",
+                          (json.dumps(rows, ensure_ascii=False), json.dumps(summary) if summary else None,
+                           name.encode()))
             store.conn.commit()
         except BaseException:
             store.conn.rollback()

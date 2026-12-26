@@ -128,8 +128,7 @@ def main():
                                          fast=True if args.fast else None)
             else:
                 if args.auto_mix is not None:
-                    from .delivery import select_balanced_ids
-                    ids = select_balanced_ids(store, args.auto_mix)
+                    ids = None
                 elif args.ids_file:
                     ids = json.loads(Path(args.ids_file).read_text(encoding='utf-8'))
                     if not isinstance(ids, list) or any(type(i) is not int or i < 1 for i in ids):
@@ -139,7 +138,8 @@ def main():
                 result = export_delivery(store, args.batch, ids, args.directory, args.rows_per_part, counter,
                                          sampling_records=args.sampling_records,
                                          enforce_language_share=not args.allow_internal_imbalance,
-                                         fast=True if args.fast else None)
+                                         fast=True if args.fast else None,
+                                         auto_mix=args.auto_mix)
             print(json.dumps(result, ensure_ascii=False))
             return
         if args.command in ('retry', 'recover'):

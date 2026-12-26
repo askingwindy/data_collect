@@ -501,12 +501,13 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
                           priorities=priorities, signals=signals, fill_sizes=fill_sizes)
     if page_info is not None:
         page_info['decisions'] = {n: dict(info, head=numbers[n]['headRefOid']) for n, info in decisions.items()}
-        # These sizes only shape the first query. Always read actual connections
-        # and use their current totals, identities and cursors at collection time.
+        # Retain discussion counts for the local Git screen as well as query
+        # sizing. Collection still reads current totals, identities and cursors.
         page_info['pull_counts'] = {
-            n: {key: pr[key]['totalCount'] for key in FIRST
+            n: {key: pr[key]['totalCount'] for key in (*FIRST, 'comments', 'reviews')
                 if isinstance(pr.get(key), dict) and type(pr[key].get('totalCount')) is int
                 and pr[key]['totalCount'] >= 0}
+               | ({'body_bytes': len(pr['body'].encode())} if isinstance(pr.get('body'), str) else {})
             for n, pr in numbers.items() if pr is not None
         }
     kept = [n for n in numbers if decisions.get(n, {}).get('reason') in (None, 'audit')]

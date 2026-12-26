@@ -158,13 +158,16 @@ class TestGraphQLAndFastDelivery(unittest.TestCase):
         git_obj.root = repo_dir
         git_obj.remote = str(repo_dir)
 
+        quiet = dict(commits=1, comments=0, reviews=0, reviewThreads=0, closingIssuesReferences=0, body_bytes=0)
         rows = [
-            dict(native_key=f'pull/{n_small}', boundary_note=json.dumps({'base_sha': base, 'head_sha': head_small})),
-            dict(native_key=f'pull/{n_large}', boundary_note=json.dumps({'base_sha': base, 'head_sha': head_large})),
-            dict(native_key=f'pull/{n_audit}', boundary_note=json.dumps({'base_sha': base, 'head_sha': head_small})),
+            dict(native_key=f'pull/{n_small}', boundary_note=json.dumps({'base_sha': base, 'head_sha': head_small, 'pull_counts': quiet})),
+            dict(native_key=f'pull/{n_large}', boundary_note=json.dumps({'base_sha': base, 'head_sha': head_large, 'pull_counts': quiet})),
+            dict(native_key=f'pull/{n_audit}', boundary_note=json.dumps({'base_sha': base, 'head_sha': head_small, 'pull_counts': quiet})),
         ]
         fake_gate = Mock(file_reject=Mock(return_value=None))
         with patch('datacollect.git_material.reference.checks', return_value=fake_gate):
+            old = dict(native_key=f'pull/{n_small}', boundary_note=dict(base_sha=base, head_sha=head_small))
+            self.assertEqual(git_obj.prescreen_pr_batch([old]), {})
             verdicts = git_obj.prescreen_pr_batch(rows, byte_limit=LOCAL_GIT_SHORT_BYTE_LIMIT)
         self.assertTrue(verdicts[n_small]['reject'])
         self.assertEqual(verdicts[n_small]['reason_code'], 'too_short')

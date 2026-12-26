@@ -878,13 +878,20 @@ class GitObjects:
             if not (isinstance(head_sha, str) and SHA.fullmatch(head_sha)):
                 head_sha = None
             counts = note.get('pull_counts') if isinstance(note.get('pull_counts'), dict) else {}
-            entries.append((number, row, base_sha, head_sha, counts))
+            # Git cannot bound discussion text or issue bodies. In particular,
+            # GH Archive REST review_comments is not a GraphQL thread count.
+            if (any(type(counts.get(k)) is not int or counts[k] != 0
+                    for k in ('comments', 'reviews', 'reviewThreads', 'closingIssuesReferences'))
+                    or type(counts.get('commits')) is not int or counts['commits'] != 1
+                    or type(counts.get('body_bytes')) is not int or counts['body_bytes'] < 0):
+                continue
+            entries.append((number, base_sha, head_sha, counts['body_bytes']))
         if not entries:
             return {}
 
         # Step A: Warm missing PR refs/commits (0 GraphQL points); fail open on any error.
         probe_refs = [f'refs/cache/pull/{n}' for n, *_ in entries]
-        for _, _, base_sha, head_sha, _ in entries:
+        for _, base_sha, head_sha, _ in entries:
             if base_sha:
                 probe_refs.append(base_sha)
             if head_sha:
@@ -893,9 +900,8 @@ class GitObjects:
 
         prescreen_timeout = _prescreen_timeout()
         need_prefetch = [
-            n for n, _, base_sha, head_sha, counts in entries
+            n for n, base_sha, head_sha, _ in entries
             if not (base_sha and head_sha)
-            and type(counts.get('commits')) is int and counts['commits'] == 1
             and f'refs/cache/pull/{n}' not in local
         ]
         for i in range(0, len(need_prefetch), 100):
@@ -905,7 +911,7 @@ class GitObjects:
                 pass
 
         need_ensure = []
-        for _, _, base_sha, head_sha, _ in entries:
+        for _, base_sha, head_sha, _ in entries:
             if base_sha and head_sha:
                 if base_sha not in local:
                     need_ensure.append(base_sha)
@@ -926,13 +932,13 @@ class GitObjects:
         # Step B: Pure local SSD checks (fail open on any unknown/incomplete case).
         gate = reference.checks()
         verdicts = {}
-        for n, _, base_sha, head_sha, counts in entries:
+        for n, base_sha, head_sha, body_bytes in entries:
             base_oid = head_oid = mode = None
             if base_sha and head_sha and base_sha in local and head_sha in local:
                 base_oid, head_oid, mode = local[base_sha], local[head_sha], 'base_head'
-            elif type(counts.get('commits')) is int and counts['commits'] == 1:
+            else:
                 candidate_head = local.get(head_sha) if head_sha else None
-                if not candidate_head:
+                if not head_sha:
                     candidate_head = local.get(f'refs/cache/pull/{n}')
                 if candidate_head:
                     try:
@@ -972,15 +978,6 @@ class GitObjects:
                 )
                 continue
 
-            c_commits = counts.get('commits')
-            c_issues = counts.get('closingIssuesReferences')
-            discussion = sum(
-                counts[k] for k in ('comments', 'reviews', 'reviewThreads')
-                if type(counts.get(k)) is int and counts[k] >= 0
-            )
-            if (type(c_issues) is int and c_issues > 0) or discussion > 16:
-                continue
-
             sampled = int(sha256(f'{self.project}#{n}'.encode()).hexdigest(), 16) % 100 == 0
             if changed and all(_is_housekeeping_file(path) for _, path in changed):
                 if sampled:
@@ -996,9 +993,6 @@ class GitObjects:
                         file_count=len(changed),
                         mode=mode,
                     )
-                continue
-
-            if type(c_commits) is int and c_commits > 4:
                 continue
 
             eligible = [
@@ -1056,48 +1050,24 @@ class GitObjects:
             if failed:
                 continue
 
-            if post_bytes <= byte_limit:
-                if sampled:
-                    verdicts[n] = dict(
-                        reject=False, audit=True, reason_code='audit',
-                        post_bytes=post_bytes, mode=mode,
-                    )
-                else:
-                    verdicts[n] = dict(
-                        reject=True,
-                        reason_code='too_short',
-                        reason=f'local_git_prescreen: post_bytes={post_bytes} <= {byte_limit}',
-                        post_bytes=post_bytes,
-                        mode=mode,
-                    )
-            else:
-                diff_limit = _prescreen_diff_limit(gate)
-                diff_bytes = None
-                if (diff_limit > 0 and post_bytes <= 72_000 and len(changed) <= 20
-                        and (type(c_issues) is not int or c_issues == 0)):
-                    try:
-                        diff_bytes = len(self.git('diff', '--no-ext-diff', '--no-color', base_oid, head_oid))
-                    except (ValueError, OSError):
-                        diff_bytes = None
-                if diff_bytes is not None and post_bytes + diff_bytes <= diff_limit:
+            # A tiny final file may replace or delete a large body. Include the
+            # actual diff even in the <=56 KB branch before discarding a PR.
+            diff_limit = _prescreen_diff_limit(gate)
+            limit = max(byte_limit, diff_limit) if post_bytes <= byte_limit else diff_limit
+            verdict = dict(reject=False, post_bytes=post_bytes, mode=mode)
+            if post_bytes <= min(limit, 72_000) and len(changed) <= 20:
+                try:
+                    diff_bytes = len(self.git('diff', '--no-ext-diff', '--no-color', base_oid, head_oid))
+                except (ValueError, OSError):
+                    continue
+                verdict['diff_bytes'] = diff_bytes
+                if post_bytes + diff_bytes + body_bytes <= limit:
                     if sampled:
-                        verdicts[n] = dict(
-                            reject=False, audit=True, reason_code='audit',
-                            post_bytes=post_bytes, diff_bytes=diff_bytes, mode=mode,
-                        )
+                        verdict.update(audit=True, reason_code='audit')
                     else:
-                        verdicts[n] = dict(
-                            reject=True,
-                            reason_code='too_short',
-                            reason=(f'local_git_prescreen: post_bytes+diff_bytes='
-                                    f'{post_bytes + diff_bytes} <= {diff_limit}'),
-                            post_bytes=post_bytes,
-                            diff_bytes=diff_bytes,
-                            mode=mode,
-                        )
-                else:
-                    verdict = dict(reject=False, post_bytes=post_bytes, mode=mode)
-                    if diff_bytes is not None:
-                        verdict['diff_bytes'] = diff_bytes
-                    verdicts[n] = verdict
+                        verdict.update(
+                            reject=True, reason_code='too_short',
+                            reason=(f'local_git_prescreen: post_bytes+diff_bytes+body_bytes='
+                                    f'{post_bytes + diff_bytes + body_bytes} <= {limit}'))
+            verdicts[n] = verdict
         return verdicts

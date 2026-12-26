@@ -3,12 +3,90 @@ import json
 import unittest
 
 from datacollect.source_filter import Mentions, anonymous_share, share_links
-from datacollect.machine_checks import _residual_mentions
+from datacollect.machine_checks import _residual_mentions, _text_contact
+from datacollect.text import find_pii_candidates, residual_home_path
 from tests.assembly_fixtures import material
 from tests.test_assembly import render
 
 
 class StructuredAnonymization(unittest.TestCase):
+    def test_review_home_paths_share_aliases_even_in_tracebacks(self):
+        data = material('pr')
+        data['author'] = 'example-author'
+        data['reviews'] = [dict(author='review-42', created_at='2020-01-02', commit={'oid': data['sha']},
+                                body='Ask @review-42.\n```text\n  File "/home/Review-42/lib/run.py", line 14\n'
+                                     '    at /Users/review-42/lib/a.js:23:4\n'
+                                     '    at C:\\Users\\review-42\\lib\\a.js:23:4\n```')]
+        data['commits'][0]['message'] = 'Check /home/review-42/lib/a.py'
+        text, note = render(data)
+        self.assertNotIn('review-42', text.lower())
+        self.assertNotIn('review-42', str(note).lower())
+        for expected in ('**ANON_USER_2**', '@ANON_USER_2', '/home/ANON_USER_2/lib/run.py',
+                         '/Users/ANON_USER_2/lib/a.js', r'C:\Users\ANON_USER_2\lib\a.js'):
+            self.assertIn(expected, text)
+        self.assertFalse(residual_home_path(text))
+        for frame in data['reviews'][0]['body'].splitlines()[2:5]:
+            self.assertTrue(residual_home_path(frame))
+            self.assertIn('home_path', find_pii_candidates(frame))
+
+    def test_paths_preserve_project_references_and_nonpersonal_technical_examples(self):
+        mentions = Mentions('home/review-42')
+        doc = ('https://github.com/home/review-42/lib https://example.org/?url=/home/review-42/a '
+               'src/home/review-42/lib /home/review-421/lib /Users/example/demo '
+               'File "/home/runner/work/run.py", line 10')
+        self.assertEqual(mentions.document(doc, participants={'review-42'}), doc)
+        self.assertFalse(residual_home_path(doc))
+        self.assertEqual(mentions.document(r'C:\\Users\\Review-42\\src', participants={'review-42'}),
+                         r'C:\\Users\\ANON_USER_1\\src')
+
+    def test_local_file_uri_and_terminal_home_preserve_remote_and_relative_paths(self):
+        m = Mentions('org/demo')
+        for path in ('file:///home/sample-42/project/src/a.txt', 'file://localhost/Users/sample-42',
+                     'file:///C:/Users/sample-42/project', '(/home/sample-42)', '/Users/sample-42.',
+                     r'C:\Users\sample-42', 'at file:///home/sample-42/src/a.js:5:2',
+                     'File "/Users/sample-42", line 2'):
+            masked = m.document(path, participants={'sample-42'})
+            self.assertEqual(masked, path.replace('sample-42', 'ANON_USER_1'))
+            self.assertFalse(residual_home_path(masked))
+            if path.startswith(('at ', 'File ')):
+                self.assertTrue(residual_home_path(path))
+        for path in ('file://server/home/sample-42', 'https://example.org/home/sample-42',
+                     'https://example.org/?next=file:///home/sample-42', '../home/sample-42',
+                     'org/home/sample-42', '/home/sample-42.local', 'file:///home/ANON_USER_2'):
+            self.assertEqual(m.document(path, participants={'sample-42', 'anon_user_2'}), path)
+
+    def test_fenced_jsdoc_distinguishes_comments_directives_and_strings(self):
+        m = Mentions('org/demo')
+        lines = ['const x = 1; // @sample-user please help', '// @ts-ignore', '// @ts-expect-error',
+                 '// @ts-expect-error Ask @sample-user', 'const hint = "// Ask @literal"; // @sample-user',
+                 'const template = `example', '// @literal', '`;', 'Ask @sample-user']
+        source = '/**\n * ```ts\n * ' + '\n * '.join(lines) + '\n * ```\n */'
+        self.assertEqual(m.code(source, 'TypeScript'), source.replace('@sample-user', '@ANON_USER_1'))
+        self.assertFalse(m.review_required)
+        self.assertEqual(m.patch('test.ts', '+// @ts-ignore Ask @sample-user'), '+// @ts-ignore Ask @ANON_USER_1')
+        self.assertTrue(_residual_mentions('// @ts-ignore Ask @sample-user', {}, 'org/demo', []))
+        self.assertFalse(_residual_mentions('// @ts-ignore', {}, 'org/demo', []))
+
+    def test_direct_address_in_fenced_jsdoc_and_inline_handles(self):
+        mentions = Mentions('org/demo')
+        source = '/**\n * ```ts\n * // Ask @sample-user\n * @Decorator()\n * ```\n */'
+        self.assertEqual(mentions.code(source, 'TypeScript'), source.replace('@sample-user', '@ANON_USER_1'))
+        for doc in ('Reviewers: `@sample-user` approved the tsconfig changes.', 'User `@latest`',
+                    '`@v1` commented on the issue.'):
+            masked = mentions.document(doc, language='Markdown')
+            self.assertIn('@ANON_USER_', masked)
+            self.assertEqual(Mentions('org/demo').document(masked, language='Markdown'), masked)
+        m = Mentions('org/demo')
+        m.document('See `@sample-user` about tsconfig.', language='Markdown')
+        self.assertTrue(m.review_required)
+
+    def test_bot_suffix_and_manifest_without_proof_remain_under_review(self):
+        for surname in ('Talbot', 'Abbot', 'Chabot'):
+            self.assertTrue(_text_contact(f'Written by [Jane {surname}](https://example.org)', 'org/demo'))
+        for record in ('"author": "Demo (https://demo.org)"',
+                       '"author": "Demo <ANON_EMAIL_1> (https://personal.demo.org)"'):
+            self.assertTrue(_text_contact(record, 'org/demo'))
+
     def test_python_decorator_with_type_directive_requires_adjacent_definition(self):
         snippet = '+    @cached  # type: ignore[misc]\n+    def value(self):'
         for text in (snippet, snippet.replace('@cached', '@lib.cached').replace('def', 'async def'),
@@ -82,6 +160,29 @@ class StructuredAnonymization(unittest.TestCase):
                      example.splitlines()[0], example + '\n+    # @somebody',
                      example.replace('@app.template_filter', '@somebody')):
             self.assertTrue(_residual_mentions(text, note, 'demo/app', []), text)
+
+    def test_ts_directive_descriptions_keep_only_technical_tokens(self):
+        m = Mentions('org/demo')
+        for line in ('// Disallow the @ts-ignore directive in favor of the more strict @ts-expect-error.',
+                     'Include a description after the "@ts-expect-error" directive to explain why '
+                     'the @ts-expect-error is necessary.',
+                     '// Use the `@ts-nocheck` pragma.',
+                     '// Use the @ts-check pragma instead of @ts-nocheck.'):
+            self.assertEqual(m.document(line), line)
+            comment = line if line.startswith('//') else '// ' + line
+            self.assertEqual(m.patch('sample.ts', '+' + comment), '+' + comment)
+            self.assertEqual(m.code(comment, 'TypeScript'), comment)
+        self.assertFalse(m.review_required)
+        mixed = '// Use the @ts-ignore directive. Ask @ts-expect-error and @sample-user.'
+        self.assertEqual(m.code(mixed, 'TypeScript'),
+                         '// Use the @ts-ignore directive. Ask @ANON_USER_1 and @ANON_USER_2.')
+        self.assertNotIn('@ts-check', m.document('Ask "@ts-check" directive maintainers.'))
+        self.assertNotIn('@ts-ignore', m.document('Use the @ts-ignore directive.', participants={'ts-ignore'}))
+        self.assertNotIn('@other', m.document('Use the @ts-ignore directive instead of @other.'))
+        self.assertNotIn('@ts-nocheck', m.document('The @ts-ignore directive. @ts-nocheck approved.'))
+        self.assertNotIn('@ts-nocheck', m.document('Use the @ts-ignore directive and ask @other instead of @ts-nocheck.'))
+        literal = 'const example = "Ask @sample-user about the @ts-ignore directive";'
+        self.assertEqual(m.code(literal, 'TypeScript'), literal)
 
     def test_ts_directive_residual_check_still_checks_its_explanation(self):
         note = dict(document_spans=[], assembly={'parts': []})

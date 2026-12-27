@@ -390,7 +390,11 @@ def verify_directory(
     recount_sample: float = 0.02,
     qwen_tokenizer: str = "",
     seed: int = 20261012,
+    grouped: bool | None = None,
 ) -> tuple[Gate, dict]:
+    if grouped is None:
+        from .repo_policy import grouped as grouped_policy
+        grouped = grouped_policy()
     t0 = time.time()
     d = os.path.abspath(directory.rstrip("/"))
     g = Gate()
@@ -590,6 +594,8 @@ def verify_directory(
     asm_counts = Counter()
     source_counts = Counter()
     project_counts = Counter()
+    group_counts = {}
+    prior_projects = set()
     trunc_counts = Counter()
 
     def _scan_record(rec, where, is_primary: bool):
@@ -648,11 +654,14 @@ def verify_directory(
                 biz_dup.append(biz_key)
             business_ids.add(biz_key)
             if is_primary:
+                group_counts.setdefault(project.lower(), Counter())["repo" if repo else "pr"] += 1
                 source_counts["GitHub"] += 1
                 project_counts[project] += 1
         elif not is_primary and len(also_schema_bad) < 8:
             also_schema_bad.append(f"{os.path.basename(where[0])}:{where[1]}:source")
         if not is_primary:
+            if repo or pr:
+                prior_projects.add(project.lower())
             return
 
         # Required non-blank strings
@@ -919,6 +928,14 @@ def verify_directory(
         dup_rate <= max_dup_rate,
         f"{exact_dup} 条重复 / {total_checked}",
     )
+    if grouped:
+        incomplete = {project: dict(counts) for project, counts in group_counts.items()
+                      if counts['repo'] != 1 or counts['pr'] < 1}
+        g.hard("同仓整组结构（唯一整仓及至少一条 PR）", bool(group_counts) and not incomplete, str(incomplete))
+        g.hard("同仓禁止跨批追加", not set(group_counts).intersection(prior_projects),
+               str(sorted(set(group_counts).intersection(prior_projects))))
+        g.hard("客户正文 ID 全局唯一", exact_dup == 0, f"冲突 {exact_dup} 条")
+        g.report("同仓收录范围", "成品仅核组结构。截止时点、收口原因与入选成员由内部原件和业务账复验。")
     g.hard("跨批业务身份唯一性（repo/PR）", not biz_dup, str(biz_dup))
 
     # Language limits apply to this batch only. Historical inputs only extend deduplication.
@@ -1158,6 +1175,7 @@ def verify_directory(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="独立核验交付文件，无需 MySQL 或参考包")
+    ap.add_argument("--internal", action="store_true", help="历史内部诊断，明确关闭正式整组校验")
     ap.add_argument("--dir", required=True, help="交付目录")
     ap.add_argument("--also", action="append", default=[], help="附加对比目录（跨批查重与业务身份唯一性）")
     ap.add_argument("--format", choices=("auto", "customer", "internal"), default="auto")
@@ -1189,6 +1207,7 @@ def main(argv: list[str] | None = None) -> int:
         recount_sample=recount_sample,
         qwen_tokenizer=args.qwen_tokenizer,
         seed=args.seed,
+        grouped=not args.internal,
     )
 
     body = g.render_markdown()

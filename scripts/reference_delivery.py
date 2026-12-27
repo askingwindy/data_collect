@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from datacollect import delivery, reference
+from datacollect import delivery, reference, repo_policy, repo_groups
 from datacollect.sample import decode
 from datacollect.store import Store
 from datacollect.text import CounterTokens
@@ -90,6 +90,19 @@ GitHub 单平台固定提交的仓库及已合并 PR（Repo/PR 按产线分列�
 """)
         out.writelines(f'- `{name}`\n' for name in names)
     return names
+
+
+def standard_materials(folder, names):
+    """Keep the procurement's four material types after reference checks finish."""
+    for filename in names:
+        if filename.startswith(('manifest', 'SHA256SUMS')):
+            (folder / filename).unlink()
+    for filename in names:
+        if filename.startswith('README'):
+            path = folder / filename
+            path.write_text(''.join(line for line in path.read_text(encoding='utf-8').splitlines(True)
+                                    if not any(mark in line for mark in ('`manifest', '`SHA256SUMS'))),
+                            encoding='utf-8')
 
 
 def check_language_compatibility(share_report, verify_stdout):
@@ -180,12 +193,18 @@ def export(store, batch, parent, first_part=1, *, fast=False, recount_sample=Non
             raise ValueError('Quality decision changed during reference checks')
         for _ in delivery.qualified_sources(store, delivery.mappings(store, current['batch_id'])):
             pass
+        if repo_policy.grouped():
+            repo_groups.require_complete(store,
+                [m['item_id'] for m in delivery.mappings(store, current['batch_id'])], batch_id=current['batch_id'])
+            standard_materials(folder, names)
         folder.rename(target)
     return target
 
 
-if __name__ == '__main__':
+@repo_policy.grouped_command
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--internal', action='store_true', help='Historical internal diagnostic export')
     parser.add_argument('--batch', required=True)
     parser.add_argument('--output', required=True, type=Path, help='Parent directory of the new dataset')
     parser.add_argument('--first-part', type=int, default=1)
@@ -195,7 +214,13 @@ if __name__ == '__main__':
                         help='Sampling rate in (0, 1] for lt_verify.py and lt_qc.py --exact-n')
     parser.add_argument('--qc-jobs', type=int, default=None,
                         help='Parallel worker count for lt_qc.py --jobs')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.internal:
+        os.environ['DATACOLLECT_GROUPED'] = '0'
     with closing(Store()) as db:
         print(export(db, args.batch, args.output, args.first_part,
                      fast=args.fast, recount_sample=args.recount_sample, qc_jobs=args.qc_jobs))
+
+
+if __name__ == '__main__':
+    main()

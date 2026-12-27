@@ -107,8 +107,17 @@ def same_project_pr(a, b):
                 and a['native_key'] != b['native_key'])
 
 
+def pr_comparison_exempt(groups):
+    from .repo_policy import grouped
+    return grouped() and any(row.get('kind') == 'pr' for aliases in groups for row in aliases)
+
+
 def exempt_group(groups):
     """Each body must have only PR aliases, with disjoint numbers in a single repository."""
+    groups = list(groups)
+    if pr_comparison_exempt(groups) and (len(groups) == 2 or
+            all(aliases and all(row.get('kind') == 'pr' for row in aliases) for aliases in groups)):
+        return True
     seen, project = set(), None
     for aliases in groups:
         if not aliases:
@@ -145,6 +154,8 @@ def cross_line_group(groups):
 def pair_disposition(metrics, groups, *, exact=False):
     """Classify threshold evidence without changing the measured overlap."""
     groups = list(groups)
+    if pr_comparison_exempt(groups):
+        return 'pr_policy_exempt'
     if exact:
         return 'duplicate'
     if exempt_group(groups):
@@ -163,6 +174,8 @@ def direct_decisions(edges, digests, history=(), protected=(), sources=None):
     history, protected = set(history), set(protected)
     neighbours = {key: set() for key in digests}
     for a, b in edges:
+        if sources and pr_comparison_exempt((sources.get(a, ()), sources.get(b, ()))):
+            continue
         neighbours[a].add(b)
         neighbours[b].add(a)
     siblings = set()

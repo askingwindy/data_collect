@@ -21,7 +21,8 @@ from . import reference
 from .github_native import SHA, project_name
 from .http_client import Opener
 from .source_filter import PR_FILE_LIMIT, path_reason
-from .resources import check_bytes
+from .resources import byte_budget, check_bytes
+from .engineering import SourceRejected
 
 
 LICENSE = re.compile(r'(?:licen[cs]es?|copying|copyright|notice)(?:[-._].*)?$', re.I)
@@ -29,7 +30,15 @@ LOCAL_GIT_SHORT_BYTE_LIMIT = 56_000
 
 
 class MissingRootLicense(ValueError):
-    """Fixed Git commit lacks a root license file (incomplete evidence, not confirmed unauthorized)."""
+    """Root grant evidence is unresolved; confirmed complete-tree absence is typed separately."""
+
+
+class ConfirmedMissingRootLicense(MissingRootLicense, SourceRejected):
+    """A complete fixed tree/archive proves that no root license grant exists."""
+
+    def __init__(self, message='Missing root license at fixed Git commit', *, sha=None, scope='complete_fixed_git_tree'):
+        SourceRejected.__init__(self, 'no_root_license', message)
+        self.evidence = dict(scope=scope, sha=sha, root_grant_files=0)
 
 
 class ReconstructionMismatch(ValueError):
@@ -40,7 +49,47 @@ class RepoOverLimit(ValueError):
     """Whole repository text exceeds the early byte limit before full assembly."""
 
 
+class RepoCostDeferred(ValueError):
+    """A reversible Repo retrieval cost policy, independent of source quality."""
+
+    def __init__(self, message, *, budget_kind='fetch_bytes', budget_limit=None):
+        super().__init__(message)
+        self.budget_kind = budget_kind
+        self.budget_limit = budget_limit
+
+
+def repo_disk_kb_limit():
+    """GitHub diskUsage is an estimate in KiB; zero disables this prescreen."""
+    from .repo_policy import grouped
+    raw = os.getenv('DATACOLLECT_REPO_MAX_DISK_KB', '0' if grouped() else '20480').strip()
+    if not raw.isdecimal():
+        raise ValueError('DATACOLLECT_REPO_MAX_DISK_KB must be a nonnegative integer (0 disables)')
+    return int(raw)
+
+
+def prescreen_repo_cost(row):
+    if row.get('kind') != 'repo' or row.get('raw_location') or row.get('rights_location'):
+        return
+    limit = repo_disk_kb_limit()
+    estimate = row.get('repo_disk_kb')
+    if limit and type(estimate) is int and estimate > limit:
+        raise RepoCostDeferred(f'Repo cost policy: estimated disk_kb={estimate} > {limit}; '
+                               'GitHub estimate, not final text size; retry same ID after raising the limit',
+                               budget_kind='estimate', budget_limit=limit)
+
+
+def repo_fetch_byte_limit():
+    """Actual retrieval budget, distinct from GitHub disk estimate and final UTF-8 cap."""
+    raw = os.getenv('DATACOLLECT_REPO_FETCH_MAX_BYTES', str(byte_budget())).strip()
+    if not raw.isdecimal() or int(raw) < 1:
+        raise ValueError('DATACOLLECT_REPO_FETCH_MAX_BYTES must be a positive integer')
+    return int(raw)
+
+
 def git_selective_enabled():
+    from .repo_policy import grouped
+    if grouped():
+        return True
     return os.getenv('DATACOLLECT_GIT_SELECTIVE',
                      '1' if os.getenv('DATACOLLECT_MODE') == 'prod' else '0') == '1'
 
@@ -117,11 +166,14 @@ def fetch_codeload_repo(work, project, sha, *, max_compressed_bytes=128 * 1024 *
     extracted = 0
     decoded_text_bytes = 0
     early_limit = repo_early_byte_limit()
+    max_compressed_bytes = min(max_compressed_bytes, repo_fetch_byte_limit())
+    max_extracted_bytes = min(max_extracted_bytes, byte_budget())
     buf = bytearray()
     with (opener or Opener(None)).open(Request(url), timeout=120) as response:
         while chunk := response.read(65536):
             if len(buf) + len(chunk) > max_compressed_bytes:
-                raise ValueError(f'over_limit: codeload archive exceeds {max_compressed_bytes} bytes')
+                raise RepoCostDeferred(f'Repo cost policy: actual compressed codeload bytes exceed {max_compressed_bytes}',
+                                       budget_kind='codeload_bytes', budget_limit=max_compressed_bytes)
             buf.extend(chunk)
     compressed = bytes(buf)
     del buf
@@ -159,7 +211,8 @@ def fetch_codeload_repo(work, project, sha, *, max_compressed_bytes=128 * 1024 *
                     continue
                 extracted += member.size
                 if extracted > max_extracted_bytes:
-                    raise ValueError(f'over_limit: extracted repo exceeds {max_extracted_bytes} bytes')
+                    raise RepoCostDeferred(f'Repo cost policy: extracted codeload bytes exceed {max_extracted_bytes}',
+                                           budget_kind='extracted_bytes', budget_limit=max_extracted_bytes)
                 stream = tar.extractfile(member)
                 raw = stream.read() if stream is not None else b''
                 if len(raw) != member.size:
@@ -194,9 +247,11 @@ def fetch_codeload_repo(work, project, sha, *, max_compressed_bytes=128 * 1024 *
         raise ValueError('Empty codeload archive')
     licenses.sort(key=lambda e: ('/' in e['path'], not e['path'].lower().startswith(('license', 'licence', 'copying')),
                                  e['path'].lower() != 'license', e['path']))
-    if (not licenses or '/' in licenses[0]['path'] or not licenses[0].get('text', '').strip()
-            or not licenses[0]['path'].lower().startswith(('license', 'licence', 'copying'))):
-        raise MissingRootLicense('Missing root license at fixed Git commit')
+    if not any('/' not in entry['path'] and entry['path'].lower().startswith(('license', 'licence', 'copying'))
+               for entry in licenses):
+        raise ConfirmedMissingRootLicense(sha=sha, scope='complete_fixed_codeload_archive')
+    if not licenses[0].get('text', '').strip():
+        raise MissingRootLicense('Root license exists but its readable grant is unconfirmed')
     return dict(files=files, licenses=licenses, first_date_basis='unverified: codeload archive',
                 compressed_bytes=len(compressed), extracted_bytes=extracted)
 
@@ -228,9 +283,16 @@ class GitObjects:
         self.root = work / 'git' / (project + '.git')
         self.remote = f'https://github.com/{project}.git'
         self.fetches = 0
+        self._repo_fetch_baseline = None
+        self._repo_fetch_limit = None
 
     def select_pr_cache(self, *, offline_sha=None):
         """Keep optional PR partial objects separate from complete repository caches."""
+        from .repo_policy import grouped
+        if grouped():
+            self.selective = True
+            self.root = self.work / 'git-grouped' / (self.project + '.git')
+            return
         if git_selective_enabled():
             # Retained originals may predate the switch. Offline evidence reads
             # can still use their complete cache without migrating or fetching.
@@ -242,6 +304,11 @@ class GitObjects:
             self.root = self.work / 'git-selective' / (self.project + '.git')
 
     def select_repo_cache(self, *, offline_sha=None):
+        from .repo_policy import grouped
+        if grouped():
+            self.selective = True
+            self.root = self.work / 'git-grouped' / (self.project + '.git')
+            return
         transport = os.getenv('DATACOLLECT_REPO_TRANSPORT',
                               'selective' if os.getenv('DATACOLLECT_MODE') == 'prod' else 'git')
         if transport != 'selective':
@@ -257,6 +324,13 @@ class GitObjects:
         # Metadata is complete before body I/O. Never fetch filtered paths just
         # to learn their byte size; omitted records explicitly retain unknown size.
         needed = [f for f in files if 'why' not in f or LICENSE.fullmatch(f['path'].rsplit('/', 1)[-1])]
+        roots = [f for f in files if '/' not in f['path'] and
+                 f['path'].lower().startswith(('license', 'licence', 'copying')) and
+                 LICENSE.fullmatch(f['path'])]
+        if not roots:
+            raise ConfirmedMissingRootLicense(sha=self._repo_head)
+        self.fetch_blobs([f['blob'] for f in roots])
+        self._prescreen_root_training(roots)
         total = 0
         limit = repo_early_byte_limit()
         for start in range(0, len(needed), 32):
@@ -299,6 +373,46 @@ class GitObjects:
                 destinations.add(oid)
         self.fetch_blobs(destinations)
 
+    def _prescreen_root_training(self, roots):
+        """Reuse the existing root-grant prohibition before source body I/O.
+
+        Unknown/dual grants and symlinks retain the complete normal review;
+        this prescreen never supplies a positive license decision.
+        """
+        ordered = sorted(roots, key=lambda f: (not f['path'].lower().startswith(('license', 'licence', 'copying')),
+                                              f['path'].lower() != 'license', f['path']))
+        if not ordered or ordered[0].get('mode') == '120000':
+            return
+        from .machine_checks import _training_clause
+        raw, = self._contents([ordered[0]['blob']], 'blob')
+        if _training_clause(raw.decode('utf-8-sig', errors='ignore')):
+            raise SourceRejected('no_training_clause', 'Root license prohibits training (no_training_clause)')
+
+    def _object_bytes(self):
+        # Repo fetches retain incoming packs (fetch.unpackLimit=1), so scanning
+        # just this directory bounds retrieval without walking cached blobs.
+        # This measures pack cache growth, not exact network traffic.
+        total = 0
+        try:
+            entries = os.scandir(self.root / 'objects' / 'pack')
+        except FileNotFoundError:
+            return 0
+        with entries:
+            for entry in entries:
+                try:
+                    total += entry.stat().st_size
+                except FileNotFoundError:
+                    pass  # index-pack may rename its temporary pack concurrently.
+        return total
+
+    def _check_repo_fetch_budget(self):
+        if self._repo_fetch_baseline is not None:
+            received = max(0, self._object_bytes() - self._repo_fetch_baseline)
+            if received > self._repo_fetch_limit:
+                raise RepoCostDeferred(f'Repo cost policy: actual Git object cache growth={received} '
+                                       f'> {self._repo_fetch_limit} bytes; retry same ID with a larger budget',
+                                       budget_limit=self._repo_fetch_limit)
+
     def git(self, *args, data=None, timeout=1800):
         if self.selective and args[0] == 'fetch' and not any(a.startswith('--filter=') for a in args):
             args = (args[0], '--filter=blob:none', *args[1:])
@@ -307,6 +421,8 @@ class GitObjects:
         # blobs: servers may otherwise omit the very objects being requested.
         blob_fetch = self.selective and args[0] == 'fetch' and '--stdin' in args
         config = ['-c', 'fetch.negotiationAlgorithm=noop'] if blob_fetch else []
+        if args[0] == 'fetch' and self._repo_fetch_baseline is not None:
+            config.extend(['-c', 'fetch.unpackLimit=1'])
         cmd = ['git', '--literal-pathspecs', *config, *args]
         try:
             # Bound output before materializing a diff or batch of blobs in memory.
@@ -317,8 +433,12 @@ class GitObjects:
                 with subprocess.Popen(cmd, cwd=self.root, stdin=input_file, stdout=output, stderr=errors,
                                       env=dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_NO_LAZY_FETCH='1', LC_ALL='C')) as child:
                     started = time.monotonic()
+                    next_budget_check = started
                     try:
                         while child.poll() is None:
+                            if args[0] == 'fetch' and time.monotonic() >= next_budget_check:
+                                self._check_repo_fetch_budget()
+                                next_budget_check = time.monotonic() + 0.1
                             check_bytes(os.fstat(output.fileno()).st_size + os.fstat(errors.fileno()).st_size)
                             if time.monotonic() - started > timeout:
                                 raise subprocess.TimeoutExpired(cmd, timeout)
@@ -326,6 +446,8 @@ class GitObjects:
                                 child.wait(timeout=0.02)
                             except subprocess.TimeoutExpired:
                                 pass
+                        if args[0] == 'fetch':
+                            self._check_repo_fetch_budget()
                         check_bytes(os.fstat(output.fileno()).st_size + os.fstat(errors.fileno()).st_size)
                     except BaseException:
                         if child.poll() is None:
@@ -361,7 +483,26 @@ class GitObjects:
             values = self.git('rev-list', '--max-parents=0', sha).decode().split()
         except (ValueError, OSError):
             return None
-        return values[0] if len(values) == 1 and len(values[0]) == 40 else None
+        if len(values) != 1 or not SHA.fullmatch(values[0]):
+            return None
+        # rev-list treats shallow boundaries as roots. Actual commit headers
+        # retain the parent IDs and distinguish them from a genuine root.
+        try:
+            raw, = self._contents(values, 'commit')
+        except (ValueError, OSError):
+            return None
+        if any(line.startswith(b'parent ') for line in raw.partition(b'\n\n')[0].splitlines()):
+            return None
+        return values[0]
+
+    def source_identity(self, sha):
+        """Pinned Git identity; a shared root alone never proves a clone."""
+        raw, = self._contents([sha], 'commit')
+        header = raw.partition(b'\n\n')[0].splitlines()
+        trees = [line[5:].decode() for line in header if line.startswith(b'tree ')]
+        if len(trees) != 1 or not SHA.fullmatch(trees[0]):
+            raise ValueError('Invalid pinned Git tree')
+        return dict(commit_sha=sha, tree_sha=trees[0], root_commit_sha=self.root_commit(sha))
 
     def _cleanup_stale_locks(self):
         for name in ('shallow.lock', 'HEAD.lock', 'packed-refs.lock'):
@@ -460,6 +601,7 @@ class GitObjects:
 
     def _prefetch_pr_blobs(self, source, commits, parents, changed):
         """Plan from trees/raw metadata, then fetch required PR bodies together."""
+        from .repo_policy import grouped
         ids, paths = set(), {f['path'] for f in changed}
         for commit, parent_ids in zip(commits, parents, strict=True):
             sha = commit['oid']
@@ -471,9 +613,17 @@ class GitObjects:
             for meta, name in zip(fields[::2], fields[1::2], strict=True):
                 old_mode, mode, old, new, _ = meta.decode().lstrip(':').split()
                 paths.add(name.decode())
-                # Omitted paths keep the existing exact blob-size evidence too.
+                # Path-filtered assets have no textual context to inspect. Keep
+                # their Git IDs and explicit unknown byte sizes, without bodies.
+                if grouped() and path_reason(name.decode(), pr=True) and not LICENSE.fullmatch(name.decode().rsplit('/', 1)[-1]):
+                    continue
                 ids.update(oid for file_mode, oid in ((old_mode, old), (mode, new))
                            if file_mode != '160000' and oid != '0' * 40)
+        if grouped():
+            from .engineering import documentation_path
+            relevant = [path for path in paths if not path_reason(path, pr=True)]
+            if relevant and all(documentation_path(path) for path in relevant):
+                raise SourceRejected('documentation_only_pr', 'Documentation-only PR')
         paths.update(c['path'] for c in source.get('review_comments', []) if c.get('diff_hunk'))
         ancestors = {str(p) for path in paths for p in PurePosixPath(path).parents}
         licenses = []
@@ -484,7 +634,7 @@ class GitObjects:
             mode, kind, oid = meta.decode().split()
             path = name.decode()
             is_license = LICENSE.fullmatch(path.rsplit('/', 1)[-1])
-            if kind == 'blob' and (path in paths or is_license or PurePosixPath(path).name == 'Cargo.toml'):
+            if kind == 'blob' and ((path in paths and (not grouped() or not path_reason(path, pr=True))) or is_license or PurePosixPath(path).name == 'Cargo.toml'):
                 ids.add(oid)
                 if is_license and mode == '120000':
                     licenses.append((path, oid))
@@ -496,6 +646,22 @@ class GitObjects:
                 mode, kind, oid = meta.decode().split()
                 if kind == 'blob' and mode.startswith('100') and PurePosixPath(name.decode()).stem.lower() == 'readme':
                     ids.add(oid)
+        # Read the pinned root grant before any source/diff body transfer.
+        root_entries = self.git('ls-tree', '-z', source['sha']).split(b'\0')
+        roots = []
+        for entry in root_entries:
+            if not entry:
+                continue
+            meta, name = entry.split(b'\t', 1)
+            mode, kind, oid = meta.decode().split()
+            path = name.decode()
+            if kind == 'blob' and path.lower().startswith(('license', 'licence', 'copying')) and LICENSE.fullmatch(path):
+                roots.append(dict(path=path, blob=oid, mode=mode))
+        if grouped():
+            if not roots:
+                raise ConfirmedMissingRootLicense(sha=source['sha'])
+            self.fetch_blobs([f['blob'] for f in roots])
+            self._prescreen_root_training(roots)
         self.fetch_blobs(ids)
         destinations = set()
         for path, oid in licenses:
@@ -565,12 +731,31 @@ class GitObjects:
             except UnicodeDecodeError:
                 entry['why'] = 'encoding'
 
-    def patches(self, sha, parent):
+    def patches(self, sha, parent, *, _paths=None):
+        from .repo_policy import grouped
+        if self.selective and grouped() and _paths is None:
+            args = ('--raw', '-z', '--no-abbrev', '--no-renames', '--ignore-submodules=none')
+            raw = (self.git('diff', *args, parent, sha) if parent else
+                   self.git('diff-tree', '--root', '-r', '--no-commit-id', *args, sha))
+            fields = raw.rstrip(b'\0').split(b'\0') if raw else []
+            omitted, retained = [], []
+            for meta, name in zip(fields[::2], fields[1::2], strict=True):
+                old_mode, mode, old, new, status = meta.decode().lstrip(':').split()
+                path = name.decode()
+                why = path_reason(path, pr=True)
+                if not why or LICENSE.fullmatch(path.rsplit('/', 1)[-1]):
+                    retained.append(path)
+                else:
+                    omitted.append(dict(path=path, status={'A': 'added', 'D': 'removed'}.get(status, 'modified'),
+                                        before=old, after=new, why=why, diff='', size=0, size_known=False))
+            kept = self.patches(sha, parent, _paths=retained) if retained else []
+            return sorted(kept + omitted, key=lambda p: p['path'].encode())
         args = ('--raw', '-z', '--patch', '--full-index', '--no-abbrev', '--no-color',
                 '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none',
                 '--submodule=short')
-        raw = (self.git('diff', *args, parent, sha) if parent else
-               self.git('diff-tree', '--root', '-r', '--no-commit-id', *args, sha))
+        tail = ('--', *_paths) if _paths is not None else ()
+        raw = (self.git('diff', *args, parent, sha, *tail) if parent else
+               self.git('diff-tree', '--root', '-r', '--no-commit-id', *args, sha, *tail))
         if not raw:
             return []
         entries, content = raw.split(b'\0\0', 1)
@@ -986,6 +1171,8 @@ class GitObjects:
             self.select_pr_cache()
         else:
             self.select_repo_cache()
+        self._repo_fetch_baseline = self._object_bytes() if changed is None else None
+        self._repo_fetch_limit = repo_fetch_byte_limit() if changed is None else None
         head = source['sha']
         self._repo_head = head
         self.ensure([head] + [c['oid'] for c in commits])
@@ -1067,11 +1254,23 @@ class GitObjects:
                 record['why'] = why
             if kind == 'blob':
                 load.append(record)
+        if targets is None:
+            from .repo_policy import grouped
+            if grouped():
+                from .engineering import repository_evidence
+                evidence = repository_evidence(files.values())
+                if not evidence['passed']:
+                    raise SourceRejected(evidence['reason'], 'Repository engineering boundary: ' + evidence['reason'])
         if targets is None and self.selective:
             self._fetch_repo_bodies(load)
         else:
-            sizes = self.sizes(sorted({e['blob'] for e in load}))
+            from .repo_policy import grouped
+            known = [e for e in load if not (self.selective and grouped()) or 'why' not in e or e in licenses]
+            sizes = self.sizes(sorted({e['blob'] for e in known}))
             for entry in load:
+                if entry['blob'] not in sizes:
+                    entry.update(size=0, size_known=False)
+                    continue
                 entry['size'] = sizes[entry['blob']]
                 if targets is not None and entry['size'] > PR_FILE_LIMIT and entry not in licenses:
                     entry['why'] = 'oversize'
@@ -1092,9 +1291,11 @@ class GitObjects:
             self.first_dates(source, files)
         licenses.sort(key=lambda e: ('/' in e['path'], not e['path'].lower().startswith(('license', 'licence', 'copying')),
                                      e['path'].lower() != 'license', e['path']))
-        if (not licenses or '/' in licenses[0]['path'] or not licenses[0].get('text', '').strip()
-                or not licenses[0]['path'].lower().startswith(('license', 'licence', 'copying'))):
-            raise MissingRootLicense('Missing root license at fixed Git commit')
+        if not any('/' not in entry['path'] and entry['path'].lower().startswith(('license', 'licence', 'copying'))
+                   for entry in licenses):
+            raise ConfirmedMissingRootLicense(sha=source['sha'])
+        if not licenses[0].get('text', '').strip():
+            raise MissingRootLicense('Root license exists but its readable grant is unconfirmed')
         source.update(files=list(files.values()), licenses=licenses)
         self.license_evidence(source, manifest_entries=manifest_entries)
 

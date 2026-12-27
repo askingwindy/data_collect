@@ -349,6 +349,9 @@ def _repo(data, url, files, skipped, sizes, mentions):
                     order='depth-first', files_included=len(parts), parts=parts,
                     coverage=kept/total, coverage_text=kept/(total-assets), asset_bytes=assets,
                     omitted_total=len(skipped), omitted_counts=dict(Counter(skipped.values())))
+    unknown_sizes = sum(f.get('size_known') is False for f in data['files'])
+    if unknown_sizes:
+        assembly['description'] += f'字节覆盖率仅统计已知大小的文件；{unknown_sizes} 项省略文件大小未知。'
     if skipped:
         assembly.update(omitted_parts=list(skipped)[:2000])
         assembly['description'] += f'按文件筛选规则省略 {len(skipped)} 项。'
@@ -946,6 +949,15 @@ def _pr(data, url, files, skipped, sizes, mentions, restore):
 def _build(row, data):
     url, restore = _source(data, row)
     files, skipped, sizes, language, stats = _files(data)
+    from .repo_policy import grouped
+    from .engineering import documentation_only_pr, repository_evidence
+    if grouped():
+        if data['kind'] == 'repo':
+            engineering = repository_evidence([dict(f, text=body) for body, f in files.values()])
+            if not engineering['passed']:
+                raise AssemblyRejected('Repository engineering boundary: ' + engineering['reason'])
+        elif documentation_only_pr(data):
+            raise AssemblyRejected('Documentation-only PR')
     mentions, aliases = Mentions(data['project']), {}
     mentions.learn_sources(data)
     if data['kind'] == 'repo':

@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from datacollect import github_auth, github_native as gh, http_client
 from datacollect.git_material import (
-    GitObjects, MissingRootLicense, ReconstructionMismatch, fetch_codeload_repo, resolve_default_head,
+    RepoCostDeferred, GitObjects, MissingRootLicense, ReconstructionMismatch, fetch_codeload_repo, resolve_default_head,
 )
 from scripts import catalog_projects, discover_github
 
@@ -183,7 +183,7 @@ class Stage2Tests(unittest.TestCase):
             fetch_codeload_repo(self.work, 'org/demo', sha, opener=opener)
 
         opener.open.return_value = _fake_response(valid_tgz)
-        with self.assertRaisesRegex(ValueError, 'over_limit'):
+        with self.assertRaisesRegex(RepoCostDeferred, 'actual compressed'):
             fetch_codeload_repo(self.work, 'org/demo', sha, max_compressed_bytes=10, opener=opener)
 
         opener.open.return_value = _fake_response(valid_tgz[:len(valid_tgz) // 2])

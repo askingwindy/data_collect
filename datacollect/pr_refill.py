@@ -1,6 +1,7 @@
 """Collector-owned, one-page PR replenishment under the source inventory lock."""
 import json
 import sys
+import time
 from urllib.error import HTTPError
 
 import pymysql
@@ -8,11 +9,12 @@ import urllib3
 
 from . import github_auth, github_native, http_client
 from .store import TaskOwnershipError, collection_kind
+from .repo_policy import grouped
 
 
 def enabled(ids, fetcher=None, *, allowed=True):
     """Explicit scopes and offline/custom collection never grow the input queue."""
-    return (allowed and ids is None and fetcher is None and collection_kind() == 'pr'
+    return (allowed and ids is None and fetcher is None and (collection_kind() == 'pr' or (grouped() and collection_kind() is None))
             and github_auth.has_credentials())
 
 
@@ -20,6 +22,7 @@ def callback(store, worker, *, stop=None):
     def refill(source_id):
         if (stop is not None and stop.is_set()) or http_client.github_wait('graphql'):
             return False
+        started = time.perf_counter()
         before = http_client.stats(local=True)
         state = page = None
         info = {}
@@ -30,7 +33,8 @@ def callback(store, worker, *, stop=None):
             if state is not None and not state.get('exhausted') and state.get('channel') == 'GitHub':
                 page = github_native.merged_pr_page(
                     state['project'], state.get('cursor'), repository_id=state.get('github_repo_id'),
-                    direction=state.get('direction', 'DESC'), request_info=info)
+                    direction=state.get('direction', 'DESC'), request_info=info,
+                    **({'merged_before': state['merged_before']} if state.get('merged_before') else {}))
                 if stop is not None and stop.is_set():
                     status = 'interrupted'
                 else:
@@ -92,7 +96,8 @@ def callback(store, worker, *, stop=None):
                     after = http_client.stats(local=True)
                     delta = {key: after[key] - before[key] for key in before}
                     attempts = info.get('page_attempts', 0)
-                    usage = dict(graphql_requests=delta['graphql_requests'], graphql_cost=delta['graphql_cost'],
+                    usage = dict(elapsed_s=time.perf_counter() - started, bytes_complete=True,
+                                 graphql_requests=delta['graphql_requests'], graphql_cost=delta['graphql_cost'],
                                  graphql_unknown=max(0, delta['graphql_requests'] - delta['graphql_priced']),
                                  status=status, page_attempts=attempts, retries=max(0, attempts - 1),
                                  retry_after_s=retry_after,
@@ -104,7 +109,8 @@ def callback(store, worker, *, stop=None):
                                  bot_prs=sum((row.get('_refill_rejection') or {}).get('reason_code') == 'trivial_pr_change'
                                              for row in (page or {}).get('rows', ())))
                     if page is not None:
-                        usage.update(next_cursor=page['next_cursor'], exhausted=page['exhausted'])
+                        usage.update(next_cursor=page['next_cursor'], exhausted=page['exhausted'],
+                                     after_cutoff_prs=page.get('after_cutoff', 0))
                     if error_type:
                         usage.update(error_type=error_type, unavailable=unavailable)
                         print(json.dumps(dict(stage='pr_refill', source_id=source_id, status=status,

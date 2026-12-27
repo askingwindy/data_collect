@@ -1,4 +1,5 @@
 """Read-only GitHub transport. The queue, not the connection pool, owns source retries."""
+from contextlib import contextmanager
 from datetime import datetime
 import json
 import math
@@ -30,6 +31,36 @@ _lock = threading.Lock()
 _totals = dict(requests=0, bytes_in=0, graphql_cost=0, graphql_requests=0, graphql_priced=0)
 _quota = {}
 _thread = threading.local()
+
+
+class MiningStopped(OSError):
+    """The search worker was stopped while waiting; no next request was sent."""
+    no_request = True
+
+
+@contextmanager
+def mining_graphql_limits(quota_floor, stop_requested=None):
+    """Apply search-only shared quota safeguards to every real GraphQL request."""
+    previous = getattr(_thread, 'mining_limits', None)
+    _thread.mining_limits = (max(0, int(quota_floor)), stop_requested)
+    try:
+        yield
+    finally:
+        _thread.mining_limits = previous
+
+
+def _mining_limits():
+    return getattr(_thread, 'mining_limits', None)
+
+
+def _check_mining_stop():
+    limits = _mining_limits()
+    if limits is not None and limits[1] is not None and limits[1]():
+        raise MiningStopped('Repository search stopped')
+
+
+class _MiningTokenUnavailable(Exception):
+    pass
 
 
 def _wait(seconds):
@@ -240,20 +271,23 @@ def _classify_and_remember_limit(url, response):
     """
     headers = response.headers
     tid = getattr(_thread, 'token_id', None)
-    pool_mode = token_pool_active() and bool(tid)
+    pool_mode = (token_pool_active() or _mining_limits() is not None) and bool(tid)
     header_resource = (headers.get('X-RateLimit-Resource') or '').strip().lower() or None
     url_resource = _resource(url)
     state_resource = header_resource or url_resource
     rem_raw = headers.get('X-RateLimit-Remaining')
     reset_raw = headers.get('X-RateLimit-Reset') or ''
 
+    observed_state = None
     if pool_mode and state_resource and response.status in (200, 403, 429):
-        github_auth.update_token_state(
-            tid,
-            resource=state_resource,
-            remaining=int(rem_raw) if (rem_raw or '').isdecimal() else None,
-            reset_at=float(reset_raw) if reset_raw.isdecimal() else None,
-        )
+        remember = github_auth.observe_token_state if _mining_limits() is not None else github_auth.update_token_state
+        reservation = ({'reservation_id': getattr(_thread, 'quota_reservation_id', None)}
+                       if _mining_limits() is not None and state_resource == 'graphql' else {})
+        observed_state = remember(tid, resource=state_resource,
+                 remaining=int(rem_raw) if (rem_raw or '').isdecimal() else None,
+                 reset_at=float(reset_raw) if reset_raw.isdecimal() else None, **reservation)
+        if state_resource == 'graphql' and rem_raw == '0':
+            _thread.graphql_primary_ignored = observed_state['server_remaining'] > 0
 
     delay = server_delay(headers)
     has_retry_after = bool((headers.get('Retry-After') or '').strip())
@@ -266,16 +300,18 @@ def _classify_and_remember_limit(url, response):
         and not has_retry_after
         and response.status in (200, 403, 429)
     )
+    if _mining_limits() is not None and has_retry_after and not primary_exhausted:
+        delay = server_delay({k: v for k, v in headers.items() if k.lower() != 'x-ratelimit-remaining'})
     is_secondary = False
-    if not primary_exhausted and response.status in (403, 429) and rem_raw != '0':
+    if not primary_exhausted and response.status in (403, 429) and (rem_raw != '0' or has_retry_after):
         if response.status == 429 or has_retry_after or (is_api and _github_rate_message(response)):
             is_secondary = True
 
     if primary_exhausted:
-        if delay:
+        if delay and not (observed_state and observed_state['server_remaining'] > 0):
             if pool_mode:
                 github_auth.update_token_state(
-                    tid, resource=url_resource, remaining=0, cooldown_until=time.time() + delay
+                    tid, resource=url_resource, cooldown_until=time.time() + delay
                 )
                 github_auth.record_usage(tid, throttles=1)
             else:
@@ -291,12 +327,18 @@ def _classify_and_remember_limit(url, response):
             github_auth.record_usage(tid, throttles=1)
             if target_res == 'graphql':
                 github_auth.record_graphql_secondary(tid, budget_s=_graphql_cpu_budget())
-        if not pool_mode or has_retry_after:
+        if not pool_mode or has_retry_after or _mining_limits() is not None:
             _host_delay(urlsplit(url).hostname, delay, cooldown=True)
+        if _mining_limits() is not None:
+            _host_delay(urlsplit(url).hostname + '.secondary', delay, cooldown=True)
         return delay, False
 
     if not delay:
         if response.status == 200 and state_resource:
+            if _mining_limits() is not None and (
+                    (tid and github_auth.read_token_state(tid, state_resource)['secondary_until'] > time.time())
+                    or _host_delay(urlsplit(url).hostname + '.secondary') > 0):
+                return delay, False
             prev_strikes = _reset_secondary_strikes(tid, state_resource)
             if url_resource == 'graphql':
                 prev_budget = github_auth.read_graphql_budget(tid)['effective_budget'] if tid else None
@@ -308,6 +350,8 @@ def _classify_and_remember_limit(url, response):
     if response.status in (200, 403, 408, 429, 500, 502, 503, 504):
         # Unknown limits and explicit Retry-After apply to the whole host.
         _host_delay(urlsplit(url).hostname, delay, cooldown=True)
+        if _mining_limits() is not None:
+            _host_delay(urlsplit(url).hostname + '.secondary', delay, cooldown=True)
     return delay, False
 
 
@@ -340,14 +384,23 @@ def record_graphql(limit):
             reset_ts = datetime.fromisoformat(reset).timestamp()
         except (ValueError, TypeError):
             reset_ts = None
-    if token_pool_active() and tid:
+    if (token_pool_active() or _mining_limits() is not None) and tid:
         cooldown = None
         if remaining == 0:
             wait = math.ceil(reset_ts - time.time()) if reset_ts is not None else MAX_WAIT
             cooldown = time.time() + max(1, wait)
-        github_auth.update_token_state(tid, resource='graphql',
-                                       remaining=remaining if type(remaining) is int else None,
-                                       reset_at=reset_ts, cooldown_until=cooldown)
+        if _mining_limits() is not None:
+            observed_state = github_auth.observe_token_state(tid, resource='graphql',
+                                           remaining=remaining if type(remaining) is int else None,
+                                           reset_at=reset_ts, cost=cost,
+                                           reservation_id=getattr(_thread, 'quota_reservation_id', None))
+            _thread.graphql_primary_ignored = remaining == 0 and observed_state['server_remaining'] > 0
+            if cooldown is not None and not _thread.graphql_primary_ignored:
+                github_auth.update_token_state(tid, resource='graphql', cooldown_until=cooldown)
+        else:
+            github_auth.update_token_state(tid, resource='graphql',
+                                           remaining=remaining if type(remaining) is int else None,
+                                           reset_at=reset_ts, cooldown_until=cooldown)
         return
     if remaining == 0:
         wait = math.ceil(reset_ts - time.time()) if reset_ts is not None else MAX_WAIT
@@ -367,16 +420,21 @@ def graphql_throttled(url, headers, *, primary_exhausted=None):
         _restore_secondary_strikes(tid, 'graphql', prev_strikes)
         if tid:
             github_auth.restore_graphql_budget(tid, prev_budget)
-    pool_mode = token_pool_active() and bool(tid)
+    pool_mode = (token_pool_active() or _mining_limits() is not None) and bool(tid)
     has_retry_after = bool((headers.get('Retry-After') or '').strip())
     if primary_exhausted is None:
         primary_exhausted = headers.get('X-RateLimit-Remaining') == '0'
+    if _mining_limits() is not None and has_retry_after:
+        primary_exhausted = False
     delay = server_delay(headers)
+    if _mining_limits() is not None and has_retry_after:
+        delay = server_delay({k: v for k, v in headers.items() if k.lower() != 'x-ratelimit-remaining'})
     if primary_exhausted:
         if delay is None:
             delay = MAX_WAIT
         if pool_mode:
-            github_auth.update_token_state(tid, resource='graphql', remaining=0, cooldown_until=time.time() + delay)
+            if not getattr(_thread, 'graphql_primary_ignored', False):
+                github_auth.update_token_state(tid, resource='graphql', cooldown_until=time.time() + delay)
             github_auth.record_usage(tid, throttles=1)
         elif not has_retry_after:
             _host_delay('api.github.com.graphql', delay, cooldown=True)
@@ -387,8 +445,10 @@ def graphql_throttled(url, headers, *, primary_exhausted=None):
             github_auth.update_token_state(tid, resource='graphql', secondary_until=time.time() + delay)
             github_auth.record_usage(tid, throttles=1)
             github_auth.record_graphql_secondary(tid, budget_s=_graphql_cpu_budget())
-        if not pool_mode or has_retry_after:
+        if not pool_mode or has_retry_after or _mining_limits() is not None:
             _host_delay(urlsplit(url).hostname, delay, cooldown=True)
+        if _mining_limits() is not None:
+            _host_delay(urlsplit(url).hostname + '.secondary', delay, cooldown=True)
     error = HTTPError(url, 429, 'GitHub GraphQL rate limited', headers, None)
     error.close()
     error.retry_after = delay
@@ -413,22 +473,73 @@ def _acquire_graphql_slot(url, tid):
     budget_s = _graphql_cpu_budget()
     slot_id = uuid.uuid4().hex
     while True:
+        _check_mining_stop()
+        limits = _mining_limits()
+        if limits is not None:
+            quota_wait = github_auth.mining_token_wait(tid, limits[0])
+            if quota_wait > 0:
+                if quota_wait <= 0.25:
+                    _wait(quota_wait)
+                    continue
+                raise _MiningTokenUnavailable()
         delay = _host_delay(host)
         if delay <= 0:
             delay = _host_delay(host + '.graphql')
         if delay > 0:
-            if delay > MAX_WAIT:
-                raise HostDeferred(url, delay)
-            _wait(delay)
+            server_wait = _host_delay(host + '.secondary') if limits is not None else 0
+            if delay > MAX_WAIT or server_wait > 0:
+                raise HostDeferred(url, max(delay, server_wait))
+            _wait(min(delay, 0.25) if limits is not None else delay)
             continue
+        request_inflight = max_inflight
+        if limits is not None:
+            state = github_auth.read_token_state(tid)
+            _, _, remaining = github_auth._mining_availability(state, limits[0], time.time())
+            if remaining is None:
+                request_inflight = 1
         acquired, wait = github_auth.try_acquire_graphql_slot(
-            tid, slot_id, interval=interval, max_inflight=max_inflight, budget_s=budget_s
+            tid, slot_id, interval=interval, max_inflight=request_inflight, budget_s=budget_s
         )
         if acquired:
-            return slot_id
+            owns_slot = True
+            try:
+                _check_mining_stop()
+                if limits is not None:
+                    host_wait = max(_host_delay(host), _host_delay(host + '.graphql'))
+                    if host_wait > 0:
+                        github_auth.release_graphql_slot(tid, slot_id, record_sample=False)
+                        owns_slot = False
+                        server_wait = _host_delay(host + '.secondary')
+                        if host_wait > MAX_WAIT or server_wait > 0:
+                            raise HostDeferred(url, max(host_wait, server_wait))
+                        _wait(min(host_wait, 0.25))
+                        continue
+                    quota_wait = github_auth.mining_token_wait(tid, limits[0])
+                    if quota_wait > 0:
+                        if quota_wait > 0.25:
+                            raise _MiningTokenUnavailable()
+                        github_auth.release_graphql_slot(tid, slot_id, record_sample=False)
+                        owns_slot = False
+                        _wait(quota_wait)
+                        continue
+                    reserved, quota_wait = github_auth.reserve_mining_quota(tid, limits[0], reservation_id=slot_id)
+                    if not reserved:
+                        if quota_wait > 0.25:
+                            raise _MiningTokenUnavailable()
+                        github_auth.release_graphql_slot(tid, slot_id, record_sample=False)
+                        owns_slot = False
+                        _wait(quota_wait)
+                        continue
+                return slot_id
+            except BaseException:
+                if owns_slot:
+                    if limits is not None:
+                        github_auth.release_mining_quota(tid, slot_id, request_started=False)
+                    github_auth.release_graphql_slot(tid, slot_id, record_sample=False)
+                raise
         # Local pacing / CPU-budget self-throttling is bounded by the 60s window
         # and should wait rather than aborting as a server-side HostDeferred.
-        _wait(min(wait, MAX_WAIT))
+        _wait(min(wait, 0.25 if limits is not None else MAX_WAIT))
 
 
 def _pace(url):
@@ -467,6 +578,7 @@ class Response:
     def __init__(self, raw, url):
         self.raw, self.url, self.status = raw, url, raw.status
         self.size = 0
+        self.graphql_slot = None
         self.headers = Message()
         for name, value in raw.headers.items():
             self.headers[name] = value
@@ -475,8 +587,18 @@ class Response:
         return self
 
     def __exit__(self, *args):
-        self.raw.close()
-        self.raw.release_conn()
+        try:
+            self.raw.close()
+            self.raw.release_conn()
+        finally:
+            if self.graphql_slot is not None:
+                tid, sid, started = self.graphql_slot
+                self.graphql_slot = None
+                try:
+                    github_auth.release_mining_quota(tid, sid)
+                finally:
+                    _thread.quota_reservation_id = None
+                    github_auth.release_graphql_slot(tid, sid, elapsed_s=time.monotonic() - started)
 
     def read(self, size=-1):
         data = self.raw.read(size)
@@ -504,13 +626,18 @@ class Opener:
             is_api = target.netloc == 'api.github.com'
             req_resource = _resource(url) or 'core'
             is_graphql = req_resource == 'graphql'
-            pool_mode = is_api and token_pool_active()
+            mining = is_graphql and _mining_limits() is not None
+            pool_mode = is_api and (token_pool_active() or mining)
             tried = set()
             while True:
+                _check_mining_stop()
                 _thread.token_id = None
                 _thread.graphql_200_reset = None
+                _thread.graphql_primary_ignored = False
+                _thread.quota_reservation_id = None
                 if pool_mode:
-                    tid, token, wait = github_auth.select_token(resource=req_resource, exclude=tried)
+                    selection = {'mining_floor': _mining_limits()[0]} if mining else {}
+                    tid, token, wait = github_auth.select_token(resource=req_resource, exclude=tried, **selection)
                     if token is None:
                         raise HostDeferred(url, max(wait, 1))
                     _thread.token_id = tid
@@ -530,10 +657,16 @@ class Opener:
                 started_mono = None
                 record_sample = False
                 if slot_tid:
-                    slot_id = _acquire_graphql_slot(url, slot_tid)
+                    try:
+                        slot_id = _acquire_graphql_slot(url, slot_tid)
+                        if mining:
+                            _thread.quota_reservation_id = slot_id
+                    except _MiningTokenUnavailable:
+                        continue
                 else:
                     _pace(url)
                 try:
+                    _check_mining_stop()
                     started_mono = time.monotonic()
                     _count('requests', 1)
                     if getattr(_thread, 'token_id', None):
@@ -548,6 +681,9 @@ class Opener:
                         record_sample = True
                         if target.hostname == 'api.github.com':
                             _classify_and_remember_limit(url, response)
+                        if mining and slot_id is not None:
+                            response.graphql_slot = (slot_tid, slot_id, started_mono)
+                            slot_id = None
                         return response
                     with response:
                         if (self.redirect and raw.status in (301, 302, 303, 307, 308)
@@ -563,7 +699,8 @@ class Opener:
                         # Rotate ONLY on primary quota exhaustion, never on secondary rate limits or 401/permission 403.
                         if pool_mode and primary_exhausted and not response.headers.get('Retry-After'):
                             next_tid, _, _ = github_auth.select_token(
-                                resource=req_resource, exclude=tried, resolve=False
+                                resource=req_resource, exclude=tried, resolve=False,
+                                **({'mining_floor': _mining_limits()[0]} if mining else {})
                             )
                             if next_tid is not None:
                                 github_auth.record_usage(_thread.token_id, switches=1)
@@ -572,9 +709,14 @@ class Opener:
                 finally:
                     if slot_id is not None and slot_tid:
                         elapsed_s = (time.monotonic() - started_mono) if started_mono is not None else 0.0
-                        github_auth.release_graphql_slot(
-                            slot_tid, slot_id, elapsed_s=elapsed_s, record_sample=record_sample
-                        )
+                        try:
+                            if mining:
+                                github_auth.release_mining_quota(
+                                    slot_tid, slot_id, request_started=started_mono is not None)
+                        finally:
+                            _thread.quota_reservation_id = None
+                            github_auth.release_graphql_slot(
+                                slot_tid, slot_id, elapsed_s=elapsed_s, record_sample=record_sample)
 
 
 def get_stream(url, consume):

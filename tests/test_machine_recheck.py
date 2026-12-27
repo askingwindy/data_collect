@@ -43,7 +43,7 @@ class MachineRecheckTests(unittest.TestCase):
         self.db.set_repo_volume(source, 500)
         self.db.refresh_repo_priority([source])
         self.assertEqual(self.db.query('SELECT pr_priority FROM data_source_registry WHERE source_id=%s',
-                                       (source,))[0]['pr_priority'], 1)
+                                       (source,))[0]['pr_priority'], 0)
         self.assertEqual(old['content_status'], 'held')
         self.assertIsNone(self.sig(old))
         self.counter.count = Mock(return_value=32500)

@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .objects import text_key
+from .repo_policy import grouped
 from .pair_review import transaction
 from .signature_index import BASE, BUCKETS, active, finish_renames, stage, publish, sync_dir, valid_blob
 from .signatures import exempt_group, signature
@@ -37,14 +38,14 @@ def bitmap(store, page=10000):
     store.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
     try:
         while True:
-            rows = store.query('SELECT text_id,content_status FROM data_text WHERE text_id>%s '
+            rows = store.query('SELECT text_id,content_status,kind FROM data_text WHERE text_id>%s '
                                'ORDER BY text_id LIMIT %s', (last, page))
             if not rows:
                 return bytes(bits)
             last = rows[-1]['text_id']
             bits.extend(bytes(1 + (last >> 3) - len(bits)))
             for row in rows:
-                if row['content_status'] in ACTIVE:
+                if row['content_status'] in ACTIVE and not (grouped() and row['kind'] == 'pr'):
                     number = row['text_id']
                     bits[number >> 3] |= 1 << (number & 7)
     finally:
@@ -54,7 +55,7 @@ def bitmap(store, page=10000):
 def pending(store, limit, page=1000):
     rows, malformed, last, oldest = [], [], 0, 0
     while len(rows) < limit:
-        batch = store.query("SELECT text_id,sig_blob,TIMESTAMPDIFF(SECOND,created_at,NOW(6)) AS age "
+        batch = store.query("SELECT text_id,kind,sig_blob,TIMESTAMPDIFF(SECOND,created_at,NOW(6)) AS age "
                             "FROM data_text WHERE text_id>%s AND dedup_state='pending' "
                             "AND sig_blob IS NOT NULL ORDER BY text_id LIMIT %s",
                             (last, min(limit-len(rows), page)))
@@ -62,6 +63,9 @@ def pending(store, limit, page=1000):
             break
         for item in batch:
             last = item['text_id']
+            if grouped() and item['kind'] == 'pr':
+                store.execute("UPDATE data_text SET dedup_state='checked',sig_blob=NULL WHERE text_id=%s", (last,))
+                continue
             if valid_blob(item['sig_blob']):
                 rows.append((last, item['sig_blob']))
                 oldest = max(oldest, item['age'])
@@ -323,13 +327,15 @@ def restore(store, folder):
 def _checked_signatures(store, state='checked'):
     last = 0
     while True:
-        texts = store.query("SELECT text_id,text_sha256,text_location,text_bytes,line_breaks,primary_language "
+        texts = store.query("SELECT text_id,kind,text_sha256,text_location,text_bytes,line_breaks,primary_language "
                             "FROM data_text WHERE text_id>%s AND dedup_state=%s ORDER BY text_id LIMIT 1000",
                             (last, state))
         if not texts:
             return
         for text in texts:
             last, digest = text['text_id'], text['text_sha256']
+            if grouped() and text['kind'] == 'pr':
+                continue
             if not text.get('primary_language'):
                 raise ValueError(f'Missing signature language for text {last}')
             if text['text_location'] != text_key(digest):
@@ -388,7 +394,8 @@ def merge_pending(store, *, limit=100000, workers=2, after_rename=None, min_pend
         if manifest.exists() and set(json.loads(manifest.read_bytes())['checksums']) != set(BUCKETS):
             raise ValueError('Signature index layout differs; rebuild from final bodies before merging')
         if not (folder / 'state.json').exists() and not (folder / 'state.tmp').exists():
-            if store.query("SELECT text_id FROM data_text WHERE dedup_state='checked' LIMIT 1"):
+            kind_filter = " AND kind<>'pr'" if grouped() else ''
+            if store.query("SELECT text_id FROM data_text WHERE dedup_state='checked'" + kind_filter + ' LIMIT 1'):
                 if store.mode != 'prod':
                     raise ValueError('Local index missing for already checked texts')
                 restore(store, folder)

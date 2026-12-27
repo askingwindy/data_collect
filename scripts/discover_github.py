@@ -118,6 +118,19 @@ def register_page(store, rows, errors):
             or any(type(item) is not int or item <= 0 for item in ids) or len(set(ids)) != len(rows)):
         errors.append(dict(project=rows[0]['project'], error='Incomplete or conflicting GitHub registration results'))
         return []
+    from datacollect.repo_policy import grouped
+    if grouped():
+        facts = []
+        for item, row in zip(ids, rows):
+            repo = (row.get('_repo_inventory') or {}).get('repository') or {}
+            observed = dict(stars=repo.get('stargazerCount'), disk_kb=repo.get('diskUsage'),
+                            merged_prs=(repo.get('mergedInventory') or {}).get('totalCount'))
+            observed = {key: value for key, value in observed.items() if type(value) is int and value >= 0}
+            if observed:
+                source = store.query('SELECT source_id FROM data_candidate WHERE item_id=%s', (item,))[0]['source_id']
+                facts.append(dict(source_id=source, **observed))
+        if facts:
+            store.set_repo_facts_batch(facts)
     return rows
 
 
@@ -303,6 +316,10 @@ def discover_repos(pending, args, store, labels, state, seen, totals, errors, de
     return []
 
 
+from datacollect.repo_policy import grouped_command
+
+
+@grouped_command
 def main(argv=None, *, stop=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--project', action='append', default=[], help='owner/repo, repeatable')
@@ -330,6 +347,10 @@ def main(argv=None, *, stop=None):
     parser.add_argument('--shard-ids', default='', help='Comma-separated collection shard ids assigned to new sources (default 1)')
     parser.add_argument('--state', type=Path, help='Resume unfinished PR pages using this local cursor file')
     args = parser.parse_args(argv)
+    from datacollect.repo_policy import grouped
+    arguments = sys.argv[1:] if argv is None else argv
+    if grouped() and not any(value == '--line' or value.startswith('--line=') for value in arguments):
+        args.line = 'repo'
     if args.workers < 1:
         parser.error('--workers must be >= 1')
     if args.shard_ids:

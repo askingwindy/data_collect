@@ -28,6 +28,7 @@ class FakeStore:
         self.sources = sources
         self.counts = {}
         self.volume_calls = []
+        self.fact_calls = []
         self.queries = []
         self.candidates = {'queued-pr': {'status': 'queued', 'attempts': 3}}
 
@@ -45,6 +46,19 @@ class FakeStore:
                 meta = json.loads(row.get('repo_meta') or '{}')
                 meta['merged_prs'] = count
                 row['repo_meta'] = json.dumps(meta)
+
+    def set_repo_facts_batch(self, records):
+        self.fact_calls.extend(records)
+        for record in records:
+            source_id = record['source_id']
+            if record.get('merged_prs') is not None:
+                self.set_repo_volume(source_id, record['merged_prs'])
+            for row in self.sources:
+                if row['source_id'] == source_id:
+                    meta = json.loads(row.get('repo_meta') or '{}')
+                    meta.update({k: v for k, v in record.items() if k != 'source_id'})
+                    row['repo_meta'] = json.dumps(meta)
+        return len(records)
 
     def set_source_identity(self, source_id, *, github_repo_id):
         for row in self.sources:
@@ -127,6 +141,7 @@ class RepoOnlyMiningTests(unittest.TestCase):
                 patch.object(daemon, 'register_rows', return_value=([101], {})):
             daemon.register_screened_repos(Path(temp), [kept], (1,), {}, Path(temp) / 'log')
         self.assertEqual(store.counts, {})
+        self.assertEqual(store.fact_calls, [])
 
     def test_both_registration_paths_match_renamed_ids_and_preserve_higher_counts(self):
         for method in ('screened', 'verified'):
@@ -174,7 +189,8 @@ class RepoOnlyMiningTests(unittest.TestCase):
             calls.append(kwargs)
             if kwargs['first'] > 10:
                 raise urllib.error.HTTPError('https://api.github.com/graphql', 502, 'Bad Gateway', {}, None)
-            return {'search': {'repositoryCount': 1, 'nodes': [repo_node(700)]}}
+            return {'search': {'repositoryCount': 1, 'nodes': [repo_node(700)],
+                               'pageInfo': {'hasNextPage': False, 'endCursor': None}}}
 
         with TemporaryDirectory() as temp, patch.object(daemon, 'graphql', side_effect=query):
             log = Path(temp) / 'log'
@@ -259,6 +275,102 @@ class RepoOnlyMiningTests(unittest.TestCase):
                 for name, content in old.items():
                     self.assertEqual((root / name).read_bytes(), content)
                 self.assertEqual(json.loads((root / 'daemon.status.json').read_text())['mode'], 'repo_only')
+
+
+class HighStarSearchTests(unittest.TestCase):
+    def test_new_plan_starts_with_high_stars_and_has_no_size_filter(self):
+        from datetime import date
+        with TemporaryDirectory() as temp:
+            state = daemon.load_repo_search_state(Path(temp) / 'state', date(2026, 12, 27))
+        self.assertEqual(state['star_bands'], [
+            'stars:>=100000', 'stars:50000..99999', 'stars:10000..49999',
+            'stars:1000..9999', 'stars:0..999'])
+        self.assertEqual(len(state['pending']), 1)
+        self.assertNotIn('license:', daemon.build_search_query(state['pending'][0]))
+        self.assertIn('sort:stars-desc', daemon.build_search_query(state['pending'][0]))
+        self.assertNotIn('size:', daemon.build_search_query(state['pending'][0]))
+
+    def test_legacy_checkpoint_keeps_exact_query_and_cursor_behind_supplement(self):
+        old_slice = dict(tier=2, license='mit', start='2025-01-01', end='2025-01-02',
+                         size=None, cursor='cursor-old', fetched=50)
+        old = dict(tier_idx=2, end_day='2025-12-01', pending=[old_slice], completed_slices=123)
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'state'
+            path.write_text(json.dumps(old))
+            state = daemon.load_repo_search_state(path)
+            self.assertEqual(state['pending'][0]['cursor'], 'cursor-old')
+            query = daemon.build_search_query(state['pending'][0])
+            self.assertIn('stars:5..9 size:>=500', query)
+            self.assertNotIn('sort:', query)
+            self.assertEqual(state['completed_slices'], 123)
+            self.assertEqual(len(state['priority_pending']), 4)
+            daemon.save_repo_search_state(path, state)
+            again = daemon.load_repo_search_state(path)
+            self.assertEqual(again['priority_pending'], state['priority_pending'])
+
+    def test_legacy_tail_covers_small_zero_star_repos_then_exhausts(self):
+        tail = [dict(tier=4, stars='stars:0..999', license='mit', start='2008-01-01',
+                     end='2026-12-27', size=None, cursor=None, fetched=0)]
+        state = dict(tier_idx=4, pending=[], legacy_search=True, remaining_pending=tail)
+        daemon._advance_search_tiers_if_needed(state)
+        self.assertFalse(state['exhausted'])
+        self.assertEqual(state['pending'], tail)
+        self.assertNotIn('size:', daemon.build_search_query(state['pending'][0]))
+        state['pending'] = []
+        daemon._advance_search_tiers_if_needed(state)
+        self.assertTrue(state['exhausted'])
+
+    def test_invalid_checkpoint_is_retained_without_restart(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'state'
+            path.write_text('{broken')
+            with self.assertRaisesRegex(ValueError, 'retained'):
+                daemon.load_repo_search_state(path)
+            self.assertEqual(path.read_text(), '{broken')
+
+    def test_known_nodes_log_facts_and_new_nodes_have_durable_registration(self):
+        from datetime import date
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = daemon.load_repo_search_state(root / 'state', date(2026, 12, 27))
+            known = repo_node(100)
+            known['nameWithOwner'] = 'org/known'
+            new = repo_node(200)
+            new['id'] = 'R_new'
+            with patch.object(daemon, '_fetch_search_page', return_value=(
+                    dict(repositoryCount=2, nodes=[known, new],
+                         pageInfo=dict(hasNextPage=False)), 1, 0)):
+                kept, _, _, stats = daemon.search_repos_batch(
+                    state, root / 'state', root / 'screen', 1, 50, 1,
+                    {'org/known'}, {'stop': False}, root / 'log',
+                    registered_projects={'org/known'})
+            saved = json.loads((root / 'state').read_text())
+            self.assertEqual(stats['skipped_known'], 1)
+            self.assertEqual(saved['pending_facts'][0]['merged_prs'], 100)
+            self.assertEqual(saved['pending_registration'][0]['project'], kept[0]['project'])
+            self.assertEqual(len((root / 'screen').read_text().splitlines()), 2)
+
+    def test_persistent_search_failure_stops_this_batch_with_cursor_retained(self):
+        from datetime import date
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = daemon.load_repo_search_state(root / 'state', date(2026, 12, 27))
+            before = len(state['pending'])
+            deferred = {}
+            with patch.object(daemon, '_run_search_slice_turn', side_effect=ValueError('bad')) as fetch:
+                daemon.search_repos_batch(state, root / 'state', root / 'screen', 1, 50, 1,
+                    set(), {'stop': False}, root / 'log', deferred_out=deferred)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(len(state['pending']), before)
+            self.assertIsInstance(deferred['exc'], ValueError)
+
+    def test_unknown_stars_and_disk_are_not_zero(self):
+        node = repo_node()
+        node.pop('stargazerCount')
+        node.pop('diskUsage')
+        record = daemon.evaluate_search_repo_node(node)[0]
+        self.assertIsNone(record['stars'])
+        self.assertIsNone(record['disk_kb'])
 
 
 class RepoVolumeImportTests(unittest.TestCase):
@@ -349,6 +461,225 @@ class RepoVolumeImportTests(unittest.TestCase):
             second = volume.import_repo_volumes(store, screen_path=screen, flagship_path=flagship)
             self.assertEqual(second['updated_sources'], 0)
             self.assertEqual(store.volume_calls, calls)
+
+
+class SearchRecoveryTests(unittest.TestCase):
+    def test_screen_keep_without_checkpoint_commit_is_registered_on_restart(self):
+        from datetime import date
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            node = repo_node(24000)
+            node['diskUsage'] = 1
+            node['licenseInfo'] = dict(spdxId='GPL-3.0', name='GNU General Public License v3.0')
+            record = daemon.evaluate_search_repo_node(node)[1]
+            (root / 'ecosystem-screen.jsonl').write_text(json.dumps(record) + '\n')
+            daemon.load_repo_search_state(root / 'daemon-repo-search.state.json', date(2026, 12, 27))
+            store = FakeStore([])
+            def registered(*args, **kwargs):
+                store.sources.append(dict(source_id=1, project='org/repo', github_repo_id='R_repo'))
+                return [101], {}
+            def registry(*args, **kwargs):
+                names = {r['project'].lower() for r in store.sources}
+                return names, names, len(names), []
+            with patch.dict(os.environ, {'DATACOLLECT_HTTP_PACE_DIR': str(root / 'pace')}), \
+                    patch.object(daemon.signal, 'signal'), \
+                    patch.object(daemon, 'Store', return_value=store), \
+                    patch.object(daemon, 'load_registered', side_effect=registry), \
+                    patch.object(daemon, 'register_rows', side_effect=registered) as register, \
+                    patch.object(daemon, 'graphql_quota', return_value=None), \
+                    patch.object(daemon, '_fetch_search_page', return_value=(
+                        dict(repositoryCount=1, nodes=[node], pageInfo=dict(hasNextPage=False)), 1, 0)) as fetch:
+                self.assertEqual(daemon.main(['--work-dir', str(root), '--once',
+                    '--search-batch-kept', '1', '--screen-workers', '1']), 0)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(register.call_count, 1)
+            self.assertEqual(store.counts, {1: 24000})
+            saved = json.loads((root / 'daemon-repo-search.state.json').read_text())
+            self.assertEqual(saved['pending_registration'], [])
+
+    def test_partial_registration_retries_only_failed_rows_and_counts_each_once(self):
+        from datetime import date
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            first, second = repo_node(100), repo_node(200)
+            first.update(nameWithOwner='org/first', id='R_first', stargazerCount=200000)
+            second.update(nameWithOwner='org/second', id='R_second', stargazerCount=100000)
+            daemon.load_repo_search_state(root / 'daemon-repo-search.state.json', date(2026, 12, 27))
+            store = FakeStore([])
+            attempts = []
+            def register_rows(_store, rows, **kwargs):
+                attempts.append([row['project'] for row in rows])
+                if len(attempts) == 1:
+                    store.sources.append(dict(source_id=1, project='org/first', github_repo_id='R_first'))
+                    return [101, None], {1: 'temporary write failure'}
+                store.sources.append(dict(source_id=2, project='org/second', github_repo_id='R_second'))
+                return [102], {}
+            def registry(*args, **kwargs):
+                names = {r['project'].lower() for r in store.sources}
+                return names, names, len(names), []
+            with patch.dict(os.environ, {'DATACOLLECT_HTTP_PACE_DIR': str(root / 'pace')}), \
+                    patch.object(daemon.signal, 'signal'), \
+                    patch.object(daemon, 'Store', return_value=store), \
+                    patch.object(daemon, 'load_registered', side_effect=registry), \
+                    patch.object(daemon, 'register_rows', side_effect=register_rows), \
+                    patch.object(daemon, 'graphql_quota', return_value=None), \
+                    patch.object(daemon, '_fetch_search_page', return_value=(
+                        dict(repositoryCount=2, nodes=[first, second], pageInfo=dict(hasNextPage=False)), 1, 0)) as fetch:
+                daemon.main(['--work-dir', str(root), '--once', '--search-batch-kept', '2', '--screen-workers', '1'])
+                state = json.loads((root / 'daemon-repo-search.state.json').read_text())
+                self.assertEqual([r['project'] for r in state['pending_registration']], ['org/second'])
+                self.assertEqual(json.loads((root / 'daemon.status.json').read_text())['totals']['registered_repos'], 1)
+                daemon.main(['--work-dir', str(root), '--once', '--target-repos', '2'])
+                self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(attempts, [['org/first', 'org/second'], ['org/second']])
+            self.assertEqual(json.loads((root / 'daemon-repo-search.state.json').read_text())['pending_registration'], [])
+            self.assertEqual(json.loads((root / 'daemon.status.json').read_text())['totals']['registered_repos'], 1)
+
+    def test_permanent_pending_registration_preserves_failures_and_other_search_progress(self):
+        from datetime import datetime, timezone
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / 'daemon-repo-search.state.json'
+            state = daemon.load_repo_search_state(path, datetime.now(timezone.utc).date())
+            old, bad, good = repo_node(1), repo_node(2), repo_node(3)
+            old.update(nameWithOwner='org/old-failure', id='R_old', stargazerCount=300000)
+            bad.update(nameWithOwner='org/new-failure', id='R_bad', stargazerCount=200000)
+            good.update(nameWithOwner='org/new-success', id='R_good', stargazerCount=100000)
+            state.update(tier_idx=4, pending=daemon.seed_tier_slices(4),
+                         pending_registration=[daemon.evaluate_search_repo_node(old)[0]])
+            daemon.save_repo_search_state(path, state)
+            store = FakeStore([])
+            attempts = []
+            def registry(*args, **kwargs):
+                names = {r['project'] for r in store.sources}
+                return names, names, len(names), []
+            def register_rows(_store, rows, **kwargs):
+                attempts.append([row['project'] for row in rows])
+                ids, errors = [], {}
+                for index, row in enumerate(rows):
+                    if row['project'] == 'org/new-success':
+                        store.sources.append(dict(source_id=3, project=row['project'], github_repo_id='R_good'))
+                        ids.append(103)
+                    else:
+                        ids.append(None)
+                        errors[index] = 'permanent fixture failure: ' + row['project']
+                return ids, errors
+            with patch.dict(os.environ, {'DATACOLLECT_HTTP_PACE_DIR': str(root / 'pace')}), \
+                    patch.object(daemon.signal, 'signal'), \
+                    patch.object(daemon, 'Store', return_value=store), \
+                    patch.object(daemon, 'load_registered', side_effect=registry), \
+                    patch.object(daemon, 'register_rows', side_effect=register_rows), \
+                    patch.object(daemon, 'graphql_quota', return_value=None), \
+                    patch.object(daemon, 'sleep_interruptible'), \
+                    patch.object(daemon, '_fetch_search_page', return_value=(
+                        dict(repositoryCount=3, nodes=[old, bad, good], pageInfo=dict(hasNextPage=False)), 1, 0)) as fetch:
+                self.assertEqual(daemon.main(['--work-dir', str(root), '--search-batch-kept', '2',
+                                              '--screen-workers', '1']), 0)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(attempts, [['org/old-failure'], ['org/new-failure', 'org/new-success'],
+                                        ['org/old-failure', 'org/new-failure']])
+            saved = json.loads(path.read_text())
+            pending = saved['pending_registration']
+            self.assertEqual([r['project'] for r in pending], ['org/old-failure', 'org/new-failure'])
+            self.assertTrue(all('permanent fixture failure' in r['_registration_error'] for r in pending))
+            status = json.loads((root / 'daemon.status.json').read_text())
+            self.assertEqual(status['stop_reason'], 'search_exhausted_with_pending_registration')
+            self.assertEqual(status['pending_registration'], 2)
+            self.assertEqual(status['totals']['registered_repos'], 1)
+            self.assertEqual(status['cycles'], 2)
+
+    def test_new_policy_checkpoint_appends_only_new_days_and_keeps_old_cursor(self):
+        from datetime import date
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'state'
+            state = daemon.load_repo_search_state(path, date(2026, 12, 25))
+            state['pending'][0]['cursor'] = 'old-policy-cursor'
+            daemon.save_repo_search_state(path, state)
+            state = daemon.load_repo_search_state(path, date(2026, 12, 27))
+            self.assertEqual(state['pending'][0]['cursor'], 'old-policy-cursor')
+            self.assertEqual(len(state['priority_pending']), 5)
+            self.assertTrue(all(sl['start'] == '2026-12-26' and sl['end'] == '2026-12-27'
+                                for sl in state['priority_pending']))
+            daemon.save_repo_search_state(path, state)
+            self.assertEqual(daemon.load_repo_search_state(path, date(2026, 12, 27))['priority_pending'],
+                             state['priority_pending'])
+
+    def test_old_end_date_supplements_through_today_without_changing_cursor(self):
+        from datetime import date
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'state'
+            old_slice = dict(tier=0, license='mit', start='2026-12-12', end='2026-12-25',
+                             size=None, cursor='old-cursor', fetched=50)
+            path.write_text(json.dumps(dict(tier_idx=0, end_day='2026-12-25', pending=[old_slice])))
+            state = daemon.load_repo_search_state(path, date(2026, 12, 27))
+        self.assertEqual(state['pending'][0]['cursor'], 'old-cursor')
+        self.assertEqual(state['pending'][0]['end'], '2026-12-25')
+        self.assertEqual(state['end_day'], '2026-12-25')
+        self.assertTrue(all(sl['end'] == '2026-12-27' for sl in state['priority_pending']))
+        self.assertTrue(all('license:' not in daemon.build_search_query(sl) for sl in state['priority_pending']))
+
+    def test_high_star_known_repo_fills_unknown_pr_without_extra_graphql_or_registration(self):
+        from datetime import date
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            daemon.load_repo_search_state(root / 'daemon-repo-search.state.json', date(2026, 12, 27))
+            known, new = repo_node(30000), repo_node(100)
+            known['stargazerCount'] = 200000
+            known['licenseInfo'] = dict(spdxId='GPL-3.0', name='GPL-3.0')
+            new.update(nameWithOwner='org/new', id='R_new')
+            store = FakeStore([dict(source_id=1, project='org/repo', github_repo_id='R_repo',
+                                    repo_meta=json.dumps(dict(stars=200000)))])
+            def registry(*args, **kwargs):
+                names = {r['project'] for r in store.sources}
+                return names, names, len(names), []
+            def register_rows(_store, rows, **kwargs):
+                self.assertEqual([row['project'] for row in rows], ['org/new'])
+                store.sources.append(dict(source_id=2, project='org/new', github_repo_id='R_new'))
+                return [101], {}
+            with patch.dict(os.environ, {'DATACOLLECT_HTTP_PACE_DIR': str(root / 'pace')}), \
+                    patch.object(daemon.signal, 'signal'), \
+                    patch.object(daemon, 'Store', return_value=store), \
+                    patch.object(daemon, 'load_registered', side_effect=registry), \
+                    patch.object(daemon, 'register_rows', side_effect=register_rows), \
+                    patch.object(daemon, 'graphql_quota', return_value=None), \
+                    patch.object(daemon, '_fetch_search_page', return_value=(
+                        dict(repositoryCount=2, nodes=[known, new], pageInfo=dict(hasNextPage=False)), 1, 0)) as fetch, \
+                    patch.object(daemon, 'graphql', side_effect=AssertionError('extra network')):
+                daemon.main(['--work-dir', str(root), '--once', '--search-batch-kept', '1', '--screen-workers', '1'])
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(store.counts[1], 30000)
+
+
+class RepoFactsImportTests(unittest.TestCase):
+    def test_all_facts_batch_latest_stars_preserve_known_count_and_unknowns(self):
+        source = dict(source_id=1, project='org/current', github_repo_id='R_repo',
+                      repo_meta=json.dumps(dict(merged_prs=900, disk_kb=700, aliases=['org/old'])))
+        store = FakeStore([source])
+        records = [dict(project='org/old', repo_id='R_repo', stars=100000, disk_kb=800),
+                   dict(project='org/current', repo_id='R_repo', stars=99999, merged_prs=50),
+                   dict(project='org/current', repo_id='R_repo', stars=None, disk_kb=None)]
+        with TemporaryDirectory() as temp:
+            screen = Path(temp) / 'screen'
+            screen.write_text('\n'.join(map(json.dumps, records)))
+            stats = volume.import_repo_volumes(store, screen_path=screen)
+            self.assertEqual(stats['updated_sources'], 1)
+            self.assertEqual(store.fact_calls, [dict(source_id=1, stars=99999, disk_kb=800)])
+            again = volume.import_repo_volumes(store, screen_path=screen)
+            self.assertEqual(again['updated_sources'], 0)
+            self.assertEqual(len(store.fact_calls), 1)
+        self.assertEqual(json.loads(source['repo_meta'])['merged_prs'], 900)
+        self.assertEqual(json.loads(source['repo_meta'])['aliases'], ['org/old'])
+
+    def test_unknown_screen_pr_count_allows_flagship_soft_hint(self):
+        store = FakeStore([dict(source_id=1, project='org/repo', github_repo_id='R_repo')])
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'screen').write_text(json.dumps(dict(project='org/repo', repo_id='R_repo',
+                stars=100, merged_prs=0, discovery_source='graphql_search')))
+            (root / 'csv').write_text('project,merged_prs\norg/repo,1000\norg/repo,2000\n')
+            volume.import_repo_volumes(store, screen_path=root / 'screen', flagship_path=root / 'csv')
+        self.assertEqual(store.counts, {1: 2000})
+        self.assertEqual(store.fact_calls[0]['stars'], 100)
 
 
 if __name__ == '__main__':

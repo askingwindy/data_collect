@@ -2,6 +2,7 @@
 import csv
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -58,7 +59,8 @@ class ManifestIsolationTests(unittest.TestCase):
         argv = ['datacollect', command, '--manifest', str(self.path)]
         if command == 'delivery':
             argv.extend(['--batch', 'fixture', '--directory', str(self.path.parent / 'delivery')])
-        with (patch('sys.argv', argv),
+        with (patch.dict(os.environ, DATACOLLECT_MERGED_BEFORE='2026-01-01T00:00:00Z'),
+              patch('sys.argv', argv),
               patch('datacollect.__main__.Store', return_value=self.store),
               patch('datacollect.__main__.CounterTokens'),
               patch('datacollect.__main__.run', self.run_worker), redirect_stdout(output)):

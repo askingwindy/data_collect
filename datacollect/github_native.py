@@ -70,35 +70,39 @@ def graphql(query, *, partial_aliases=(), repo_aliases=(), **variables):
         headers = response.headers
         if headers.get('Content-Range') or int(headers.get('Content-Length', len(data))) != len(data):
             raise IncompleteRead(b'')
-    reply = json.loads(data)
-    result = reply.get('data') or {}
-    limit = result.get('rateLimit')
-    record_graphql(limit)
-    if reply.get('errors'):
-        errors = reply['errors']
-        exhausted = headers.get('X-RateLimit-Remaining') == '0' or (limit or {}).get('remaining') == 0
-        if (headers.get('Retry-After')
-                or any(e.get('type') == 'RATE_LIMITED' or
-                       'rate limit' in str(e.get('message', '')).lower() for e in errors)):
-            raise graphql_throttled(request.full_url, headers, primary_exhausted=exhausted)
-        # Trust siblings only if every error is scoped to a known repo or PR. Discard
-        # the entire affected alias, even when GitHub returned partial fields.
-        for error in errors:
-            path = error.get('path') or []
-            if path and path[0] in repo_aliases:
-                result.pop(path[0], None)
-                continue
-            if (len(path) < 2 or path[0] != 'repository' or path[1] not in partial_aliases
-                    or not isinstance(result.get('repository'), dict)):
-                if exhausted:
-                    raise graphql_throttled(request.full_url, headers, primary_exhausted=True)
-                failure = ValueError('GitHub GraphQL partial response: ' + str(error.get('message'))[:300])
-                failure.graphql_error_types = {entry.get('type') for entry in errors}
-                raise failure
-            result['repository'].pop(path[1], None)
-    if not result:
-        raise ValueError('GitHub GraphQL returned no data')
-    return result
+        reply = json.loads(data)
+        result = reply.get('data') or {}
+        limit = result.get('rateLimit')
+        record_graphql(limit)
+        if reply.get('errors'):
+            errors = reply['errors']
+            exhausted = headers.get('X-RateLimit-Remaining') == '0' or (limit or {}).get('remaining') == 0
+            if (headers.get('Retry-After')
+                    or any(e.get('type') == 'RATE_LIMITED' or
+                           'rate limit' in str(e.get('message', '')).lower() for e in errors)):
+                raise graphql_throttled(request.full_url, headers, primary_exhausted=exhausted)
+            # Trust siblings only if every error is scoped to a known repo or PR. Discard
+            # the entire affected alias, even when GitHub returned partial fields.
+            for error in errors:
+                path = error.get('path') or []
+                if path and path[0] in repo_aliases:
+                    result.pop(path[0], None)
+                    continue
+                if (len(path) < 2 or path[0] != 'repository' or path[1] not in partial_aliases
+                        or not isinstance(result.get('repository'), dict)):
+                    if exhausted:
+                        raise graphql_throttled(request.full_url, headers, primary_exhausted=True)
+                    failure = ValueError('GitHub GraphQL partial response: ' + str(error.get('message'))[:300])
+                    failure.graphql_error_types = {entry.get('type') for entry in errors}
+                    raise failure
+                result['repository'].pop(path[1], None)
+                if error.get('type') in {'FORBIDDEN', 'NOT_FOUND'}:
+                    failure = ValueError('GitHub PR detail unavailable: ' + str(error.get('type')))
+                    failure.graphql_error_types = {error.get('type')}
+                    result['repository'].setdefault('_pull_errors', {})[path[1]] = failure
+        if not result:
+            raise ValueError('GitHub GraphQL returned no data')
+        return result
 
 
 PAGE = 'totalCount pageInfo{hasNextPage endCursor}'
@@ -175,6 +179,9 @@ def _write_repo_meta(project, repo, cache_dir=None):
 
 
 def public_project(repo, *, require_default_branch=True):
+    if repo and any(repo.get(flag) is True for flag in ('isPrivate', 'isFork', 'isMirror')):
+        from .engineering import SourceRejected
+        raise SourceRejected('non_original_repository', 'Need original public GitHub repository; private, fork or mirror excluded')
     if not repo or repo['isPrivate'] or repo['isFork'] or repo['isMirror'] or (require_default_branch and not repo.get('defaultBranchRef')):
         raise ValueError('Need original public GitHub repository with a default branch')
     name = project_name(repo['nameWithOwner'])
@@ -196,9 +203,11 @@ def repository_page(projects):
     """Resolve public identity and default commit in one call for a bounded list of repositories."""
     if not 1 <= len(projects) <= REPO_BATCH:
         raise ValueError('Invalid repository page size')
+    from .repo_policy import grouped
+    repo_fields = REPO + (' stargazerCount diskUsage mergedInventory:pullRequests(states:[MERGED]){totalCount}' if grouped() else '')
     if len(projects) == 1:
         owner, name = project_name(projects[0]).split('/')
-        result = graphql('query($o:String!, $n:String!){repository(owner:$o,name:$n){' + REPO + '}}',
+        result = graphql('query($o:String!, $n:String!){repository(owner:$o,name:$n){' + repo_fields + '}}',
                          o=owner, n=name)
         return {projects[0]: result['repository']}
     aliases = {}
@@ -207,7 +216,7 @@ def repository_page(projects):
         owner, name = project_name(project).split('/')
         alias = f'r{i}'
         aliases[alias] = project
-        fields.append(f'{alias}:repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{{REPO}}}')
+        fields.append(f'{alias}:repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{{repo_fields}}}')
     result = graphql('query{' + ' '.join(fields) + '}', repo_aliases=aliases)
     return {project: result.get(alias) for alias, project in aliases.items()}
 
@@ -551,11 +560,13 @@ class RefillUnavailable(ValueError):
     """The verified repository is unavailable for automatic PR replenishment."""
 
 
-def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC', request_info=None):
+def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC', request_info=None, merged_before=None):
     """Read one light merged-PR inventory page, without prescreening or detail fetches."""
     if direction != 'DESC':
         raise ValueError('PR replenishment requires a DESC cursor')
-    fields = REPO_LIGHT + ''' pullRequests(states:[MERGED],first:100,after:$after,
+    from .scheduling import settings as schedule_settings
+    page_size = schedule_settings()['page_size']
+    fields = REPO_LIGHT + ' pullRequests(states:[MERGED],first:' + str(page_size) + ''',after:$after,
       orderBy:{field:CREATED_AT,direction:DESC}){''' + PAGE + '''
       nodes{number title author{login} mergedAt headRefOid additions deletions changedFiles body
         commits{totalCount} comments{totalCount} reviews{totalCount}
@@ -596,13 +607,13 @@ def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC'
     page = repo.get('pullRequests')
     if (not isinstance(page, dict) or type(page.get('totalCount')) is not int
             or page['totalCount'] < 0 or not isinstance(page.get('nodes'), list)
-            or len(page['nodes']) > 100 or len(page['nodes']) > page['totalCount']):
+            or len(page['nodes']) > page_size or len(page['nodes']) > page['totalCount']):
         raise ValueError('Invalid merged PR inventory page')
     following = next_cursor(page, cursor)
     end_cursor = page['pageInfo'].get('endCursor')
     if end_cursor is not None and (not isinstance(end_cursor, str) or not end_cursor):
         raise ValueError('Invalid merged PR inventory cursor')
-    rows, seen = [], {}
+    rows, seen, after_cutoff = [], {}, 0
     for pr in page['nodes']:
         if (not isinstance(pr, dict) or type(pr.get('number')) is not int or pr['number'] < 1
                 or not isinstance(pr.get('mergedAt'), str) or not pr['mergedAt']
@@ -625,7 +636,12 @@ def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC'
         if isinstance(pr.get('body'), str):
             counts['body_bytes'] = len(pr['body'].encode('utf-8'))
         row = dict(candidate(canonical, number=number), _repository_id=found_id,
-                   _head_sha=pr['headRefOid'], _pull_counts=counts)
+                   _head_sha=pr['headRefOid'], _pull_counts=counts, _merged_at=pr['mergedAt'])
+        if merged_before is not None:
+            from datetime import datetime
+            if datetime.fromisoformat(pr['mergedAt'].replace('Z', '+00:00')) > datetime.fromisoformat(merged_before.replace('Z', '+00:00')):
+                after_cutoff += 1
+                continue
         if detail := _over_limit(pr):
             row['_refill_rejection'] = dict(reason_code='over_limit', reason='over_limit: ' + detail)
         else:
@@ -640,7 +656,7 @@ def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC'
         rows.append(row)
     if cursor is None and following is None and len(seen) != page['totalCount']:
         raise ValueError('Incomplete merged PR inventory first page')
-    return dict(rows=rows, project=canonical, repo_id=found_id, total=page['totalCount'],
+    return dict(rows=rows, project=canonical, repo_id=found_id, total=page['totalCount'], after_cutoff=after_cutoff,
                 next_cursor=end_cursor if following is None else following,
                 exhausted=following is None)
 
@@ -839,7 +855,25 @@ def _pull_request(row, repo, field):
     expected = json.loads(row.get('boundary_note') or '{}').get('repository_id')
     if expected is not None and repo.get('id') != expected:
         raise ValueError('Repository identity changed after inventory')
+    if field in repo.get('_pull_errors', {}):
+        raise repo['_pull_errors'][field]
     return repo.get(field)
+
+
+def _smaller_detail_batch(error):
+    """Only capacity/transport failures justify splitting a shared detail request."""
+    if isinstance(error, HTTPError):
+        return error.code in (408, 413, 500, 502, 503, 504) and not (error.headers or {}).get('Retry-After')
+    types = getattr(error, 'graphql_error_types', set())
+    if types & {'FORBIDDEN', 'NOT_FOUND', 'RATE_LIMITED'}:
+        return False
+    if types & {'MAX_NODE_LIMIT_EXCEEDED', 'INTERNAL', 'SERVICE_UNAVAILABLE', 'TIMEOUT'}:
+        return True
+    if isinstance(error, ValueError) and str(error).startswith('GitHub GraphQL partial response:'):
+        return bool(re.search(r'timeout|timed out|response.{0,40}(?:too large|exceed)|'
+                              r'(?:maximum|exceeded).{0,30}(?:nodes|size)', str(error), re.I))
+    return isinstance(error, (TimeoutError, ConnectionError, IncompleteRead, URLError,
+                              urllib3.exceptions.HTTPError, json.JSONDecodeError))
 
 
 def prefetch_details(rows):
@@ -861,28 +895,48 @@ def prefetch_details(rows):
     before = stats(local=True)
     cache_dir = os.getenv('DATACOLLECT_REPO_META_DIR') or (
         Path(os.environ['DATACOLLECT_WORK_ROOT']) / 'repo-meta' if os.getenv('DATACOLLECT_WORK_ROOT') else None)
+    started = time.perf_counter()
+    # Once reduced, keep later siblings at that size. No per-item retry fan-out:
+    # 20/15 -> 10 -> 5, then preserve the error on every affected leased row.
+    size = len(rows)
+    offset = 0
     try:
-        repo = _repository(project, numbers, rows, cache_dir=cache_dir, slim=pr_slim_mode())
-    except Exception as exc:
-        # A transport error, unscoped error or throttle must not fan out into N retries.
-        for row in rows:
-            row['_detail_error'] = exc
-    else:
-        verified = []
-        for row, number in zip(rows, numbers):
+        while offset < len(rows):
+            group = rows[offset:offset + size]
+            group_numbers = numbers[offset:offset + size]
             try:
-                pr = _pull_request(row, repo, f'p{number}')
-            except ValueError as exc:
-                row['_detail_error'] = exc
+                repo = _repository(project, group_numbers, group, cache_dir=cache_dir, slim=pr_slim_mode())
+            except Exception as exc:
+                if size > 5 and _smaller_detail_batch(exc):
+                    size = 10 if size > 10 else 5
+                    continue
+                for row in group:
+                    row['_detail_error'] = exc
+                offset += len(group)
+                if not _smaller_detail_batch(exc):
+                    # Permission, throttle and unclassified failures do not start
+                    # more requests for the remaining members of this batch.
+                    for row in rows[offset:]:
+                        row['_detail_error'] = exc
+                    break
                 continue
-            verified.append(number)
-            row['_batch_numbers'] = verified
-            if isinstance(pr, dict) and type(pr.get('number')) is int and pr['number'] == number:
-                row['_detail'] = (repo, pr)
-            else:
-                row['_detail_fallback'] = True
+            verified = []
+            for row, number in zip(group, group_numbers):
+                try:
+                    pr = _pull_request(row, repo, f'p{number}' if len(group) > 1 else 'pullRequest')
+                except ValueError as exc:
+                    row['_detail_error'] = exc
+                    continue
+                verified.append(number)
+                row['_batch_numbers'] = verified
+                if isinstance(pr, dict) and type(pr.get('number')) is int and pr['number'] == number:
+                    row['_detail'] = (repo, pr)
+                else:
+                    row['_detail_fallback'] = True
+            offset += len(group)
     finally:
         rows[0]['_traffic'] = {k: v - before[k] for k, v in stats(local=True).items()}
+        rows[0]['_detail_elapsed_s'] = time.perf_counter() - started
 
 
 def _live_prescreen_row(row, repo, pr):
@@ -985,6 +1039,7 @@ def prescreen_details(store, rows, *, git=None):
     """Check fresh leased details in memory, sharing the existing Git cache."""
     from .git_material import GitObjects
     from .store import TaskOwnershipError
+    started = time.perf_counter()
     prescreen_metadata(store, rows)
     if os.getenv('DATACOLLECT_LOCAL_GIT_PRESCREEN', '0') != '1':
         return
@@ -1011,7 +1066,8 @@ def prescreen_details(store, rows, *, git=None):
             store.record_traffic(examined[0], 0, 0, usage=dict(
                 graphql_cost=0, graphql_requests=0, graphql_unknown=0,
                 local_git_after_candidates=len(examined), local_git_after_eligible=0,
-                local_git_after_checked=0, local_git_after_rejected=0))
+                local_git_after_checked=0, local_git_after_rejected=0, bytes_complete=True,
+                elapsed_s=time.perf_counter() - started if git is None else 0))
         return
     owned_reader = git is None
     git = git or GitObjects(store.work, inputs[0]['project'])
@@ -1032,7 +1088,10 @@ def prescreen_details(store, rows, *, git=None):
             usage=dict(graphql_cost=0, graphql_requests=0, graphql_unknown=0,
                        local_git_after_candidates=len(examined), local_git_after_eligible=len(inputs),
                        local_git_after_checked=len(verdicts),
-                       local_git_after_rejected=sum(v.get('reject') is True for v in verdicts.values())),
+                       local_git_after_rejected=sum(v.get('reject') is True for v in verdicts.values()),
+                       git_fetches=git.fetches if owned_reader else 0,
+                       bytes_complete=not owned_reader or git.fetches == 0,
+                       elapsed_s=time.perf_counter() - started if owned_reader else 0),
         )
 
 
@@ -1211,6 +1270,11 @@ def _repo_source(row):
     if saved and saved.get('mode') == 'ls-remote':
         if saved.get('project') != row['project'] or saved.get('sha') != row['url'].rsplit('/', 1)[-1]:
             raise ValueError('Repository ls-remote inventory differs from the registered identity or commit')
+        from .repo_policy import grouped
+        if grouped():
+            # ls-remote cannot establish fork/mirror/public provenance. Retain
+            # the pinned commit but obtain current original-site metadata.
+            return _repository(row['project'], []), None
         repo = dict(id=None, nameWithOwner=row['project'], description=None,
                     repositoryTopics={'nodes': []}, _inventory_mode='ls-remote')
         return repo, saved['checked_at']
@@ -1236,15 +1300,19 @@ def _usage(before, after):
 
 def collect(store, row):
     from .assembly import DOMAINS
-    from .git_material import GitObjects, fetch_codeload_repo
+    from .git_material import GitObjects, fetch_codeload_repo, prescreen_repo_cost
+    prescreen_repo_cost(row)
     project, kind = row['project'], row['kind']
     if kind == 'pr':
         number = int(row['native_key'].split('/')[1])
+    started = time.perf_counter()
+    shared_elapsed = row.pop('_detail_elapsed_s', 0)
     before = stats(local=True)
     for field, amount in row.pop('_traffic', {}).items():
         before[field] -= amount
     counts = {}
     git = GitObjects(store.work, project)
+    repo = None
     cache_dir = os.getenv('DATACOLLECT_REPO_META_DIR') or (store.work / 'repo-meta' if store.work else None)
     try:
         if '_detail_error' in row:
@@ -1257,6 +1325,9 @@ def collect(store, row):
         else:
             repo = _repository(project, [number], [row], cache_dir=cache_dir, slim=pr_slim_mode())
             pr = _pull_request(row, repo, 'pullRequest')
+        from .repo_policy import grouped
+        if grouped():
+            public_project(repo)
         source = dict(kind=kind, project=project, description=repo['description'],
                       topics=[n['topic']['name'] for n in repo['repositoryTopics']['nodes']])
         owner_type = (repo.get('owner') or {}).get('__typename')
@@ -1266,6 +1337,11 @@ def collect(store, row):
             source['github_api_metadata'] = False
         if 'licenseInfo' in repo:
             source['repository_spdx'] = (repo['licenseInfo'] or {}).get('spdxId')
+            if grouped():
+                from .repository_licenses import license_hint
+                if license_hint(source['repository_spdx']) == 'block':
+                    from .engineering import SourceRejected
+                    raise SourceRejected('repository_license_review', 'Repository license hint is blocked; fixed root license remains required')
         if kind == 'pr':
             if not pr or type(pr.get('number')) is not int or pr['number'] != number:
                 raise ValueError('Unexpected pull request identity')
@@ -1291,23 +1367,41 @@ def collect(store, row):
         reconstruct_reason = counts.pop('_git_reconstruct_reason', None)
         codeload_bytes = None
         root_commit = None
+        identity = None
         if kind == 'repo' and os.getenv('DATACOLLECT_REPO_TRANSPORT',
                                       'selective' if os.getenv('DATACOLLECT_MODE') == 'prod' else 'git') == 'codeload':
             loaded = fetch_codeload_repo(store.work, project, source['sha'])
             codeload_bytes = loaded['compressed_bytes']
             source.update(files=loaded['files'], licenses=loaded['licenses'],
                           first_date_basis=loaded['first_date_basis'])
+            if grouped():
+                git.select_repo_cache()
+                git.ensure([source['sha']])
+                identity = git.source_identity(source['sha'])
+                source['source_identity'] = identity
+                root_commit = identity.get('root_commit_sha')
+                if root_commit:
+                    source['root_commit_sha'] = root_commit
         else:
             git.read(source, commits, files)
             if kind == 'repo':
-                candidate_root = git.root_commit(source['sha'])
+                if grouped():
+                    identity = git.source_identity(source['sha'])
+                    source['source_identity'] = identity
+                candidate_root = identity.get('root_commit_sha') if identity else git.root_commit(source['sha'])
                 if (isinstance(candidate_root, str) and len(candidate_root) == 40
                         and all(c in '0123456789abcdef' for c in candidate_root.lower())):
                     root_commit = candidate_root.lower()
                     source['root_commit_sha'] = root_commit
+        if grouped() and kind == 'repo':
+            from .engineering import repository_evidence
+            source['engineering_evidence'] = repository_evidence(source['files'])
+            if not source['engineering_evidence']['passed']:
+                from .engineering import SourceRejected
+                raise SourceRejected(source['engineering_evidence']['reason'], 'Repository engineering boundary: ' + source['engineering_evidence']['reason'])
         if row.get('source_id') and (repo.get('id') or root_commit):
             store.set_source_identity(row['source_id'], github_repo_id=repo.get('id'),
-                                      root_commit_sha=root_commit)
+                                      root_commit_sha=root_commit, **({'source_identity': identity} if identity else {}))
         witness = source['licenses'][0]
         rights = witness['text'].encode()
         raw = json.dumps(source, ensure_ascii=False, separators=(',', ':')).encode()
@@ -1330,6 +1424,10 @@ def collect(store, row):
         elif reconstruct_state == 'fallback':
             proof['git_reconstruct_fallback'] = True
             proof['git_reconstruct_reason'] = reconstruct_reason
+        if identity:
+            proof['source_identity'] = identity
+        if source.get('engineering_evidence'):
+            proof['engineering_evidence'] = source['engineering_evidence']
         if root_commit:
             proof['root_commit_sha'] = root_commit
         if checked_at is not None:
@@ -1348,4 +1446,7 @@ def collect(store, row):
     finally:
         after = stats(local=True)
         store.record_traffic(row, after['requests'] - before['requests'] + git.fetches,
-                             after['bytes_in'] - before['bytes_in'], usage=_usage(before, after))
+                             after['bytes_in'] - before['bytes_in'], usage=dict(
+                                 _usage(before, after), elapsed_s=time.perf_counter() - started + shared_elapsed,
+                                 git_fetches=git.fetches, bytes_complete=git.fetches == 0
+                                 and (repo or {}).get('_inventory_mode') != 'ls-remote'))

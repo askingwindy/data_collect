@@ -43,13 +43,13 @@ class RepoPriorityTests(unittest.TestCase):
         self.db._last_pr_batch = None
         self.sequence = 0
 
-    def source(self, name=None, *, volume=None):
+    def source(self, name=None, *, volume=None, stars=None):
         self.sequence += 1
         project = name or f'fixture/repo-{self.sequence}'
         source = self.db.execute('INSERT INTO data_source_registry(channel,project,github_repo_id) '
                                  'VALUES(%s,%s,%s)', ('GitHub', project, 'R_' + project))
-        if volume is not None:
-            self.db.set_repo_volume(source, volume)
+        if volume is not None or stars is not None:
+            self.db.set_repo_facts(source, merged_prs=volume, stars=stars)
         return source
 
     def pr(self, source, number=1, *, status='queued', **values):
@@ -114,7 +114,7 @@ class RepoPriorityTests(unittest.TestCase):
         self.assertFalse(self.db.claim_batch(None, 'one', refill=callback))
         callback.assert_not_called()
 
-    def test_callback_budget_and_empty_page_rotation(self):
+    def test_callback_budget_does_not_invent_rotation_without_a_committed_page(self):
         sources = [self.source(volume=500) for _ in range(100)]
         calls = []
         self.assertEqual(self.db.claim_batch(None, 'one', refill=lambda source: calls.append(source) or True), [])
@@ -125,19 +125,19 @@ class RepoPriorityTests(unittest.TestCase):
         calls.clear()
         self.db.claim_batch(None, 'one', refill=lambda source: calls.append(source) or True)
         self.assertEqual(len(calls), 4)
-        self.assertFalse(previous.intersection(calls))
-        self.assertEqual(first + calls, sources[:8])
+        self.assertEqual(previous, set(calls))
+        self.assertEqual(first, calls)
+        self.assertEqual(first, sources[:4])
         self.assertTrue(set(calls) <= set(sources))
 
-    def test_ordinary_and_low_priority_are_explored(self):
-        high, normal, low = self.source(volume=500), self.source(), self.source()
-        self.db.execute('UPDATE data_source_registry SET pr_priority=2 WHERE source_id=%s', (low,))
-        self.db._source_rank_turn = 3
-        self.assertEqual(next(self.db._ranked_sources('pr', include_empty=True)), normal)
-        self.db._source_rank_turn = 7
-        self.assertEqual(next(self.db._ranked_sources('pr', include_empty=True)), low)
-        self.db._source_rank_turn = 0
-        self.assertEqual(next(self.db._ranked_sources('pr', include_empty=True)), high)
+    def test_star_order_is_stable_and_old_eight_turn_ring_cannot_override_it(self):
+        high = self.source(volume=1, stars=100000)
+        normal = self.source(volume=20001, stars=1000)
+        low = self.source(volume=50000, stars=10)
+        self.db.execute('UPDATE data_source_registry SET pr_priority=5 WHERE source_id=%s', (high,))
+        for turn in (0, 3, 7):
+            self.db._source_rank_turn = turn
+            self.assertEqual(list(self.db._ranked_sources('pr', include_empty=True)), [high, normal, low])
 
     def test_four_refill_failures_do_not_hide_existing_inventory(self):
         empty = [self.source(volume=500) for _ in range(6)]
@@ -248,17 +248,25 @@ class RepoPriorityTests(unittest.TestCase):
         self.db.execute('UPDATE data_candidate SET text_id=%s WHERE item_id=%s', (text, item))
         self.db.execute("UPDATE data_source_registry SET pr_priority=2 WHERE source_id=%s", (source,))
         self.db._meta_set(source, 'pr_review_backlog', True)
+        self.db._meta_set(source, 'pr_schedule', dict(pages=5))
+        self.db.execute('UPDATE data_candidate SET schedule_page=5 WHERE item_id=%s', (item,))
         self.assertTrue(self.db.promote_batch_sources(batch))
         self.assertEqual(self.db.query('SELECT pr_priority FROM data_source_registry WHERE source_id=%s',
                                        (source,))[0]['pr_priority'], 0)
-        self.assertFalse(self.progress(source)['pr_review_backlog'])
+        self.assertEqual(self.progress(source)['pr_schedule']['accepted'], 1)
+        self.assertTrue(self.progress(source)['pr_review_backlog'])  # retained history is not new feedback
         self.db.execute('ALTER TABLE data_source_registry DROP INDEX by_pr_priority, DROP COLUMN pr_priority')
         self.assertFalse(self.db.promote_batch_sources(batch))
         self.assertEqual(self.db.query('SELECT status FROM output_delivery_batch WHERE batch_id=%s',
                                        (batch,))[0]['status'], 'internal_verified')
         self.db.init()
         self.assertEqual(self.db.query('SELECT pr_priority FROM data_source_registry WHERE source_id=%s',
+                                       (source,))[0]['pr_priority'], 1)
+        self.assertTrue(self.db.promote_batch_sources(batch))
+        self.assertEqual(self.progress(source)['pr_schedule']['accepted'], 1)
+        self.assertEqual(self.db.query('SELECT pr_priority FROM data_source_registry WHERE source_id=%s',
                                        (source,))[0]['pr_priority'], 0)
+        self.assertEqual(self.db.items([item])[0]['text_id'], text)
 
     def test_registration_failure_and_cursor_failure_replay_keep_original_ids(self):
         source = self.source()
@@ -320,21 +328,36 @@ class RepoPriorityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.db.set_repo_volume(source, invalid)
 
-    def test_low_priority_recovers_to_ordinary_for_long_deferred_then_priority_for_pass(self):
-        source = self.source(volume=500)
-        for n in range(1, 21):
-            self.pr(source, n, status='quality_rejected', processing_note=json.dumps({'screened_out': {'token_count': 20}}))
+    def test_five_page_feedback_keeps_pending_and_unverified_passes_separate_from_output(self):
+        source = self.source(volume=500, stars=10000)
+        for number in range(1, 6):
+            item = self.pr(source, number, status='quality_rejected')
+            self.db.execute('UPDATE data_candidate SET schedule_page=%s WHERE item_id=%s', (number, item))
+        self.db._meta_set(source, 'pr_schedule', dict(pages=4))
         self.db.refresh_repo_priority([source])
-        self.assertEqual(self.db.query('SELECT pr_priority FROM data_source_registry WHERE source_id=%s', (source,))[0]['pr_priority'], 2)
-        item = self.pr(source, 21, status='needs_review', processing_note=json.dumps({'screened_out': {'token_count': 33000}}))
+        self.assertEqual(self.progress(source)['pr_schedule']['state'], 'validation')
+        self.db._meta_set(source, 'pr_schedule', dict(pages=5))
         self.db.refresh_repo_priority([source])
-        self.assertEqual(self.db.query('SELECT pr_priority FROM data_source_registry WHERE source_id=%s', (source,))[0]['pr_priority'], 1)
-        self.db.set_repo_volume(source, 800)
-        self.assertEqual(self.db.query('SELECT pr_priority FROM data_source_registry WHERE source_id=%s', (source,))[0]['pr_priority'], 1)
+        self.assertEqual(self.progress(source)['pr_schedule']['state'], 'later')
+        self.assertEqual(self.progress(source)['pr_schedule']['priority'], 4)
+        self.db.execute("UPDATE data_candidate SET status='needs_review' WHERE item_id=%s", (item,))
+        self.db.refresh_repo_priority([source])
+        pending = self.progress(source)['pr_schedule']
+        self.assertEqual((pending['state'], pending['pending'], pending['accepted']), ('normal', 1, 0))
+        self.assertIsNone(pending['rate'])
         self.db.execute("UPDATE data_candidate SET status='passed' WHERE item_id=%s", (item,))
         self.db.refresh_repo_priority([source])
-        self.assertEqual(self.db.query('SELECT pr_priority FROM data_source_registry WHERE source_id=%s', (source,))[0]['pr_priority'], 0)
-        self.assertFalse(self.progress(source)['pr_review_backlog'])
+        self.assertEqual(self.progress(source)['pr_schedule']['accepted'], 0)
+        batch = self.db.execute("INSERT INTO output_delivery_batch(name,directory,scope,status) "
+                                "VALUES('recovery','synthetic','pr','internal_verified')")
+        text = self.db.execute('INSERT INTO data_text(text_sha256,winner_item_id,source_id,kind,'
+            'primary_language,domain,text_bytes,line_breaks,token_count,text_location,dedup_state,content_status,batch_id) '
+            "VALUES(%s,%s,%s,'pr','Python','Software Engineering',200000,1000,40000,'synthetic','checked','selected',%s)",
+            (item.to_bytes(32, 'big'), item, source, batch))
+        self.db.execute("UPDATE data_candidate SET text_id=%s,status='selected' WHERE item_id=%s", (text, item))
+        self.db.promote_batch_sources(batch)
+        result = self.progress(source)['pr_schedule']
+        self.assertEqual((result['state'], result['accepted'], result['rate']), ('deep', 1, 20.0))
 
     def test_short_window_with_deferred_long_pr_keeps_normal_priority_rules(self):
         source = self.source(volume=500)
@@ -349,13 +372,14 @@ class RepoPriorityTests(unittest.TestCase):
         self.db.refresh_repo_priority([source])
         self.assertEqual(self.db.query('SELECT pr_priority FROM data_source_registry WHERE source_id=%s',
                                        (source,))[0]['pr_priority'], 0)
-        self.assertFalse(self.progress(source)['pr_review_backlog'])
+        self.assertEqual(self.progress(source)['pr_schedule']['state'], 'validation')
         self.pr(source, 20, status='quality_rejected', attempts=1,
                 processing_note=json.dumps({'screened_out': {'token_count': 100}}))
         self.db.refresh_repo_priority([source])
         self.assertEqual(self.db.query('SELECT pr_priority FROM data_source_registry WHERE source_id=%s',
-                                       (source,))[0]['pr_priority'], 1)
-        self.assertTrue(self.progress(source)['pr_review_backlog'])
+                                       (source,))[0]['pr_priority'], 0)
+        self.assertEqual(self.progress(source)['pr_schedule']['pages'], 0)
+        self.assertEqual(self.progress(source)['pr_schedule']['state'], 'validation')
 
     def test_inventory_bot_rejection_preserves_old_ids_and_actual_recent_twenty(self):
         source = self.source(volume=500)
@@ -393,7 +417,7 @@ class RepoPriorityTests(unittest.TestCase):
         self.db.init()
         self.assertEqual(self.db.claim_batch([item], 'one')[0]['item_id'], item)
         self.assertEqual(self.progress(source)['merged_prs'], 500)
-        self.assertEqual(self.db.query('SELECT pr_priority FROM data_source_registry WHERE source_id=%s', (source,))[0]['pr_priority'], 0)
+        self.assertEqual(self.db.query('SELECT pr_priority FROM data_source_registry WHERE source_id=%s', (source,))[0]['pr_priority'], 1)
 
     def test_atomic_volume_never_decreases_and_json_null_is_safe(self):
         source = self.source()
@@ -462,8 +486,9 @@ class RepoPriorityTests(unittest.TestCase):
     def test_terminal_feedback_is_not_repeated_by_claim_or_download_retries(self):
         source = self.source(volume=500)
         item = self.pr(source)
-        with patch.object(self.db, '_source_pr_yield', wraps=self.db._source_pr_yield) as feedback:
-            row = self.db.claim_batch([item], 'one')[0]
+        self.db._meta_set(source, 'pr_schedule', dict(pages=4))
+        with patch.object(self.db, 'refresh_repo_priority', wraps=self.db.refresh_repo_priority) as feedback:
+            row = self.db.claim_batch(None, 'one')[0]
             self.assertFalse(self.db._explicit_claim)
             self.assertEqual(feedback.call_count, 0)
             self.db.finish(row, 'rejected', 'synthetic')
@@ -502,31 +527,38 @@ class RepoPriorityTests(unittest.TestCase):
         with patch.dict(os.environ, DATACOLLECT_COLLECT_KIND='repo'):
             self.assertEqual(self.db.claim_batch(None, 'repo')[0]['item_id'], repo)
 
-    def test_lane_query_uses_index_order_without_filesort(self):
-        self.pr(self.source(volume=500))
-        plan = self.db.query('EXPLAIN SELECT source_id,pr_priority,pr_queue_at AS schedule_at '
-            'FROM data_source_registry FORCE INDEX(pr_queue) WHERE shard_id=1 AND pr_priority=0 '
-            'AND pr_queue_at<=NOW(6) ORDER BY pr_queue_at,source_id LIMIT 32')
-        self.assertTrue(all(row['key'] == 'pr_queue' and 'filesort' not in row['Extra'].lower() for row in plan))
+    def test_lane_query_uses_star_index_order_without_filesort(self):
+        self.pr(self.source(volume=500, stars=100000))
+        plan = self.db.query('EXPLAIN SELECT source_id,repo_star_sort,repo_pr_band,pr_priority,pr_queue_at '
+            'FROM data_source_registry FORCE INDEX(pr_star_queue) WHERE shard_id=1 '
+            'AND pr_scheduled=1 AND pr_reprobe_at=0 AND pr_queue_at<=NOW(6) '
+            'ORDER BY repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority,pr_queue_at,source_id LIMIT 32')
+        self.assertTrue(all(row['key'] == 'pr_star_queue' and 'filesort' not in row['Extra'].lower() for row in plan))
 
-    def test_queue_and_refill_stream_share_one_fair_ring(self):
-        inventory = self.source(volume=500)
+    def test_queue_and_refill_streams_share_global_order_and_rotation_state(self):
+        inventory = self.source(stars=100000)
         self.pr(inventory)
-        empty = self.source(volume=500)
-        self.assertEqual(next(self.db._ranked_sources('pr', include_empty=True)), inventory)
-        self.assertEqual(next(self.db._ranked_sources('pr', include_empty=True)), empty)
-        self.assertEqual(next(self.db._ranked_sources('pr', include_empty=True)), inventory)
+        empty = self.source(stars=50000)
+        for _ in range(3):
+            self.assertEqual(list(self.db._ranked_sources('pr', include_empty=True)), [inventory, empty])
+        self.db.execute('UPDATE data_source_registry SET pr_rotation=1 WHERE source_id=%s', (inventory,))
+        self.assertEqual(list(self.db._ranked_sources('pr', include_empty=True)), [inventory, empty])
 
-    def test_empty_page_budget_does_not_skip_normal_and_low_exploration_turns(self):
-        for _ in range(40):
-            self.source(volume=500)
-        normal, low = self.source(), self.source()
+    def test_empty_page_budget_eventually_reaches_all_sources_after_real_exhaustion(self):
+        high = [self.source(volume=500, stars=100000) for _ in range(40)]
+        normal, low = self.source(stars=1000), self.source(stars=10)
         self.db.execute('UPDATE data_source_registry SET pr_priority=2 WHERE source_id=%s', (low,))
-        rounds = []
-        for _ in range(8):
-            calls = []
-            self.db.claim_batch(None, 'one', refill=lambda sid: calls.append(sid) or True)
-            self.assertLessEqual(len(calls), 4)
-            rounds.append(calls)
-        self.assertEqual(rounds[3][0], normal)
-        self.assertEqual(rounds[7][0], low)
+        all_calls = []
+        def refill(source):
+            all_calls.append(source)
+            state = self.db.claim_refill_source(source, 'one')
+            self.assertIsNotNone(state)
+            self.db.commit_refill_page(source, 'one', state['cursor'], [], None, True)
+            self.db.release_refill_source(source, 'one')
+            return True
+        for _ in range(11):
+            before = len(all_calls)
+            self.assertEqual(self.db.claim_batch(None, 'one', refill=refill), [])
+            self.assertLessEqual(len(all_calls) - before, 4)
+        self.assertEqual(all_calls, high + [normal, low])
+        self.assertEqual(len(set(all_calls)), len(all_calls))

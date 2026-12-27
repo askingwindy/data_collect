@@ -298,19 +298,19 @@ class RefillEntryTests(unittest.TestCase):
     def test_cli_explicit_line_and_inventory_round_obey_max_batches(self):
         store = Mock()
         store._refill_progress = True
-        with (patch.dict(os.environ, {}, clear=True),
+        with (patch.dict(os.environ, {'DATACOLLECT_MERGED_BEFORE': '2026-01-01T00:00:00Z'}, clear=True),
               patch('sys.argv', ['datacollect', 'run', '--line', 'pr', '--max-batches', '1']),
               patch.object(cli, 'Store', return_value=store), patch.object(cli, 'CounterTokens'),
               patch.object(cli, 'run', return_value=[]) as run):
             cli.main()
-            self.assertEqual(os.environ['DATACOLLECT_COLLECT_KIND'], 'pr')
+            self.assertNotIn('DATACOLLECT_COLLECT_KIND', os.environ)
         run.assert_called_once()
         self.assertTrue(run.call_args.kwargs['refill'])
 
     def test_cli_no_refill_is_forwarded(self):
         store = Mock()
         store._refill_progress = False
-        with (patch.dict(os.environ, {}, clear=True),
+        with (patch.dict(os.environ, {'DATACOLLECT_MERGED_BEFORE': '2026-01-01T00:00:00Z'}, clear=True),
               patch('sys.argv', ['datacollect', 'run', '--line', 'pr', '--no-pr-refill']),
               patch.object(cli, 'Store', return_value=store), patch.object(cli, 'CounterTokens'),
               patch.object(cli, 'run', return_value=[]) as run):

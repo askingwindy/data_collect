@@ -197,8 +197,9 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
 
 <main class="wrap">
 <header id="summary">
-  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-27">2026 年 12 月 27 日 · 按仓分线采集</time></div>
-  <p><b>先不上云，18 天目标缺乏产能依据。</b> 同批 56 条成品保持一致，独立新仓仅 10/600 入包，至客户格式复验 65.08 条/小时。仍缺指定 420 件逐条对照、真实 OSS 跨机读写、断机恢复和 24 小时净增证据。</p>
+  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-27">2026 年 12 月 27 日 · 实际 Star 优先检索与领取</time></div>
+  <p><b>剩余 15 天，按仓绑定的持续产能尚未验证。</b> 最新按仓试采交付格式回读通过 2 个整仓、4 个 PR，共 593,933 Token。按 5 条和 100 条分页复采一致，不重复计量。旧同批 56 条成品保持一致，独立新仓仅 10/600 入包，至客户格式复验 65.08 条/小时。仍缺指定 420 件逐条对照、真实 OSS 跨机读写、断机恢复和 24 小时净增证据。</p>
+  <p>优先处理高 Star、合并 PR 多的成熟工程。先核整仓，再尽可能多收录本轮挖掘截止时点及以前合并的合格 PR。到末页或低产时收口。仓库只计一次，同仓合格 PR 逐条计数并随仓同批交付。仅交标准成品，内部保留复验材料。新加坡常规采集机先比较 2 台 4 核 8 GiB 与 1 台 8 核 16 GiB，中央机兼做验包。参见<a href="产能与资源试算.html">按仓试算</a>。</p>
   <div class="milestones" aria-label="供给、采集与出包">
     <a href="#issues"><b>01　抽样时已有候选 ↘</b><strong>282.56 万件</strong><span>2,108 个大仓合计有 85.50 万条排队 PR</span></a>
     <a href="#issues"><b>02　新仓真网入包 ↘</b><strong>10 / 600 条</strong><span>至少 102 点，10.20 点/条起，Git 130.85 MiB</span></a>
@@ -206,8 +207,8 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
   </div>
   <p id="pr-replay"><b>生产暂停。720 号隔离回放，内部验包 69 → 70。</b> 同起点复测两批累计处理时间缩短 35.19%。重复超时 4 → 1 次，4 条仍待审。合并历史修复后新增 1 条，涉及同仓 13 对高重合。原 69 条正文一致，901 项回归通过。<a href="项目进度.md#同仓许可复用与非线性合并回放">查看口径与风险 ↗</a></p>
   <p><b>上轮真网结果。</b> 先清同仓库存，再按需补页。P0/P1 同号真网对照，四仓 120 号内部验包 3 → 12，用时增加 49.3%。六仓 600 号均入包 57，用时缩短 6.0%。两批正常路径合计均为 129 点。原库未迁移，未做 P2。<a href="项目进度.md#同仓同号真网实采对照">看实测边界 ↗</a>　<a href="#daily-schedule">查看按仓调度 ↓</a></p>
-  <p id="acceptance"><a href="../request/03_文本-原生代码长文_技术规范书.pdf#page=8">交付目标</a>　18 天交付至少 <b>1,600 万条</b>，每条至少 <b>32,000 Token</b>。按 324 有效小时计，需净入包 <b>13.72 条/秒</b>。自产库全文精确重复率 ≤2%，单一编程语言每批双分母均 ≤80%。</p>
-  <p><a href="#capacity">按新仓与同批数据试算 ↓</a>　<a href="项目进度.md#按需取件与新仓上云复核">查证据和缺口 ↗</a>　<a href="运行手册.md#云端双机只读预检">双机预检 ↗</a>　<a href="#five-table-1224">现行五表 ↓</a></p>
+  <p id="acceptance"><a href="../request/03_文本-原生代码长文_技术规范书.pdf#page=8">交付目标</a>　剩余 15 天，按还需交付 <b>1,600 万条</b> 测算，每条至少 <b>32,000 Token</b>。按 270 有效小时计，需净入包 <b>16.46 条/秒</b>。自产库全文精确重复率 ≤2%，单一编程语言每批双分母均 ≤80%。</p>
+  <p><a href="产能与资源试算.html">按仓配对与 新加坡机型与供给试算 ↗</a>　<a href="#capacity">历史样本试算 ↓</a>　<a href="项目进度.md#按需取件与新仓上云复核">查证据和缺口 ↗</a>　<a href="运行手册.md#云端双机只读预检">双机预检 ↗</a>　<a href="#five-table-1224">现行五表 ↓</a></p>
 </header>
 
 <section id="architecture">
@@ -393,7 +394,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
     <article class="tech-card"><h3><b>T2</b>PR 如何取全</h3><p>以仓库全名和编号唯一定位。依次保留标题、已关闭的关联 Issue 与评论、变更说明、讨论、逐轮提交与补丁、评审和最终变更文件。无法定位的评审只进讨论一次。保留意见时不带回已过滤的片段。删除文件只保留合规补丁。交错提交按真实父边与 HEAD 可达性核对，匹配净变更后批查末态路径。</p></article>
     <article class="tech-card"><h3><b>T3</b>哪些小改动值得继续取件</h3><p>先查变更行数、文件、提交、讨论及关联 Issue，再看本地固定提交已有的文件大小，未增加远程批查。改动少也可能引用很长的文件。证据不全或仅删除时保留详情取件，对预判短件按 1% 概率稳定抽审。</p></article>
     <article class="tech-card"><h3><b>T4</b>怎样核查许可与隐私</h3><p>版权行保留姓名并遮盖同行联系方式，普通作者、讨论与提交摘要统一代称，核心层一致拦截密钥。支持中英文禁训与限制性许可拦截、白名单及 AND/OR 判定，按固定提交核验 Cargo 声明及树内许可链接。ScanCode 核对未知根许可、附属声明与完整授权注释。同仓同配置的相同材料可在连续采集时复用扫描尝试，仍逐件核对适用范围和署名。失败不放行，独立重审可重试。明确禁收剔除该来源，未覆盖的实质条款待核。</p></article>
-    <article class="tech-card"><h3><b>T5</b>全等与近重如何区分</h3><p>最终正文按 SHA-256 查全等。归并与外加历史分片比对均补查同仓整仓与 PR，按整条连续 5 词片段集合核对。当前采用 Jaccard ≥ 88% 或包含率 ≥ 70%。同仓异号 PR 分别建档，仍须核查是否出现大规模高度相似的样本。</p></article>
+    <article class="tech-card"><h3><b>T5</b>仓库和 PR 如何去重</h3><p>排除明确的 Fork 和镜像。确认同源的工程仓只留一个，优先 Star 最高的合格仓。整仓正文继续判重。同仓同号 PR 只计一次，不用 PR 相似度判退。若完全相同的正文产生相同交付 ID，单列待核。</p></article>
     <article class="tech-card"><h3><b>T6</b>最终检查哪些文件</h3><p>UTF-8 JSONL 每行仅含 id、text、meta。逐行复算正文摘要和 Qwen2.5 Token，核对 12 个有序元数据键、来源清单与批次统计。另核 metadata.csv、质检抽检报告和数据集 README。</p></article>
   </div>
   <p class="note">按脱敏后整条正文计数。剔除禁收内容、乱码、明显生成物、依赖副本、纯翻译 PR 和重复填充。原生连续性、工程深度及授权范围还需独立抽检。</p>
@@ -955,9 +956,9 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
   </figure>
   <h3 id="daily-schedule">从采集到回读</h3>
   <dl>
-    <div><dt>仓库发现</dt><dd>挖掘进程只发现和登记仓库。按仓分片，优先选择已有 PR 内部验包产出或至少 500 个已合并 PR 的仓。合并量未知的仓正常参与，最近满 20 件均未达长的仓后排。满窗后有达长和待审、无通过或入选的仓暂排普通。重审、入选及验包刷新档位。各档轮转，档位只影响顺序。<a href="运行手册.md#仓库优先级与按需补页">查看调度与升级方法 ↗</a></dd></div>
+    <div><dt>仓库发现</dt><dd>新搜索按 Star 降序开始，不设上限。Repo 和 PR 各自优先选取分片内实际 Star 数最高的可领仓库。PR 库存、补页和到期复探采用相同排序。同星时按完整页轮转，再比较产出优先级。默认验证五页，按实际入包结果决定深挖或暂停复探。<a href="运行手册.md#仓库优先级与按需补页">查看调度与升级方法 ↗</a></dd></div>
     <div><dt>两线领取</dt><dd>Repo 线固定一个提交取整仓。PR 线先领本仓已登记的 PR，含不足一批的尾数。排队和在途均清空后，按仓调用 GraphQL，按创建时间从新到旧每页最多 100 个已合并编号。登记成功再推进游标。重复编号保留原记录，末页结束这次回溯。补页和详情复用 Bot 作者及升级标题判定，单提交且路径完整时才按路径提前判断。两线共用后续质量与交付流程。</dd></div>
-    <div><dt>误判与计费</dt><dd>标准署名、完整 Apache 通知、代码语法及有效工作流按上下文判断。同件同次机审复用扫描结果，失败仍保留复核。按日志统计实际消耗，仓级补页、重试、未知计费与未归仓记录分别核对。<a href="运行手册.md#核对取件成本与回读净增">核账方法 ↗</a></dd></div>
+    <div><dt>误判与计费</dt><dd>标准署名、完整 Apache 通知、代码语法及有效工作流按上下文判断。同件同次机审复用扫描结果，失败仍保留复核。搜索按请求暂扣预计点数，收到余额后解除该笔预扣。同一窗口内仅在服务端余额之间取较小值。按日志核对实际点耗，仓级补页、重试、未知计费与未归仓记录分别列出。<a href="运行手册.md#核对取件成本与回读净增">核账方法 ↗</a></dd></div>
     <div id="boundary"><dt>采集与清洗</dt><dd>同仓的整仓和 PR 交给同一台机器。同机进程可并行领取不同对象，共用 Git 缓存。每批取一个整仓、一份留存原件或同仓一批 PR，默认 10 个，缺计数时回落到 5 个，精简模式可设至 20 个。批量读取 Git 目录与提交头，逐条核对父提交、补丁、末态文件和许可。定稿后记录字节、换行、摘要与分词结果。</dd></div>
     <div id="merge"><dt>签名归并</dt><dd>现行代码由一台机器维护 SSD 上 30 个有序桶文件，原 dev 保留 46 桶。可按积量或最长等待时间合批，完成归并和必要备份后清理缓冲。备份不全时可核对已查正文并重建固定名索引，待归并任务仍留在原队列。</dd></div>
     <div id="pair-flow"><dt>全文核对</dt><dd>公用许可声明也可能命中签名。30 桶仅用于寻找候选，命中数不能代替重复率。逐对核实摘要、直接重合与来源身份，保留审核依据。未结配对阻止入选与复验。已分片机审样本仅待 CPU 比对时保留原分配。坏签名重建并归并后按原审核号处理。</dd></div>
@@ -1028,6 +1029,10 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
 <section id="issues">
   <h2><span>05</span>当前进度与实测验证</h2>
+  <h3>实际 Star 优先检索与领取 <em>2026-12-27</em></h3>
+  <p>此前隔离库对照中，4,099 个就绪仓按实际 Star 数合并排序。100 万星仓即使已轮转，也先于同档 999,999 星的新仓。<a href="项目进度.md#实际-star-优先检索与领取">查看验证与适用范围 ↗</a></p>
+  <h3>星档内轮转与搜索额度 <em>2026-12-27</em></h3>
+  <p>4,100 个合成仓中，S 档深挖仓的第 11 页从第 4,098 位升至第 2 位，同档首轮仓仍排首位。模拟首笔 5 点、后续每笔 1 点。触发 300 点保留线时，本地与服务端的余额差从 3,756 点降至 0。原库未升级，未做真网采集。<a href="项目进度.md#星档内轮转与搜索额度复核">查看隔离验证 ↗</a></p>
   <h3>单机实测和上云缺口 <em>2026-12-26</em></h3>
   <p><b>供给。</b> 本轮抽样上界为编号 2,825,658，共 201,351 个整仓和 2,624,224 个 PR 候选。13,998 个旧归档小时缺仓单证据。登记量不能计作合格量。</p>
   <p><b>采集。</b> 本轮 6 仓中 4 仓产出。49 条共 4,687,513 Token。详情前检查 0 件、详情后检查 37 件，两段提前退出均为 0。新增 67 对同仓异号高重合，66 对来自同一份重定向清单。纠错后同批原件复验 56 条，不计新采。<a href="#capacity">试算点耗及处理速度 ↓</a></p>
@@ -1139,8 +1144,8 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
     <div><dt>工程复验</dt><dd>三阶段各有 459、476、316 项隔离测试通过。并发与取件改造后分别为 344、361 项。停采复验 373 项，真网排障后 383 项通过，交付复核与取件优化后 394 项通过。新仓三项 P0 隔离回归 409 项通过，停采后四项 P0 隔离回归 437 项通过，参考包接入后 448 项通过，静态审查修复后 459 项通过。旧单文件流程和原位重洗已移除。新空库实查 11 表、0 外键。<a href="项目进度.md#工程交接">查看实测范围及待验项 ↗</a></dd></div>
   </dl>
   <details id="capacity">
-    <summary>18 天交付试算 · 产率、点耗与机器规模</summary>
-    <p>按 18 天、75% 利用率计算，已包含 4.5 天机动时间，无需再次扣除。默认用新仓 10/600 和已知每候选 0.17 点，另一次计价未知，额度示例为全组每小时 50,000 点。机器数、每仓产出与日均能力可调整，均未在云端验证。</p>
+    <summary>15 天交付试算 · 历史样本的产率和点耗</summary>
+    <p>按 15 天、75% 利用率计算，已包含 3.75 天机动时间，无需再次扣除。默认用新仓 10/600 和已知每候选 0.17 点，另一次计价未知，额度示例为全组每小时 50,000 点。机器数、每仓产出与日均能力可调整，均未在云端验证。 结合当前库存、整仓绑定和打包能力请用<a href="产能与资源试算.html">按仓试算</a>。</p>
     <p class="small"><button type="button" data-trial-rate="1.6666666666666667" data-trial-cost="0.17">独立新仓 · 10/600，至少 102 点</button> <button type="button" data-trial-rate="9.333333333333334" data-trial-cost="0.18666666666666668">同号冷采 · 56/600，112 点</button>　<a href="量产分布式部署与五表改造设计.md#由本机实测推算机器规模">查看机器测算</a></p>
     <p class="small"><button type="button" data-trial-rate="8.166666666666666" data-trial-cost="0.37166666666666665">大仓连续采集 · 49/600，223 点</button>　按实际内部入包量及采集点数试算，不含前序挖掘，保留其他假设。早期 A、B 批按机审入选估计，不能用作当前持续速度。<a href="运行手册.md#核对取件成本与回读净增">核算方法 ↗</a></p>
     <p><button type="button" data-trial-rate="13.846153846153847" data-trial-cost="0.3076923076923077">同批 A · 18/130，40 点</button> <button type="button" data-trial-rate="9.090909090909092" data-trial-cost="0.38181818181818183">新仓 B · 10/110，42 点</button> <button type="button" data-trial-rate="25" data-trial-cost="0.2">旧设计 · 25%，0.20 点</button></p>
@@ -1156,12 +1161,12 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
     <div class="calc">
       <div class="calc-grid">
         <label for="target">目标净样本数<input id="target" type="number" min="1" max="1000000000" step="1" value="16000000"></label>
-        <label for="days">总工期（天）<input id="days" type="number" min="1" max="10000" step="1" value="18"></label>
+        <label for="days">总工期（天）<input id="days" type="number" min="1" max="10000" step="1" value="15"></label>
         <label for="yield">整仓或 PR 净合格率 %（假设）<input id="yield" type="number" min="0.01" max="100" step="any" value="1.6666666666666667"></label>
         <label for="upstream">每个有产出的仓平均净条数（假设）<input id="upstream" type="number" min="1" max="1000000" step="0.01" value="80"></label>
         <label for="throughput">日均净出包能力（假设）<input id="throughput" type="number" min="1" max="100000000" step="1" value="400000"></label>
         <label for="tokens">每条 Token 下限（两线算例）<input id="tokens" type="number" min="32000" max="10000000" step="1" value="32000"></label>
-        <label for="machines">采集机台数（不含 db、hub 和出包机）<input id="machines" type="number" min="1" max="10000" step="1" value="8"></label>
+        <label for="machines">采集机台数（不含 db、hub 和出包机）<input id="machines" type="number" min="1" max="10000" step="1" value="20"></label>
         <label for="cores">每台采集机可用核数<input id="cores" type="number" min="1" max="1024" step="1" value="16"></label>
         <label for="reserve">联调与整改预留（天）<input id="reserve" type="number" min="0" max="9999" step="1" value="0"></label>
         <label for="uptime">剩余时间有效生产比例 %<input id="uptime" type="number" min="0.01" max="100" step="0.01" value="75"></label>
@@ -1169,7 +1174,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
         <label for="hourly-quota">全组每小时可用点数（假设）<input id="hourly-quota" type="number" min="0" max="1000000000" step="1" value="50000"></label>
       </div>
       <div id="calc-output" class="calc-output" aria-live="polite">
-        <p>默认假设下有效生产 324 小时，每秒需处理 54.87 个候选并净入包 13.72 条。启用 JavaScript 后可调整假设。</p>
+        <p>默认假设下有效生产 270 小时，每秒需处理 987.65 个候选并净入包 16.46 条。启用 JavaScript 后可调整假设。</p>
       </div>
       <p class="small">CPU 预算按采集机总核数乘有效生产秒数，分别除以全部候选数和成品数。采集失败、重试及分担的复核任务都会消耗这份预算。API、网络、人工和合格库存需独立核实。增加采集机只会改变单机目标和采集侧算力预算。</p>
     </div>

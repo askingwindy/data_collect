@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from . import selection
+from .repo_policy import grouped
 from .pair_review import open_pair, transaction
 from .signature_index import BUCKETS, POSTING, split
 from .sample import decode, validate_sample
@@ -37,8 +38,11 @@ class History:
                         project = '/'.join(meta['url'].split('/')[3:5]).lower()
                         pr = meta['assembly']['method'] == 'pull-request'
                         key = 'pull/' + meta['url'].rsplit('/', 1)[-1] if pr else 'repo'
-                        self.exact.add(bytes.fromhex(obj['id']))
                         self.identities.add((project, key))
+                        if grouped() and pr:
+                            count += 1
+                            continue
+                        self.exact.add(bytes.fromhex(obj['id']))
                         source = dict(project=project, kind='pr' if pr else 'repo', native_key=key)
                         record = (path, offset, obj['id'], source)
                         self.by_project_kind[project, source['kind']].append(record)
@@ -57,10 +61,12 @@ class History:
 
     def matches(self, row, text):
         self.observed_matches = []
-        if row['text_sha256'] in self.exact:
-            return ['exact']
         if (row['project'].lower(), row['native_key']) in self.identities:
             return ['native_identity']
+        if grouped() and row['kind'] == 'pr':
+            return []
+        if row['text_sha256'] in self.exact:
+            return ['exact']
         if not self.counts:
             return []
         # As in the live merge, a PR can be contained in a repo without a shared band.
@@ -70,7 +76,7 @@ class History:
                 for record in bucket.get(value, ()))
         seen = set()
         for path, offset, digest, source in chain(cross_line, hits):
-            if digest in seen or same_project_pr(row, source):
+            if digest in seen or same_project_pr(row, source) or (grouped() and source['kind'] == 'pr'):
                 continue
             seen.add(digest)
             with path.open('rb') as stream:

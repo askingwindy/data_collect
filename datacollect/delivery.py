@@ -12,7 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from .objects import checked
-from . import sampling, reference
+from . import sampling, reference, repo_policy, repo_groups
 from .sample import FILE_CATEGORIES, decode, file_counts, sample, validate_sample
 from .source_filter import language_category
 from .pair_review import open_pair
@@ -81,8 +81,10 @@ def select_balanced_ids(store, limit, *, batch_name=None, exclude_ids=()):
         planned = json.loads(batch['requested_ids'] or 'null')
         if isinstance(planned, list):
             excluded.update(item for item in planned if type(item) is int)
+    if repo_policy.grouped():
+        return repo_groups.select_ids(store, None, limit, excluded)
     rows = store.query(
-        'SELECT c.item_id, t.text_id, t.primary_language '
+        'SELECT c.item_id, c.source_id, t.text_id, t.primary_language '
         'FROM data_text t '
         'JOIN data_candidate c ON c.item_id = t.winner_item_id '
         "WHERE t.content_status='selected' AND t.batch_id IS NULL "
@@ -191,9 +193,11 @@ def _open_pair_ids(store, text_ids):
     ordered = sorted(set(text_ids))
     for offset in range(0, len(ordered), 500):
         chunk = ordered[offset:offset + 500]
+        policy = (" AND text_id_a IN (SELECT text_id FROM data_text WHERE kind<>'pr') "
+                  "AND text_id_b IN (SELECT text_id FROM data_text WHERE kind<>'pr')") if repo_policy.grouped() else ''
         for row in store.query(
                 "SELECT text_id_a,text_id_b FROM data_pair_review_task "
-                "WHERE status<>'done' AND (text_id_a IN %s OR text_id_b IN %s)",
+                "WHERE status<>'done' AND (text_id_a IN %s OR text_id_b IN %s)" + policy,
                 (chunk, chunk)):
             blocked.add(row['text_id_a'])
             blocked.add(row['text_id_b'])
@@ -314,6 +318,14 @@ def _auto_mix_batch(store, name, limit, directory_key, rows_per_part, *, enforce
                 continue
             snapshot[row['item_id']] = _reservation_binding(row)
         if invalid:
+            if repo_policy.grouped():
+                bad_sources = {row['source_id'] for row in rows if row['item_id'] in invalid}
+                for source_id in sorted(bad_sources):
+                    members = [row['item_id'] for row in rows if row['source_id'] == source_id]
+                    store.event(min(members), 'delivery_group', 'skipped', json.dumps(dict(
+                        source_id=source_id, item_ids=members, failed_item_ids=sorted(invalid.intersection(members)),
+                        reason='reference_or_body_validation'), sort_keys=True))
+                    excluded.update(members)
             excluded.update(invalid)
             continue
         acquired = store.query('SELECT GET_LOCK(%s,60) AS acquired', (lock,))[0]['acquired']
@@ -338,12 +350,16 @@ def _auto_mix_batch(store, name, limit, directory_key, rows_per_part, *, enforce
                 planned = json.loads(planned_batch['requested_ids'] or 'null')
                 if isinstance(planned, list) and set(ids).intersection(planned):
                     raise ReservationConflict('Objects belong to another frozen planning batch')
+            if repo_policy.grouped():
+                repo_groups.require_complete(store, ids, batch_id=batch['batch_id'] if batch else None, lock=True)
             text_ids = [row['text_id'] for row in rows]
             locked = store.query('SELECT t.text_id,t.primary_language,t.domain FROM data_text t JOIN data_candidate c '
                                  'ON c.item_id=t.winner_item_id WHERE t.text_id IN %s '
                                  'ORDER BY t.text_id FOR UPDATE', (text_ids,))
             text_meta = {row['text_id']: (row['primary_language'], row['domain']) for row in locked}
             current = store.items(ids)
+            if repo_policy.grouped() and len({r['text_id'] for r in current}) != len(current):
+                raise ValueError('Repository group has a conflicting customer text identity')
             batch_id = batch['batch_id'] if batch else None
             blocked = _open_pair_ids(store, text_ids)
             counts = Counter()
@@ -382,6 +398,8 @@ def _auto_mix_batch(store, name, limit, directory_key, rows_per_part, *, enforce
                 updates.append((batch_id, number // rows_per_part + 1, number % rows_per_part + 1, row['text_id']))
                 number += 1
             store.executemany('UPDATE data_text SET batch_id=%s,part_no=%s,line_no=%s WHERE text_id=%s', updates)
+            if repo_policy.grouped():
+                repo_groups.seal(store, current, batch_id)
             store.execute("UPDATE output_delivery_batch SET status='writing' WHERE batch_id=%s AND status='planning'",
                           (batch_id,))
             store.conn.commit()
@@ -403,6 +421,8 @@ def _auto_mix_batch(store, name, limit, directory_key, rows_per_part, *, enforce
 
 def reserve(store, batch, ids, counter, *, enforce_language_share=True):
     """Reserve one batch of selected texts in batched short transactions using SKIP LOCKED."""
+    if repo_policy.grouped():
+        return _reserve_groups(store, batch, ids, counter, enforce_language_share=enforce_language_share)
     batch_id = batch['batch_id']
     existing_rows = store.query('SELECT text_id,primary_language FROM data_text WHERE batch_id=%s', (batch_id,))
     existing = len(existing_rows)
@@ -482,6 +502,52 @@ def reserve(store, batch, ids, counter, *, enforce_language_share=True):
         require_language_share(language_share_report(assigned_lang))
     store.execute("UPDATE output_delivery_batch SET status='writing' "
                   "WHERE batch_id=%s AND status='planning'", (batch_id,))
+
+
+def _reserve_groups(store, batch, ids, counter, *, enforce_language_share=True):
+    """Validate all bodies before atomically reserving all members of all groups."""
+    rows = repo_groups.require_complete(store, ids, batch_id=batch['batch_id'])
+    snapshot = {}
+    for row in rows:
+        source = checked_source(store, row, None)
+        validate_sample(formal_sample(row, source.text), formal=True)
+        snapshot[row['item_id']] = _reservation_binding(row)
+    store.conn.begin()
+    try:
+        # Match auto-mix lock order: batch, all sources, then candidate/text rows.
+        store.query('SELECT batch_id FROM output_delivery_batch WHERE batch_id=%s FOR UPDATE',
+                    (batch['batch_id'],))
+        current = repo_groups.require_complete(store, ids, batch_id=batch['batch_id'], lock=True)
+        counts = Counter()
+        text_ids = set()
+        for row in current:
+            if (_reservation_binding(row) != snapshot[row['item_id']]
+                    or row.get('winner_item_id') != row['item_id']
+                    or row.get('status') != 'selected' or row.get('content_status') != 'selected'
+                    or row.get('dedup_state') != 'checked'
+                    or row.get('batch_id') not in (None, batch['batch_id'])
+                    or row['text_id'] in text_ids):
+                raise ValueError('Repository group changed or has a conflicting text identity')
+            text_ids.add(row['text_id'])
+            counts[row['primary_language']] += 1
+        if _open_pair_ids(store, list(text_ids)):
+            raise ValueError('Open pair affects a repository group')
+        if enforce_language_share:
+            require_language_share(language_share_report(counts))
+        assigned = mappings(store, batch['batch_id'])
+        if assigned and {m['item_id'] for m in assigned} != set(ids):
+            raise ValueError('Partial repository group assignment cannot be resumed')
+        if not assigned:
+            store.executemany('UPDATE data_text SET batch_id=%s,part_no=%s,line_no=%s WHERE text_id=%s',
+                [(batch['batch_id'], n // batch['rows_per_part'] + 1, n % batch['rows_per_part'] + 1,
+                  row['text_id']) for n, row in enumerate(sorted(current, key=lambda r: r['item_id']))])
+        repo_groups.seal(store, current, batch['batch_id'])
+        store.execute("UPDATE output_delivery_batch SET status='writing' WHERE batch_id=%s AND status='planning'",
+                      (batch['batch_id'],))
+        store.conn.commit()
+    except BaseException:
+        store.conn.rollback()
+        raise
 
 
 def _part_inventory(store, batch_id):
@@ -848,6 +914,8 @@ def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=Non
     if current != scanned:
         raise ValueError('Delivery positions changed during scan')
     _verify_assigned_state(store, current)
+    if repo_policy.grouped():
+        repo_groups.require_complete(store, [m['item_id'] for m in current], batch_id=batch['batch_id'])
     stats['mean_tokens'] = stats['total_tokens'] / stats['rows']
     stats['parts'] = len(parts)
     stats['exact_duplicate_rate'] = 0
@@ -1049,6 +1117,8 @@ def verify_delivery(store, name, counter, check_documents=True, *, sampling_reco
 
 def export_delivery(store, name, ids, directory, rows_per_part, counter, after_part=None, *,
                     sampling_records=None, enforce_language_share=True, fast=None, auto_mix=None):
+    if repo_policy.grouped() and not enforce_language_share:
+        raise ValueError('Formal repository groups require the batch language limit')
     if auto_mix is not None:
         if ids is not None:
             raise ValueError('Cannot specify both ids and auto_mix')
@@ -1098,8 +1168,10 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
         if batch['status'] == 'correction_required':
             raise ValueError('Assigned quality decision changed; correction required')
         if batch['status'] == 'internal_verified':
-            return verify_delivery(store, name, counter, sampling_records=sampling_records, fast=fast,
-                                   supplemental=False)
+            stats = verify_delivery(store, name, counter, sampling_records=sampling_records, fast=fast,
+                                    supplemental=False)
+            store.promote_batch_sources(batch['batch_id'])
+            return stats
         extra = sampling.Sampling.read(batch, sampling_records) if sampling_records else None
         if batch['status'] == 'planning':
             reserve(store, batch, ids, counter, enforce_language_share=enforce_language_share)

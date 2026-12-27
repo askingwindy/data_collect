@@ -11,6 +11,7 @@ from .pair_review import open_pair, transaction
 from .objects import text_key
 from .sample import decode, file_counts, sample, validate_sample
 from .text_review import text_issues
+from .repo_policy import grouped
 
 
 class QualityHoldError(ValueError):
@@ -247,6 +248,17 @@ def eligible(store, row, require_fresh_quality=True):
     return check_eligibility(store, row, require_fresh_quality).text
 
 
+def _lock_source_sealed_batch(store, source_id):
+    """Serialize admissions with whole-group reservation, without closing CPU work early."""
+    rows = store.query('SELECT source_id,repo_meta FROM data_source_registry WHERE source_id=%s FOR UPDATE',
+                       (source_id,))
+    if not rows:
+        return None
+    raw = rows[0].get('repo_meta')
+    meta = raw if isinstance(raw, dict) else json.loads(raw or '{}')
+    return (meta.get('pr_inventory') or {}).get('sealed')
+
+
 def finalize_text(store, text_id):
     """Select one fully deduplicated pending text. Never reads raw/ or runs ScanCode."""
     rows = store.query('SELECT * FROM data_text WHERE text_id=%s', (text_id,))
@@ -273,6 +285,8 @@ def finalize_text(store, text_id):
         return dict(text_id=text_id, status='blocked', error=type(exc).__name__,
                     reasons=[getattr(exc, 'reason_code', 'source_validation_failed')])
     with transaction(store):
+        if _lock_source_sealed_batch(store, row['source_id']):
+            return dict(text_id=text_id, status='blocked', reasons=['repository_group_sealed'])
         current = store.query('SELECT * FROM data_text WHERE text_id=%s FOR UPDATE', (text_id,))[0]
         if (current['content_status'] != 'pending_dedup' or current['dedup_state'] != 'checked'
                 or open_pair(store, text_id)):
@@ -282,6 +296,10 @@ def finalize_text(store, text_id):
         store.execute("UPDATE data_candidate SET status='selected', reason='Selected after dedup and machine screen' WHERE item_id=%s", (winner,))
         if row['kind'] == 'pr':
             store.refresh_repo_priority([row['source_id']])
+        else:
+            store._refresh_source(row['source_id'], refresh_priority=False)
+    if grouped() and row['kind'] == 'repo':
+        store.elect_source_origin(row['source_id'])
     return dict(text_id=text_id, item_id=winner, status='selected')
 
 
@@ -305,7 +323,11 @@ def record_quality(store, item_id, decision, reviewer, basis, counter=None, *, r
         except (ValueError, OSError) as exc:
             raise QualityHoldError(str(exc)) from exc
         with transaction(store):
+            sealed_batch = _lock_source_sealed_batch(store, row['source_id'])
             text = store.query('SELECT * FROM data_text WHERE text_id=%s FOR UPDATE', (text_id,))[0]
+            if sealed_batch and (text.get('batch_id') != sealed_batch or text['winner_item_id'] != item_id):
+                raise QualityHoldError('Repository group is sealed; new members cannot be selected',
+                                       reason_code='repository_group_sealed')
             if text['content_status'] not in ('pending_review', 'pending_dedup', 'eligible', 'selected',
                                                'held', 'rejected', 'dup_rejected'):
                 raise QualityHoldError('Text is not awaiting review')

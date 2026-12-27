@@ -147,7 +147,9 @@ class LocalGitPrescreenTest(unittest.TestCase):
         usage = store.record_traffic.call_args.kwargs['usage']
         self.assertEqual([usage[k] for k in ('local_git_after_candidates', 'local_git_after_eligible',
                                              'local_git_after_checked', 'local_git_after_rejected')], [2, 2, 2, 1])
-        self.assertTrue(all(type(v) is int for v in usage.values()))
+        self.assertTrue(all(type(v) in (int, float, bool) for v in usage.values()))
+        self.assertGreaterEqual(usage['elapsed_s'], 0)
+        self.assertIs(type(usage['bytes_complete']), bool)
         self.assertEqual(self.git_obj.fetches, 0)
         fresh = gh._live_prescreen_row(rows[1], *rows[1]['_detail'])
         self.assertEqual(json.loads(fresh['boundary_note'])['pull_counts']['body_bytes'], len('真实描述'.encode()))
@@ -208,8 +210,12 @@ class LocalGitPrescreenTest(unittest.TestCase):
             gh.collect(store, row)
         git.reconstruct_pr.assert_not_called()
         self.assertEqual(store.record_traffic.call_args.args[1:], (1, 123))
-        self.assertEqual(store.record_traffic.call_args.kwargs['usage'],
+        usage = store.record_traffic.call_args.kwargs['usage']
+        self.assertEqual({key: usage[key] for key in ('graphql_cost', 'graphql_requests', 'graphql_unknown')},
                          dict(graphql_cost=2, graphql_requests=1, graphql_unknown=0))
+        self.assertGreaterEqual(usage['elapsed_s'], 0)
+        self.assertTrue(usage['bytes_complete'])
+        self.assertEqual(usage['git_fetches'], 0)
 
     def test_default_disabled(self):
         with mock.patch.dict(os.environ, {}, clear=False):

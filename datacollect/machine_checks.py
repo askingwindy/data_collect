@@ -1130,6 +1130,16 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     data = parsed if parsed is not None else json.loads(raw)
     included = {part['path'] for part in note['assembly']['parts'] if part['role'] in ('file', 'post-file')}
     files = [f for f in data['files'] if f['path'] in included]
+    from .repo_policy import grouped
+    from .engineering import documentation_only_pr, repository_evidence
+    engineering = None
+    if grouped():
+        if data.get('kind') == 'repo':
+            engineering = repository_evidence(files)
+            if not engineering['passed']:
+                reasons.append(engineering['reason'])
+        elif documentation_only_pr(data):
+            reasons.append('documentation_only_pr')
     rounds = {p['path']: p['n'] for p in note['assembly']['parts'] if p['role'] == 'patch'}
     retained = set(map(tuple, note.get('retained_patches', [])))
     # HEAD has no record of temporary or reverted paths. Context lines are delivered too.
@@ -1405,6 +1415,8 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         reasons.append('repeated_padding')
     metrics = dict(retained_files=len(files), review_hunks=len(hunks),
                    discussion_hunks=sum((sha, path) not in retained for sha, path, _ in hunks))
+    if engineering is not None:
+        metrics['engineering'] = {key: engineering[key] for key in ('passed', 'reason')}
     if apache_attribution is not None:
         metrics['apache_attribution'] = apache_attribution
     if row.get('kind') == 'pr' and len(files) < 2:
@@ -1439,7 +1451,9 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     if scope == 'root' and approved:
         metrics['license_blobs'] = {p: _blob(body.encode()) for p, body in approved.items()}
     unique_reasons = list(dict.fromkeys(reasons))
-    reject_triggers = {'no_training_clause', 'prohibited_license', 'no_license_grant', 'restricted_or_prohibited'}
+    reject_triggers = {'no_training_clause', 'prohibited_license', 'no_license_grant', 'restricted_or_prohibited',
+                       'documentation_only_pr', 'non_engineering_documentation_only',
+                       'non_engineering_learning_or_experiments', 'non_engineering_examples_only'}
     disposition = 'pass' if not unique_reasons else ('reject' if reject_triggers.intersection(unique_reasons) else 'review')
     result = dict(passed=not unique_reasons, disposition=disposition, reasons=unique_reasons, license_family=family,
                   license_scope=scope, metrics=metrics,

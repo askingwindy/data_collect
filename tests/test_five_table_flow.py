@@ -148,15 +148,16 @@ class FiveTableFlowTests(unittest.TestCase):
 
     def test_project_yield_matches_daily_status_csv_columns(self):
         import csv, io
-        from datacollect.throughput import PROJECT_TRAFFIC, project_yield
+        from datacollect.throughput import EFFICIENCY, PROJECT_TRAFFIC, project_yield
         item = self.collect(f'fixtures/{self.name}-py', self.body('py'))
         dedup.merge_pending(self.db, workers=1)
         machine_review.review_one(self.db, item, apply=True, finalize_only=True)
         rows = project_yield(self.db, 'pr')
         self.assertEqual(len(rows), 1)
-        cols = ['project', 'kind', 'scope', 'registered', 'finished', 'failed',
+        cols = ['project', 'kind', 'scope', 'stars', 'star_band', 'registered', 'finished', 'failed',
+                'estimate_deferred', 'fetch_deferred',
                 'pending_review', 'reached_min', 'reached_min_pct', 'machine_selected',
-                'internal_verified', 'internal_verified_pct', *PROJECT_TRAFFIC,
+                'internal_verified', 'internal_verified_pct', *PROJECT_TRAFFIC, *EFFICIENCY,
                 'traffic_note', 'machine_passed', 'status_counts',
                 'reason_counts', 'machine_reason_counts', 'machine_selected_languages']
         buf = io.StringIO()
@@ -164,6 +165,23 @@ class FiveTableFlowTests(unittest.TestCase):
         writer.writeheader()
         writer.writerows(rows)
         self.assertIn(f'fixtures/{self.name}-py', buf.getvalue())
+        # Exercise the real CLI writer as well, so its independent column
+        # declaration cannot drift from the report or this expected schema.
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        import sys
+        from scripts import daily_status
+        output = io.StringIO()
+        with patch.object(daily_status, 'Store', return_value=self.db), \
+                patch.object(self.db, 'close'), \
+                patch.object(sys, 'argv', ['daily_status', '--project-yield', 'pr']), \
+                redirect_stdout(output):
+            daily_status.main()
+        reader = csv.DictReader(io.StringIO(output.getvalue()))
+        self.assertEqual(reader.fieldnames, cols)
+        exported = list(reader)
+        self.assertEqual(len(exported), 1)
+        self.assertEqual((exported[0]['estimate_deferred'], exported[0]['fetch_deferred']), ('0', '0'))
 
 
 if __name__ == '__main__':

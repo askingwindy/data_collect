@@ -11,7 +11,7 @@ if not __package__:
 
 from datacollect.store import Store
 from datacollect.supply_report import supply_report
-from datacollect.throughput import PROJECT_TRAFFIC, project_yield, throughput
+from datacollect.throughput import EFFICIENCY, PROJECT_TRAFFIC, project_yield, throughput
 
 
 def main():
@@ -41,9 +41,9 @@ def main():
     try:
         if args.project_yield:
             output = io.StringIO(newline='')
-            writer = csv.DictWriter(output, ['project', 'kind', 'scope', 'registered', 'finished', 'failed',
+            writer = csv.DictWriter(output, ['project', 'kind', 'scope', 'stars', 'star_band', 'registered', 'finished', 'failed', 'estimate_deferred', 'fetch_deferred',
                                              'pending_review', 'reached_min', 'reached_min_pct', 'machine_selected',
-                                             'internal_verified', 'internal_verified_pct', *PROJECT_TRAFFIC,
+                                             'internal_verified', 'internal_verified_pct', *PROJECT_TRAFFIC, *EFFICIENCY,
                                              'traffic_note', 'machine_passed', 'status_counts',
                                              'reason_counts', 'machine_reason_counts',
                                              'machine_selected_languages'], lineterminator='\n')

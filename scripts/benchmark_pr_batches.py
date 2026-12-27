@@ -84,6 +84,11 @@ def plan(selected, size, fixed):
     for project, group in batches(selected, size, fixed):
         first += 1
         pages = gh.first_pages(row for _, _, row in group)
+        if gh.pr_slim_mode():
+            pages = [dict(sizes, commits=32, files=32, comments=gh.SLIM_FIRST['comments'],
+                          reviews=gh.SLIM_FIRST['reviews'],
+                          reviewThreads=min(sizes['reviewThreads'], gh.SLIM_FIRST['reviewThreads']))
+                     for sizes in pages]
         for (number, _, row), sizes in zip(group, pages, strict=True):
             counts = selected[project][number][1]
             hinted += 'boundary_note' in row
@@ -109,7 +114,7 @@ def detail(row, number, head, report):
     else:
         if row.get('_detail_fallback'):
             report['fallbacks'] += 1
-        repo = gh._repository(row['project'], [number], [row])
+        repo = gh._repository(row['project'], [number], [row], slim=gh.pr_slim_mode())
         pr = repo['pullRequest']
     if not pr or type(pr.get('number')) is not int or pr['number'] != number:
         raise ValueError('Unexpected PR identity')
@@ -118,7 +123,7 @@ def detail(row, number, head, report):
         raise ValueError('PR head changed')
     before = http.stats(local=True)
     try:
-        material, commits, files = gh.pull_material(pr, {})
+        material, commits, files = gh.pull_material(pr, {}, slim=gh.pr_slim_mode())
     finally:
         # Count actual follow-up queries, excluding connections embedded in the first page.
         pages = http.stats(local=True)['graphql_requests'] - before['graphql_requests']
@@ -128,6 +133,8 @@ def detail(row, number, head, report):
 
 
 def measure(selected, size, fixed, report):
+    if size > gh.max_pr_batch():
+        raise ValueError('Requested batch exceeds current mode; enable DATACOLLECT_PR_SLIM=1 for 15/20')
     before, start = http.stats(local=True), monotonic()
     result, errors = {}, {}
     report.update(page_requests=0, paged_pr=0, fallbacks=0, changed_heads=[], stopped=None)
@@ -176,6 +183,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if any(not 1 <= n <= gh.SLIM_MAX_PR_BATCH for n in args.batches) or args.limit is not None and args.limit < 1:
         parser.error('Expected positive limit and batch sizes from 1 to 20')
+    if args.live and any(n > gh.max_pr_batch() for n in args.batches):
+        parser.error('15/20 live detail batches require DATACOLLECT_PR_SLIM=1')
     if args.live and not os.getenv('DATACOLLECT_GITHUB_TOKEN'):
         parser.error('--live requires DATACOLLECT_GITHUB_TOKEN')
     selected = cohort(args)
@@ -185,6 +194,7 @@ def main(argv=None):
     reference, failed = None, False
     for size, fixed in plans:
         report = dict(mode='live' if args.live else 'offline', batch=size, fixed_first=fixed,
+                      slim=gh.pr_slim_mode(), batch_supported=size <= gh.max_pr_batch(),
                       projects=len(selected), pr=len(ids), cohort_digest=digest(ids),
                       pinned_heads=sum(head is not None for _, _, head in ids), **plan(selected, size, fixed))
         if args.live:

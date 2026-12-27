@@ -14,6 +14,10 @@ from datacollect.text import CounterTokens
 from datacollect.worker import stop_on_signal
 
 
+from datacollect.repo_policy import grouped_command
+
+
+@grouped_command
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--tokenizer', default=str(WORK / 'models/qwen2.5.json'))

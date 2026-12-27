@@ -123,17 +123,20 @@ class SourceFilterGeneratedAlignmentTests(unittest.TestCase):
 
 
 class _FakeStore(Store):
-    def __init__(self, *, queued=1, finished=0, yielded=0, passed=0, pending=0, rows=None):
+    def __init__(self, *, queued=1, finished=0, yielded=0, passed=0, pending=0, rows=None, repo_meta=None):
         self.queued = queued
         self.finished = finished
         self.yielded = yielded
         self.passed, self.pending = passed, pending
         self.rows = rows or []
         self.executed = []
+        self.repo_meta = repo_meta or {}
 
     def query(self, sql, args=()):
         if 'AS queued' in sql:
             return [{'queued': self.queued, 'ready_at': '2026-12-25 00:00:00'}]
+        if sql == 'SELECT repo_meta,repo_pr_band FROM data_source_registry WHERE source_id=%s':
+            return [dict(repo_meta=self.repo_meta, repo_pr_band=5)]
         if 'COUNT(*) AS finished' in sql and 'GROUP BY' not in sql:
             return [{'finished': self.finished, 'yielded': self.yielded,
                      'passed': self.passed, 'pending': self.pending}]
@@ -151,14 +154,14 @@ class SourceYieldDeprioritizationTests(unittest.TestCase):
         store = _FakeStore(queued=2, finished=12, yielded=0)
         with patch.dict(os.environ, {'DATACOLLECT_SOURCE_YIELD_FEEDBACK': '0'}):
             store._refresh_source(42)
-        self.assertEqual(len(store.executed), 1)
+        self.assertEqual(len(store.executed), 2)
         self.assertNotIn('TIMESTAMPADD', store.executed[0][0])
 
     def test_refresh_source_deprioritizes_zero_yield_when_enabled(self):
         store = _FakeStore(queued=2, finished=20, yielded=0)
         with patch.dict(os.environ, {'DATACOLLECT_SOURCE_YIELD_FEEDBACK': '1'}):
             store._refresh_source(42)
-        self.assertEqual(len(store.executed), 1)
+        self.assertEqual(len(store.executed), 2)
         self.assertIn('pr_queue_at=%s,repo_queue_at=%s,pr_refill_at=CASE', store.executed[0][0])
         self.assertEqual(store.executed[0][1][:2], ('active', '2026-12-25 00:00:00'))
 
@@ -166,8 +169,23 @@ class SourceYieldDeprioritizationTests(unittest.TestCase):
         store = _FakeStore(queued=2, finished=12, yielded=1)
         with patch.dict(os.environ, {'DATACOLLECT_SOURCE_YIELD_FEEDBACK': '1'}):
             store._refresh_source(42)
-        self.assertEqual(len(store.executed), 1)
+        self.assertEqual(len(store.executed), 2)
         self.assertNotIn('TIMESTAMPADD', store.executed[0][0])
+
+    def test_refresh_source_keeps_persisted_seal_with_feedback_and_mode_switches(self):
+        for mode in ('0', '1'):
+            for feedback in ('0', '1'):
+                with self.subTest(mode=mode, feedback=feedback):
+                    store = _FakeStore(queued=2, finished=20, yielded=0,
+                                       repo_meta={'pr_inventory': {'sealed': 7}})
+                    with patch.dict(os.environ, DATACOLLECT_GROUPED=mode, DATACOLLECT_MODE='dev',
+                                    DATACOLLECT_SOURCE_YIELD_FEEDBACK=feedback):
+                        store._refresh_source(42, refresh_priority=False)
+                    self.assertEqual(len(store.executed), 2)
+                    args = store.executed[0][1]
+                    self.assertEqual(args[:4], ('idle', None, None, None))
+                    self.assertTrue(args[6])  # pr_blocked keeps refill_at NULL.
+                    self.assertNotIn('UPDATE data_candidate', store.executed[0][0])
 
     def test_deprioritize_low_yield_sources_helper(self):
         store = _FakeStore(finished=20, yielded=0, rows=[{'source_id': 7}])

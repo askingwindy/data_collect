@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 import signal
 import unittest
 from unittest.mock import patch
@@ -15,7 +16,9 @@ class WorkerCommands(unittest.TestCase):
         direct = [dict(item_id=1, status='failed')]
         archive = [dict(item_id=2), dict(item_id=3)]
         for bound, expected in ((2, 2), (6, 3)):
-            with (self.subTest(bound=bound), patch.object(cli, 'Store') as store,
+            with (self.subTest(bound=bound),
+                  patch.dict(os.environ, DATACOLLECT_MERGED_BEFORE='2026-01-01T00:00:00Z'),
+                  patch.object(cli, 'Store') as store,
                   patch.object(cli, 'CounterTokens'), patch.object(cli, 'register_manifest') as register,
                   patch.object(cli, 'run', side_effect=[direct, archive, []]) as run,
                   patch('sys.argv', ['datacollect', 'run', '--max-batches', str(bound)])):

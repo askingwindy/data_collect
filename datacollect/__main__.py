@@ -10,8 +10,10 @@ from .preview import export, verify
 from .store import WORK, Store
 from .text import CounterTokens
 from .worker import stop_on_signal
+from .repo_policy import command_environment
 
 
+@command_environment
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False, description='DataCollect 未审核内部小样 CLI')
     parser.add_argument('command', choices=['init', 'register', 'run', 'status', 'retry', 'recover',
@@ -44,6 +46,8 @@ def main():
     parser.add_argument('--fast', action='store_true',
                         help='delivery/delivery-verify only: skip redundant Qwen2.5 recount and per-row raw rebuild')
     args = parser.parse_args()
+    if args.command in ('init', 'register', 'run', 'delivery', 'delivery-verify', 'quality', 'retry', 'recover'):
+        os.environ.setdefault('DATACOLLECT_GROUPED', '1')
     if (args.line is not None or args.no_pr_refill) and args.command != 'run':
         parser.error('--line and --no-pr-refill require run')
     if args.line is not None:
@@ -90,6 +94,10 @@ def main():
         stats = verify(args.directory, CounterTokens(args.tokenizer))
         print(json.dumps(stats, ensure_ascii=False))
         return
+    if args.command == 'run':
+        from .repo_policy import grouped, merged_before
+        if grouped() and os.getenv('DATACOLLECT_COLLECT_KIND', 'both') != 'repo':
+            merged_before()
     with stop_on_signal() if args.command == 'run' else nullcontext() as stop, closing(Store()) as store:
         if args.command == 'init':
             try:

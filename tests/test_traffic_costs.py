@@ -26,6 +26,8 @@ class TrafficStore:
             return [dict(item_id=7, source_id=2, kind='pr')] if 7 in args[0] else []
         if 'SELECT source_id,project' in sql:
             return [dict(source_id=n, project=f'fixture/repo-{n}') for n in args[0] if n in (1, 2)]
+        if 'AS registered_repositories' in sql:
+            return []
         if 'COUNT(*) AS registered' in sql:
             return [dict(source_id=2, project='fixture/repo-2', registered=1, finished=1, failed=0,
                          pending_review=0, reached_min=1, machine_selected=0, machine_passed=1,

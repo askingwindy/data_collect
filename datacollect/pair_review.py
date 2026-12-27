@@ -123,6 +123,12 @@ def check_rejection_scope(store, task):
 
 
 def open_pair(store, number):
+    from .repo_policy import grouped
+    if grouped():
+        return bool(store.query("SELECT p.task_id FROM data_pair_review_task p "
+            "JOIN data_text a ON a.text_id=p.text_id_a JOIN data_text b ON b.text_id=p.text_id_b "
+            "WHERE (p.text_id_a=%s OR p.text_id_b=%s) AND p.status<>'done' "
+            "AND a.kind<>'pr' AND b.kind<>'pr' LIMIT 1", (number, number)))
     return bool(store.query("SELECT task_id FROM data_pair_review_task WHERE (text_id_a=%s OR text_id_b=%s) "
                             "AND status<>'done' LIMIT 1", (number, number)))
 
@@ -230,6 +236,11 @@ def _settle(store, seeds):
     usable = {p for p in edges if excluded.isdisjoint(p)}
     from .dedup import _sources
     sources = _sources(store, numbers)
+    from .signatures import pr_comparison_exempt
+    for pair, task in edges.items():
+        if pr_comparison_exempt((sources.get(pair[0], ()), sources.get(pair[1], ()))):
+            usable.discard(pair)
+            task['decision'] = 'independent'
     rejected = direct_decisions(usable, digests, history, protected, sources)
     for (a, b), task in edges.items():
         loser = a if rejected.get(a) == b else b if rejected.get(b) == a else None

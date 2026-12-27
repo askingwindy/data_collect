@@ -11,8 +11,9 @@ from pathlib import Path
 from pymysql import err
 from pymysql.constants import ER
 
-from . import reference
-from .git_material import RepoOverLimit, git_selective_enabled
+from . import reference, repo_policy
+from .git_material import RepoCostDeferred, RepoOverLimit, git_selective_enabled
+from .engineering import SourceRejected
 from .github_native import (FIELDS, PullLimit, LocalGitRejected, collect, normalize, license_url,
                             prefetch_details, prescreen_metadata, prescreen_details, pr_batch_size)
 from .generated import generated_header
@@ -218,6 +219,8 @@ def limit_reason(kind, text_bytes, token_count=None):
 
 
 def prepare(store, row, text, rights, counter, *, compute_signature=True, recount=False):
+    if repo_policy.grouped() and row['kind'] == 'pr':
+        compute_signature = False
     start = time.perf_counter()
     # Stream the encoding into one digest, avoiding a second full body during tokenization.
     hasher, size = sha256(), 0
@@ -270,6 +273,8 @@ def prepare(store, row, text, rights, counter, *, compute_signature=True, recoun
             started = time.perf_counter()
             plan['sig_blob'] = signature(text, row['primary_language'])
             timing['signature_s'] = time.perf_counter() - started
+    if plan and repo_policy.grouped() and row['kind'] == 'pr':
+        plan.pop('sig_blob', None)
     return status, reason, plan, note
 
 
@@ -360,6 +365,7 @@ def prefetch_single_commit_git(store, rows):
         commits.extend(oids)
     if len(eligible) < 2:
         return
+    started = time.perf_counter()
     git = GitObjects(store.work, project)
     git.select_pr_cache()
     try:
@@ -374,7 +380,8 @@ def prefetch_single_commit_git(store, rows):
             store.record_traffic(
                 eligible[0], git.fetches, 0,
                 usage=dict(graphql_cost=0, graphql_requests=0, graphql_unknown=0,
-                           git_batch_fetches=git.fetches),
+                           git_batch_fetches=git.fetches, bytes_complete=False,
+                           elapsed_s=time.perf_counter() - started),
             )
 
 
@@ -396,6 +403,15 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
             prefetch_single_commit_git(store, (row, *batch_tail))
             prescreen_details(store, (row, *batch_tail))
         raw, rights, boundary = (fetcher or fetch)(store, row)
+    except SourceRejected as exc:
+        if preview:
+            return dict(status='rejected', reasons=[str(exc)], reason_code=exc.reason)
+        rejection = {'source_rejection': exc.reason, 'early_skip': True}
+        if getattr(exc, 'evidence', None):
+            rejection['source_rejection_evidence'] = exc.evidence
+        store.finish(row, 'rejected', str(exc), reason_code=exc.reason,
+                     processing_note=json.dumps(rejection))
+        return
     except LocalGitRejected as exc:
         store.finish(row, 'rejected', str(exc), reason_code=exc.verdict['reason_code'],
                      processing_note=json.dumps({'local_git_prescreen': exc.verdict}))
@@ -404,6 +420,9 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
         limit_kind = 'platform_truncated' if exc.reason == 'platform_truncated' else 'platform_limit'
         store.finish(row, 'rejected', str(exc),
                      processing_note=json.dumps({exc.reason: True, 'limit_kind': limit_kind}))
+        return
+    except RepoCostDeferred as exc:
+        store.defer_repo_cost(row, str(exc), budget_kind=exc.budget_kind, budget_limit=exc.budget_limit)
         return
     except RepoOverLimit:
         store.finish(
@@ -515,7 +534,7 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
         if proof['passed'] is True:
             retain_objects = True
             pre_review = ('machine_screen', 'passed', proof)
-            if not plan.get('sig_blob') and (recheck or not plan.get('text_id') or plan.get('dedup_state', 'pending') == 'pending'):
+            if not (repo_policy.grouped() and row['kind'] == 'pr') and not plan.get('sig_blob') and (recheck or not plan.get('text_id') or plan.get('dedup_state', 'pending') == 'pending'):
                 sig_started = time.perf_counter()
                 plan['sig_blob'] = signature(text, row['primary_language'])
                 stats['stage_metrics']['signature_s'] = time.perf_counter() - sig_started
@@ -613,6 +632,7 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, ref
             if unretained_prs and len({r['project'] for r in unretained_prs}) == 1:
                 from .git_material import GitObjects
                 git = None
+                prescreen_started = time.perf_counter()
                 try:
                     git = GitObjects(store.work, unretained_prs[0]['project'])
                     verdicts = git.prescreen_pr_batch(unretained_prs)
@@ -630,7 +650,9 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, ref
                                    local_git_before_candidates=len(unretained_prs),
                                    local_git_before_checked=len(verdicts),
                                    local_git_before_rejected=sum(
-                                       v.get('reject') is True for v in verdicts.values())),
+                                       v.get('reject') is True for v in verdicts.values()),
+                                   git_fetches=git.fetches, bytes_complete=git.fetches == 0,
+                                   elapsed_s=time.perf_counter() - prescreen_started),
                     )
                 if verdicts:
                     unretained_ids = {r['item_id'] for r in unretained_prs}

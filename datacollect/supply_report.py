@@ -7,7 +7,7 @@ from .pipeline import manifest
 
 
 def _stats():
-    return dict(discovered=0, target=0, registered=0, finished=0, failed=0, pending_review=0,
+    return dict(discovered=0, target=0, registered=0, finished=0, failed=0, cost_deferred=0, pending_review=0,
                 reached_min=0, selected=0, assigned=0, internal_verified=0,
                 correction_required=0, qualified=0, below_32000=0, over_limit=0,
                 machine_selected=0, independent_selected=0,
@@ -22,8 +22,10 @@ def _summary(rows):
         stats['target'] += 1
         stats['registered'] += 1
         stats['statuses'][status] += 1
-        if status not in ('queued', 'working'):
+        if status not in ('queued', 'working', 'cost_deferred'):
             stats['finished'] += 1
+        if status == 'cost_deferred':
+            stats['cost_deferred'] += 1
         if status == 'failed':
             stats['failed'] += 1
         if status == 'pending_review':

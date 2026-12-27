@@ -13,6 +13,10 @@ from datacollect.store import Store
 from datacollect.worker import stop_on_signal
 
 
+from datacollect.repo_policy import grouped_command
+
+
+@grouped_command
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--limit', type=int, default=100000)

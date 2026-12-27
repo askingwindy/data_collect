@@ -20,6 +20,15 @@ class QueueFixture(Store):
         self.blocked_sources = set()
         self.productive_sources = set()
         self.yield_counts = {}
+        self.repo_facts = {}
+        self.page_counts = {}
+        self.rotations = {}
+
+    def _defer_repo_estimate(self, item_id, repo_meta):
+        return False
+
+    def restore_repo_cost(self, **kwargs):
+        return 0
 
     def _source_pr_yield(self, source):
         return self.yield_counts.get(source, (0,0))
@@ -39,17 +48,32 @@ class QueueFixture(Store):
             eligible = [r.get('next_run_at', 0) for r in self.rows if r['item_id'] in args[0]
                         and r['status'] == 'queued' and (not kind or r['kind'] == kind)]
             return [dict(remaining=min(eligible) * 1_000_000 if eligible else None)]
-        if sql.startswith('SELECT source_id,pr_priority,'):
-            def tier(source):
-                finished, reached = self.yield_counts.get(source, (0, 0))
-                return 2 if finished >= 20 and reached == 0 else 0 if source in self.productive_sources else 1
-            sources = sorted({r['source_id'] for r in self.rows if r['kind'] == kind and r['status'] == 'queued'})
-            lower = args[4] if 'source_id>%s' in sql else 0
-            upper = args[-1] if 'source_id<=%s' in sql else float('inf')
-            sources = [s for s in sources if tier(s) == args[1] and lower < s <= upper]
-            result = [dict(source_id=s, pr_priority=tier(s), schedule_at=s) for s in sources[:32]]
-            if result:
-                self.pages.append(result)
+        if sql.startswith('SELECT source_id,repo_star_sort,'):
+            if 'pr_reprobe_at>0' in sql:
+                return []
+            from datacollect.scheduling import merged_band, star_band
+            sources = sorted({r['source_id'] for r in self.rows if r['kind'] == kind
+                              and r['status'] == 'queued' and r.get('next_run_at',0)<=0})
+            result=[]
+            for source in sources:
+                fact=self.repo_facts.get(source,{})
+                band=star_band(fact.get('stars'))
+                result.append(dict(source_id=source,repo_star_sort=fact.get('stars',-1),
+                    repo_star_band='SABCD'.index(band) if band else 5,
+                    repo_pr_band=merged_band(fact.get('merged_prs')),pr_priority=fact.get('priority',0),
+                    pr_rotation=self.rotations.get(source,0),schedule_at=source))
+            def key(row):
+                ties=() if kind=='repo' else (row['pr_rotation'],row['pr_priority'])
+                return (row['repo_star_band'],row['repo_pr_band'],-row['repo_star_sort'],*ties,row['schedule_at'],row['source_id'])
+            result.sort(key=key)
+            if 'source_id>%s' in sql:
+                length=7 if kind!='repo' else 5
+                cursor=args[-length:]
+                descending=2
+                bound=tuple(-v if i==descending else v for i,v in enumerate(cursor))
+                result=[row for row in result if key(row)>bound]
+            result=result[:32]
+            if result:self.pages.append(result)
             return result
         if 'queue_ready_at FROM data_source_registry' in sql:
             sources = sorted({r['source_id'] for r in self.rows if not kind or
@@ -65,10 +89,11 @@ class QueueFixture(Store):
         if 'FROM data_source_registry' in sql:
             if len(args) > 1 and args[0] in self.blocked_sources:
                 return []
-            return [dict(source_id=args[0])]
+            return [dict(source_id=args[0],repo_meta=json.dumps(self.repo_facts.get(args[0],{})))]
         if "status='working'" in sql:
             return [r for r in self.rows if r['source_id'] == args[0]
-                    and r['status'] == 'working' and r['raw_location'] is None][:1]
+                    and r['status'] == 'working' and r['raw_location'] is None
+                    and (len(args)<2 or r['kind']==args[1])][:1]
         if 'SELECT item_id,status,kind' in sql:
             explicit = 'item_id IN %s' in sql
             return [r for r in self.rows if r['source_id'] == args[0] and r['status'] == 'queued'
@@ -85,6 +110,13 @@ class QueueFixture(Store):
             if row['item_id'] in ids:
                 row.update(status='working', worker=worker, attempts=row['attempts'] + 1)
 
+    def _assign_schedule_page(self, source, ids):
+        number=self.page_counts.get(source,0)+1
+        self.page_counts[source]=number
+        for row in self.rows:
+            if row['item_id'] in ids:row['schedule_page']=number
+        return number
+
     def _refresh_source(self, source, **kwargs):
         self.refreshes.append(source)
 
@@ -94,7 +126,7 @@ class QueueFixture(Store):
 
 def queued(item, source, *, status='queued', raw_location=None):
     return dict(item_id=item, source_id=source, status=status, raw_location=raw_location,
-                kind='pr', boundary_note=None, attempts=0)
+                kind='pr', boundary_note=None, attempts=0, schedule_page=None)
 
 
 class CandidateSchedulingTests(unittest.TestCase):
@@ -183,9 +215,9 @@ class CandidateSchedulingTests(unittest.TestCase):
         self.assertEqual({r['item_id'] for r in order_candidate_window(rows, signals=signals)}, {1, 2, 3})
 
     def test_global_source_priority_applies_to_both_lanes_but_not_explicit(self):
-        for enabled, kind, ids, expected in [('0', 'pr', None, 2), ('1', 'both', None, 1),
-                                               ('1', 'repo', None, 2), ('1', 'pr', [1, 2], 1),
-                                               ('1', 'pr', None, 2)]:
+        for enabled, kind, ids, expected in [('0', 'pr', None, 1), ('1', 'both', None, 1),
+                                               ('1', 'repo', None, 1), ('1', 'pr', [1, 2], 1),
+                                               ('1', 'pr', None, 1)]:
             with self.subTest(enabled=enabled, kind=kind, ids=ids), patch.dict(
                     os.environ, DATACOLLECT_PR_PRIORITY=enabled, DATACOLLECT_COLLECT_KIND=kind):
                 rows = [queued(1, 1), queued(2, 2)]
@@ -198,27 +230,56 @@ class CandidateSchedulingTests(unittest.TestCase):
                 probes = [sql for sql, _ in db.statements if 'JOIN LATERAL' in sql]
                 self.assertEqual(len(probes), 0)
 
-    def test_productive_sources_keep_periodic_oldest_exploration_and_rotation(self):
-        with patch.dict(os.environ, DATACOLLECT_PR_PRIORITY='1', DATACOLLECT_COLLECT_KIND='pr'):
-            db = QueueFixture([queued(i, i) for i in range(1, 5)])
-            db.productive_sources.update((3, 4))
-            db.yield_counts[2] = (20, 0)
-            ordered = [list(db._ready_sources(prioritize=True)) for _ in range(4)]
-            self.assertEqual([page[0] for page in ordered], [3, 3, 3, 1])
-            self.assertTrue(all(set(page) == {1, 2, 3, 4} for page in ordered))
-            self.assertEqual(sum('JOIN LATERAL' in sql for sql, _ in db.statements), 0)
-            db._source_positions[('pr', 0)] = (3, 3)
-            # Equal productive peers rotate across the entire priority tier.
-            self.assertEqual(list(db._ready_sources(prioritize=True))[:2], [4, 3])
-            # A productive oldest source cannot take every exploration slot.
-            db._source_rank_turn = 7
-            self.assertEqual(list(db._ready_sources(prioritize=True))[0], 2)
+    def test_star_priority_is_stable_across_turns_and_legacy_yield_does_not_override(self):
+        with patch.dict(os.environ,DATACOLLECT_COLLECT_KIND='pr'):
+            db=QueueFixture([queued(i,i) for i in range(1,5)])
+            db.repo_facts={1:{'stars':1000},2:{'stars':50000},3:{'stars':10},4:{'stars':100}}
+            db.productive_sources={3,4};db.yield_counts={2:(20,0)}
+            ordered=[list(db._ready_sources()) for _ in range(4)]
+            self.assertEqual(ordered,[[2,1,4,3]]*4)
+            self.assertFalse(any('JOIN LATERAL' in sql for sql,_ in db.statements))
+
+    def test_exact_stars_precede_rotation_and_feedback_within_same_band(self):
+        with patch.dict(os.environ,DATACOLLECT_COLLECT_KIND='pr'):
+            db=QueueFixture([queued(i,i) for i in range(1,5)])
+            db.repo_facts={1:{'stars':1000000,'priority':5},
+                           2:{'stars':900000,'priority':0},
+                           3:{'stars':500000,'priority':5},
+                           4:{'stars':1000,'priority':0}}
+            db.rotations={1:8,2:1,3:0}
+            self.assertEqual(list(db._ready_sources()),[1,2,3,4])
+            self.assertEqual(db.claim_batch(None,'worker')[0]['source_id'],1)
+
+    def test_equal_stars_rank_pr_volume_before_rotation_and_feedback(self):
+        with patch.dict(os.environ,DATACOLLECT_COLLECT_KIND='pr'):
+            db=QueueFixture([queued(i,i) for i in range(1,5)])
+            db.repo_facts={1:{'stars':1000000,'priority':0,'merged_prs':20001},
+                           2:{'stars':1000000,'priority':5,'merged_prs':20001},
+                           3:{'stars':1000000,'priority':0,'merged_prs':1},
+                           4:{'stars':1000000,'priority':0,'merged_prs':20001}}
+            db.rotations={1:2,2:0,3:0,4:0}
+            self.assertEqual(list(db._ready_sources()),[4,2,1,3])
+
+    def test_keyset_keeps_exact_star_order_after_more_than_one_page(self):
+        with patch.dict(os.environ,DATACOLLECT_COLLECT_KIND='pr'):
+            db=QueueFixture([queued(i,i) for i in range(1,71)])
+            db.repo_facts={i:{'stars':1000000-i%7,'priority':i%3}
+                           for i in range(1,71)}
+            db.rotations={i:i%5 for i in range(1,71)}
+            expected=sorted(range(1,71),key=lambda i:(-(1000000-i%7),i%5,i%3,i))
+            self.assertEqual(list(db._ready_sources()),expected)
+            self.assertEqual([len(page) for page in db.pages],[32,32,6])
+            followups=[(sql,args) for sql,args in db.statements if 'source_id>%s' in sql]
+            self.assertEqual(len(followups),2)
+            self.assertTrue(all('repo_star_sort<%s' in sql and
+                                'repo_star_sort=%s AND pr_rotation>%s' in sql
+                                for sql,_ in followups))
 
     def test_custom_single_claim_and_single_source_skip_output_probes(self):
         with patch.dict(os.environ, DATACOLLECT_PR_PRIORITY='1', DATACOLLECT_COLLECT_KIND='pr'):
             db = QueueFixture([queued(1, 1), queued(2, 2)])
             db.productive_sources.add(2)
-            self.assertEqual(db.claim_batch(None, 'custom', bundle=False)[0]['source_id'], 2)
+            self.assertEqual(db.claim_batch(None, 'custom', bundle=False)[0]['source_id'], 1)
             self.assertFalse(any('JOIN LATERAL' in sql for sql, _ in db.statements))
             db = QueueFixture([queued(1, 1)])
             self.assertEqual(list(db._ready_sources(prioritize=True)), [1])
@@ -228,12 +289,13 @@ class CandidateSchedulingTests(unittest.TestCase):
         with patch.dict(os.environ, DATACOLLECT_PR_PRIORITY='1', DATACOLLECT_COLLECT_KIND='pr'):
             db = QueueFixture([queued(i, i) for i in range(1, 36)])
             db.productive_sources.update((31, 35))
+            db.repo_facts={31:{'stars':1000},35:{'stars':1000}}
             ordered = list(db._ready_sources(prioritize=True))
             self.assertEqual(ordered[:2], [31, 35])
             self.assertEqual(sorted(ordered), list(range(1, 36)))
-            self.assertEqual([len(p) for p in db.pages], [2, 32, 1])
-            scheduling = [(sql, args) for sql, args in db.statements if 'FORCE INDEX (pr_queue)' in sql]
-            self.assertTrue(all('ORDER BY pr_queue_at,source_id LIMIT 32' in sql for sql, _ in scheduling))
+            self.assertEqual([len(p) for p in db.pages], [32, 3])
+            scheduling = [(sql, args) for sql, args in db.statements if 'FORCE INDEX (pr_star_queue)' in sql]
+            self.assertTrue(all('ORDER BY repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority,pr_queue_at,source_id LIMIT 32' in sql for sql, _ in scheduling))
             # Output verification stays bounded, but happens when updating a
             # materialized hint rather than for every queue page at claim time.
             self.assertEqual(db._productive_sources([31, 35]), {31, 35})
@@ -274,13 +336,13 @@ class CandidateSchedulingTests(unittest.TestCase):
         self.assertEqual(sum(r['attempts'] for r in db.rows), 0)
         probes = [sql for sql, _ in db.statements if 'EXISTS' in sql]
         self.assertEqual(len(probes), 0)
-        self.assertEqual(sum('FORCE INDEX (pr_queue)' in sql for sql, _ in db.statements), 3)
+        self.assertEqual(sum('FORCE INDEX (pr_star_queue)' in sql for sql, _ in db.statements), 2)
 
     def test_repo_lane_probes_existing_native_object_index(self):
         db = QueueFixture([dict(queued(1, 1), kind='repo'), queued(2, 1)])
         with patch.dict(os.environ, DATACOLLECT_COLLECT_KIND='repo'):
             self.assertEqual([r['item_id'] for r in db.claim_batch(None, 'worker')], [1])
-        sql = [s for s, _ in db.statements if 'FORCE INDEX (repo_queue)' in s][0]
+        sql = [s for s, _ in db.statements if 'FORCE INDEX (repo_star_queue)' in s][0]
         self.assertIn('repo_queue_at<=NOW(6)', sql)
         sql = [s for s, _ in db.statements if s.startswith('SELECT item_id,status,kind')][0]
         self.assertIn('FORCE INDEX (native_object)', sql)
@@ -458,7 +520,7 @@ class CandidateSchedulingTests(unittest.TestCase):
         self.assertEqual(len(claimed), 2)
         self.assertIn(1, [r['item_id'] for r in claimed])
         probe = [args for sql, args in db.statements if sql.startswith('SELECT item_id,status,kind')]
-        self.assertEqual(probe[0][-1], 20)
+        self.assertEqual(probe[0][-1], 100)
 
     def test_candidate_known_signals_can_deprioritize_only_known_covered_paths(self):
         rows = [dict(item_id=1, boundary_note={'pull_signals': dict(
@@ -476,13 +538,13 @@ class CandidateSchedulingTests(unittest.TestCase):
         with patch.dict(os.environ, DATACOLLECT_COLLECT_KIND='pr', DATACOLLECT_PR_PRIORITY='1',
                         DATACOLLECT_SOURCE_YIELD_FEEDBACK='1', DATACOLLECT_SOURCE_CONTINUE='100'):
             first = db.claim_batch(None, 'worker', pr_limit=10)
-            self.assertEqual(first[0]['source_id'], 2)
+            self.assertEqual(first[0]['source_id'], 1)
             self.settle(db, first, profitable=False)
-            self.assertEqual(len([r for r in db.rows if r['source_id']==1 and r['status']=='queued']), 30)
+            self.assertEqual(len([r for r in db.rows if r['source_id']==1 and r['status']=='queued']), 20)
             # Exploratory turns still reach the deprioritized repository.
             db._source_rank_turn = 3
             self.assertIn(1, list(db._ready_sources(prioritize=True)))
-        self.assertEqual(sum(r['attempts'] for r in db.rows if r['source_id']==1), 0)
+        self.assertEqual(sum(r['attempts'] for r in db.rows if r['source_id']==1), 10)
 
     def test_large_slim_batch_never_exceeds_twenty_and_continuation_rotates_zero_output(self):
         db = QueueFixture([queued(i, 1 if i <= 40 else 2) for i in range(1,81)])
@@ -493,7 +555,7 @@ class CandidateSchedulingTests(unittest.TestCase):
             first = db.claim_batch(None, 'worker', pr_limit=20)
             self.assertEqual(len(first),20)
             self.settle(db, first, profitable=False)
-            self.assertEqual(db.claim_batch(None,'worker',pr_limit=20)[0]['source_id'],2)
+            self.assertEqual(db.claim_batch(None,'worker',pr_limit=20)[0]['source_id'],1)
 
     def test_invalid_lane_and_continuation_settings_fail_before_claim(self):
         for value in ('0', 'other', 'PR'):
@@ -502,6 +564,34 @@ class CandidateSchedulingTests(unittest.TestCase):
         for value in ('-1', '101', '1.5', ''):
             with patch.dict(os.environ, DATACOLLECT_SOURCE_CONTINUE=value), self.assertRaises(ValueError):
                 source_continue_limit()
+
+
+class MixedQueueStreamTests(unittest.TestCase):
+    def test_mixed_local_only_omits_null_kind_and_repo_reprobe(self):
+        db = object.__new__(Store)
+        db.shard_id = 1
+        db.worker_index = 0
+        db.query = Mock(return_value=[])
+        self.assertEqual(list(db._ranked_sources(None, include_empty=True, local_only=True)), [])
+        calls = db.query.call_args_list
+        self.assertEqual(len(calls), 5)
+        repo = [call for call in calls if 'FORCE INDEX (repo_star_queue)' in call.args[0]]
+        self.assertEqual(len(repo), 1)
+        self.assertTrue(all('q.kind=%s' not in call.args[0] and None not in call.args[1] for call in calls))
+
+    def test_repo_stream_uses_constant_pr_ties_when_merged(self):
+        db = object.__new__(Store)
+        db.worker_index = 0
+        def stream(lane, **kwargs):
+            if kwargs.get('reprobe'):
+                return iter(())
+            ids = [1, 3] if lane == 'repo_queue' else [2, 4]
+            return iter(dict(source_id=sid, repo_star_band=2, repo_pr_band=1,
+                             repo_star_sort=10000, pr_rotation=100 if lane == 'repo_queue' else 0,
+                             pr_priority=5 if lane == 'repo_queue' else 0,
+                             schedule_at=sid, lane=lane) for sid in ids)
+        db._schedule_stream = stream
+        self.assertEqual(list(db._ranked_sources(None)), [1, 2, 3, 4])
 
 
 if __name__ == '__main__':

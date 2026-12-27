@@ -1,11 +1,11 @@
-"""Import historical merged-PR counts without registering or reopening candidates.
+"""Import local repository facts without registering or reopening candidates.
 
 Operation is offline. Historical flagship rows without IDs may supply a soft
 sorting hint for a unique, already identified registry name, unless local
 evidence conflicts. Hints never replace a known count or change identity.
 """
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 import csv
 import json
@@ -38,47 +38,67 @@ def record_count(record):
     return value
 
 
-def stored_count(source):
+def stored_facts(source):
     meta = source.get('repo_meta') or {}
     if isinstance(meta, str):
         try:
             meta = json.loads(meta)
         except ValueError:
-            return None
-    return merged_count(meta.get('merged_prs')) if isinstance(meta, dict) else None
+            meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    return {key: merged_count(source.get(key, meta.get(key)))
+            for key in ('stars', 'merged_prs', 'disk_kb')}
+
+
+def stored_count(source):
+    return stored_facts(source)['merged_prs']
+
+
+def record_facts(record):
+    return dict(stars=merged_count(record.get('stars')),
+                merged_prs=record_count(record), disk_kb=merged_count(record.get('disk_kb')))
 
 
 def save_repo_volumes(store, records, sources):
-    """Persist matched immutable IDs; callers may map verified renamed aliases."""
-    counts = {}
+    """Persist facts by immutable ID in bounded batches, never changing identity."""
+    facts = {}
     for record in records:
         project = str(record.get('project') or '').strip().lower()
         repo_id = record.get('repo_id') or record.get('github_repo_id') or record.get('_repository_id')
-        count = record_count(record)
         source = sources.get(project)
-        if (count is None or not repo_id or not source
-                or source.get('github_repo_id') != repo_id):
+        if not repo_id or not source or source.get('github_repo_id') != repo_id:
             continue
-        source_id = source['source_id']
-        previous = stored_count(source)
-        if previous is not None:
-            count = max(previous, count)
-        counts[source_id] = max(counts.get(source_id, count), count)
-    existing_counts = {r['source_id']: stored_count(r) for r in sources.values()}
-    for source_id, count in counts.items():
-        if existing_counts.get(source_id) != count:
-            store.set_repo_volume(source_id, count)
-    return set(counts)
+        values = {k: v for k, v in record_facts(record).items() if v is not None}
+        if not values:
+            continue
+        current = facts.setdefault(source['source_id'], dict(source_id=source['source_id']))
+        for key, value in values.items():
+            if key == 'merged_prs':
+                value = max(value, current.get(key, value), stored_count(source) or 0)
+            current[key] = value
+    existing = {r['source_id']: stored_facts(r) for r in sources.values()}
+    updates = [dict(source_id=sid, **{k: v for k, v in row.items()
+                                   if k != 'source_id' and existing[sid].get(k) != v})
+               for sid, row in facts.items()]
+    updates = [row for row in updates if len(row) > 1]
+    if updates:
+        store.set_repo_facts_batch(updates)
+    return set(facts)
 
 
 def import_repo_volumes(store, *, screen_path, flagship_path=None):
-    """Import local counts without network, candidates or discovery-state writes."""
+    """Import local facts without network, candidates or discovery-state writes."""
     registry = store.query(
         'SELECT source_id, project, github_repo_id, repo_meta FROM data_source_registry WHERE channel=%s',
         ('GitHub',),
     )
     name_counts = Counter(r['project'].lower() for r in registry)
     sources = {r['project'].lower(): r for r in registry if name_counts[r['project'].lower()] == 1}
+    by_id = defaultdict(list)
+    for source in registry:
+        if source.get('github_repo_id'):
+            by_id[source['github_repo_id']].append(source)
     records = {}
     identities = {}
     identity_conflicts = set()
@@ -100,20 +120,27 @@ def import_repo_volumes(store, *, screen_path, flagship_path=None):
                 source = sources.get(project)
                 if source and repo_id and source.get('github_repo_id') != repo_id:
                     identity_conflicts.add(project)
-                if not source or not repo_id or source.get('github_repo_id') != repo_id:
+                matches = by_id.get(repo_id, [])
+                if not repo_id or len(matches) != 1:
+                    stats['identity_unmatched'] += 1
+                    continue
+                source = matches[0]
+                project = source['project'].lower()
+                if project not in sources:
                     stats['identity_unmatched'] += 1
                     continue
                 identities[project] = repo_id
-                value = record_count(record)
-                if value is None:
+                values = record_facts(record)
+                if values['merged_prs'] is None:
                     stats['unknown_counts'] += 1
-                    continue
                 key = (project, repo_id)
-                if key not in records or value > records[key]['merged_prs']:
-                    records[key] = dict(project=project, repo_id=repo_id, merged_prs=value)
+                merged = records.setdefault(key, dict(project=project, repo_id=repo_id))
+                for name, value in values.items():
+                    if value is not None:
+                        merged[name] = max(value, merged.get(name, value)) if name == 'merged_prs' else value
     if flagship_path is not None and Path(flagship_path).exists():
         fallback_projects = set()
-        screened_keys = set(records)
+        screened_keys = {key for key, row in records.items() if row.get('merged_prs') is not None}
         with Path(flagship_path).open(encoding='utf-8', newline='') as stream:
             for record in csv.DictReader(stream):
                 project = str(record.get('project') or '').strip().lower()
@@ -128,7 +155,8 @@ def import_repo_volumes(store, *, screen_path, flagship_path=None):
                     repo_id = source['github_repo_id']
                     fallback = True
                 value = record_count(record)
-                if not source or not repo_id or source.get('github_repo_id') != repo_id:
+                if (not source or not repo_id or source.get('github_repo_id') != repo_id
+                        or len(by_id.get(repo_id, [])) != 1):
                     stats['identity_unmatched'] += 1
                     continue
                 if value is None:
@@ -138,16 +166,17 @@ def import_repo_volumes(store, *, screen_path, flagship_path=None):
                 if key in screened_keys or stored_count(source) is not None:
                     stats['flagship_existing_counts'] += 1
                     continue
-                if key not in records or value > records[key]['merged_prs']:
-                    records[key] = dict(project=project, repo_id=repo_id, merged_prs=value)
+                target = records.setdefault(key, dict(project=project, repo_id=repo_id))
+                target['merged_prs'] = max(value, target.get('merged_prs', value))
                 if fallback:
                     fallback_projects.add(project)
         stats['flagship_name_fallback'] = len(fallback_projects)
     stats['updated_sources'] = sum(
-        stored_count(sources[record['project']]) is None
-        or record['merged_prs'] > stored_count(sources[record['project']])
-        for record in records.values()
-    )
+        any(value is not None and (stored_facts(sources[record['project']])[key] is None
+            or (value > stored_facts(sources[record['project']])[key] if key == 'merged_prs'
+                else value != stored_facts(sources[record['project']])[key]))
+            for key, value in record_facts(record).items())
+        for record in records.values())
     saved = save_repo_volumes(store, records.values(), sources)
     stats['imported_sources'] = len(saved)
     stats['queried_sources'] = 0

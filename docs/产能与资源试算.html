@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>新加坡 · 仓库与 PR 交付成本及产能</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f4;color:#163330;font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1180px;margin:auto;padding:32px 28px 60px}h1,h2,h3,p,ul{margin:0}h1{font-size:30px;letter-spacing:-.04em}h2{font-size:19px}h3{font-size:15px}a{color:#066c5c}small,.note{color:#536865;font-size:13px}header,.head,.line{display:flex;align-items:center;justify-content:space-between;gap:12px}header{margin-bottom:20px}.kicker{font-size:12px;color:#326b60;font-weight:700;letter-spacing:.09em}
+.panel, .summary{background:white;border:1px solid #dae4df;border-radius:14px;padding:21px}.summary{background:#113f3a;color:white;display:grid;grid-template-columns:repeat(4,1fr);gap:15px;border:0;margin-bottom:16px}.summary div+div{border-left:1px solid #37605b;padding-left:16px}.summary span{font-size:14px;color:#bbd9d3}.summary b{display:block;font-size:30px;font-weight:600}
+.grid{display:grid;grid-template-columns: minmax(315px,.83fr) minmax(0,1.35fr);gap:16px}.inputs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px}label{font-size:13px;color:#36554e;display:block}input,select,button{font:inherit;color:#193a34;background:white;border:1px solid #bfd1ca;border-radius:7px;padding:7px 9px}input,select{display:block;width:100%;margin-top:4px;font-size:15px;min-width:0}input:invalid{background:#fff3e6}button{cursor:pointer;font-size:13px}button:hover,button[aria-pressed=true]{background:#e2f3ee;border-color:#17806c;color:#055c4e}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #2b8a78;outline-offset:2px}
+.pills{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}hr{border:0;border-top:1px solid #e0e8e4;margin:16px 0}.span{grid-column:1/-1}.stack{display:grid;align-content:start;gap:16px}.note{margin-top:8px}.line{font-size:14px;margin-top:16px}.line b{text-align:right}.track{height:9px;background:#edf1ef;border-radius:3px;margin:6px 0;overflow:hidden}.fill{height:100%;background:#237f6e}.low{background:#c07830}.box{margin-top:15px;background:#edf5f1;border-radius:8px;padding:12px;font-size:14px}.warn{background:#fff3e2;color:#88460c}.error{color:#9b390e;font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:right;padding:9px 3px;border-bottom:1px solid #e6ece8}th{font-size:13px;color:#52716b}th:first-child,td:first-child{text-align:left}.foot{margin-top:16px}.foot p{margin:6px 0}ul{padding-left:20px}li{margin-top:7px}.up{font-size:13px;background:#e6f3eb;padding:5px 10px;border-radius:5px}
+@media(max-width:870px){.grid{grid-template-columns:1fr}main{padding:18px 14px}.summary{grid-template-columns:repeat(2,1fr)}.summary div:nth-child(3){border:0;padding:0}.summary b{font-size:25px}header{align-items:flex-start;flex-direction:column}h1{font-size:25px}.panel{padding:16px}}
+@media(max-width:440px){.line{gap:4px;flex-wrap:wrap}.summary{padding:14px;gap:8px}.summary span,th,td{font-size:12px}.summary b{font-size:22px}.inputs{gap:8px}.up{display:none}label{font-size:12px}.panel{padding:13px}}
+@media print{body{background:white}main{padding:0}button,.pills{display:none}.summary,.panel{break-inside:avoid}.summary{print-color-adjust:exact}.grid{display:block}.panel{margin-bottom:12px}.inputs{grid-template-columns:repeat(4,1fr)}}
+.budget{margin-bottom:18px}.budget h2{margin-bottom:6px}.budget .inputs{grid-template-columns:repeat(4,minmax(0,1fr))}.budget summary{cursor:pointer;color:#106658;font-weight:600;padding:10px 0}.budget details{border-top:1px solid #dae4df;margin-top:14px}.scroll{overflow-x:auto}.scroll table{white-space:nowrap}.scroll td,.scroll th{padding:9px 10px}.scroll .chosen{background:#e8f6f0;color:#075e4c;font-weight:bold}.money{display:grid;grid-template-columns:1.5fr 1fr 1fr 1fr;gap:14px;background:#f3f8f6;border-radius:12px;margin:17px 0 7px;padding:16px}.money span{display:block;font-size:13px;color:#42615c}.money b{font-size:23px;word-break:break-all}.money div:first-child b{color:#066654}.budget .pills{align-items:center}.budget a{white-space:nowrap}.budget input,.budget select{min-width:0;width:100%}.budget h3{margin-top:14px}.budget label{min-width:0}.budget .warn{color:#9f4620}.budget .pills button[aria-pressed=true]{background:#126755;color:white}#allowance{margin-top:14px;padding:12px 14px;background:#f1f6f4;font-size:14px;border-radius:9px}
+@media(max-width:820px){.budget .inputs,.money{grid-template-columns:repeat(2,minmax(0,1fr))}.money b{font-size:20px}.budget .head{flex-wrap:wrap}}
+@media print{.budget{break-inside:auto}.scroll table{font-size:12px}.scroll td,.scroll th{padding:5px}.scroll{overflow:visible}.money{print-color-adjust:exact}}
+</style>
+<main>
+<header><div><div class="kicker">DATACOLLECT　/　新加坡　·　人民币</div><h1>仓库与 PR 交付成本及产能</h1><p class="note">本机登记统计截至 2026-12-27 13:06　·　历史真网样本　·　未验证物理多机</p></div><button id="reset" type="button">恢复初始值</button></header>
+<div class="summary">
+<div><span>有效生产小时</span><b id="hours">270</b></div>
+<div><span>每天净交付 · 万条</span><b id="daily">106.67</b></div>
+<div><span>有效时段 · 条 / 秒</span><b id="rate">16.46</b></div>
+<div><span>每台每小时需交付的 PR</span><b id="perhost">1,482</b></div>
+</div>
+<form id="budget" class="panel budget" onsubmit="return false">
+<div class="head"><h2>新加坡的机器和存储费用</h2><a href="#params">查看供给和额度缺口 ↓</a></div>
+<p class="note">阿里云中国站按量目录价，计算与存储都在新加坡。设备按全部开机小时付费，产出按实际有效小时估算。此处按计划采购量计费，未验证能交付目标量。</p>
+<div class="pills"><span>同为 160 核</span><button type="button" data-fleet="40,1">40 台 × 4 核</button><button type="button" data-fleet="20,2">20 台 × 8 核</button><button type="button" data-fleet="10,3">10 台 × 16 核</button></div>
+<div class="inputs">
+<label>采集机规格<select id="kind"><option value="0">2 核 4G · 仅轻量 PR</option><option value="1" selected>4 核 8G</option><option value="2">8 核 16G</option><option value="3">16 核 32G</option></select></label>
+<label>采集机台数<input id="hosts" type="number" value="40" min="1" max="10000" step="1" required></label>
+<label>中央机 · 1 台<select id="center"><option value="0">4 核 16G</option><option value="1" selected>8 核 32G</option><option value="2">16 核 64G</option></select></label>
+<label>付费自然日<input id="days" type="number" value="15" min="0.01" max="1000" step="any" required></label>
+</div>
+<div class="money" aria-live="polite"><div><span>估算小计 · 人民币</span><b id="total"></b></div><div><span>采集机含盘</span><b id="workers"></b></div><div><span>中央机含盘</span><b id="mainCost"></b></div><div><span>OSS 及流量</span><b id="other"></b></div></div>
+<p class="note" id="bill"></p>
+<details><summary>调整磁盘、公网交付、保存时间和单价</summary>
+<div class="inputs">
+<label>2 / 4 核每台 PL0 · GiB<input id="cache" type="number" min="1" value="100" required></label>
+<label>8 / 16 核每台 PL0 · GiB<input id="cacheLarge" type="number" min="1" value="200" required></label>
+<label>中央系统盘 PL0 · GiB<input id="os" type="number" min="1" value="80" required></label>
+<label>中央数据盘 PL1 · GiB<input id="ssd" type="number" min="20" value="1024" required></label>
+<label>实例价格系数 · %<input id="discount" type="number" min="0" value="100" step="any" required></label>
+<label>期末 OSS 总量 · TiB<input id="vol" type="number" min="0" value="6" step="any" required></label>
+<label>期间平均占期末 · %<input id="mean" type="number" min="0" max="100" value="50" step="any" required></label>
+<label>满量再留 · 天<input id="keep" type="number" min="0" value="0" step="any" required></label>
+<label>OSS 公网下载 · TiB<input id="out" type="number" min="0" value="4" step="any" required></label>
+<label>OSS 读写合计 · 万次<input id="ops" type="number" min="0" value="19200" step="any" required></label>
+<label>ECS 公网出站 · GB<input id="egress" type="number" min="0" value="0" step="any" required></label>
+<label>PL0 元 / GiB 时<input id="pl0" type="number" min="0" value="0.000836" step="any" required></label>
+<label>PL1 元 / GiB 时<input id="pl1" type="number" min="0" value="0.001672" step="any" required></label>
+<label>OSS 元 / GB 月<input id="monthly" type="number" min="0" value="0.136" step="any" required></label>
+<label>OSS 元 / 万次<input id="opRate" type="number" min="0" value="0.01" step="any" required></label>
+<label>ECS 元 / GB 出站<input id="netRate" type="number" min="0" value="0.53" step="any" required></label>
+<label>OSS 首档元 / GB 出站<input id="first" type="number" min="0" value="0.51" step="any" required></label>
+</div>
+<p class="note">盘量与 OSS 量独立填入。默认目标 1,600 万条按每条 12 次请求暂估，假设精简后期末 6 TiB 含内部留存与一套客户成品，可改为 12 TiB 对照，交付按一次公网下载 4 TiB。改变样本量后请同步修改这些假设。改用同地域内网交付可把公网下载填 0。保留天数只计 OSS 追加费用。</p>
+<p class="note">按每 TiB 约 1,024 计费 GB、每月 30 天估算。OSS 出站按同一计费月累计，超过 10、50、150 TiB 分别按 0.46、0.43、0.40 元/GB。保守忽略免费量。未计另购公网 IP、专线、快照、备份、供应商税费和额外授权。Git 下载主要为入站，ECS 的请求和上传出站需实测补填。</p>
+</details>
+<h3>不同规格下的全组预算</h3>
+<div class="scroll"><table><thead><tr><th>单机</th><th>建议进程</th><th>单台含盘</th><th>10 台</th><th>20 台</th><th>30 台</th><th>40 台</th></tr></thead><tbody id="costRows"></tbody></table></div>
+<p class="note">10～40 台各列已加一台中央机、云盘、OSS 和填入的公网用量。进程数包含整仓进程。2 核机只按轻量 PR 测算，完整交付还要安排整仓处理能力。2 / 4 核默认 100 GiB，8 / 16 核默认 200 GiB。表中金额四舍五入到元。</p>
+<p class="note" id="hostGoal"></p>
+<p class="note">单机速度和规格分别设置，切换机型不会假定性能按核数增加。常规以 4 核 8G 起测。先比较 2 台 4 核与 1 台 8 核，在相同授权点数和相近仓库上统计每千条合格成品的费用。中央机先兼做验包。</p>
+<p class="note"><a href="https://www.aliyun.com/price/ecs/ecs-pricing/zh">ECS、云盘和带宽价</a>　<a href="https://www.aliyun.com/price/detail/oss">OSS 海外价格</a>　<a href="https://help.aliyun.com/zh/oss/traffic-fees">同地域内网费用</a>　均选新加坡。计算型 c7 每小时从 0.614376 元起，通用型 g7 从 4 核 1.504594 元起。最终以账号实时报价为准。</p>
+</form>
+<div class="grid">
+<form id="params" class="panel" onsubmit="return false">
+<h2>生产假设</h2>
+<p class="note">在下方选一组旧样本填入入包率、点耗和单机速度。其余假设可独立调整。</p>
+<div class="pills"><button type="button" data-example="0">固定仓 69/720</button><button type="button" data-example="1">新仓 12/305</button><button type="button" data-example="2">新仓 10/600</button></div>
+<p id="sample" class="note"></p><hr>
+<div class="inputs">
+<label>目标总量 · 万条<input id="target" type="number" value="1600" min="0.0001" max="100000" step="any" required></label>
+<label>有效时间占比 %<input id="uptime" type="number" value="75" min="0.01" max="100" step="any" required></label>
+<label class="span">仓库范围<select id="pool"><option value="0">已知合并量的全部仓库</option><option value="1">仅一万 Star 及以上</option><option value="2">仅一千 Star 及以上</option><option value="3">模拟旧策略，排除估算超 20 MiB 的仓库</option></select></label>
+<label>整仓筛选后保留 PR 量 %<input id="coverage" type="number" min="0" max="100" value="100" step="any" required></label>
+<label>计入目标的合格整仓数<input id="repos" type="number" value="0" min="0" step="1" required></label>
+<label>PR 净入包率 %<input id="yield" type="number" min="0.0001" max="100" step="any" required></label>
+<label>每条合格 PR 点耗<input id="points" type="number" min="0.001" max="100000" step="any" required></label>
+<label>每台合格 PR / 小时<input id="speed" type="number" min="0" max="1000000" step="any" required></label>
+<label>全组 PR 可用点 / 小时<input id="quota" type="number" min="0" value="80000" max="100000000" step="any" required></label>
+<label class="span">出包和复验总速率 · 条 / 秒<input id="pack" type="number" min="0" step="any" value="0.8548156104547082" required></label>
+</div>
+<p class="note">默认不预支整仓计数。每个合格仓只计 1 条且须配至少 1 条合格 PR。保留量按 PR 数加权，默认 100% 代表极乐观的供给边界。</p>
+<p class="note">8 万点为假设可用额度，打包初值取旧双路实测 382 条 / 446.88 秒。尚未扣除配对损失、异常与新规则影响。</p>
+</form>
+<div class="stack">
+<section class="panel" aria-live="polite">
+<div class="head"><h2>各环节可覆盖的目标比例</h2><span class="up">100% 为目标</span></div>
+<p class="note">前三项分别与所需 PR 量比较，最后一项与交付总量比较。每条横线独立估算，不能相加。</p>
+<div id="bars"></div>
+<div id="result" class="box"></div>
+</section>
+<section class="panel">
+<h2>从交付目标倒推</h2>
+<table><tbody id="requirements"></tbody></table>
+<p id="allowance"></p>
+<p class="note">只对 PR 折算点耗。每 4,000 可用点/小时折一份容量，用于量级比较。授权是否可用、次级限流、仓库搜索、额外补页和整仓取件需单独核实。</p>
+</section>
+<section class="panel">
+<h2>先验证整仓能否交付</h2>
+<p class="note">下表模拟沿用旧的 20 MiB 磁盘估算上限会推迟的供给。现在默认按需取件，实际传输预算与最终正文限制仍分别生效。</p>
+<table><thead><tr><th>仓库范围</th><th>合并 PR</th><th>旧策略会延期</th><th>占比</th></tr></thead>
+<tbody><tr><td>全部已知</td><td>9,225 万</td><td>6,103 万</td><td>66.2%</td></tr><tr><td>万星及以上</td><td>1,096 万</td><td>1,039 万</td><td>94.8%</td></tr></tbody></table>
+<p class="note">尚有 15 个来源缺合并量。登记总量与已排队的 267 万个 PR 有重合，不能相加。</p>
+</section>
+</div>
+</div>
+<section class="panel foot"><h2>如何读这份测算</h2>
+<ul><li>总量按完整仓库与合格 PR 分别计数。需要的 PR 等于目标减去计入预算的仓库数。每仓合格 PR 至少一条，同仓同号只计一次。</li>
+<li>供给按已合并 PR 总量 × 整仓筛选后的保留比例 × PR 净入包率计算。可用额度除以每条点耗估算 API 处理能力。单机速度按实际投入采集的机数线性放大，未计跨机竞争和尾仓等待。</li>
+<li>样本来自旧流程。新规则要按仓配对、排除纯文档、同源仓选一，尚无相同条件下的真网持续测速。所有计算都不代表采购验收或交期承诺。</li></ul>
+<p class="note"><a href="量产分布式部署与五表改造设计.md">部署与分片测算</a>　<a href="项目进度.md">试验记录</a>　<a href="https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api">GitHub 配额说明</a>　<a href="https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#h-api-terms">API 使用条款</a></p></section>
+</main>
+<script>
+const el=id=>document.getElementById(id), get=id=>Number(el(id).dataset.exact??el(id).value), fmt=(x,d=0)=>x.toLocaleString('zh-CN',{maximumFractionDigits:d}), wan=x=>x>=1e8?fmt(x/1e8,3)+' 亿条':x<10000?fmt(x)+' 条':fmt(x/10000,2)+' 万条'
+function setMetric(id,x){el(id).dataset.exact=x;el(id).value=Number(x.toFixed(5))}
+const profiles=[
+ [69/720,129/69,563.9,'固定 10 仓，129 点。两组各最多 4 进程并行，合计每小时 563.9 条。'],
+ [12/305,50/12,12*3600/694.83,'独立 12 仓，4 进程，50 点。另有故障轮 4 点，产出集中在 2 个仓。'],
+ [10/600,102/10,10*3600/532.13,'独立 6 仓，4 进程，已知至少 102 点，另有一次未计价。']]
+const pools=[[92246807,270378],[10956965,3973],[27824131,40550],[31218771,181998]]
+const fleets=[[2,'1',0.614376],[4,'2 → 3',1.228752],[8,'4 → 6',2.457504],[16,'8 → 12～16',4.915008]]
+const yuan=n=>'¥'+fmt(Math.round(n))
+const quick=[...document.querySelectorAll('[data-fleet]')]
+function price(D,N,P,H){
+ const kind=get('kind'),t=D*24,coef=get('discount')/100
+ quick.forEach(b=>b.setAttribute('aria-pressed',b.dataset.fleet===N+','+kind))
+ const invalid=Array.from(el('budget').elements).some(x=>!x.validity.valid)
+ if(invalid){
+   for(const id of ['total','workers','mainCost','other'])el(id).textContent='—'
+   el('bill').textContent='请补齐预算参数并检查范围。'
+   el('costRows').replaceChildren();el('hostGoal').replaceChildren();return
+ }
+ const each=i=>t*(fleets[i][2]*coef+get(i<2?'cache':'cacheLarge')*get('pl0'))
+ const center=t*([1.504594,3.009189,6.018377][get('center')]*coef+get('os')*get('pl0')+get('ssd')*get('pl1'))
+ const storage=1024*get('vol')*get('monthly')*(D*get('mean')/100+get('keep'))/30
+ const tier=(lo,hi)=>1024*Math.max(0,Math.min(get('out'),hi)-lo)
+ const transfer=tier(0,10)*get('first')+tier(10,50)*0.46+tier(50,150)*0.43+tier(150,Infinity)*0.40
+ const requests=get('ops')*get('opRate'),ecs=get('egress')*get('netRate')
+ const other=storage+transfer+requests+ecs, shared=center+other
+ el('total').textContent=yuan(N*each(kind)+shared)
+ el('workers').textContent=yuan(N*each(kind))
+ el('mainCost').textContent=yuan(center)
+ el('other').textContent=yuan(other)
+ el('bill').textContent='计费 '+fmt(t,2)+' 小时。OSS 容量 '+yuan(storage)+'，读写 '+yuan(requests)+'，公网下载 '+yuan(transfer)+'，ECS 公网出站 '+yuan(ecs)+'。若 OSS 仅内网交付，合计 '+yuan(N*each(kind)+shared-transfer)+'。'
+ el('costRows').innerHTML=fleets.map(([c,jobs],i)=>'<tr><td>'+c+' 核 '+2*c+'G</td><td>'+jobs+'</td><td>'+yuan(each(i))+'</td>'+[10,20,30,40].map(n=>'<td class="'+(n===N&&i===kind?'chosen':'')+'">'+yuan(each(i)*n+shared)+'</td>').join('')+'</tr>').join('')
+ el('hostGoal').textContent=P>0&&H>0?'每台每有效小时需交付的合格 PR　'+[10,20,30,40].map(n=>n+' 台需 '+fmt(Math.ceil(P/H/n))+' 条').join('，')+'。':''
+}
+function draw(){
+ const T=Math.round(get('target')*10000),D=get('days'),H=D*24*get('uptime')/100,N=get('hosts'),R=get('repos'),P=T-R,y=get('yield')/100,c=get('points'),speed=get('speed'),q=get('quota'),v=get('pack')
+ const [pool,active]=pools[get('pool')], usable=pool*get('coverage')/100
+ let err=[...el('params').elements,el('hosts'),el('days')].some(x=>!x.validity.valid)?'请补齐输入并检查范围。':R>Math.min(active,T/2,Math.floor(usable*y))?'计入目标的整仓数超过可配对的上限，请检查仓库范围、保留比例和入包率。':''
+ price(D,N,err?0:P,H)
+ el('allowance').textContent=err?'':'同一 GitHub 用户的多个令牌共享额度。以每小时可用 4,000 点计算，1 份额度每小时可支持约 '+fmt(4000/c,1)+' 条 PR，'+fmt(H,2)+' 小时约 '+wan(Math.floor(4000*H/c))+'。所需 '+wan(P)+' ÷ 单份产出，向上取整得 '+fmt(Math.ceil(P*c/H/4000))+' 份。当前填写的总额度相当于 '+fmt(q/4000,2)+' 份。这里仅计算点数，不代表机器台数或可取得的账号数量。'
+ el('result').className='box'+(err?' warn':'')
+ if(err){
+   for(const k of ['hours','daily','rate','perhost']) el(k).textContent='—'
+   el('requirements').replaceChildren();el('bars').replaceChildren();el('result').textContent=err;return
+ }
+ el('hours').textContent=fmt(H,2);el('daily').textContent=fmt(T/D/10000,2);el('rate').textContent=fmt(T/H/3600,2);el('perhost').textContent=fmt(Math.ceil(P/H/N))
+ const a=[['配对仓 PR 供给',Math.floor(usable*y),P],['GraphQL 额度',Math.floor(q*H/c),P],['采集机',Math.floor(N*speed*H),P],['出包和复验',Math.floor(v*3600*H),T]]
+ el('bars').innerHTML=a.map(([label,x,t])=>'<div class="line"><span>'+label+'</span><b>'+wan(x)+'　'+fmt(x/t*100,2)+'%</b></div><div class="track"><div class="fill '+(x<t?'low':'')+'" style="width:'+Math.min(100,x/t*100)+'%"></div></div>').join('')
+ const limits=a.map(([label,x,t])=>[label,t===T?x:x+Math.min(x,R)]).sort((a,b)=>a[1]-b[1])
+ const [label,net]=limits[0]
+ el('result').textContent=net<T?'按当前假设，最紧的环节是'+label+'。即使其余环节都跟得上，总量最多约 '+wan(net)+'，距目标还差 '+wan(T-net)+'。':'四项算术预算均覆盖目标。仍需验证实际配对率、跨机并发和验包净增。'
+ el('result').classList.toggle('warn',net<T)
+ const lines=[['每有效小时需要的成品',fmt(Math.ceil(T/H))+' 条'],['需处理不同 PR',wan(Math.ceil(P/y))],['当前保留量所需 PR 净入包率',usable?fmt(P/usable*100,2)+'%':'无可用 PR'],['所需 PR 额度',fmt(Math.ceil(P*c/H))+' 点/小时'],['等效额度份数',fmt(Math.ceil(P*c/H/4000))+' 份'],['按输入单机速度所需采集机',speed?fmt(Math.ceil(P/H/speed))+' 台':'单机产出为零'],['出包与复验所需吞吐倍数',v?fmt(T/H/3600/v,2)+' 倍':'出包产出为零']]
+ el('requirements').innerHTML=lines.map(([label,x])=>'<tr><td>'+label+'</td><td><b>'+x+'</b></td></tr>').join('')
+}
+const buttons=[...document.querySelectorAll('[data-example]')]
+function selectProfile(i){
+ const [rate,cost,speed,note]=profiles[i]
+ setMetric('yield',rate*100);setMetric('points',cost);setMetric('speed',speed)
+ buttons.forEach((b,k)=>b.setAttribute('aria-pressed',i===k))
+ el('sample').textContent=note;draw()
+}
+buttons.forEach((b,i)=>b.addEventListener('click',()=>selectProfile(i)))
+el('params').addEventListener('input',e=>{
+ delete e.target.dataset.exact
+ if(['yield','points','speed'].includes(e.target.id)){buttons.forEach(b=>b.setAttribute('aria-pressed',false));el('sample').textContent='当前使用手动输入的参数。'}
+ draw()
+})
+quick.forEach(b=>b.onclick=()=>{const [n,k]=b.dataset.fleet.split(',');el('hosts').value=n;el('kind').value=k;draw()})
+el('budget').addEventListener('input',draw)
+el('reset').onclick=()=>{el('params').reset();el('budget').reset();setMetric('pack',382/446.88);selectProfile(1)}
+el('reset').click()
+</script></html>

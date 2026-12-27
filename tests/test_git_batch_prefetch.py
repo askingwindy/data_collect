@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from datacollect.git_material import GitObjects
 from datacollect.pipeline import prefetch_single_commit_git
@@ -74,7 +74,9 @@ class GitBatchPrefetchTests(unittest.TestCase):
         self.assertEqual(self.rows, before)
         self.store.record_traffic.assert_called_once_with(
             self.rows[0], 1, 0,
-            usage=dict(graphql_cost=0, graphql_requests=0, graphql_unknown=0, git_batch_fetches=1))
+            usage=dict(graphql_cost=0, graphql_requests=0, graphql_unknown=0, git_batch_fetches=1,
+                       bytes_complete=False, elapsed_s=ANY))
+        self.assertGreaterEqual(self.store.record_traffic.call_args.kwargs['usage']['elapsed_s'], 0)
         # A different reader uses the immutable shared cache without another fetch.
         warm = self.cache('batch')
         self.assertEqual(self.read(warm, self.heads[0]), expected[0])

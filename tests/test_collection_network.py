@@ -97,7 +97,8 @@ class TransportTests(unittest.TestCase):
             signal.raise_signal(signal.SIGTERM)
             self.assertTrue(kwargs['stop'].is_set())
             return [object()]
-        with (patch('sys.argv', ['datacollect', 'run', '--continuous']),
+        with (patch.dict(os.environ, DATACOLLECT_MERGED_BEFORE='2026-01-01T00:00:00Z'),
+              patch('sys.argv', ['datacollect', 'run', '--continuous']),
               patch('datacollect.__main__.Store'), patch('datacollect.__main__.CounterTokens'),
               patch('datacollect.__main__.run', side_effect=work) as worker):
             main()

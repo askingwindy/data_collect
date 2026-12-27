@@ -14,19 +14,18 @@ class SchemaStore(Store):
         self.ddl = []
 
     def query(self, sql, args=()):
-        if sql.startswith('SELECT COLUMN_NAME FROM information_schema.COLUMNS'):
-            return [dict(COLUMN_NAME=column) for column in
-                    ('pr_priority', 'pr_queue_at', 'repo_queue_at', 'pr_refill_at')]
+        schema = Path(__file__).resolve().parent.parent.joinpath('datacollect/schema.sql').read_text()
+        if sql.startswith('SELECT COLUMN_NAME,COLUMN_TYPE FROM information_schema.COLUMNS'):
+            block = next(part for part in schema.split(';') if 'CREATE TABLE IF NOT EXISTS ' + args[0] + ' ' in part)
+            return [dict(COLUMN_NAME=name,COLUMN_TYPE='bigint unsigned' if name=='pr_rotation' else '') for name in re.findall(r'^  (\w+)\s+', block, re.M)
+                    if name not in ('KEY','UNIQUE','CHECK')]
         if 'information_schema.STATISTICS' in sql:
-            indexes = ({'by_pr_priority': ('shard_id', 'pr_priority', 'source_id'),
-                        'pr_queue': ('shard_id', 'pr_priority', 'pr_queue_at', 'source_id'),
-                        'repo_queue': ('shard_id', 'pr_priority', 'repo_queue_at', 'source_id'),
-                        'pr_refill': ('shard_id', 'pr_priority', 'pr_refill_at', 'source_id')}
-                       if args == ('data_source_registry',) else
-                       {'source_recent': ('source_id', 'kind', 'status', 'updated_at', 'item_id'),
-                        'source_lane': ('source_id', 'kind', 'status', 'next_run_at', 'item_id')})
-            return [dict(INDEX_NAME=name, COLUMN_NAME=column)
-                    for name, columns in indexes.items() for column in columns]
+            block = next(part for part in schema.split(';') if 'CREATE TABLE IF NOT EXISTS ' + args[0] + ' ' in part)
+            return [dict(INDEX_NAME=name, COLUMN_NAME=column.strip().split()[0], COLLATION='D' if column.strip().endswith(' DESC') else 'A')
+                    for name,columns in re.findall(r'KEY (\w+) \(([^)]*)\)',block)
+                    for column in columns.split(',')]
+        if sql.startswith('SELECT source_id FROM data_source_registry WHERE '):
+            return []
         if 'information_schema.TABLES' not in sql:
             raise AssertionError(sql)
         return [dict(TABLE_NAME=name, TABLE_TYPE=self.table_type, ENGINE=self.engine)
@@ -57,6 +56,42 @@ class TableNamingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Incomplete'):
             partial.init()
         self.assertFalse(partial.ddl)
+
+    def test_band_first_star_indexes_upgrade_in_one_alter_without_business_updates(self):
+        class BandFirstSchemaStore(SchemaStore):
+            band_first = True
+
+            def query(self, sql, args=()):
+                rows = super().query(sql, args)
+                if self.band_first and 'information_schema.STATISTICS' in sql and args[0] == 'data_source_registry':
+                    names = {'pr_star_queue': ('pr_scheduled','pr_queue_at'),
+                             'pr_star_refill': ('refill_scheduled','pr_refill_at')}
+                    rows = [row for row in rows if row['INDEX_NAME'] not in names]
+                    for name, (ready, due) in names.items():
+                        columns = ['shard_id',ready,'pr_reprobe_at','repo_star_band','pr_rotation',
+                                   'pr_priority','repo_star_sort DESC','repo_pr_band',due,'source_id']
+                        rows.extend(dict(INDEX_NAME=name,COLUMN_NAME=part.split()[0],
+                                         COLLATION='D' if part.endswith(' DESC') else 'A')
+                                    for part in columns)
+                return rows
+
+            def execute(self, sql, args=()):
+                super().execute(sql, args)
+                if sql.startswith('ALTER TABLE data_source_registry '):
+                    self.band_first = False
+
+        db = BandFirstSchemaStore(TABLES)
+        db.init()
+        changes = [sql for sql in db.ddl if sql.startswith('ALTER TABLE')]
+        self.assertEqual(len(changes),1)
+        self.assertEqual(changes[0].count('DROP INDEX'),2)
+        self.assertEqual(changes[0].count('repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority'),2)
+        self.assertFalse(any(sql.startswith('UPDATE') for sql in db.ddl))
+        self.assertEqual(db._queue_ddl(),[])
+        db.ddl.clear()
+        db.init()
+        self.assertFalse(any(sql.startswith('ALTER TABLE') for sql in db.ddl))
+        self.assertFalse(any(sql.startswith('UPDATE') for sql in db.ddl))
 
     def test_init_requires_innodb_base_tables(self):
         for kind, engine in (('VIEW', None), ('BASE TABLE', 'MyISAM')):

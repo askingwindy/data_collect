@@ -632,7 +632,7 @@ class MiningDaemonTrack2aUpgradeTests(unittest.TestCase):
                 self.assertIsNotNone(quota)
                 self.assertEqual(quota['pool_size'], 3)
                 self.assertEqual(quota['ready_tokens'], 2)
-                self.assertEqual(quota['remaining'], 4700)
+                self.assertEqual(quota['remaining'], 3500)
 
                 # All tokens cooling down -> remaining 0
                 github_auth.update_token_state('t1', resource='graphql', cooldown_until=9999999999.0)
@@ -892,18 +892,23 @@ class MiningDaemonRepoSearchTests(unittest.TestCase):
         sl = dict(tier=0, license='mit', start='2025-10-01', end='2025-10-14', size=None, cursor=None, fetched=0)
         q = daemon.build_search_query(sl)
         self.assertIn('license:mit', q)
-        self.assertIn('stars:>=20', q)
-        self.assertIn('size:>=500', q)
+        self.assertIn('stars:>=100000', q)
+        self.assertNotIn('size:', q)
+        self.assertIn('sort:stars-desc', q)
         self.assertIn('created:2025-10-01..2025-10-14', q)
 
-        # Interleaved across all 10 SEARCH_LICENSES newest-first
+        # Broad high-star search covers all licenses; source policy evaluates each node
         seeded = daemon.seed_tier_slices(0, end_day=date(2025, 10, 14))
-        first_ten_licenses = [s['license'] for s in seeded[:len(daemon.SEARCH_LICENSES)]]
-        self.assertEqual(first_ten_licenses, list(daemon.SEARCH_LICENSES))
+        self.assertEqual([row['license'] for row in seeded], [None])
         self.assertEqual(seeded[0]['end'], '2025-10-14')
 
-        # Multi-day split -> 2 disjoint date halves covering full range
-        halves = daemon.split_search_slice(sl)
+        # Even across dates, high stars precede date partitioning.
+        stars = daemon.split_search_slice(sl, observed_stars=1500000)
+        self.assertEqual([part['stars'] for part in stars],
+                         ['stars:>=1500000', 'stars:100000..1499999'])
+        self.assertTrue(all(part['start'] == sl['start'] and part['end'] == sl['end'] for part in stars))
+        # Once stars are equal, split disjoint dates covering the full range.
+        halves = daemon.split_search_slice(dict(sl, stars='stars:10..10'))
         self.assertEqual(len(halves), 2)
         self.assertEqual(halves[0]['end'], '2025-10-14')
         self.assertEqual(halves[1]['start'], '2025-10-01')
@@ -912,12 +917,14 @@ class MiningDaemonRepoSearchTests(unittest.TestCase):
             timedelta(days=1),
         )
 
-        # Single-day split -> 3 disjoint size bands; leaf returns None
+        # Single-day splitting preserves high-star priority before size sorting.
         one_day = dict(sl, start='2025-10-14', end='2025-10-14')
-        bands = daemon.split_search_slice(one_day)
-        self.assertEqual([b['size'] for b in bands], list(daemon.SEARCH_SIZE_SUBBANDS))
-        self.assertIn('size:500..1999', daemon.build_search_query(bands[0]))
-        self.assertIsNone(daemon.split_search_slice(bands[0]))
+        stars = daemon.split_search_slice(one_day)
+        self.assertEqual([b['stars'] for b in stars], ['stars:>=200000', 'stars:100000..199999'])
+        bands = daemon.split_search_slice(dict(one_day, stars='stars:10..10'))
+        self.assertEqual([b['size'] for b in bands], list(reversed(daemon.SEARCH_SIZE_SUBBANDS)))
+        self.assertIn('size:0..499', daemon.build_search_query(bands[-1]))
+        self.assertEqual([sl['size'] for sl in daemon.split_search_slice(bands[-1])], ['250..499', '0..249'])
 
     def test_fetch_search_page_halves_on_502(self):
         seen_sizes = []
@@ -951,7 +958,8 @@ class MiningDaemonRepoSearchTests(unittest.TestCase):
 
         def fake_fetch(query_str, cursor, page_size, stop_flag, log_path):
             calls.append(query_str)
-            if 'license:mit' in query_str and '2025-10-01..2025-10-14' in query_str:
+            if ('license:mit' in query_str and '2025-10-01..2025-10-14' in query_str
+                    and 'stars:>=100000 ' in query_str):
                 # >950 triggers split while retaining page 1 nodes
                 return ({
                     'repositoryCount': 1200,

@@ -4,6 +4,7 @@ Supports single DATACOLLECT_GITHUB_TOKEN (backwards-compatible default) or
 DATACOLLECT_GITHUB_TOKENS_FILE (JSON array of PAT or GitHub App Installation entries).
 """
 from base64 import urlsafe_b64encode
+from copy import deepcopy
 from fcntl import LOCK_EX, LOCK_SH, flock
 from hashlib import sha256
 import json
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 import threading
 import time
+import uuid
 
 _LOCK = threading.Lock()
 _STATS = {}
@@ -58,7 +60,37 @@ _DEFAULT_STATE = {
     'cooldown_until': 0.0,
     'secondary_until': 0.0,
     'secondary_strikes': 0,
+    'quota_known': False,
+    'reserve_cost': 1,
+    'probe_after': 0.0,
+    'retired_reset_at': 0.0,
+    'quota_probe': False,
 }
+
+
+def _prepare_quota(st, now=None):
+    """Keep server observations separate from temporary request reservations."""
+    now = time.time() if now is None else now
+    st.setdefault('quota_known', 'remaining' in st)
+    for key, value in _DEFAULT_STATE.items():
+        st.setdefault(key, value)
+    st.setdefault('server_remaining', int(st['remaining']))
+    reservations = st.setdefault('inflight_reserved', {})
+    reset = float(st['reset_at'])
+    if (reset and reset <= now) or (st['probe_after'] and st['probe_after'] <= now):
+        st['retired_reset_at'] = max(float(st['retired_reset_at']), reset)
+        st.update(reset_at=0.0, probe_after=0.0, quota_known=False, reserve_cost=1, quota_probe=False)
+        reservations.clear()
+    stale = [sid for sid, entry in reservations.items()
+             if now - entry['started_at'] >= INFLIGHT_STALE_S]
+    if stale:
+        for sid in stale:
+            reservations.pop(sid)
+        # A lost request may have consumed points. Probe instead of inventing a refund.
+        st.update(quota_probe=True, reserve_cost=1)
+    st['remaining'] = max(0, int(st['server_remaining']) - sum(
+        entry['cost'] for entry in reservations.values() if not entry.get('observed')))
+    return st
 
 
 def _normalize_resource(resource: str) -> str:
@@ -74,6 +106,8 @@ def _merge_state(st, *, remaining=None, reset_at=None, cooldown_until=None, seco
         st.setdefault(key, val)
     if remaining is not None:
         st['remaining'] = int(remaining)
+        st['server_remaining'] = int(remaining)
+        st['quota_known'] = True
     if reset_at is not None:
         st['reset_at'] = float(reset_at)
     if cooldown_until is not None:
@@ -82,6 +116,10 @@ def _merge_state(st, *, remaining=None, reset_at=None, cooldown_until=None, seco
         st['secondary_until'] = max(float(st['secondary_until']), float(secondary_until))
     if secondary_strikes is not None:
         st['secondary_strikes'] = max(0, int(secondary_strikes))
+    if remaining is not None and not st['reset_at'] and not st['probe_after']:
+        st['probe_after'] = time.time() + 60
+    if st['reset_at']:
+        st['probe_after'] = 0.0
     return st
 
 
@@ -191,53 +229,228 @@ def read_token_state(token_id: str, resource: str = 'graphql'):
     path = _state_path(token_id, res)
     if path is None:
         with _LOCK:
-            return _MEM_STATE.get((token_id, res), _DEFAULT_STATE).copy()
+            return _prepare_quota(deepcopy(_MEM_STATE.get((token_id, res), _DEFAULT_STATE)))
     if not path.exists():
-        return _DEFAULT_STATE.copy()
+        return _prepare_quota(_DEFAULT_STATE.copy())
     with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o600), 'r+b') as fh:
         flock(fh, LOCK_EX)
         raw = fh.read()
         if not raw:
-            return _DEFAULT_STATE.copy()
+            return _prepare_quota(_DEFAULT_STATE.copy())
         try:
             data = json.loads(raw.decode('utf-8'))
-            return {
-                'remaining': int(data.get('remaining', 5000)),
-                'reset_at': float(data.get('reset_at', 0)),
-                'cooldown_until': float(data.get('cooldown_until', 0)),
-                'secondary_until': float(data.get('secondary_until', 0)),
-                'secondary_strikes': int(data.get('secondary_strikes', 0)),
-            }
+            data.setdefault('probe_after', path.stat().st_mtime + 60
+                            if data.get('remaining') is not None and not data.get('reset_at') else 0)
+            return _prepare_quota(data)
         except (ValueError, TypeError):
-            return _DEFAULT_STATE.copy()
+            return _prepare_quota(_DEFAULT_STATE.copy())
 
 
 def update_token_state(token_id: str, *, resource: str = 'graphql', remaining=None, reset_at=None,
                        cooldown_until=None, secondary_until=None, secondary_strikes=None):
     """Persist non-secret quota/cooldown state only; never write token material."""
+    def update(st):
+        if st.get('mining_shared') and (remaining is not None or reset_at is not None):
+            _merge_observation(st, remaining=remaining, reset_at=reset_at)
+            observed_remaining, observed_reset = None, None
+        else:
+            observed_remaining, observed_reset = remaining, reset_at
+        return _merge_state(st, remaining=observed_remaining, reset_at=observed_reset,
+                            cooldown_until=cooldown_until, secondary_until=secondary_until,
+                            secondary_strikes=secondary_strikes).copy()
+    return _modify_token_state(token_id, resource, update)
+
+
+def _modify_token_state(token_id, resource, operation):
+    """Apply one quota operation under the same lock used by response writers."""
     res = _normalize_resource(resource)
     path = _state_path(token_id, res)
     if path is None:
         with _LOCK:
             st = _MEM_STATE.setdefault((token_id, res), _DEFAULT_STATE.copy())
-            return _merge_state(st, remaining=remaining, reset_at=reset_at,
-                                cooldown_until=cooldown_until, secondary_until=secondary_until,
-                                secondary_strikes=secondary_strikes).copy()
+            _prepare_quota(st)
+            result = operation(st)
+            _prepare_quota(st)
+            return st.copy() if isinstance(result, dict) else result
     with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o600), 'r+b') as fh:
         flock(fh, LOCK_EX)
         raw = fh.read()
         try:
-            st = json.loads(raw.decode('utf-8')) if raw else {}
+            st = json.loads(raw) if raw else {}
         except ValueError:
             st = {}
-        _merge_state(st, remaining=remaining, reset_at=reset_at,
-                     cooldown_until=cooldown_until, secondary_until=secondary_until,
-                     secondary_strikes=secondary_strikes)
-        encoded = json.dumps(st, sort_keys=True).encode('utf-8')
+        st.setdefault('probe_after', time.time() + 60 if 'remaining' in st and not st.get('reset_at') else 0)
+        _prepare_quota(st)
+        result = operation(st)
+        _prepare_quota(st)
         fh.seek(0)
-        fh.write(encoded)
+        fh.write(json.dumps(st, sort_keys=True).encode())
         fh.truncate()
-        return st
+        return st.copy() if isinstance(result, dict) else result
+
+
+def _merge_observation(st, *, remaining=None, reset_at=None, cost=None, reservation_id=None):
+    reservations = st['inflight_reserved']
+    reservation = reservations.get(reservation_id)
+    old_reset = float(st.get('reset_at', 0))
+    new_reset = float(reset_at) if reset_at is not None else None
+    retired = float(st.get('retired_reset_at', 0))
+    if reservation_id is not None and reservation is None and new_reset is None:
+        return st  # With no window evidence, a retired request cannot update its replacement.
+    stale = new_reset is not None and (new_reset < old_reset or (retired > 0 and new_reset <= retired))
+    if stale and reservation is not None:
+        reservation['observed'] = True  # An explicitly old-window response charged no current-window points.
+    if not stale:
+        old_remaining = int(st['server_remaining'])
+        fresh = not st.get('quota_known') or (new_reset is not None and new_reset > old_reset)
+        if new_reset is not None and new_reset > old_reset:
+            st['reserve_cost'] = 1
+            st['retired_reset_at'] = max(retired, old_reset)
+            if old_reset > 0:
+                # The new window supersedes reservations dispatched for the old one.
+                for sid in list(reservations):
+                    if sid != reservation_id:
+                        reservations.pop(sid)
+        if remaining is not None:
+            rem = max(0, int(remaining))
+            if type(cost) is int and cost >= 0 and (fresh or rem <= old_remaining):
+                st['reserve_cost'] = max(1, cost)
+            st['server_remaining'] = rem if fresh else min(rem, old_remaining)
+            st['quota_known'] = True
+            st['quota_probe'] = False
+            if reservation is not None:
+                reservation['observed'] = True
+                # These failures ended before this query even started: its snapshot covers them.
+                for sid, entry in list(reservations.items()):
+                    if entry.get('finished_at', float('inf')) <= reservation['started_at']:
+                        reservations.pop(sid)
+        if new_reset is not None:
+            st['reset_at'] = new_reset
+        if remaining is not None and not st['reset_at'] and not st['probe_after']:
+            st['probe_after'] = time.time() + 60
+        if st['reset_at']:
+            st['probe_after'] = 0.0
+    return st
+
+
+def observe_token_state(token_id, *, resource='graphql', remaining=None, reset_at=None, cost=None,
+                        reservation_id=None):
+    """Merge an API observation without resurrecting points from a late response."""
+    def update(st):
+        st['mining_shared'] = True
+        implicit_id = None
+        if reservation_id is None:
+            owner = f'{os.getpid()}:{threading.get_ident()}'
+            implicit_id = next((sid for sid, entry in sorted(st['inflight_reserved'].items(),
+                               key=lambda pair: pair[1]['started_at']) if entry.get('owner') == owner), None)
+        _merge_observation(st, remaining=remaining, reset_at=reset_at, cost=cost,
+                           reservation_id=reservation_id or implicit_id)
+        if implicit_id is not None and remaining is not None:
+            entry = st['inflight_reserved'].get(implicit_id)
+            if entry is None or entry.get('observed'):
+                st['inflight_reserved'].pop(implicit_id, None)
+        return st.copy()
+    return _modify_token_state(token_id, resource, update)
+
+
+def _mining_availability(st, floor, now):
+    until = max(float(st.get('cooldown_until', 0)), float(st.get('secondary_until', 0)))
+    reset = float(st.get('reset_at', 0))
+    expires = reset or float(st.get('probe_after', 0))
+    known = bool(st.get('quota_known')) and not (expires > 0 and expires <= now)
+    remaining = int(st.get('remaining', 5000)) if known else None
+    reserve = max(1, int(st.get('reserve_cost', 1)))
+    if until > now:
+        return False, until, remaining
+    if remaining is not None and remaining - reserve < floor:
+        if st['inflight_reserved']:
+            return False, now + 0.25, remaining
+        return False, expires if expires > now else now + 60, remaining
+    if st.get('quota_probe'):
+        return True, None, None  # Preserve the server floor above; serialize the replacement probe.
+    return True, reset if known and reset > now else None, remaining
+
+
+def mining_host_cooldown():
+    """The server cooldown is separate from short ordinary HTTP start pacing."""
+    directory = os.getenv('DATACOLLECT_HTTP_PACE_DIR')
+    if not directory:
+        return 0.0
+    path = Path(directory) / 'api.github.com.secondary.pace'
+    try:
+        with path.open('rb') as fh:
+            flock(fh, LOCK_SH)
+            return float(fh.read() or 0)
+    except (OSError, ValueError):
+        return 0.0
+
+
+def mining_quota(quota_floor=0):
+    """Report the best usable subject, never the sum of credential quotas.
+
+    Unknown or elapsed windows remain probeable and have remaining=None.
+    Configure each quota subject once, even when it owns several credentials.
+    """
+    floor = max(0, int(quota_floor))
+    entries = _load_entries()
+    if not entries:
+        return None
+    now = time.time()
+    host_until = mining_host_cooldown()
+    if host_until > now:
+        return dict(remaining=0, reset=host_until, ready_tokens=0, pool_size=len(entries))
+    ready, deferred = [], []
+    for entry in entries:
+        available, reset, remaining = _mining_availability(read_token_state(entry['id']), floor, now)
+        (ready if available else deferred).append((reset, remaining))
+    remaining = None if any(rem is None for _, rem in ready) else max((rem for _, rem in ready), default=0)
+    resets = [reset for reset, _ in (ready or deferred) if reset is not None]
+    return dict(remaining=remaining, reset=min(resets) if resets else None,
+                ready_tokens=len(ready), pool_size=len(entries))
+
+
+def mining_token_wait(token_id, quota_floor=0):
+    """Recheck an already-selected subject after any wait, without resolving secrets."""
+    now = time.time()
+    host_wait = mining_host_cooldown() - now
+    if host_wait > 0:
+        return host_wait
+    if not any(entry['id'] == token_id for entry in _load_entries()):
+        return 60.0
+    ready, until, _ = _mining_availability(read_token_state(token_id), max(0, int(quota_floor)), now)
+    return 0.0 if ready else max(0.05, (until or now + 60) - now)
+
+
+def reserve_mining_quota(token_id, quota_floor=0, *, reservation_id=None):
+    """Reserve estimated request points atomically, including concurrent processes.
+
+    A request's estimate is temporary. Missing observations retain it only until a
+    later request confirms the balance or the existing inflight stale deadline.
+    """
+    now = time.time()
+    sid = reservation_id or uuid.uuid4().hex
+    def reserve(st):
+        ready, until, _ = _mining_availability(st, max(0, int(quota_floor)), now)
+        if not ready:
+            return False, max(0.05, (until or now + 60) - now)
+        st['mining_shared'] = True
+        st['inflight_reserved'][sid] = dict(cost=max(1, int(st['reserve_cost'])), started_at=now)
+        if reservation_id is None:
+            st['inflight_reserved'][sid]['owner'] = f'{os.getpid()}:{threading.get_ident()}'
+        return True, 0.0
+    return _modify_token_state(token_id, 'graphql', reserve)
+
+
+def release_mining_quota(token_id, reservation_id, *, request_started=True):
+    """Release observed/cancelled requests; preserve an unobserved charge briefly."""
+    def release(st):
+        entry = st['inflight_reserved'].get(reservation_id)
+        if entry is not None:
+            if entry.get('observed') or not request_started:
+                st['inflight_reserved'].pop(reservation_id)
+            else:
+                entry['finished_at'] = time.time()
+    return _modify_token_state(token_id, 'graphql', release)
 
 
 def _default_budget():
@@ -510,7 +723,7 @@ def has_credentials() -> bool:
 
 
 def select_token(*, resource: str = 'graphql', exclude=(), now=None, opener=None,
-                 min_remaining=50, resolve=True):
+                 min_remaining=50, resolve=True, mining_floor=None):
     """Choose the best available credential for the given GitHub resource.
 
     For GraphQL, balances load by lowest 60s CPU load and inflight count, breaking
@@ -522,6 +735,10 @@ def select_token(*, resource: str = 'graphql', exclude=(), now=None, opener=None
         return None, None, 0.0
     res = _normalize_resource(resource)
     ts = time.time() if now is None else now
+    if mining_floor is not None:
+        host_wait = mining_host_cooldown() - ts
+        if host_wait > 0:
+            return None, None, host_wait
     excluded = set(exclude)
     ready, earliest = [], None
     for entry in entries:
@@ -529,6 +746,15 @@ def select_token(*, resource: str = 'graphql', exclude=(), now=None, opener=None
         if tid in excluded:
             continue
         st = read_token_state(tid, res)
+        transient_wait = False
+        if mining_floor is not None:
+            available, until, _ = _mining_availability(st, max(0, int(mining_floor)), ts)
+            if not available:
+                wait = max(0.05, (until or ts + 60) - ts)
+                if wait > 0.25:
+                    earliest = wait if earliest is None else min(earliest, wait)
+                    continue
+                transient_wait = True
         # If a reset window has elapsed, treat primary quota as restored.
         rem = st['remaining']
         if st['reset_at'] and ts >= st['reset_at'] and rem <= min_remaining:
@@ -543,7 +769,7 @@ def select_token(*, resource: str = 'graphql', exclude=(), now=None, opener=None
             cpu_load = info['used_s'] + info['inflight_reserve_s']
             eff = info['effective_budget'] or DEFAULT_CPU_BUDGET_S
             load_ratio = round(cpu_load / max(eff, 1.0), 4)
-            ready.append(((load_ratio, info['inflight_count'], -rem, tid), tid, entry))
+            ready.append(((transient_wait, load_ratio, info['inflight_count'], -rem, tid), tid, entry))
         else:
             ready.append(((-rem, tid), tid, entry))
     if not ready:

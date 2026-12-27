@@ -774,6 +774,7 @@ class GitHubTests(unittest.TestCase):
             self.assertEqual(report['deferred']['pending_projects'], 1)
             self.assertFalse(state.exists())
 
+    @patch.dict(os.environ, DATACOLLECT_GROUPED='0')
     def test_inventory_skips_unverified_pr_resumes_and_keeps_completed_cursor(self):
         valid = dict(number=1, headRefOid='f' * 40, mergedAt='2021-01-02')
         first = repo(pullRequests=page(valid, dict(valid, mergedAt=None, number=2), total=3, cursor='next'))

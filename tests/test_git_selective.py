@@ -55,7 +55,7 @@ class GitSelectiveTests(unittest.TestCase):
     def test_selective_default_agrees_between_pipeline_and_object_paths(self):
         from datacollect.pipeline import git_selective_enabled as pipeline_enabled
         for mode, explicit, expected in [('prod', None, True), ('dev', None, False),
-                                         ('prod','0',False), ('dev','1',True)]:
+                                         ('prod','0',True), ('dev','1',True)]:
             with patch.dict(os.environ, {'DATACOLLECT_MODE': mode}):
                 with patch.dict(os.environ):
                     if explicit is None:

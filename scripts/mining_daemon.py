@@ -6,13 +6,16 @@ ordinary miner. Legacy CLI flags and existing state files remain readable.
 """
 import argparse
 from collections import Counter, defaultdict, deque
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+from concurrent.futures.process import BrokenProcessPool
+from copy import deepcopy
 from contextlib import closing
 import csv
 from datetime import date, datetime, timedelta, timezone
 import fcntl
 from itertools import islice
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import signal
@@ -27,7 +30,7 @@ import urllib.request
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from datacollect import github_auth
+from datacollect import github_auth, http_client
 from datacollect.gharchive import read_hour
 from datacollect.github_native import FIELDS, REPO_BATCH, candidate, graphql, public_project
 from datacollect.http_client import HostDeferred, get_bytes
@@ -85,17 +88,19 @@ SEARCH_LICENSE_WINDOW_DAYS = {
     'zlib': 365,
     'cc0-1.0': 365,
 }
-SEARCH_TIERS = (
+LEGACY_SEARCH_TIERS = (
     ('stars:>=20', 500),
     ('stars:10..19', 500),
     ('stars:5..9', 500),
     ('stars:2..4', 500),
     ('stars:1..1', 500),
 )
+SEARCH_TIERS = (('stars:>=100000', 0), ('stars:50000..99999', 0),
+                ('stars:10000..49999', 0), ('stars:1000..9999', 0), ('stars:0..999', 0))
 SEARCH_SPLIT_THRESHOLD = 950
 SEARCH_MAX_PER_SLICE = 1000
 SEARCH_MIN_DATE = date(2008, 1, 1)
-SEARCH_SIZE_SUBBANDS = ('500..1999', '2000..9999', '>=10000')
+SEARCH_SIZE_SUBBANDS = ('0..499', '500..1999', '2000..9999', '>=10000')
 
 
 def parse_shard_ids(raw):
@@ -116,6 +121,9 @@ _LOG_LOCK = threading.Lock()
 
 
 def append_jsonl(path, payload):
+    if isinstance(path, list):
+        path.append(payload)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(payload, ensure_ascii=False) + '\n'
     with _LOG_LOCK:
@@ -157,55 +165,36 @@ def retry_network(fn, stop_flag, *, attempts=3, base_delay=4.0, label='network',
     raise last_exc
 
 
-def _token_pool_active():
-    return bool(os.environ.get('DATACOLLECT_GITHUB_TOKENS_FILE', '').strip())
-
-
-def graphql_quota(stop_flag, log_path=None):
-    if _token_pool_active():
-        try:
-            entries = github_auth._load_entries()
-        except Exception as exc:
-            if log_path is not None:
-                append_jsonl(log_path, dict(at=time.time(), event='rate_limit_probe_skipped',
-                                            error=f'{type(exc).__name__}: {str(exc)[:200]}'))
-            return None
-        if not entries:
-            return None
-        now = time.time()
-        total_remaining = 0
-        ready_tokens = 0
-        earliest_reset = None
-        for entry in entries:
-            st = github_auth.read_token_state(entry['id'], 'graphql')
-            rem = int(st.get('remaining', 5000))
-            reset_at = float(st.get('reset_at', 0.0) or 0.0)
-            if reset_at and now >= reset_at and rem <= 50:
-                rem = 5000
-            until = max(float(st.get('cooldown_until', 0.0) or 0.0),
-                        float(st.get('secondary_until', 0.0) or 0.0))
-            if until > now:
-                earliest_reset = until if earliest_reset is None else min(earliest_reset, until)
-                continue
-            ready_tokens += 1
-            total_remaining += rem
-            if reset_at > now:
-                earliest_reset = reset_at if earliest_reset is None else min(earliest_reset, reset_at)
-        return dict(
-            remaining=total_remaining if ready_tokens else 0,
-            ready_tokens=ready_tokens,
-            pool_size=len(entries),
-            reset=earliest_reset if earliest_reset is not None else now + 60.0,
-        )
-    token = os.environ.get('DATACOLLECT_GITHUB_TOKEN', '').strip()
-    if not token:
-        return None
+def graphql_quota(stop_flag, log_path=None, *, quota_floor=0, probe_single=False):
+    """Read shared quota; archive screening may probe an unknown single credential."""
+    if stop_flag['stop']:
+        raise KeyboardInterrupt('stopped')
     try:
-        raw = retry_network(
-            lambda: get_bytes('https://api.github.com/rate_limit'),
-            stop_flag, attempts=2, base_delay=2.0, label='rate_limit', log_path=log_path,
-        )
-        return json.loads(raw)['resources']['graphql']
+        single = (bool(os.getenv('DATACOLLECT_GITHUB_TOKEN', '').strip())
+                  and not os.getenv('DATACOLLECT_GITHUB_TOKENS_FILE', '').strip())
+        if probe_single and single:
+            # Archive screening keeps its ordinary transport. Carry its latest
+            # in-process GraphQL observation into the same shared quota state.
+            observed = http_client.graphql_quota()
+            reset = observed.get('resetAt')
+            try:
+                reset_at = datetime.fromisoformat(reset).timestamp() if reset else None
+            except (ValueError, TypeError):
+                reset_at = None
+            if type(observed.get('remaining')) is int and reset_at and reset_at > time.time():
+                github_auth.observe_token_state('default', resource='graphql',
+                    remaining=observed['remaining'], reset_at=reset_at)
+        quota = github_auth.mining_quota(quota_floor=quota_floor)
+        if probe_single and single and quota and quota['ready_tokens'] and quota['remaining'] is None:
+            raw = retry_network(
+                lambda: get_bytes('https://api.github.com/rate_limit'), stop_flag,
+                attempts=2, base_delay=2.0, label='rate_limit', log_path=log_path,
+            )
+            observed = json.loads(raw)['resources']['graphql']
+            github_auth.observe_token_state('default', resource='graphql',
+                remaining=int(observed['remaining']), reset_at=float(observed['reset']))
+            quota = github_auth.mining_quota(quota_floor=quota_floor)
+        return quota
     except HostDeferred:
         raise
     except Exception as exc:
@@ -215,7 +204,7 @@ def graphql_quota(stop_flag, log_path=None):
         return None
 
 
-def load_screened(path):
+def load_screened(path, *, verdicts=None, ignore_low_volume=False):
     done = set()
     if path.exists():
         with path.open(encoding='utf-8') as f:
@@ -226,6 +215,12 @@ def load_screened(path):
                     rec = json.loads(line)
                 except ValueError:
                     continue
+                # Only search's exclusion cache rechecks this withdrawn rule on
+                # natural encounters. Archive queues retain their old exclusions.
+                if ignore_low_volume and rec.get('reason') == 'low_volume':
+                    continue
+                if verdicts is not None and rec.get('verdict') not in verdicts:
+                    continue
                 for k in ('input', 'project'):
                     v = rec.get(k)
                     if isinstance(v, str) and v:
@@ -233,10 +228,13 @@ def load_screened(path):
     return done
 
 
-def load_registered(*, include_alias=True):
+def load_registered(*, include_alias=True, registered_ids=None):
     """Return (all_registered_lower, verified_with_gid_lower, total_sources, cand_summary)."""
     with closing(Store()) as s:
         rows = s.query('SELECT project, github_repo_id FROM data_source_registry')
+        if registered_ids is not None:
+            registered_ids.clear()
+            registered_ids.update(r['github_repo_id'] for r in rows if r['github_repo_id'])
         all_reg = {r['project'].lower() for r in rows}
         verified = {r['project'].lower() for r in rows if r['github_repo_id']}
         cands = s.query('SELECT kind, status, COUNT(*) AS n FROM data_candidate GROUP BY kind, status')
@@ -716,8 +714,8 @@ def screen_batch(candidates, screen_path, interval, min_prs, min_stars, stop_fla
                 lic_name = (r.get('licenseInfo') or {}).get('name') or ''
                 merged = merged_count((r.get('pullRequests') or {}).get('totalCount'))
                 lang = (r.get('primaryLanguage') or {}).get('name') or ''
-                stars = r.get('stargazerCount') or 0
-                disk_kb = r.get('diskUsage')
+                stars = merged_count(r.get('stargazerCount'))
+                disk_kb = merged_count(r.get('diskUsage'))
                 head_oid = ((r.get('defaultBranchRef') or {}).get('target') or {}).get('oid')
                 rec = dict(
                     input=orig, project=canon, repo_id=r.get('id'),
@@ -819,76 +817,141 @@ def screen_batch(candidates, screen_path, interval, min_prs, min_stars, stop_fla
 
 
 def build_search_query(slice_obj):
-    """Build GitHub Search qualifier string for a permissive-license repository slice."""
+    """Build a repository slice, preserving exact qualifier order for legacy cursors."""
     tier_idx = int(slice_obj['tier'])
     stars_q, min_size = SEARCH_TIERS[tier_idx]
-    size_q = slice_obj.get('size') or f'>={min_size}'
-    return (
-        f"license:{slice_obj['license']} fork:false archived:false "
-        f"{stars_q} size:{size_q} created:{slice_obj['start']}..{slice_obj['end']}"
-    )
+    stars_q = slice_obj.get('stars') or stars_q
+    min_size = slice_obj.get('min_size', min_size)
+    size_q = slice_obj.get('size') or (f'>={min_size}' if min_size else None)
+    qualifiers = ['fork:false', 'archived:false', stars_q,
+                  f"created:{slice_obj['start']}..{slice_obj['end']}"]
+    if slice_obj.get('license'):
+        qualifiers.insert(0, f"license:{slice_obj['license']}")
+    if size_q:
+        qualifiers.insert(-1, f'size:{size_q}')
+    if not slice_obj.get('legacy'):
+        qualifiers.append('sort:stars-desc')
+    return ' '.join(qualifiers)
+
 
 
 def seed_tier_slices(tier_idx, end_day=None):
-    """Generate newest-first date slices interleaved across SEARCH_LICENSES for a star tier."""
+    """Seed broad high-star slices; split only slices near the search result cap."""
     if end_day is None:
         end_day = datetime.now(timezone.utc).date()
-    per_license = []
-    for lic in SEARCH_LICENSES:
-        step = SEARCH_LICENSE_WINDOW_DAYS.get(lic, 90)
-        slices = []
-        cur_end = end_day
-        while cur_end >= SEARCH_MIN_DATE:
-            cur_start = max(SEARCH_MIN_DATE, cur_end - timedelta(days=step - 1))
-            slices.append(dict(
-                tier=int(tier_idx),
-                license=lic,
-                start=cur_start.isoformat(),
-                end=cur_end.isoformat(),
-                size=None,
-                cursor=None,
-                fetched=0,
-            ))
-            cur_end = cur_start - timedelta(days=1)
-        per_license.append(slices)
-    interleaved = []
-    max_len = max((len(s) for s in per_license), default=0)
-    for i in range(max_len):
-        for s_list in per_license:
-            if i < len(s_list):
-                interleaved.append(s_list[i])
-    return interleaved
+    return [dict(tier=int(tier_idx), stars=SEARCH_TIERS[tier_idx][0],
+                 license=lic, start=SEARCH_MIN_DATE.isoformat(), end=end_day.isoformat(),
+                 size=None, cursor=None, fetched=0)
+            for lic in (None,)]
 
 
-def split_search_slice(slice_obj):
-    """Split an over-950 search slice into disjoint sub-slices (date halves, then size bands)."""
-    start_d = date.fromisoformat(slice_obj['start'])
-    end_d = date.fromisoformat(slice_obj['end'])
-    if start_d < end_d:
-        mid = start_d + timedelta(days=(end_d - start_d).days // 2)
-        base = dict(tier=int(slice_obj['tier']), license=slice_obj['license'],
-                    size=slice_obj.get('size'), cursor=None, fetched=0)
-        return [
-            dict(base, start=(mid + timedelta(days=1)).isoformat(), end=end_d.isoformat()),
-            dict(base, start=start_d.isoformat(), end=mid.isoformat()),
-        ]
-    if not slice_obj.get('size'):
-        base = dict(tier=int(slice_obj['tier']), license=slice_obj['license'],
-                    start=slice_obj['start'], end=slice_obj['end'], cursor=None, fetched=0)
-        return [dict(base, size=band) for band in SEARCH_SIZE_SUBBANDS]
+def split_search_slice(slice_obj, *, allow_time_split=True, observed_stars=None):
+    """Split high stars first; equal-star slices use dates, sizes, then seconds."""
+    start_s, end_s = slice_obj['start'], slice_obj['end']
+    day_bounds = len(start_s) == len(end_s) == 10
+    start_d, end_d = date.fromisoformat(start_s[:10]), date.fromisoformat(end_s[:10])
+    base = dict(slice_obj, cursor=None, fetched=0, cursor_history=[])
+    stars = (slice_obj.get('stars') or SEARCH_TIERS[int(slice_obj['tier'])][0]).removeprefix('stars:')
+    min_size = slice_obj.get('min_size', SEARCH_TIERS[int(slice_obj['tier'])][1])
+    size = slice_obj.get('size') or f'>={min_size}'
+    for field, raw in (('stars', stars), ('size', size)):
+        if field == 'size' and day_bounds and start_d < end_d and allow_time_split:
+            mid = start_d + timedelta(days=(end_d - start_d).days // 2)
+            return [dict(base, start=(mid + timedelta(days=1)).isoformat(), end=end_d.isoformat()),
+                    dict(base, start=start_d.isoformat(), end=mid.isoformat())]
+        if field == 'size' and not slice_obj.get('size'):
+            bands = []
+            for band in reversed(SEARCH_SIZE_SUBBANDS):
+                low, high = ((int(band[2:]), None) if band.startswith('>=')
+                             else tuple(map(int, band.split('..'))))
+                low = max(low, min_size)
+                if high is None or low <= high:
+                    bands.append(f'>={low}' if high is None else f'{low}..{high}')
+            return [dict(base, size=band) for band in bands]
+        if raw.startswith('>='):
+            # An open tail must not expand forever (>=N -> >=2N -> ...).
+            # Once partitioned, its remaining crowding is handled by the next axis.
+            low = int(raw[2:])
+            if field in slice_obj.get('open_splits', ()):
+                if field != 'stars' or observed_stars is None or observed_stars <= low:
+                    continue
+            high = max(low + 1, low * 2)
+            if field == 'stars' and observed_stars is not None:
+                # The sorted first page exposes the current actual maximum. Its
+                # open child keeps that maximum first without imposing a ceiling.
+                # A crowded equal-star high tail then uses the remaining axes.
+                high = max(low + 1, observed_stars)
+            bands = [f'>={high}', f'{low}..{high - 1}']
+            base['open_splits'] = list(dict.fromkeys([*slice_obj.get('open_splits', ()), field]))
+        elif '..' in raw:
+            low, high = map(int, raw.split('..'))
+            if low >= high:
+                continue
+            mid = (low + high) // 2
+            bands = [f'{mid + 1}..{high}', f'{low}..{mid}']
+        else:
+            continue
+        return [dict(base, **{field: 'stars:' + band if field == 'stars' else band}) for band in bands]
+    if not allow_time_split:
+        return None
+    start_t = datetime.fromisoformat(start_s + 'T00:00:00+00:00' if day_bounds else start_s)
+    end_t = datetime.fromisoformat(end_s + 'T23:59:59+00:00' if day_bounds else end_s)
+    seconds = int((end_t - start_t).total_seconds())
+    if seconds > 0:
+        mid = start_t + timedelta(seconds=seconds // 2)
+        stamp = lambda value: value.isoformat(timespec='seconds').replace('+00:00', 'Z')
+        return [dict(base, start=stamp(mid + timedelta(seconds=1)), end=stamp(end_t)),
+                dict(base, start=stamp(start_t), end=stamp(mid))]
     return None
 
 
+def search_progress(state):
+    """Use the same queue and coverage counts in every daemon phase."""
+    return dict(search_pending_slices=sum(len(state.get(key) or ()) for key in
+                                        ('pending', 'priority_pending', 'remaining_pending')),
+                search_uncovered_slices=len(state.get('uncovered_slices') or ()),
+                search_coverage_complete=bool(state.get('exhausted')) and not state.get('uncovered_slices'))
+
+
 def _advance_search_tiers_if_needed(state, end_day=None):
+    if state.get('legacy_tail') and not state.get('pending'):
+        state['exhausted'] = not bool(state.get('priority_pending'))
+        return state
+    tiers = LEGACY_SEARCH_TIERS if state.get('legacy_search') else SEARCH_TIERS
     while not state.get('pending'):
         next_tier = int(state.get('tier_idx', 0)) + 1
-        if next_tier >= len(SEARCH_TIERS):
-            state['exhausted'] = True
+        if next_tier >= len(tiers):
+            if state.get('remaining_pending'):
+                state['pending'] = state.pop('remaining_pending')
+                state['legacy_tail'] = True
+                break
+            state['exhausted'] = not bool(state.get('priority_pending'))
             return state
         state['tier_idx'] = next_tier
-        state['pending'] = seed_tier_slices(next_tier, end_day=end_day)
+        if state.get('legacy_search'):
+            # Original query geometry/cursors remain valid after high-star supplementation.
+            state['pending'] = _legacy_tier_slices(next_tier, end_day=end_day)
+        else:
+            state['pending'] = seed_tier_slices(next_tier, end_day=end_day)
     state['exhausted'] = False
     return state
+
+
+def _legacy_tier_slices(tier_idx, end_day=None):
+    end_day = end_day or datetime.now(timezone.utc).date()
+    per_license = []
+    for lic in SEARCH_LICENSES:
+        slices = []
+        cur = end_day
+        while cur >= SEARCH_MIN_DATE:
+            start = max(SEARCH_MIN_DATE, cur - timedelta(days=SEARCH_LICENSE_WINDOW_DAYS.get(lic, 90) - 1))
+            slices.append(dict(tier=tier_idx, stars=LEGACY_SEARCH_TIERS[tier_idx][0], legacy=True,
+                               license=lic, start=start.isoformat(), end=cur.isoformat(),
+                               size=None, cursor=None, fetched=0, min_size=LEGACY_SEARCH_TIERS[tier_idx][1]))
+            cur = start - timedelta(days=1)
+        per_license.append(slices)
+    return [slices[i] for i in range(max(map(len, per_license), default=0))
+            for slices in per_license if i < len(slices)]
 
 
 def load_repo_search_state(path, end_day=None):
@@ -896,13 +959,45 @@ def load_repo_search_state(path, end_day=None):
         try:
             st = json.loads(path.read_text(encoding='utf-8'))
             if isinstance(st, dict) and 'pending' in st and 'tier_idx' in st:
+                if not st.get('star_bands'):
+                    saved_end = end_day or datetime.now(timezone.utc).date()
+                    st['legacy_search'] = True
+                    for sl in st['pending']:
+                        sl.update(stars=LEGACY_SEARCH_TIERS[int(sl['tier'])][0], legacy=True,
+                                  min_size=LEGACY_SEARCH_TIERS[int(sl['tier'])][1])
+                    st['priority_pending'] = [dict(sl, priority=True)
+                        for tier in range(4) for sl in seed_tier_slices(tier, saved_end)]
+                    st['remaining_pending'] = seed_tier_slices(4, saved_end)
+                    st['star_bands'] = [tier[0] for tier in SEARCH_TIERS]
+                    st['license_scope'] = 'source_policy'
+                    st['priority_end_day'] = saved_end.isoformat()
+                elif st.get('license_scope') != 'source_policy':
+                    current_day = end_day or datetime.now(timezone.utc).date()
+                    st['priority_pending'] = [dict(sl, priority=True) for tier in range(4)
+                                              for sl in seed_tier_slices(tier, current_day)]
+                    st['remaining_pending'] = seed_tier_slices(4, current_day)
+                    st['license_scope'] = 'source_policy'
+                    st['priority_end_day'] = current_day.isoformat()
+                current_day = end_day or datetime.now(timezone.utc).date()
+                covered = date.fromisoformat(st.get('priority_end_day') or st.get('end_day') or current_day.isoformat())
+                if current_day > covered:
+                    extra = [dict(sl, priority=True, start=(covered + timedelta(days=1)).isoformat())
+                             for tier in range(len(SEARCH_TIERS))
+                             for sl in seed_tier_slices(tier, current_day)]
+                    st['priority_pending'] = sorted(st.get('priority_pending', []) + extra,
+                                                    key=lambda sl: int(sl['tier']))
+                    st['priority_end_day'] = current_day.isoformat()
                 return _advance_search_tiers_if_needed(st, end_day=end_day)
-        except (ValueError, OSError):
-            pass
+        except (ValueError, OSError, KeyError, IndexError, TypeError) as exc:
+            raise ValueError('Invalid repository-search checkpoint; file retained') from exc
+        raise ValueError('Invalid repository-search checkpoint; file retained')
     if end_day is None:
         end_day = datetime.now(timezone.utc).date()
     st = dict(
         tier_idx=0,
+        star_bands=[tier[0] for tier in SEARCH_TIERS],
+        license_scope='source_policy',
+        priority_end_day=end_day.isoformat(),
         end_day=end_day.isoformat(),
         pending=seed_tier_slices(0, end_day=end_day),
         completed_slices=0,
@@ -927,8 +1022,84 @@ def _is_retryable_size_error(exc):
     return 'timed out' in str(exc).lower()
 
 
+def _search_rate_deferred(exc):
+    """Keep every server deadline when transport exposes a throttle as HTTPError."""
+    if not isinstance(exc, urllib.error.HTTPError):
+        return None
+    headers = {str(k).lower(): str(v) for k, v in (exc.headers or {}).items()}
+    waits = []
+    retry_after = getattr(exc, 'retry_after', None)
+    if isinstance(retry_after, (int, float)) and retry_after >= 0:
+        waits.append(retry_after)
+    header_wait = http_client.server_delay(headers)
+    if header_wait is not None:
+        waits.append(header_wait)
+    is_limit = exc.code == 429
+    if exc.code == 403:
+        is_limit = (retry_after is not None or header_wait is not None
+                    or bool(getattr(exc, 'primary_exhausted', False)))
+        if not is_limit:
+            # Ordinary permission 403s must remain terminal. Some GitHub 403s
+            # identify secondary throttles only in their JSON message.
+            try:
+                body = json.loads(exc.read(8192))
+            except (ValueError, OSError, TypeError, AttributeError):
+                body = {}
+            entries = [body] if isinstance(body, dict) else []
+            if entries and isinstance(body.get('errors'), list):
+                entries.extend(body['errors'])
+            messages = [str(exc.reason).lower()]
+            messages.extend(str(e.get('message', '')).lower() for e in entries if isinstance(e, dict))
+            is_limit = (any(e.get('type') == 'RATE_LIMITED' for e in entries if isinstance(e, dict))
+                        or any('secondary rate limit' in msg or 'rate limit exceeded' in msg
+                               for msg in messages))
+    if not is_limit:
+        return None
+    deferred = HostDeferred(exc.url or 'https://api.github.com/graphql', max(waits) if waits else 60)
+    deferred.no_request = bool(getattr(exc, 'no_request', False))
+    deferred.primary_exhausted = bool(getattr(exc, 'primary_exhausted', False))
+    return deferred
+
+
+def _search_page_payload(response):
+    """Missing connection fields are failed reads, never evidence of exhaustion."""
+    payload = response.get('search') if isinstance(response, dict) else None
+    if (not isinstance(payload, dict)
+            or type(payload.get('repositoryCount')) is not int
+            or payload['repositoryCount'] < 0
+            or not isinstance(payload.get('nodes'), list)
+            or any(not isinstance(node, dict) or not isinstance(node.get('nameWithOwner'), str)
+                   or not node['nameWithOwner'] for node in payload['nodes'])
+            or not isinstance(payload.get('pageInfo'), dict)
+            or type(payload['pageInfo'].get('hasNextPage')) is not bool):
+        raise ValueError('GitHub GraphQL returned malformed repository search data')
+    return payload
+
+
+def _search_graphql(query, **variables):
+    """Retry an exhausted quota subject only when another subject is usable."""
+    limits = http_client._mining_limits()
+    floor = limits[0] if limits is not None else 0
+    switched = 0
+    while True:
+        try:
+            return graphql(query, **variables)
+        except urllib.error.HTTPError as exc:
+            headers = {str(k).lower(): str(v) for k, v in (exc.headers or {}).items()}
+            if (isinstance(exc, HostDeferred) or not getattr(exc, 'primary_exhausted', False)
+                    or headers.get('retry-after', '').strip()):
+                raise
+            quota = github_auth.mining_quota(quota_floor=floor)
+            if (not quota or not quota['ready_tokens']
+                    or switched >= max(0, quota['pool_size'] - 1)):
+                raise
+            # The HTTP layer has already recorded this subject's exhaustion;
+            # selecting again uses another subject, with identical page inputs.
+            switched += 1
+
+
 def _fetch_search_page(query_str, cursor, page_size, stop_flag, log_path):
-    """Fetch one GraphQL repository search page with 502/504/timeout page-size halving."""
+    """Fetch one search page; defer throttles and shrink only transient failures."""
     sizes = []
     cur = max(10, min(100, int(page_size)))
     while cur >= 10:
@@ -958,7 +1129,8 @@ def _fetch_search_page(query_str, cursor, page_size, stop_flag, log_path):
             attempts += 1
             checked_at = time.time()
             try:
-                resp = graphql(gql_query, q=query_str, first=sz, after=cursor)
+                resp = _search_graphql(gql_query, q=query_str, first=sz, after=cursor)
+                payload = _search_page_payload(resp)
                 if log_path is not None:
                     append_jsonl(log_path, dict(
                         at=time.time(), event='search_page', requested_size=page_size,
@@ -966,7 +1138,9 @@ def _fetch_search_page(query_str, cursor, page_size, stop_flag, log_path):
                         elapsed_s=round(time.monotonic() - page_started, 4),
                         attempt_elapsed_s=round(time.monotonic() - t0, 4),
                     ))
-                return (resp.get('search') or {}), checked_at, time.monotonic() - t0
+                return payload, checked_at, time.monotonic() - t0
+            except http_client.MiningStopped as exc:
+                raise KeyboardInterrupt('stopped') from exc
             except HostDeferred as exc:
                 if log_path is not None:
                     append_jsonl(log_path, dict(
@@ -976,8 +1150,30 @@ def _fetch_search_page(query_str, cursor, page_size, stop_flag, log_path):
                     ))
                 raise
             except Exception as exc:
+                deferred = _search_rate_deferred(exc)
+                if deferred is not None:
+                    if log_path is not None:
+                        append_jsonl(log_path, dict(
+                            at=time.time(), event='search_page_failed', page_size=sz,
+                            attempts=attempts, elapsed_s=round(time.monotonic() - page_started, 4),
+                            deferred=True, retry_after=deferred.retry_after,
+                        ))
+                    raise deferred from exc
                 last_exc = exc
-                if _is_retryable_size_error(exc) and idx + 1 < len(sizes):
+                retryable = (exc.code in (408, 500, 502, 503, 504)
+                             if isinstance(exc, urllib.error.HTTPError)
+                             else isinstance(exc, (OSError, ConnectionError, TimeoutError))
+                             or http_client.retry_delay(exc, 1) is not None)
+                if not retryable:
+                    if log_path is not None:
+                        append_jsonl(log_path, dict(
+                            at=time.time(), event='search_page_failed', page_size=sz,
+                            attempts=attempts, elapsed_s=round(time.monotonic() - page_started, 4),
+                            error=f'{type(exc).__name__}: {str(exc)[:200]}',
+                        ))
+                    raise
+                if (_is_retryable_size_error(exc)
+                        or isinstance(exc, urllib.error.HTTPError) and exc.code == 500) and idx + 1 < len(sizes):
                     if log_path is not None:
                         append_jsonl(log_path, dict(
                             at=time.time(), event='search_page_halve',
@@ -1014,8 +1210,8 @@ def evaluate_search_repo_node(r, *, min_size=500, checked_at=0.0):
     spdx = (r.get('licenseInfo') or {}).get('spdxId') or ''
     lic_name = (r.get('licenseInfo') or {}).get('name') or ''
     lang = (r.get('primaryLanguage') or {}).get('name') or ''
-    stars = r.get('stargazerCount') or 0
-    disk_kb = r.get('diskUsage')
+    stars = merged_count(r.get('stargazerCount'))
+    disk_kb = merged_count(r.get('diskUsage'))
     head_oid = ((r.get('defaultBranchRef') or {}).get('target') or {}).get('oid')
     rec = dict(
         input=canon, project=canon, repo_id=r.get('id'),
@@ -1055,9 +1251,125 @@ def evaluate_search_repo_node(r, *, min_size=500, checked_at=0.0):
     return rec, jsonl_rec, None
 
 
+_SEARCH_STOP_EVENT = None
+
+
+class _SearchStopEvent:
+    """A shared byte: a killed reader cannot strand a semaphore lock."""
+    def __init__(self, context):
+        self._flag = context.RawValue('b', 0)
+
+    def is_set(self):
+        return bool(self._flag.value)
+
+    def set(self):
+        self._flag.value = 1
+
+    def clear(self):
+        self._flag.value = 0
+
+
+class _SearchStopFlag:
+    """Read the parent's spawn-safe stop event through the existing flag API."""
+    def __getitem__(self, key):
+        if key != 'stop':
+            raise KeyError(key)
+        return _SEARCH_STOP_EVENT is not None and _SEARCH_STOP_EVENT.is_set()
+
+    def get(self, key, default=None):
+        return self[key] if key == 'stop' else default
+
+
+def _init_search_process(stop_event):
+    global _SEARCH_STOP_EVENT
+    _SEARCH_STOP_EVENT = stop_event
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+def _search_request_counts(before):
+    after = http_client.stats(local=True)
+    requests = max(0, after['graphql_requests'] - before['graphql_requests'])
+    priced = max(0, after['graphql_priced'] - before['graphql_priced'])
+    return dict(requests=requests,
+                points=max(0, after['graphql_cost'] - before['graphql_cost']),
+                unknown_requests=max(0, requests - priced))
+
+
+def _search_page_task(slice_obj, page_size, stop_flag, quota_floor):
+    """One page per reservation; no child writes logs, checkpoints or the DB."""
+    before = http_client.stats(local=True)
+    events = []
+    try:
+        with http_client.mining_graphql_limits(
+                quota_floor, stop_requested=lambda: stop_flag['stop']):
+            result = _run_search_slice_turn(slice_obj, page_size, 1, stop_flag, events)
+    except BaseException as exc:
+        exc.search_request_stats = _search_request_counts(before)
+        exc.search_events = events
+        raise
+    result['events'] = events
+    result['request_stats'] = _search_request_counts(before)
+    return result
+
+
+def _search_process_page(slice_obj, page_size, quota_floor):
+    """Exceptions crossing spawn contain only scalars, never HTTP file handles."""
+    try:
+        result = _search_page_task(slice_obj, page_size, _SearchStopFlag(), quota_floor)
+        deferred = result.pop('deferred_exc', None)
+        if deferred is not None:
+            result['deferred'] = dict(url=str(deferred.url), retry_after=float(deferred.retry_after),
+                                      until=time.time() + float(deferred.retry_after))
+        return result
+    except KeyboardInterrupt as exc:
+        return dict(stopped=True, request_stats=getattr(exc, 'search_request_stats', {}),
+                    events=getattr(exc, 'search_events', []))
+    except Exception as exc:
+        return dict(error=f'{type(exc).__name__}: {str(exc)[:300]}',
+                    request_stats=getattr(exc, 'search_request_stats', {}),
+                    events=getattr(exc, 'search_events', []))
+
+
+class SearchProcessPool:
+    """A lazy persistent spawn pool; only the coordinator owns business state."""
+    def __init__(self, workers, quota_floor=300):
+        if not 1 <= int(workers) <= 16:
+            raise ValueError('search processes must be in 1..16')
+        self.workers = int(workers)
+        self.quota_floor = quota_floor
+        self.context = multiprocessing.get_context('spawn')
+        self.stop_event = _SearchStopEvent(self.context)
+        self.executor = None
+
+    def submit(self, slice_obj, page_size):
+        if self.executor is None:
+            self.executor = ProcessPoolExecutor(
+                max_workers=self.workers, mp_context=self.context,
+                initializer=_init_search_process, initargs=(self.stop_event,))
+        return self.executor.submit(_search_process_page, slice_obj, page_size, self.quota_floor)
+
+    def pause(self):
+        self.stop_event.set()
+
+    def resume(self):
+        self.stop_event.clear()
+
+    def invalidate(self):
+        if self.executor is not None:
+            self.executor.shutdown(wait=True, cancel_futures=True)
+            self.executor = None
+
+    def close(self):
+        self.pause()
+        self.invalidate()
+
+
 def _run_search_slice_turn(slice_obj, page_size, max_pages, stop_flag, log_path):
     """Worker: fetch up to max_pages of one search slice, returning nodes + continuation slices."""
     cur = dict(slice_obj)
+    cursor_history = list(cur.get('cursor_history') or ())
+    if cur.get('cursor') is not None and cur['cursor'] not in cursor_history:
+        cursor_history.append(cur['cursor'])
     query_str = build_search_query(cur)
     nodes_with_ts = []
     pages = 0
@@ -1076,31 +1388,67 @@ def _run_search_slice_turn(slice_obj, page_size, max_pages, stop_flag, log_path)
                 nodes=nodes_with_ts, pages=pages, next_slices=[cur],
                 was_split=False, completed=False, deferred_exc=exc,
             )
+        except Exception as exc:
+            if not pages:
+                raise
+            # Direct callers can still request multi-page turns. Keep earlier
+            # successful pages and retry only the unchanged failing cursor.
+            return dict(nodes=nodes_with_ts, pages=pages, next_slices=[cur],
+                        was_split=False, completed=False, deferred_exc=None,
+                        error=f'{type(exc).__name__}: {str(exc)[:300]}')
         pages += 1
         raw_nodes = [n for n in (payload.get('nodes') or []) if isinstance(n, dict) and n.get('nameWithOwner')]
         for n in raw_nodes:
             nodes_with_ts.append((n, checked_at))
         repo_count = int(payload.get('repositoryCount') or 0)
+        page_info = payload.get('pageInfo') or {}
+        end_cursor = page_info.get('endCursor')
+        if not raw_nodes and page_info.get('hasNextPage'):
+            gap = dict(cur, repository_count=repo_count, returned_cursor=end_cursor,
+                       reason='search_empty_page', query=query_str)
+            return dict(nodes=nodes_with_ts, pages=pages, next_slices=[], was_split=False,
+                        completed=False, deferred_exc=None, uncovered=gap)
         # On page 1 of a slice with >950 matches, keep page 1 nodes and split into disjoint sub-slices.
         if cur.get('cursor') is None and repo_count > SEARCH_SPLIT_THRESHOLD:
-            subs = split_search_slice(cur)
+            subs = split_search_slice(cur, allow_time_split=repo_count > SEARCH_MAX_PER_SLICE,
+                                      observed_stars=max((merged_count(n.get('stargazerCount')) or 0
+                                                          for n in raw_nodes), default=None))
             if subs:
                 was_split = True
                 return dict(
                     nodes=nodes_with_ts, pages=pages, next_slices=subs,
                     was_split=True, completed=False, deferred_exc=None,
                 )
+            # At the smallest geometry 951..1000 remain fully pageable. Above
+            # 1000, retain useful pages, then record the original uncovered slice.
+        if ((raw_nodes and end_cursor in cursor_history)
+                or (page_info.get('hasNextPage') and not end_cursor)):
+            gap = dict(cur, repository_count=repo_count, returned_cursor=end_cursor,
+                       reason='search_cursor_stalled', query=query_str)
+            return dict(nodes=nodes_with_ts, pages=pages, next_slices=[], was_split=False,
+                        completed=False, deferred_exc=None, uncovered=gap)
         cur['fetched'] = int(cur.get('fetched') or 0) + len(raw_nodes)
-        page_info = payload.get('pageInfo') or {}
-        end_cursor = page_info.get('endCursor')
         has_next = bool(page_info.get('hasNextPage')) and bool(end_cursor)
         if not has_next or cur['fetched'] >= SEARCH_MAX_PER_SLICE or not raw_nodes:
+            if repo_count > SEARCH_MAX_PER_SLICE:
+                # Resume a legacy cursor against its unchanged query first. If it
+                # reaches the cap, its children can start with fresh cursors.
+                subs = split_search_slice(cur)
+                if subs:
+                    return dict(nodes=nodes_with_ts, pages=pages, next_slices=subs,
+                                was_split=True, completed=False, deferred_exc=None)
+                gap = dict(cur, cursor=end_cursor or cur.get('cursor'), repository_count=repo_count,
+                           reason='search_result_cap', query=query_str)
+                return dict(nodes=nodes_with_ts, pages=pages, next_slices=[], was_split=False,
+                            completed=False, deferred_exc=None, uncovered=gap)
             completed = True
             return dict(
                 nodes=nodes_with_ts, pages=pages, next_slices=[],
                 was_split=False, completed=True, deferred_exc=None,
             )
         cur['cursor'] = end_cursor
+        cursor_history.append(end_cursor)
+        cur['cursor_history'] = list(cursor_history)
 
     return dict(
         nodes=nodes_with_ts, pages=pages, next_slices=[cur],
@@ -1108,120 +1456,278 @@ def _run_search_slice_turn(slice_obj, page_size, max_pages, stop_flag, log_path)
     )
 
 
+def _merge_pending_registration(*groups):
+    """Keep each original unresolved repository once when a new page is saved."""
+    records = {}
+    for group in groups:
+        for record in group:
+            key = (record.get('_repository_id') or record.get('github_repo_id') or record.get('repo_id'),
+                   str(record.get('project') or '').lower())
+            records[key] = record
+    return sorted(records.values(), key=lambda row: (row.get('stars') is not None,
+                  row.get('stars') or 0, row.get('merged_prs') or 0), reverse=True)
+
+
+def _search_star_priority(sl):
+    """Compare actual star intervals across queues without changing queries/cursors."""
+    raw = (sl.get('stars') or SEARCH_TIERS[int(sl['tier'])][0]).removeprefix('stars:')
+    if raw.startswith('>='):
+        low, high = int(raw[2:]), float('inf')
+    elif '..' in raw:
+        low, high = map(int, raw.split('..'))
+    else:
+        low = high = int(raw)
+    # Old unsorted cursors finish unchanged after modern high-star supplementation.
+    return bool(sl.get('legacy')), -high, -low
+
+
 def search_repos_batch(state, state_path, screen_path, target_kept, page_size, screen_workers,
-                       known_seen, stop_flag, log_path, *, max_pages_per_turn=3, deferred_out=None):
-    """Run concurrent GraphQL permissive-license search turns until target_kept new repos are found."""
-    kept = []
-    excluded = Counter()
-    scanned_n = 0
-    pages_done = 0
-    skipped_known = 0
+                       known_seen, stop_flag, log_path, *, max_pages_per_turn=3, max_pages_per_batch=200,
+                       deferred_out=None, registered_projects=None, registered_ids=None, excluded_seen=None,
+                       process_pool=None, quota_floor=0):
+    """Dispatch bounded single pages; the parent alone commits cursors and screening.
+
+    A working copy keeps the last durable checkpoint intact on merge/write failure.
+    In-flight slices block promotion to a lower star band, including legacy queues.
+    """
+    original_state = state
+    state = deepcopy(state)
+    batch_seen = set()
+    batch_excluded = set()
+    kept, excluded = [], Counter()
+    scanned_n = pages_done = skipped_known = peak_inflight = 0
+    requests = points = unknown_requests = 0
+    known_facts, seen_in_batch = {}, set()
     deferred_exc = None
-    workers = max(1, int(screen_workers))
+    deferred_until = 0.0
+    workers = process_pool.workers if process_pool is not None else max(1, int(screen_workers))
     end_day = date.fromisoformat(state['end_day']) if state.get('end_day') else None
+    pending_futs = {}
+    reserved = set()
+    settled = set()
+    broken_pool = False
 
-    def _consume_turn(out, slice_in, turn):
-        nonlocal scanned_n, pages_done, skipped_known, deferred_exc
-        pages_done += turn['pages']
-        if turn['was_split']:
-            state['split_slices'] = int(state.get('split_slices') or 0) + 1
-        if turn['completed']:
-            state['completed_slices'] = int(state.get('completed_slices') or 0) + 1
-        if turn['next_slices']:
-            # Put unfinished/split slices back at front so depth-first progress finishes slices promptly.
-            state['pending'] = list(turn['next_slices']) + state['pending']
-        if turn.get('deferred_exc') is not None and deferred_exc is None:
-            deferred_exc = turn['deferred_exc']
+    def _restore(sl, *, after_peers=False):
+        key = 'priority_pending' if sl.get('priority') else 'pending'
+        queue = state.setdefault(key, [])
+        index = 0
+        if after_peers:
+            # A persistent ordinary page error must not starve independent slices
+            # when only one worker is configured. Keep its exact query/cursor
+            # behind its own band, ahead of any lower-star work.
+            index = max((i + 1 for i, other in enumerate(queue)
+                         if _search_star_priority(other) == _search_star_priority(sl)), default=0)
+        queue.insert(index, sl)
+        state['exhausted'] = False
 
-        _, min_size = SEARCH_TIERS[int(slice_in['tier'])]
-        for node, checked_at in turn['nodes']:
-            low = node['nameWithOwner'].lower()
-            if low in known_seen:
-                skipped_known += 1
-                continue
-            known_seen.add(low)
-            rec, jsonl_rec, excl_key = evaluate_search_repo_node(
-                node, min_size=min_size, checked_at=checked_at,
-            )
-            out.write(json.dumps(jsonl_rec, ensure_ascii=False) + '\n')
-            scanned_n += 1
-            if excl_key is None:
-                kept.append(rec)
-            else:
-                excluded[excl_key] += 1
-        out.flush()
+    def _identity(sl):
+        return build_search_query(sl), sl.get('cursor')
 
     def _pop_next_slice():
-        _advance_search_tiers_if_needed(state, end_day=end_day)
-        if not state['pending']:
-            return None
-        return state['pending'].pop(0)
+        # Never advance a band whose final slice is currently in flight.
+        if not state.get('pending') and not pending_futs:
+            _advance_search_tiers_if_needed(state, end_day=end_day)
+        while True:
+            choices = [(_search_star_priority(sl), key, i, sl)
+                       for key in ('pending', 'priority_pending')
+                       for i, sl in enumerate(state.get(key) or ())]
+            if not choices:
+                return None
+            # Stable ties retain historical work before new-day supplementation.
+            band, key, index, sl = min(choices, key=lambda item: item[0])
+            if pending_futs and any(_search_star_priority(other) != band
+                                    for other in pending_futs.values()):
+                return None
+            state[key].pop(index)
+            if _identity(sl) in reserved or _identity(sl) in settled:
+                # Its existing owner will commit or requeue it exactly once.
+                continue
+            return sl
 
-    with screen_path.open('a', encoding='utf-8') as out:
-        if workers <= 1:
-            while len(kept) < target_kept and deferred_exc is None and not stop_flag['stop']:
-                sl = _pop_next_slice()
-                if sl is None:
-                    break
-                try:
-                    turn = _run_search_slice_turn(sl, page_size, max_pages_per_turn, stop_flag, log_path)
-                except KeyboardInterrupt:
-                    state['pending'].insert(0, sl)
-                    break
-                except Exception as exc:
-                    append_jsonl(log_path, dict(at=time.time(), event='search_slice_error',
-                                                slice=sl, error=f'{type(exc).__name__}: {str(exc)[:300]}'))
-                    state['pending'].append(sl)
-                    continue
-                _consume_turn(out, sl, turn)
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                pending_futs = {}
-                for _ in range(workers):
-                    if stop_flag['stop'] or len(kept) >= target_kept:
-                        break
+    def _count_stats(data):
+        nonlocal requests, points, unknown_requests
+        requests += int(data.get('requests', 0))
+        points += int(data.get('points', 0))
+        unknown_requests += int(data.get('unknown_requests', 0))
+
+    def _defer(exc, until=None):
+        nonlocal deferred_exc, deferred_until
+        if isinstance(exc, HostDeferred):
+            until = until or time.time() + float(exc.retry_after)
+            if until >= deferred_until:
+                deferred_until = until
+                deferred_exc = HostDeferred(str(exc.url), max(0, until - time.time()))
+        elif deferred_exc is None:
+            deferred_exc = exc
+        if process_pool is not None:
+            process_pool.pause()
+
+    def _consume_turn(out, sl, turn):
+        nonlocal scanned_n, pages_done, skipped_known
+        # Evaluate and write before moving the cursor. Any failure requeues this page.
+        records, additions, exclusions, identities, facts = [], [], [], [], {}
+        local_skipped = 0
+        _, min_size = SEARCH_TIERS[int(sl['tier'])]
+        for node, checked_at in turn['nodes']:
+            low = node['nameWithOwner'].lower()
+            repo_id = node.get('id')
+            identity = repo_id or low
+            if identity in seen_in_batch or identity in identities:
+                local_skipped += 1
+                continue
+            identities.append(identity)
+            if low in (registered_projects or ()) or (repo_id and repo_id in (registered_ids or ())):
+                local_skipped += 1
+                _, logged, _ = evaluate_search_repo_node(node, checked_at=checked_at)
+                logged['verdict'] = 'known'
+                records.append(logged)
+                facts[identity] = logged
+                continue
+            if low in known_seen or low in batch_seen:
+                local_skipped += 1
+                continue
+            rec, logged, excl_key = evaluate_search_repo_node(node, min_size=min_size, checked_at=checked_at)
+            records.append(logged)
+            if excl_key is None:
+                additions.append((low, rec))
+            else:
+                exclusions.append((low, excl_key))
+        if turn.get('uncovered'):
+            append_jsonl(log_path, dict(at=time.time(), event='search_uncovered_slice', slice=turn['uncovered']))
+        out.write(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in records))
+        out.flush()
+        pages_done += turn['pages']
+        state['split_slices'] = int(state.get('split_slices') or 0) + int(turn['was_split'])
+        state['completed_slices'] = int(state.get('completed_slices') or 0) + int(turn['completed'])
+        if turn.get('uncovered'):
+            state.setdefault('uncovered_slices', []).append(turn['uncovered'])
+        key = 'priority_pending' if sl.get('priority') else 'pending'
+        state[key] = list(turn['next_slices']) + state.get(key, [])
+        skipped_known += local_skipped
+        scanned_n += len(additions) + len(exclusions)
+        seen_in_batch.update(identities)
+        known_facts.update(facts)
+        kept.extend(rec for _, rec in additions)
+        batch_seen.update(low for low, _ in additions + exclusions)
+        for low, reason in exclusions:
+            excluded[reason] += 1
+            batch_excluded.add(low)
+        deferred = turn.get('deferred_exc')
+        if deferred is not None:
+            _defer(deferred)
+        if turn.get('deferred'):
+            data = turn['deferred']
+            _defer(HostDeferred(data['url'], data['retry_after']), data.get('until'))
+
+    owned_executor = ThreadPoolExecutor(max_workers=workers) if process_pool is None and workers > 1 else None
+    if process_pool is not None and not stop_flag['stop']:
+        process_pool.resume()
+    try:
+        with screen_path.open('a', encoding='utf-8') as out:
+            while True:
+                while (not stop_flag['stop'] and deferred_exc is None and len(kept) < target_kept
+                       and pages_done + len(pending_futs) < max_pages_per_batch
+                       and len(pending_futs) < workers):
                     sl = _pop_next_slice()
                     if sl is None:
                         break
-                    pending_futs[pool.submit(
-                        _run_search_slice_turn, sl, page_size, max_pages_per_turn, stop_flag, log_path,
-                    )] = sl
-                while pending_futs:
-                    fut = next(as_completed(list(pending_futs)))
+                    try:
+                        if process_pool is not None:
+                            fut = process_pool.submit(sl, page_size)
+                        elif owned_executor is not None:
+                            fut = owned_executor.submit(_search_page_task, sl, page_size, stop_flag, quota_floor)
+                        else:
+                            from concurrent.futures import Future
+                            fut = Future()
+                            try:
+                                fut.set_result(_search_page_task(sl, page_size, stop_flag, quota_floor))
+                            except BaseException as exc:
+                                fut.set_exception(exc)
+                        pending_futs[fut] = sl
+                        reserved.add(_identity(sl))
+                        peak_inflight = max(peak_inflight, len(pending_futs))
+                    except Exception as exc:
+                        _restore(sl)
+                        broken_pool = isinstance(exc, BrokenProcessPool)
+                        _defer(exc)
+                        break
+                if not pending_futs:
+                    break
+                if stop_flag['stop'] and process_pool is not None:
+                    process_pool.pause()
+                done, _ = wait(pending_futs, timeout=0.1, return_when=FIRST_COMPLETED)
+                # Harvest all already finished pages before dispatching anything else.
+                for fut in done:
                     sl = pending_futs.pop(fut)
+                    reserved.discard(_identity(sl))
                     try:
                         turn = fut.result()
-                    except KeyboardInterrupt:
-                        state['pending'].insert(0, sl)
-                        continue
+                        _count_stats(turn.get('request_stats', {}))
+                        for event in turn.get('events', ()):
+                            append_jsonl(log_path, event)
+                        if turn.get('stopped'):
+                            _restore(sl)
+                            continue
+                        if turn.get('error') and 'nodes' not in turn:
+                            raise RuntimeError(turn['error'])
+                        _consume_turn(out, sl, turn)
+                        settled.add(_identity(sl))
+                        if turn.get('error'):
+                            _defer(RuntimeError(turn['error']))
+                    except KeyboardInterrupt as exc:
+                        _count_stats(getattr(exc, 'search_request_stats', {}))
+                        for event in getattr(exc, 'search_events', ()):
+                            append_jsonl(log_path, event)
+                        _restore(sl)
+                        if not stop_flag['stop']:
+                            _defer(RuntimeError('search page stopped'))
                     except Exception as exc:
+                        _count_stats(getattr(exc, 'search_request_stats', {}))
+                        for event in getattr(exc, 'search_events', ()):
+                            append_jsonl(log_path, event)
+                        _restore(sl, after_peers=not isinstance(exc, (BrokenProcessPool, HostDeferred))
+                                 and not stop_flag['stop'])
+                        broken_pool = broken_pool or isinstance(exc, BrokenProcessPool)
+                        _defer(exc)
                         append_jsonl(log_path, dict(at=time.time(), event='search_slice_error',
-                                                    slice=sl, error=f'{type(exc).__name__}: {str(exc)[:300]}'))
-                        state['pending'].append(sl)
-                        continue
-                    _consume_turn(out, sl, turn)
-                    if deferred_exc is None and not stop_flag['stop'] and len(kept) < target_kept:
-                        nxt = _pop_next_slice()
-                        if nxt is not None:
-                            pending_futs[pool.submit(
-                                _run_search_slice_turn, nxt, page_size, max_pages_per_turn, stop_flag, log_path,
-                            )] = nxt
+                            slice=sl, error=f'{type(exc).__name__}: {str(exc)[:300]}'))
+    finally:
+        # On parent merge/log failure, drain and leave the old durable checkpoint intact.
+        if pending_futs and process_pool is not None:
+            process_pool.pause()
+        if pending_futs:
+            wait(pending_futs)
+        if owned_executor is not None:
+            owned_executor.shutdown(wait=True, cancel_futures=True)
+        if broken_pool and process_pool is not None:
+            process_pool.invalidate()
 
     _advance_search_tiers_if_needed(state, end_day=end_day)
+    kept.sort(key=lambda row: (row.get('stars') is not None, row.get('stars') or 0,
+                              row.get('merged_prs') is not None, row.get('merged_prs') or 0), reverse=True)
+    state['pending_registration'] = _merge_pending_registration(state.get('pending_registration') or [], kept)
+    state['pending_facts'] = _merge_pending_registration(state.get('pending_facts') or [], known_facts.values())
     save_repo_search_state(state_path, state)
+    original_state.clear()
+    original_state.update(state)
+    known_seen.update(batch_seen)
+    if excluded_seen is not None:
+        excluded_seen.update(batch_excluded)
     if deferred_exc is not None:
         if deferred_out is not None:
             deferred_out['exc'] = deferred_exc
         else:
             raise deferred_exc
-    stats = dict(
-        pages=pages_done,
-        skipped_known=skipped_known,
-        tier=int(state.get('tier_idx', 0)),
-        pending_slices=len(state.get('pending') or ()),
-        completed_slices=int(state.get('completed_slices', 0)),
-        exhausted=bool(state.get('exhausted', False)),
-    )
+    progress = search_progress(state)
+    stats = dict(pages=pages_done, requests=requests, points=points, unknown_requests=unknown_requests,
+        workers=workers, process_workers=workers if process_pool is not None else 0, peak_inflight=peak_inflight,
+        skipped_known=skipped_known, tier=int(state.get('tier_idx', 0)),
+        pending_slices=progress['search_pending_slices'],
+        uncovered_slices=len(state.get('uncovered_slices') or ()),
+        coverage_complete=progress['search_coverage_complete'],
+        priority_pending_slices=len(state.get('priority_pending') or ()),
+        star_bands=state.get('star_bands') or [tier[0] for tier in SEARCH_TIERS],
+        completed_slices=int(state.get('completed_slices', 0)), exhausted=bool(state.get('exhausted', False)))
     return kept, excluded, scanned_n, stats
 
 
@@ -1261,11 +1767,12 @@ def _registered_sources_for_rows(store, rows):
     return sources
 
 
-def register_screened_repos(work_dir, kept, shard_ids, pr_map, log_path):
+def register_screened_repos(work_dir, kept, shard_ids, pr_map, log_path, *, remaining_out=None):
     """Register single-pass screened compliant repos directly into MySQL without re-querying GitHub."""
     if not kept:
         return 0, 0
     unique_rows = {}
+    errors = {}
     for rec in kept:
         try:
             inv = rec.get('_repo_inventory') or {}
@@ -1285,10 +1792,14 @@ def register_screened_repos(work_dir, kept, shard_ids, pr_map, log_path):
                     repo_id and first.get('_repository_id') and first['_repository_id'] != repo_id):
                 raise ValueError('Conflicting canonical repository in single-pass batch')
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            errors[str(rec.get('project') or '').lower()] = str(exc)[:300]
             append_jsonl(log_path, dict(at=time.time(), event='register_screened_skip',
                                         project=rec.get('project'), error=str(exc)[:300]))
     rows = list(unique_rows.values())
     if not rows:
+        if remaining_out is not None:
+            remaining_out.extend(dict(rec, _registration_error=errors.get(
+                str(rec.get('project') or '').lower(), 'No valid repository registration payload')) for rec in kept)
         return 0, 0
 
     registered_repos = 0
@@ -1297,10 +1808,15 @@ def register_screened_repos(work_dir, kept, shard_ids, pr_map, log_path):
         ids, failed = register_rows(s, rows, shard_ids=shard_ids)
         if failed:
             for idx, err in failed.items():
+                errors[rows[idx]['project'].lower()] = str(err)[:300]
                 append_jsonl(log_path, dict(at=time.time(), event='register_screened_failed',
                                             project=rows[idx]['project'], error=str(err)[:300]))
         ok_rows = [row for i, row in enumerate(rows) if i not in failed and ids[i]]
         registered_repos = len(ok_rows)
+        if remaining_out is not None:
+            successful = {row['project'].lower() for row in ok_rows}
+            remaining_out.extend(dict(rec, _registration_error=errors.get(rec['project'].lower(),
+                'Registration returned no candidate ID')) for rec in kept if rec['project'].lower() not in successful)
         # Ensure github_repo_id is populated on data_source_registry for every registered row (single batch lookup).
         if ok_rows:
             sources = _registered_sources_for_rows(s, ok_rows)
@@ -1726,7 +2242,7 @@ def stop_daemon(work_dir):
         pid_path.unlink(missing_ok=True)
         print(json.dumps(dict(stopped=True, pid=pid, note='already_exited')))
         return 0
-    for _ in range(90):
+    for _ in range(150):
         time.sleep(0.5)
         try:
             os.kill(pid, 0)
@@ -1738,6 +2254,10 @@ def stop_daemon(work_dir):
     return 1
 
 
+from datacollect.repo_policy import grouped_command
+
+
+@grouped_command
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--work-dir', type=Path, default=ROOT / 'work' / 'mining')
@@ -1748,8 +2268,8 @@ def main(argv=None):
                         help='Also roll GH Archive every N cycles (0 = only when queue < batch-screen)')
     parser.add_argument('--prefetch-low-water', type=int, default=15000,
                         help='Trigger async background GH Archive refill when Track 2a queue drops below this count (0 disables async prefetch)')
-    parser.add_argument('--repo-source', choices=('gharchive', 'search'), default='gharchive',
-                        help='Track 2a repo discovery source: gharchive (default) or GraphQL permissive-license search')
+    parser.add_argument('--repo-source', choices=('gharchive', 'search'), default='search',
+                        help='Repository discovery: high-star-first GraphQL search (default) or explicit GH Archive hints')
     parser.add_argument('--search-page-size', type=int, default=50,
                         help='Repositories per GraphQL search page in --repo-source search mode (10..100, default 50)')
     parser.add_argument('--search-batch-kept', type=int, default=2000,
@@ -1761,6 +2281,8 @@ def main(argv=None):
     parser.add_argument('--pr-pages', type=int, default=4, help='Legacy option, accepted; this miner does not expand PRs')
     parser.add_argument('--pr-workers', type=int, default=1, help='Legacy option, accepted; this miner does not expand PRs')
     parser.add_argument('--screen-workers', type=int, default=2, help='Concurrent GraphQL worker threads for Track 2a repo screening (default 2)')
+    parser.add_argument('--search-processes', type=int, default=0,
+                        help='Search-page child processes (1..16); 0 retains --screen-workers threads')
     parser.add_argument('--interval', type=float, default=0.2, help='Serial GraphQL interval seconds')
     parser.add_argument('--quota-floor', type=int, default=300, help='Pause GraphQL when remaining points drop below this')
     parser.add_argument('--target-repos', type=int, default=0,
@@ -1795,6 +2317,12 @@ def main(argv=None):
         parser.error('--target-repos must be >= 0')
     if args.gharchive_workers < 1:
         parser.error('--gharchive-workers must be >= 1')
+    if not 0 <= args.search_processes <= 16:
+        parser.error('--search-processes must be between 0 and 16')
+    if args.search_processes and args.repo_source != 'search':
+        parser.error('--search-processes requires --repo-source search')
+    if args.quota_floor < 0:
+        parser.error('--quota-floor must be >= 0')
     if args.screen_workers < 1:
         parser.error('--screen-workers must be >= 1')
     if args.gharchive_chunk_days < 1:
@@ -1805,7 +2333,8 @@ def main(argv=None):
         parser.error('--search-batch-kept must be >= 1')
     shard_ids = parse_shard_ids(args.shard_ids)
     os.environ['DATACOLLECT_SHARD_IDS'] = ','.join(str(x) for x in shard_ids)
-    os.environ.setdefault('DATACOLLECT_HTTP_PACE_DIR', str(work_dir / 'pace'))
+    if not os.environ.get('DATACOLLECT_HTTP_PACE_DIR', '').strip():
+        os.environ['DATACOLLECT_HTTP_PACE_DIR'] = str(work_dir / 'pace')
     Path(os.environ['DATACOLLECT_HTTP_PACE_DIR']).mkdir(parents=True, exist_ok=True)
 
     lock_path = work_dir / 'daemon.lock'
@@ -1825,6 +2354,8 @@ def main(argv=None):
     search_state_path = work_dir / 'daemon-repo-search.state.json'
 
     stop_flag = {'stop': False}
+    search_pool = (SearchProcessPool(args.search_processes, args.quota_floor)
+                   if args.search_processes else None)
 
     def _on_signal(signum, _frame):
         stop_flag['stop'] = True
@@ -1849,6 +2380,8 @@ def main(argv=None):
     cycle = 0
     prefetcher = AsyncGhArchivePrefetcher()
     mode_name = 'repo_only'
+    search_state = None
+    registered_ids = set()
 
     def write_status(phase, extra=None):
         payload = dict(
@@ -1860,16 +2393,20 @@ def main(argv=None):
             updated_at=time.time(),
             cycles=cycle,
             totals=dict(totals),
+            pending_registration=len((search_state or {}).get('pending_registration') or []),
         )
         if args.target_repos > 0:
             payload['target_repos'] = args.target_repos
         if extra:
             payload.update(extra)
+        if search_state is not None:
+            payload.update(search_progress(search_state))
         atomic_write_json(status_path, payload)
 
     try:
         screened = load_screened(screen_path)
-        all_reg, verified_with_gid, src_n, _ = load_registered()
+        search_screened = load_screened(screen_path, verdicts={'exclude'}, ignore_low_volume=True)
+        all_reg, verified_with_gid, src_n, _ = load_registered(registered_ids=registered_ids)
         seed_initial_queue(work_dir, queue_path, screened, all_reg)
         search_state = (load_repo_search_state(search_state_path)
                         if args.repo_source == 'search' else None)
@@ -1881,14 +2418,35 @@ def main(argv=None):
                                     pid=os.getpid(), shard_ids=list(shard_ids),
                                     db_repos=src_n, screened=len(screened)))
 
-        # Historical screening failures and missing identities are retained;
-        # restarting ordinary mining never reopens or rescans old work.
+        # Historical exclusions remain screened. A keep is not proof of DB registration:
+        # after an interrupted page, re-encountered unregistered keeps must still register.
         while not stop_flag['stop']:
             cycle += 1
             cycle_t0 = time.monotonic()
             try:
-                all_reg, verified_with_gid, src_n, _ = load_registered(include_alias=False)
+                all_reg, verified_with_gid, src_n, _ = load_registered(
+                    include_alias=False, registered_ids=registered_ids)
                 verified_count = _verified_repo_count(verified_with_gid)
+                pending_facts = (search_state or {}).get('pending_facts') or []
+                if pending_facts:
+                    with closing(Store()) as store:
+                        save_repo_volumes(store, pending_facts, _registered_sources_for_rows(store, pending_facts))
+                    search_state['pending_facts'] = []
+                    save_repo_search_state(search_state_path, search_state)
+                pending_registration = (search_state or {}).get('pending_registration') or []
+                if pending_registration:
+                    remaining = []
+                    registered, _ = register_screened_repos(
+                        work_dir, pending_registration, shard_ids, {}, log_path, remaining_out=remaining)
+                    search_state['pending_registration'] = remaining
+                    totals['registered_repos'] += registered
+                    save_repo_search_state(search_state_path, search_state)
+                    if remaining:
+                        append_jsonl(log_path, dict(at=time.time(), event='registration_pending',
+                            count=len(remaining), projects=[rec['project'] for rec in remaining]))
+                    all_reg, verified_with_gid, src_n, _ = load_registered(
+                        include_alias=False, registered_ids=registered_ids)
+                    verified_count = _verified_repo_count(verified_with_gid)
                 if select_mining_phase(verified_count, args.target_repos) == 'repo_target_reached':
                     stop_reason = 'repo_target_reached'
                     append_jsonl(log_path, dict(at=time.time(), event=stop_reason,
@@ -1898,18 +2456,26 @@ def main(argv=None):
 
                 if 'react/react' in verified_with_gid:
                     verified_with_gid.add('facebook/react')
+                if args.repo_source == 'search' and search_state is not None and search_state.get('exhausted'):
+                    pending = search_state.get('pending_registration') or []
+                    stop_reason = 'search_exhausted_with_pending_registration' if pending else 'search_exhausted'
+                    if search_state.get('uncovered_slices'):
+                        stop_reason = 'search_exhausted_with_uncovered_slices' + ('_and_pending_registration' if pending else '')
+                    append_jsonl(log_path, dict(at=time.time(), event=stop_reason,
+                        pending_registration=len(pending), **search_progress(search_state)))
+                    break
                 # Track 2a Option B: Direct GraphQL permissive-license adaptive-slice search (zero GH Archive wait)
                 if (args.repo_source == 'search'
                         and search_state is not None
                         and not search_state.get('exhausted')
                         and not stop_flag['stop']):
-                    rl = graphql_quota(stop_flag, log_path)
-                    if rl and rl['remaining'] < args.quota_floor:
-                        wait_s = max(30, rl['reset'] - time.time() + 15)
+                    rl = graphql_quota(stop_flag, log_path, quota_floor=args.quota_floor)
+                    if rl and (rl.get('ready_tokens') == 0 or (rl.get('remaining') is not None
+                              and rl['remaining'] <= args.quota_floor)):
+                        wait_s = max(30, float(rl.get('reset') or (time.time() + 45)) - time.time() + 15)
                         write_status('quota_cooldown', dict(
                             graphql_quota=rl, sleep_s=round(wait_s, 1),
                             repo_source='search', search_tier=search_state.get('tier_idx', 0),
-                            search_pending_slices=len(search_state.get('pending') or ()),
                             db_repos=src_n, verified_with_gid=verified_count,
                         ))
                         append_jsonl(log_path, dict(
@@ -1922,25 +2488,38 @@ def main(argv=None):
                     write_status('searching_repos', dict(
                         repo_source='search',
                         search_tier=search_state.get('tier_idx', 0),
-                        search_pending_slices=len(search_state.get('pending') or ()),
                         search_page_size=args.search_page_size,
                         search_batch_kept=args.search_batch_kept,
                         screen_workers=args.screen_workers,
+                        search_processes=args.search_processes,
                         db_repos=src_n, verified_with_gid=verified_count,
                         graphql_remaining=rl['remaining'] if rl else None,
                     ))
-                    known_seen = screened | all_reg
+                    retried_pending = list(search_state.get('pending_registration') or [])
+                    known_seen = search_screened | all_reg | {rec['project'].lower() for rec in retried_pending}
                     deferred_out = {}
                     kept, excluded, screened_n, search_stats = search_repos_batch(
                         search_state, search_state_path, screen_path,
                         args.search_batch_kept, args.search_page_size, args.screen_workers,
                         known_seen, stop_flag, log_path, deferred_out=deferred_out,
+                        registered_projects=all_reg, registered_ids=registered_ids,
+                        excluded_seen=search_screened, process_pool=search_pool, quota_floor=args.quota_floor,
                     )
-                    screened.update(known_seen - all_reg)
+                    screened.update(search_screened)
                     totals['screened'] += screened_n
                     totals['kept_compliant'] += len(kept)
                     totals['search_pages'] += search_stats['pages']
+                    totals['search_requests'] += search_stats.get('requests', 0)
+                    totals['search_points'] += search_stats.get('points', 0)
+                    totals['search_unknown_requests'] += search_stats.get('unknown_requests', 0)
                     totals['search_skipped_known'] += search_stats['skipped_known']
+                    if search_state.get('pending_facts'):
+                        with closing(Store()) as store:
+                            facts = search_state['pending_facts']
+                            save_repo_volumes(store, facts, _registered_sources_for_rows(store, facts))
+                        search_state['pending_facts'] = []
+                        save_repo_search_state(search_state_path, search_state)
+
 
                     reg_repos, reg_prs = 0, 0
                     if kept and not stop_flag['stop']:
@@ -1950,11 +2529,14 @@ def main(argv=None):
                             search_pending_slices=search_stats['pending_slices'],
                             db_repos=src_n, verified_with_gid=verified_count,
                         ))
+                        remaining = []
                         reg_repos, reg_prs = register_screened_repos(
-                            work_dir, kept, shard_ids, {}, log_path,
+                            work_dir, kept, shard_ids, {}, log_path, remaining_out=remaining,
                         )
                         totals['registered_repos'] += reg_repos
                         totals['registered_new_repo_prs'] += reg_prs
+                        search_state['pending_registration'] = _merge_pending_registration(retried_pending, remaining)
+                        save_repo_search_state(search_state_path, search_state)
 
                     _, _, src_n_after, cands_after = load_registered()
                     cycle_elapsed = round(time.monotonic() - cycle_t0, 2)
@@ -1965,6 +2547,11 @@ def main(argv=None):
                         screened=screened_n, kept=len(kept),
                         registered_repos=reg_repos, registered_prs=reg_prs,
                         search_pages=search_stats['pages'],
+                        search_requests=search_stats.get('requests', 0),
+                        search_points=search_stats.get('points', 0),
+                        search_unknown_requests=search_stats.get('unknown_requests', 0),
+                        search_processes=args.search_processes,
+                        search_peak_inflight=search_stats.get('peak_inflight', 0),
                         search_skipped_known=search_stats['skipped_known'],
                         search_tier=search_stats['tier'],
                         search_pending_slices=search_stats['pending_slices'],
@@ -2068,9 +2655,10 @@ def main(argv=None):
                     break
 
                 # Step 2: Check GitHub GraphQL quota before GraphQL work
-                rl = graphql_quota(stop_flag, log_path)
-                if rl and rl['remaining'] < args.quota_floor:
-                    wait_s = max(30, rl['reset'] - time.time() + 15)
+                rl = graphql_quota(stop_flag, log_path, quota_floor=args.quota_floor, probe_single=True)
+                if rl and (rl.get('ready_tokens') == 0 or (rl.get('remaining') is not None
+                           and rl['remaining'] <= args.quota_floor)):
+                    wait_s = max(30, float(rl.get('reset') or (time.time() + 45)) - time.time() + 15)
                     write_status('quota_cooldown', dict(graphql_quota=rl, sleep_s=round(wait_s, 1),
                                                         queue_remaining=len(queue), db_repos=src_n))
                     append_jsonl(log_path, dict(at=time.time(), event='quota_cooldown',
@@ -2158,6 +2746,8 @@ def main(argv=None):
                 sleep_interruptible(30.0, stop_flag)
     finally:
         stop_flag['stop'] = True
+        if search_pool is not None:
+            search_pool.close()
         prefetcher.join(timeout=30.0)
         write_status('stopped', dict(stop_reason=stop_reason))
         append_jsonl(log_path, dict(at=time.time(), event='stopped', pid=os.getpid(), totals=dict(totals)))

@@ -229,7 +229,7 @@ class RepositoryClaimTests(unittest.TestCase):
         self.assertTrue(all(r['status'] == 'passed' for r in self.a.items(ids[:20])))
         self.assertTrue(all(r['status'] == 'queued' for r in self.a.items(ids[20:30])))
 
-    def test_twenty_zero_length_trials_rotate_without_drop_or_starvation(self):
+    def test_twenty_legacy_trials_do_not_replace_five_native_pages_or_drop_candidates(self):
         ids = self.prs('org/zero-length', count=25)
         other = self.prs('org/other-source', count=1)[0]
         sid = self.a.items([ids[0]])[0]['source_id']
@@ -246,14 +246,24 @@ class RepositoryClaimTests(unittest.TestCase):
             self.assertEqual(self.a._source_pr_yield(sid), (20, 0))
             ready = self.a.query('SELECT queue_ready_at<=NOW(6) AS due FROM data_source_registry WHERE source_id=%s', (sid,))[0]
             self.assertTrue(ready['due'])
-            self.assertEqual(self.a.claim_batch(None, 'worker')[0]['item_id'], other)
             self.assertTrue(all(row['status'] == 'queued' for row in self.a.items(ids[20:])))
             resumed = self.a.claim_batch(None, 'worker')[0]
             self.assertEqual(resumed['item_id'], ids[20])
             self.a.finish(resumed, 'rejected', 'long but failed machine screen',
                           processing_note=json.dumps({'screened_out': {'token_count': 32000}}))
             self.assertEqual(self.a._source_pr_yield(sid), (20, 1))
-            self.assertEqual(self.a.claim_batch(None, 'worker')[0]['item_id'], ids[21])
+            next_row = self.a.claim_batch(None, 'worker')[0]
+            self.assertEqual(next_row['item_id'], ids[21])
+            self.a.finish(next_row, 'rejected', 'fixture')
+            for expected in ids[22:]:
+                row = self.a.claim_batch(None, 'worker')[0]
+                self.assertEqual(row['item_id'], expected)
+                self.a.finish(row, 'rejected', 'fixture')
+            self.assertEqual(self.a.claim_batch(None, 'worker')[0]['item_id'], other)
+            meta = json.loads(self.a.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s',
+                                          (sid,))[0]['repo_meta'])
+            self.assertEqual(meta['pr_schedule']['pages'], 1)
+            self.assertEqual(meta['pr_schedule']['state'], 'validation')
 
     def test_explicit_zero_yield_hundred_is_not_delayed_by_source_feedback(self):
         ids = self.prs('org/zero-yield', count=100)

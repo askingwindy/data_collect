@@ -23,10 +23,15 @@ from datacollect.store import ROOT, WORK, Store
 from datacollect.text import CounterTokens
 from datacollect.worker import stop_on_signal
 from scripts import discover_github
+from datacollect.repo_policy import grouped
 
 
 def _apply_defaults(args):
     os.environ.setdefault('DATACOLLECT_MODE', 'dev')
+    os.environ.setdefault('DATACOLLECT_GROUPED', '1')
+    from datacollect.repo_policy import merged_before
+    if grouped() and args is not None and args.line != 'repo' and not getattr(args, 'status', False) and not getattr(args, 'stop', False):
+        merged_before()
     if getattr(args, 'line', None) is not None:
         os.environ['DATACOLLECT_COLLECT_KIND'] = args.line
     if os.getenv('DATACOLLECT_MODE') == 'dev':
@@ -172,7 +177,8 @@ def _discover_one(args, work: Path, stop=None) -> dict:
         return dict(registered=len(set(ids)), errors=errors, rc=int(bool(errors)))
     if not has_source:
         return dict(skipped=True, rc=0)
-    argv = ['--line', args.line, '--register']
+    discovery_line = 'repo' if grouped() else args.line
+    argv = ['--line', discovery_line, '--register']
     for p in args.project:
         argv += ['--project', p]
     for pf in args.projects_file:
@@ -189,12 +195,12 @@ def _discover_one(args, work: Path, stop=None) -> dict:
         argv += ['--pages', str(args.pages)]
     if args.newest_first:
         argv.append('--newest-first')
-    if args.prioritize:
+    if args.prioritize and not grouped():
         argv.append('--prioritize')
-    if args.fill_sizes:
+    if args.fill_sizes and not grouped():
         argv.append('--fill-sizes')
-    state_path = Path(args.state) if args.state else (work / f'inventory-{args.line}-state.json')
-    if args.pr_per_project and args.line == 'pr':
+    state_path = Path(args.state) if args.state else (work / f'inventory-{discovery_line}-state.json')
+    if args.pr_per_project and args.line == 'pr' and not grouped():
         argv += ['--pr-per-project', str(args.pr_per_project)]
         if args.pr_trial_page and args.pr_trial_page > 1:
             argv += ['--pr-trial-page', str(args.pr_trial_page)]
@@ -202,7 +208,18 @@ def _discover_one(args, work: Path, stop=None) -> dict:
     if state_path:
         argv += ['--state', str(state_path)]
     rc = discover_github.main(argv, stop=stop)
-    return dict(rc=rc, state=str(state_path) if state_path else None)
+    discovered = []
+    if state_path and state_path.is_file():
+        saved = json.loads(state_path.read_text())
+        requested = list(args.project)
+        for path in args.projects_file:
+            requested.extend(discover_github.projects(Path(path), {}))
+        records, _ = discover_github.load_catalogs(args.catalog)
+        requested.extend(row['project'] for row in records)
+        requested = {name.lower() for name in requested}
+        discovered = [entry['project'] for name, entry in saved.get('progress', {}).items()
+                      if name.lower() in requested and entry.get('project')]
+    return dict(rc=rc, state=str(state_path) if state_path else None, projects=sorted(set(discovered)))
 
 
 def _run_discovery(args, work: Path, stop=None) -> dict:
@@ -256,8 +273,18 @@ def _export_and_verify(store: Store, args, counter, work: Path) -> dict:
     else:
         ids = [r['item_id'] for r in store.query(
             "SELECT winner_item_id AS item_id FROM data_text "
-            "WHERE content_status='selected' AND batch_id IS NULL ORDER BY text_id"
+            "WHERE content_status='selected' AND batch_id IS NULL" +
+            (' AND source_id IN %s' if store.__dict__.get('_collection_source_ids') is not None else '') +
+            ' ORDER BY text_id',
+            ((tuple(store._collection_source_ids) or (-1,),) if store.__dict__.get('_collection_source_ids') is not None else ())
         )]
+        if grouped() and ids:
+            sources = store.query('SELECT DISTINCT source_id FROM data_candidate WHERE item_id IN %s', (tuple(ids),))
+            ids = []
+            for source in sources:
+                state = store.repo_group_state(source['source_id'])
+                if state['ready']:
+                    ids.extend(state['item_ids'])
     if not ids:
         return dict(skipped=True, reason='no_new_selected_items')
     out_dir = Path(args.delivery_dir) if args.delivery_dir else (work / 'delivery' / args.batch)
@@ -293,6 +320,16 @@ def run_round(args, work: Path, counter: CounterTokens, stop) -> dict:
     if not hasattr(args, '_collection_scoped'):
         args._collection_scoped = bool(args.project or args.projects_file or args.catalog or args.manifest
                                       or args.repo_projects_file or args.pr_projects_file)
+    if grouped() and args._collection_scoped and not hasattr(args, '_collection_projects'):
+        names = list(args.project)
+        for path in args.projects_file + args.repo_projects_file + args.pr_projects_file:
+            names.extend(discover_github.projects(Path(path), {}))
+        records, _ = discover_github.load_catalogs(args.catalog)
+        names.extend(record['project'] for record in records)
+        if args.manifest and not (args.project or args.projects_file or args.catalog or args.repo_projects_file or args.pr_projects_file):
+            names.extend(row['project'] for row in pipeline.manifest(args.manifest))
+        args._collection_projects = sorted({name.lower() for name in names})
+        args._grouped_scope_refill = bool(args.project or args.projects_file or args.catalog or args.repo_projects_file or args.pr_projects_file)
     worker = args.worker or f'single:{os.getpid()}'
     started = time.time()
     summary = dict(started_at=started, worker=worker, errors=[], stage_metrics={})
@@ -301,7 +338,9 @@ def run_round(args, work: Path, counter: CounterTokens, stop) -> dict:
         after = http_client.stats()
         delta = {key: after.get(key, 0) - before.get(key, 0)
                  for key in ('graphql_requests', 'graphql_cost', 'graphql_priced')}
-        summary['stage_metrics'][name] = dict(elapsed_s=round(time.perf_counter() - begin, 6),
+        prior = summary['stage_metrics'].get(name, {})
+        delta = {key: value + prior.get(key, 0) for key, value in delta.items()}
+        summary['stage_metrics'][name] = dict(elapsed_s=round(time.perf_counter() - begin + prior.get('elapsed_s', 0), 6),
                                               graphql_unknown=max(0, delta['graphql_requests'] - delta['graphql_priced']),
                                               **delta)
     # 1. Optional discovery/registration (partial errors do not block queued items).
@@ -323,45 +362,87 @@ def run_round(args, work: Path, counter: CounterTokens, stop) -> dict:
         summary['elapsed_s'] = round(summary['finished_at'] - started, 3)
         return summary
     with closing(Store()) as store:
-        # 2. Fetch, assemble, anonymize, tokenize.
+        if grouped() and args._collection_scoped:
+            projects = list(args._collection_projects)
+            discovery = summary.get('discover', {})
+            for entry in [discovery, *discovery.get('lines', {}).values()]:
+                projects.extend(entry.get('projects', []))
+            args._collection_projects = sorted(set(projects))
+            store._collection_source_ids = {row['source_id'] for row in store.query(
+                'SELECT source_id FROM data_source_registry WHERE project IN %s', (tuple(projects),))} if projects else set()
         statuses = Counter()
         batches = 0
-        stage_start = None
-        while not stop.is_set() and (args.max_batches is None or batches < args.max_batches):
-            if stage_start is None:
+        phases = 2 if grouped() and args.line == 'both' else 1
+        phase, cpu_progress = 0, False
+        while phase < phases or cpu_progress:
+            phase += 1
+            cpu_progress = False
+            # 2. Fetch, assemble, anonymize, tokenize.
+            stage_start = None
+            while not stop.is_set() and (args.max_batches is None or batches < args.max_batches):
+                if stage_start is None:
+                    stage_start, stage_before = time.perf_counter(), http_client.stats()
+                items = pipeline.run(store, None, worker, counter, once=True, stop=stop,
+                                     refill=not args.no_pr_refill and (not args._collection_scoped or (grouped() and getattr(args, '_grouped_scope_refill', False))))
+                if not items and getattr(store, '_refill_progress', False) is not True:
+                    break
+                statuses.update(item['status'] for item in items)
+                batches += 1
+            if stage_start is not None:
+                measured('collect', stage_start, stage_before)
+            summary['collect'] = dict(batches=batches, items=sum(statuses.values()), statuses=dict(statuses))
+            # 3. Local SSD 30-bucket signature merge.
+            if not stop.is_set():
                 stage_start, stage_before = time.perf_counter(), http_client.stats()
-            items = pipeline.run(store, None, worker, counter, once=True, stop=stop,
-                                 refill=not (args._collection_scoped or args.no_pr_refill))
-            if not items and getattr(store, '_refill_progress', False) is not True:
+                merged = dedup.merge_pending(store, limit=args.merge_limit, workers=args.merge_workers)
+                previous = summary.get('merge', {})
+                summary['merge'] = {key: value + previous.get(key, 0) if type(value) in (int, float) else value
+                                    for key, value in merged.items()}
+                measured('merge', stage_start, stage_before)
+                cpu_progress = type(merged.get('batch')) is int and merged['batch'] > 0
+            # 4. CPU full-text pair verification.
+            if not stop.is_set():
+                stage_start, stage_before = time.perf_counter(), http_client.stats()
+                pairs = _drain_pairs(store, worker, args.max_pairs, stop)
+                previous = summary.get('pairs', {})
+                summary['pairs'] = dict(processed=previous.get('processed', 0) + pairs.get('processed', 0),
+                    decisions=dict(Counter(previous.get('decisions', {})) + Counter(pairs.get('decisions', {}))))
+                measured('pairs', stage_start, stage_before)
+                cpu_progress |= any(type(count) is int and count > 0 for decision, count
+                                    in pairs.get('decisions', {}).items() if decision not in ('error', 'failed', 'superseded'))
+            # 5. Deterministic machine review & internal selection.
+            if not stop.is_set():
+                stage_start, stage_before = time.perf_counter(), http_client.stats()
+                history = machine_review.History([])
+                review_options = {}
+                if grouped():
+                    finalize_only = os.getenv('DATACOLLECT_PRE_SCREEN', '1') != '0'
+                    review_options['finalize_only'] = finalize_only
+                    scope = store.__dict__.get('_collection_source_ids')
+                    if scope is not None:
+                        state = 'pending_dedup' if finalize_only else 'pending_review'
+                        review_options['items'] = [row['winner_item_id'] for row in store.query(
+                            "SELECT winner_item_id FROM data_text WHERE source_id IN %s "
+                            "AND content_status=%s AND dedup_state='checked' " +
+                            ('AND proof_location IS NOT NULL ' if finalize_only else '') +
+                            "ORDER BY text_id LIMIT %s", (tuple(scope) or (-1,), state, args.review_limit))]
+                review = machine_review.run_batch(store, history, counter, stop, apply=True,
+                                                  limit=args.review_limit, **review_options)
+                summary['machine_review'] = dict(Counter(summary.get('machine_review', {})) + Counter(review['counts']))
+                measured('machine_review', stage_start, stage_before)
+                cpu_progress |= any(type(review['counts'].get(status)) is int and review['counts'][status] > 0
+                                    for status in ('selected', 'rejected', 'needs_review', 'duplicate'))
+                if review['counts'].get('error', 0):
+                    summary['errors'].append('machine_review_failed')
+                    summary['machine_review_errors'] = [
+                        dict(item_id=row['item_id'], error=str(row.get('error', 'Exception'))[:100])
+                        for row in review.get('items', []) if row.get('status') == 'error'
+                    ][:20]
+            if stop.is_set() or (args.max_batches is not None and batches >= args.max_batches):
                 break
-            statuses.update(item['status'] for item in items)
-            batches += 1
-        if stage_start is not None:
-            measured('collect', stage_start, stage_before)
-        summary['collect'] = dict(batches=batches, items=sum(statuses.values()), statuses=dict(statuses))
-        # 3. Local SSD 30-bucket signature merge.
-        if not stop.is_set():
-            stage_start, stage_before = time.perf_counter(), http_client.stats()
-            summary['merge'] = dedup.merge_pending(store, limit=args.merge_limit, workers=args.merge_workers)
-            measured('merge', stage_start, stage_before)
-        # 4. CPU full-text pair verification.
-        if not stop.is_set():
-            stage_start, stage_before = time.perf_counter(), http_client.stats()
-            summary['pairs'] = _drain_pairs(store, worker, args.max_pairs, stop)
-            measured('pairs', stage_start, stage_before)
-        # 5. Deterministic machine review & internal selection.
-        if not stop.is_set():
-            stage_start, stage_before = time.perf_counter(), http_client.stats()
-            history = machine_review.History([])
-            review = machine_review.run_batch(store, history, counter, stop, apply=True, limit=args.review_limit)
-            summary['machine_review'] = review['counts']
-            measured('machine_review', stage_start, stage_before)
-            if review['counts'].get('error', 0):
-                summary['errors'].append('machine_review_failed')
-                summary['machine_review_errors'] = [
-                    dict(item_id=row['item_id'], error=str(row.get('error', 'Exception'))[:100])
-                    for row in review.get('items', []) if row.get('status') == 'error'
-                ][:20]
+            # Only state-changing CPU work can reopen an empty grouped queue.
+            # Blocked/error-only reviews stop here instead of polling the same work.
+            cpu_progress = grouped() and cpu_progress
         # 6. Optional delivery export & independent readback.
         if args.batch and not stop.is_set():
             stage_start, stage_before = time.perf_counter(), http_client.stats()
@@ -433,6 +514,10 @@ def build_parser():
     return parser
 
 
+from datacollect.repo_policy import command_environment
+
+
+@command_environment
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)

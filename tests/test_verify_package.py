@@ -536,7 +536,7 @@ class TestVerifyPackage(unittest.TestCase):
             pkg = _write_customer_package(tmp, self._balanced_records())
             md_out = os.path.join(tmp, "out.md")
             json_out = os.path.join(tmp, "out.json")
-            rc = main(["--dir", pkg, "--recount-sample", "0", "--report", md_out, "--json-report", json_out])
+            rc = main(["--internal", "--dir", pkg, "--recount-sample", "0", "--report", md_out, "--json-report", json_out])
             self.assertEqual(rc, 0)
             self.assertTrue(os.path.isfile(md_out))
             self.assertTrue(os.path.isfile(json_out))

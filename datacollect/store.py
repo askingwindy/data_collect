@@ -15,6 +15,8 @@ from pathlib import Path
 import pymysql
 
 from .objects import Objects, proof_key
+from .repo_policy import grouped, merged_before, excluded as source_excluded
+from .scheduling import evaluate as evaluate_schedule, page_feedback, settings as schedule_settings
 from .github_native import INVENTORY_TTL, RefillUnavailable, max_pr_batch, normalize, pr_batch_size
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,7 +66,7 @@ def decode(row):
 
 
 def collection_kind():
-    value = os.getenv('DATACOLLECT_COLLECT_KIND', 'pr' if os.getenv('DATACOLLECT_MODE') == 'prod' else '').strip()
+    value = os.getenv('DATACOLLECT_COLLECT_KIND', 'both' if grouped() else 'pr' if os.getenv('DATACOLLECT_MODE') == 'prod' else '').strip()
     if value in ('', 'both'):
         return None
     if value not in ('pr', 'repo'):
@@ -243,32 +245,57 @@ class Store:
         return tables
 
     def _queue_ddl(self):
-        """Add only missing scheduling columns/indexes to existing five-table ledgers."""
+        """Repair scheduling hints with one ALTER per existing five-table ledger."""
         statements = []
         for table, columns, indexes in (
             ('data_source_registry', {'pr_priority': 'TINYINT UNSIGNED NOT NULL DEFAULT 1',
+                'pr_rotation': 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
                 'pr_queue_at': 'DATETIME(6) NULL', 'repo_queue_at': 'DATETIME(6) NULL',
-                'pr_refill_at': 'DATETIME(6) NULL DEFAULT CURRENT_TIMESTAMP(6)'},
-             {'by_pr_priority': '(shard_id,pr_priority,source_id)',
+                'pr_refill_at': 'DATETIME(6) NULL DEFAULT CURRENT_TIMESTAMP(6)',
+                'origin_commit_sha': "CHAR(40) CHARACTER SET ascii COLLATE ascii_bin GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.source_identity.commit_sha'))='STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.source_identity.commit_sha')) ELSE NULL END) STORED",
+                'origin_tree_sha': "CHAR(40) CHARACTER SET ascii COLLATE ascii_bin GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.source_identity.tree_sha'))='STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.source_identity.tree_sha')) ELSE NULL END) STORED",
+                'origin_root_sha': "CHAR(40) CHARACTER SET ascii COLLATE ascii_bin GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.source_identity.root_commit_sha'))='STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.source_identity.root_commit_sha')) ELSE NULL END) STORED",
+                'repo_star_sort': "BIGINT GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.stars')) IN ('INTEGER','UNSIGNED INTEGER') THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.stars')) AS SIGNED) ELSE -1 END) STORED",
+                'repo_star_band': "TINYINT GENERATED ALWAYS AS (CASE WHEN repo_star_sort>=100000 THEN 0 WHEN repo_star_sort>=50000 THEN 1 WHEN repo_star_sort>=10000 THEN 2 WHEN repo_star_sort>=1000 THEN 3 WHEN repo_star_sort>=0 THEN 4 ELSE 5 END) STORED",
+                'repo_pr_band': "TINYINT GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.merged_prs')) NOT IN ('INTEGER','UNSIGNED INTEGER') OR JSON_EXTRACT(repo_meta,'$.merged_prs') IS NULL THEN 5 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>20000 THEN 0 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>10000 THEN 1 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>5000 THEN 2 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>1000 THEN 3 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>0 THEN 4 ELSE 6 END) STORED",
+                'pr_reprobe_at': "DECIMAL(20,6) GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.pr_schedule.retry_at')) IN ('INTEGER','UNSIGNED INTEGER','DOUBLE','DECIMAL') AND JSON_EXTRACT(repo_meta,'$.pr_schedule.retry_at')>0 AND JSON_EXTRACT(repo_meta,'$.pr_schedule.retry_at')<253402300800 THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.pr_schedule.retry_at')) AS DECIMAL(20,6)) ELSE 0 END) STORED",
+                'pr_scheduled': 'TINYINT GENERATED ALWAYS AS (pr_queue_at IS NOT NULL) STORED',
+                'repo_scheduled': 'TINYINT GENERATED ALWAYS AS (repo_queue_at IS NOT NULL) STORED',
+                'refill_scheduled': 'TINYINT GENERATED ALWAYS AS (pr_refill_at IS NOT NULL) STORED',
+                },
+             {'origin_commit': '(channel,origin_commit_sha,source_id)',
+              'origin_tree_root': '(channel,origin_tree_sha,origin_root_sha,source_id)',
+              'by_pr_priority': '(shard_id,pr_priority,source_id)',
               'pr_queue': '(shard_id,pr_priority,pr_queue_at,source_id)',
               'repo_queue': '(shard_id,pr_priority,repo_queue_at,source_id)',
-              'pr_refill': '(shard_id,pr_priority,pr_refill_at,source_id)'}),
-            ('data_candidate', {}, {'source_recent': '(source_id,kind,status,updated_at DESC,item_id DESC)',
+              'pr_refill': '(shard_id,pr_priority,pr_refill_at,source_id)',
+              'pr_star_queue': '(shard_id,pr_scheduled,pr_reprobe_at,repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority,pr_queue_at,source_id)',
+              'repo_star_queue': '(shard_id,repo_scheduled,repo_star_band,repo_pr_band,repo_star_sort DESC,repo_queue_at,source_id)',
+              'pr_star_refill': '(shard_id,refill_scheduled,pr_reprobe_at,repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority,pr_refill_at,source_id)'}),
+            ('data_candidate', {'schedule_page': 'INT UNSIGNED NULL'}, {'source_page': '(source_id,schedule_page,item_id)', 'source_recent': '(source_id,kind,status,updated_at DESC,item_id DESC)',
                                     'source_lane': '(source_id,kind,status,next_run_at,item_id)'})):
-            present = {r['COLUMN_NAME'] for r in self.query('SELECT COLUMN_NAME FROM information_schema.COLUMNS '
-                'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s', (table,))}
+            column_rows = self.query('SELECT COLUMN_NAME,COLUMN_TYPE FROM information_schema.COLUMNS '
+                'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s', (table,))
+            present = {r['COLUMN_NAME'] for r in column_rows}
+            alterations = []
+            if table == 'data_source_registry' and any(r['COLUMN_NAME'] == 'pr_rotation' and
+                    r['COLUMN_TYPE'].lower() != 'bigint unsigned' for r in column_rows):
+                alterations.append('MODIFY COLUMN pr_rotation BIGINT UNSIGNED NOT NULL DEFAULT 0')
             existing = {}
-            for row in self.query('SELECT INDEX_NAME,COLUMN_NAME FROM information_schema.STATISTICS '
+            for row in self.query('SELECT INDEX_NAME,COLUMN_NAME,COLLATION FROM information_schema.STATISTICS '
                 'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s ORDER BY INDEX_NAME,SEQ_IN_INDEX', (table,)):
-                existing.setdefault(row['INDEX_NAME'], []).append(row['COLUMN_NAME'])
-            statements.extend(f'ALTER TABLE {table} ADD COLUMN {name} {definition}'
+                existing.setdefault(row['INDEX_NAME'], []).append((row['COLUMN_NAME'], row.get('COLLATION', 'A')))
+            alterations.extend(f'ADD COLUMN {name} {definition}'
                               for name, definition in columns.items() if name not in present)
             for name, definition in indexes.items():
-                expected = [part.strip().split()[0] for part in definition.strip('()').split(',')]
+                expected = [(part.strip().split()[0], 'D' if part.strip().endswith(' DESC') else 'A')
+                            for part in definition.strip('()').split(',')]
                 if existing.get(name) != expected:
                     if name in existing:
-                        statements.append(f'ALTER TABLE {table} DROP INDEX {name}')
-                    statements.append(f'ALTER TABLE {table} ADD INDEX {name} {definition}')
+                        alterations.append(f'DROP INDEX {name}')
+                    alterations.append(f'ADD INDEX {name} {definition}')
+            if alterations:
+                statements.append(f'ALTER TABLE {table} ' + ', '.join(alterations))
         return statements
 
     @staticmethod
@@ -279,20 +306,77 @@ class Store:
     @staticmethod
     def _refill_due_sql(alias=''):
         value = f"JSON_EXTRACT({alias}repo_meta,'$.pr_inventory.retry_at')"
-        return (f"CASE WHEN JSON_EXTRACT({alias}repo_meta,'$.pr_inventory.exhausted')=true THEN NULL ELSE "
-                f"GREATEST(NOW(6),FROM_UNIXTIME(CASE WHEN JSON_TYPE({value}) IN ('INTEGER','DOUBLE','DECIMAL') "
+        return (f"CASE WHEN JSON_EXTRACT({alias}repo_meta,'$.pr_inventory.exhausted')=true "
+                f"OR COALESCE(JSON_UNQUOTE(JSON_EXTRACT({alias}repo_meta,'$.pr_inventory.closed_reason')),'')<>'' "
+                f"OR COALESCE(JSON_UNQUOTE(JSON_EXTRACT({alias}repo_meta,'$.pr_inventory.sealed')),'')<>'' THEN NULL ELSE "
+                f"GREATEST(NOW(6),FROM_UNIXTIME({alias}pr_reprobe_at),FROM_UNIXTIME(CASE WHEN JSON_TYPE({value}) IN ('INTEGER','DOUBLE','DECIMAL') "
                 f"THEN CAST(JSON_UNQUOTE({value}) AS DECIMAL(20,6)) ELSE 0 END)) END")
 
+    @staticmethod
+    def _inventory_candidate_sql(candidate='data_candidate', source=''):
+        meta = (source + '.repo_meta' if source else
+                '(SELECT inventory_source.repo_meta FROM data_source_registry inventory_source '
+                'WHERE inventory_source.source_id=' + candidate + '.source_id)')
+        return ("JSON_EXTRACT(" + candidate + ".boundary_note,'$.inventory_merged_before')="
+                "JSON_EXTRACT(" + meta + ",'$.pr_inventory.merged_before')")
+
+    @staticmethod
+    def _group_unavailable_sql(source='s', *, sealed_only=False):
+        sealed = ("COALESCE(JSON_UNQUOTE(JSON_EXTRACT(" + source +
+                  ".repo_meta,'$.pr_inventory.sealed')),'') NOT IN ('','null','false','0')")
+        if sealed_only:
+            return '(' + sealed + ')'
+        return ("(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(" + source + ".repo_meta,'$.source_identity.superseded_by')),'') NOT IN ('','null','false','0') "
+                "OR COALESCE(JSON_UNQUOTE(JSON_EXTRACT(" + source + ".repo_meta,'$.source_identity.excluded')),'') NOT IN ('','null','false','0') "
+                "OR " + sealed + ")")
+
+    @staticmethod
+    def _schedule_repair_sql(alias=''):
+        return ("(NOT (JSON_EXTRACT(" + alias + "repo_meta,'$.queue_grouped') <=> " +
+                ("true" if grouped() else "false") + ") OR (" + alias +
+                "queue_state='active' AND " + alias + "pr_queue_at IS NULL AND " +
+                alias + "repo_queue_at IS NULL))")
+
     def _backfill_source_schedule(self):
-        self.execute("UPDATE data_source_registry s LEFT JOIN (SELECT source_id,"
-            "MIN(CASE WHEN status='queued' THEN next_run_at END) ready_at,"
-            "MIN(CASE WHEN kind='pr' AND status='queued' THEN next_run_at END) pr_at,"
-            "MIN(CASE WHEN kind='repo' AND status='queued' THEN next_run_at END) repo_at,"
-            "SUM(kind='pr' AND status='working') pr_working FROM data_candidate "
-            "WHERE status IN ('queued','working') GROUP BY source_id) q USING(source_id) "
-            "SET s.queue_state=IF(q.ready_at IS NULL,'idle','active'),s.queue_ready_at=q.ready_at,"
-            "s.pr_queue_at=q.pr_at,s.repo_queue_at=q.repo_at,s.pr_refill_at=CASE "
-            "WHEN q.pr_at IS NOT NULL OR COALESCE(q.pr_working,0)>0 THEN NULL ELSE " + self._refill_due_sql('s.') + ' END')
+        """Recompute lane hints, retaining IDs, outcomes, inventory and cooldowns.
+
+        This also handles changing the grouped diagnostic switch on an existing
+        five-table ledger. Old unverified PRs remain recorded but cannot starve
+        inventory discovery or enter the grouped collection lane.
+        """
+        eligible = self._inventory_candidate_sql('c', 'seed') if grouped() else 'true'
+        unavailable = self._group_unavailable_sql(sealed_only=not grouped())
+        inflight = ("(c.status='working' OR (c.status IN ('passed','pending_dedup','queued_for_dedup','pending_review') AND " + eligible + "))") if grouped() else "c.status='working'"
+        allowed = ("NOT " + unavailable + " AND EXISTS (SELECT 1 FROM data_candidate r "
+                   "JOIN data_text t ON t.text_id=r.text_id WHERE r.source_id=s.source_id "
+                   "AND r.kind='repo' AND r.status='selected' AND t.content_status='selected' "
+                   "AND t.dedup_state='checked' AND t.winner_item_id=r.item_id)") if grouped() else 'NOT ' + unavailable
+        # Clear the cache mode in the same statement as lane repair. If init is
+        # interrupted before ready/state finalization, the next init retries it.
+        self.execute("UPDATE data_source_registry s LEFT JOIN (SELECT c.source_id,"
+            "MIN(CASE WHEN c.kind='pr' AND c.status='queued' AND " + eligible + " THEN c.next_run_at END) pr_at,"
+            "MIN(CASE WHEN c.kind='repo' AND c.status='queued' THEN c.next_run_at END) repo_at,"
+            "SUM(c.kind='pr' AND " + inflight + ") pr_working FROM data_candidate c "
+            "JOIN data_source_registry seed ON seed.source_id=c.source_id "
+            "WHERE " + self._schedule_repair_sql('seed.') + " AND c.status IN ('queued','working','passed','pending_dedup','queued_for_dedup','pending_review') GROUP BY c.source_id) q ON q.source_id=s.source_id "
+            "SET s.pr_queue_at=IF(" + allowed + ",IF(q.pr_at IS NULL,NULL,GREATEST(q.pr_at,"
+            "FROM_UNIXTIME(s.pr_reprobe_at))),NULL),"
+            "s.repo_queue_at=IF(" + unavailable + (" OR s.repo_pr_band=6" if grouped() else '') + ",NULL,q.repo_at),"
+            "s.pr_refill_at=CASE WHEN NOT (" + allowed + ") OR q.pr_at IS NOT NULL "
+            "OR COALESCE(q.pr_working,0)>0 THEN NULL ELSE " + self._refill_due_sql('s.') + " END,"
+            "s.repo_meta=JSON_REMOVE(COALESCE(s.repo_meta,JSON_OBJECT()),'$.queue_grouped') WHERE " + self._schedule_repair_sql('s.'))
+        self.execute("UPDATE data_source_registry SET "
+            "queue_ready_at=CASE WHEN pr_queue_at IS NULL THEN repo_queue_at "
+            "WHEN repo_queue_at IS NULL THEN pr_queue_at ELSE LEAST(pr_queue_at,repo_queue_at) END,"
+            "queue_state=IF(queue_ready_at IS NULL,'idle','active'),"
+            "repo_meta=JSON_SET(COALESCE(repo_meta,JSON_OBJECT()),'$.queue_grouped'," +
+            ("true" if grouped() else "false") + ") WHERE " + self._schedule_repair_sql())
+
+    def _recover_source_schedule(self):
+        """Repair missing or mode-mismatched hints, leaving healthy sources alone."""
+        if self.query('SELECT source_id FROM data_source_registry WHERE ' +
+                      self._schedule_repair_sql() + ' LIMIT 1'):
+            self._backfill_source_schedule()
 
     def init(self):
         present = self.named_tables(initializing=True)
@@ -303,26 +387,13 @@ class Store:
                 self.execute(statement)
         changes = self._queue_ddl()
         for statement in changes:
-            if 'ADD COLUMN' in statement:
-                self.execute(statement)
+            self.execute(statement)
         if changes:
-            # Historical package evidence is only a scheduling signal. This
-            # does not alter a candidate, a text, or a delivery decision.
-            self._backfill_source_schedule()
-            self.execute("UPDATE data_source_registry s SET pr_priority=0 WHERE pr_priority<>2 AND (" +
-                         self._volume_sql('s.') + ">=500 "
-                         "OR EXISTS (SELECT 1 FROM data_text t JOIN output_delivery_batch b "
-                         "ON b.batch_id=t.batch_id WHERE t.source_id=s.source_id AND t.kind='pr' "
-                         "AND t.content_status='selected' AND t.dedup_state='checked' "
-                         "AND b.status='internal_verified'))")
-            self.execute("UPDATE data_source_registry s JOIN data_text t ON t.source_id=s.source_id "
-                         "JOIN output_delivery_batch b ON b.batch_id=t.batch_id SET "
-                         "s.repo_meta=JSON_SET(COALESCE(s.repo_meta,JSON_OBJECT()),'$.pr_productive',true) "
-                         "WHERE t.kind='pr' AND t.content_status='selected' AND t.dedup_state='checked' "
-                         "AND b.status='internal_verified'")
-            for statement in changes:
-                if 'ADD COLUMN' not in statement:
-                    self.execute(statement)
+            if any('ADD COLUMN repo_star_sort ' in statement for statement in changes):
+                self.execute("UPDATE data_source_registry SET pr_priority=0 "
+                             "WHERE JSON_EXTRACT(repo_meta,'$.pr_schedule.pages') IS NULL")
+        if present:
+            self._recover_source_schedule()
 
     def schema_report(self):
         """Read the actual table inventory needed by the five-table acceptance gate."""
@@ -399,59 +470,195 @@ class Store:
                      'COALESCE(repo_meta,JSON_OBJECT()),%s,CAST(%s AS JSON)) WHERE source_id=%s',
                      ('$.' + key, json.dumps(value, ensure_ascii=False), source_id))
         if key == 'pr_inventory':
-            self.execute('UPDATE data_source_registry SET pr_refill_at=' + self._refill_due_sql() +
-                         ' WHERE source_id=%s AND pr_refill_at IS NOT NULL', (source_id,))
+            self._refresh_source(source_id, refresh_priority=False)
+
+    def set_repo_facts(self, source_id, *, stars=None, merged_prs=None, disk_kb=None):
+        """Update known repository facts without touching objects or other metadata."""
+        return self.set_repo_facts_batch([dict(source_id=source_id, stars=stars,
+                                              merged_prs=merged_prs, disk_kb=disk_kb)])
+
+    def set_repo_facts_batch(self, records):
+        """Bounded bulk updates; return input count, including unchanged observations.
+
+        Missing/None facts stay unknown. Counts retain the largest observation;
+        stars and GitHub disk usage retain the latest known observation.
+        """
+        count, combined = 0, {}
+        for record in records:
+            count += 1
+            source = record['source_id']
+            if type(source) is not int or source < 1:
+                raise ValueError('source_id must be a positive integer')
+            facts = combined.setdefault(source, dict(source_id=source))
+            for key in ('stars', 'merged_prs', 'disk_kb'):
+                value = record.get(key)
+                if value is not None and (type(value) is not int or not 0 <= value <= 9223372036854775807):
+                    raise ValueError(f'{key} must be a nonnegative integer or None')
+                if value is not None:
+                    facts[key] = max(facts.get(key, 0), value) if key == 'merged_prs' else value
+        groups = {}
+        for source in sorted(combined):
+            facts = combined[source]
+            fields = tuple(key for key in ('stars', 'merged_prs', 'disk_kb') if key in facts)
+            if fields:
+                groups.setdefault(fields, []).append(facts)
+        for fields, values in groups.items():
+            columns = ",".join(key + " BIGINT PATH '$." + key + "'" for key in fields)
+            setters = []
+            for key in fields:
+                expression = ('CAST(GREATEST(COALESCE(' + self._volume_sql('s.') + ',0),f.merged_prs) AS UNSIGNED)'
+                              if key == 'merged_prs' else 'f.' + key)
+                setters.extend(["'$." + key + "'", expression])
+            sql = ("UPDATE JSON_TABLE(CAST(%s AS JSON),'$[*]' COLUMNS("
+                   "source_id BIGINT PATH '$.source_id'," + columns + ")) f "
+                   "JOIN data_source_registry s ON s.source_id=f.source_id SET s.repo_meta="
+                   "JSON_SET(COALESCE(s.repo_meta,JSON_OBJECT())," + ','.join(setters) + ')')
+            for offset in range(0, len(values), 1000):
+                self.execute(sql, (json.dumps(values[offset:offset + 1000]),))
+                if 'disk_kb' in fields:
+                    self.restore_repo_cost(source_ids=[r['source_id'] for r in values[offset:offset + 1000]])
+        if grouped():
+            for source, record in combined.items():
+                if 'merged_prs' in record:
+                    self._refresh_source(source, refresh_priority=False)
+            changed_stars = [source for source, record in combined.items() if 'stars' in record]
+            for offset in range(0, len(changed_stars), 1000):
+                for row in self.query('SELECT source_id FROM data_source_registry WHERE source_id IN %s AND origin_commit_sha IS NOT NULL', (tuple(changed_stars[offset:offset + 1000]),)):
+                    self.elect_source_origin(row['source_id'])
+        return count
 
     def set_repo_volume(self, source_id, merged_prs):
-        """Atomically retain the largest observed count; unknown is never zero."""
+        """Compatibility entry point; unknown is never interpreted as zero."""
         if type(merged_prs) is not int or merged_prs < 0:
             raise ValueError('merged_prs must be a nonnegative integer')
-        self.execute("UPDATE data_source_registry SET repo_meta=JSON_SET("
-                     "COALESCE(repo_meta,JSON_OBJECT()),'$.merged_prs',%s), "
-                     "pr_priority=CASE WHEN pr_priority=2 THEN 2 "
-                     "WHEN JSON_EXTRACT(repo_meta,'$.pr_review_backlog')=true THEN 1 WHEN %s>=500 THEN 0 "
-                     "ELSE pr_priority END WHERE source_id=%s AND (" + self._volume_sql() +
-                     ' IS NULL OR ' + self._volume_sql() + '<%s)',
-                     (merged_prs, merged_prs, source_id, merged_prs))
+        return self.set_repo_facts(source_id, merged_prs=merged_prs)
 
-    def refresh_repo_priority(self, source_ids, *, feedback=None):
-        """Bounded recent results adjust scheduling only, never candidate decisions."""
+    def refresh_repo_priority(self, source_ids, *, feedback=None, force=False):
+        # Share the candidate/source transaction when called by finalization;
+        # package callbacks outside a transaction own only this short update.
+        # Locking the source prevents a concurrent page assignment being lost.
+        own_transaction = not bool(self.conn.server_status & 1)
+        if own_transaction:
+            self.conn.begin()
+        try:
+            self._refresh_repo_priority(source_ids, feedback=feedback, force=force)
+            if own_transaction:
+                self.conn.commit()
+        except BaseException:
+            if own_transaction:
+                self.conn.rollback()
+            raise
+
+    def _refresh_repo_priority(self, source_ids, *, feedback=None, force=False):
+        """Evaluate bounded native pages; unverified output cannot be zero yield."""
         for source in sorted(set(source_ids)):
-            result = (feedback or {}).get(source)
-            if result is None:
-                result = self._source_pr_yield(source, details=True)
-            if isinstance(result, dict):
-                finished, reached = result['finished'], result['reached']
-                passed, pending = result['passed'], result['pending']
-            else:
-                finished, reached = result
-                passed = pending = 0
-            low = finished >= 20 and reached == 0
-            backlog = finished >= 20 and reached > 0 and passed == 0 and pending > 0
-            self.execute("UPDATE data_source_registry SET pr_priority=CASE WHEN %s THEN 2 "
-                         "WHEN %s THEN 1 WHEN %s OR JSON_EXTRACT(repo_meta,'$.pr_productive')=true OR " +
-                         self._volume_sql() + ">=500 THEN 0 ELSE 1 END, "
-                         "repo_meta=JSON_SET(COALESCE(repo_meta,JSON_OBJECT()),'$.pr_review_backlog',"
-                         "CAST(%s AS JSON)) WHERE source_id=%s",
-                         (low, backlog, passed > 0, json.dumps(backlog), source))
+            records = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s FOR UPDATE', (source,))
+            if not records:
+                continue
+            meta = _note_object(records[0]['repo_meta'])
+            previous = _note_object(meta.get('pr_schedule'))
+            pages_seen = previous.get('pages', 0)
+            config = schedule_settings()
+            exhausted = _note_object(meta.get('pr_inventory')).get('exhausted') is True
+            completed_pages = pages_seen
+            if pages_seen:
+                active = self.query("SELECT item_id FROM data_candidate FORCE INDEX (source_page) "
+                    "WHERE source_id=%s AND schedule_page=%s AND status IN ('queued','working') LIMIT 1",
+                    (source, pages_seen))
+                if active:
+                    if not force:
+                        continue
+                    completed_pages -= 1
+            pages = []
+            if completed_pages:
+                rows = self.query(
+                    'SELECT c.item_id,c.schedule_page,c.status,c.last_error,t.winner_item_id,'
+                    't.dedup_state,t.content_status,b.status AS batch_status '
+                    'FROM data_candidate c FORCE INDEX (source_page) '
+                    'LEFT JOIN data_text t ON t.text_id=c.text_id '
+                    'LEFT JOIN output_delivery_batch b ON b.batch_id=t.batch_id '
+                    'WHERE c.source_id=%s AND c.schedule_page BETWEEN %s AND %s '
+                    'ORDER BY c.schedule_page,c.item_id',
+                    (source, max(1, completed_pages - config['rolling_pages'] + 1), completed_pages))
+                page_groups = {}
+                for row in rows:
+                    page_groups.setdefault(row['schedule_page'], []).append(row)
+                pages = [dict(page=number, active=sum(row['status'] in ('queued','working') for row in group),
+                              processing=sum(row['status'] in ('passed', 'pending_dedup', 'queued_for_dedup', 'pending_review') for row in group),
+                              **page_feedback(group, provisional=grouped())) for number, group in sorted(page_groups.items())]
+                pages = [page for page in pages if not page['active']]
+            due = (force or exhausted or completed_pages <= config['validation_pages']
+                   or (completed_pages - config['validation_pages']) % config['reevaluate_pages'] == 0)
+            result = evaluate_schedule(meta.get('stars'), pages, pages_seen=completed_pages,
+                exhausted=exhausted and completed_pages == pages_seen,
+                previous=previous, now=time.time(), config=config)
+            # Grouped collection uses provisional qualified output for scheduling.
+            # Only completed native pages can close a low-yield repository.
+            if (grouped() and completed_pages >= config['validation_pages'] and pages
+                    and not any(page['processing'] for page in pages)
+                    and result['state'] != 'extra_validation'
+                    and result.get('rate_upper', 100) < 5):
+                inventory = dict(_note_object(meta.get('pr_inventory')))
+                if not inventory.get('closed_reason') and not inventory.get('sealed'):
+                    inventory.update(closed_reason='low_yield', closed_at=time.time())
+                    self._meta_set(source, 'pr_inventory', inventory)
+                    self._refresh_source(source, refresh_priority=False)
+            if not grouped() and not due and previous.get('state') != 'awaiting_package' and result['state'] != 'awaiting_package':
+                for key in ('state', 'priority', 'continuous', 'retry_at', 'zero_probe_until'):
+                    if key in previous:
+                        result[key] = previous[key]
+            result.update(pages=pages_seen, completed_pages=completed_pages,
+                          evaluated_pages=completed_pages if due else previous.get('evaluated_pages', 0),
+                          recent_pages=pages)
+            # A turn is a complete native page, never a detail-download batch.
+            # Deep output keeps a bounded block of rolling_pages continuous pages.
+            # A genuine promotion clears the old turn once; repeated callbacks do not.
+            entered_deep = result['state'] == 'deep' and previous.get('state') != 'deep'
+            turn_page = previous.get('rotation_page', 0) or 0
+            if entered_deep:
+                turn_page = completed_pages
+            rotate = bool(pages and completed_pages > turn_page and (
+                not result['continuous'] or (result['state'] == 'deep' and
+                    completed_pages - turn_page >= config['rolling_pages'])))
+            result['rotation_page'] = completed_pages if rotate else turn_page
+            # An identical callback must not extend a cooldown indefinitely.
+            signature = [(p['page'], p['accepted'], p['rejected'], p['pending'], p['failed']) for p in pages]
+            old_signature = [(p['page'], p['accepted'], p['rejected'], p['pending'], p['failed'])
+                             for p in previous.get('recent_pages', [])]
+            if (signature == old_signature and previous.get('pages') == pages_seen
+                    and not grouped() and previous.get('state') in ('paused', 'later') and previous.get('rate') == 0
+                    and result.get('state') in ('paused', 'later') and result.get('rate') == 0):
+                result['retry_at'] = previous.get('retry_at', 0)
+            self._meta_set(source, 'pr_schedule', result)
+            self.execute('UPDATE data_source_registry SET pr_priority=%s' +
+                         (',pr_rotation=0' if entered_deep else ',pr_rotation=pr_rotation+1' if rotate else '') +
+                         ' WHERE source_id=%s',
+                         (result['priority'], source))
+            # Finalization can remove the last pipeline blocker while the cached
+            # refill hint is NULL. Rebuild eligibility, then apply its cooldown.
+            self._refresh_source(source, refresh_priority=False)
+
+    def _apply_pr_cooldown(self, source):
+        self.execute("UPDATE data_source_registry SET pr_queue_at=IF(pr_queue_at IS NULL,NULL,"
+            "GREATEST(pr_queue_at,FROM_UNIXTIME(pr_reprobe_at))),"
+            "pr_refill_at=IF(pr_refill_at IS NULL,NULL," + self._refill_due_sql() + ') WHERE source_id=%s',
+            (source,))
 
     def promote_batch_sources(self, batch_id):
-        """Best-effort package scheduling feedback, independent of batch validity."""
+        """Refresh only the repositories affected by newly verified package feedback."""
         try:
-            self.execute("UPDATE data_source_registry s JOIN data_text t ON t.source_id=s.source_id "
-                         "JOIN output_delivery_batch b ON b.batch_id=t.batch_id SET s.pr_priority=0, "
-                         "s.repo_meta=JSON_SET(COALESCE(s.repo_meta,JSON_OBJECT()),'$.pr_productive',true,'$.pr_review_backlog',false) "
-                         "WHERE t.batch_id=%s AND t.kind='pr' AND t.content_status='selected' "
-                         "AND t.dedup_state='checked' AND b.status='internal_verified'", (batch_id,))
+            rows = self.query("SELECT DISTINCT t.source_id FROM data_text t JOIN output_delivery_batch b "
+                "ON b.batch_id=t.batch_id WHERE t.batch_id=%s AND t.kind='pr' "
+                "AND b.status='internal_verified'", (batch_id,))
+            self.refresh_repo_priority([row['source_id'] for row in rows], force=True)
+            self._priority_feedback_error = None
             return True
         except pymysql.MySQLError as exc:
-            # Read-only verification of an older five-table installation must
-            # still report the actual batch result. A later init/consumption
-            # refresh can recover this non-authoritative scheduling hint.
-            self._priority_feedback_error = str(exc)
+            self._priority_feedback_error = f'Batch {batch_id}: {type(exc).__name__}: {exc}'
+            print('PR scheduling package feedback failed: ' + self._priority_feedback_error, file=sys.stderr)
             return False
 
-    def set_source_identity(self, source_id, *, github_repo_id=None, root_commit_sha=None):
+    def set_source_identity(self, source_id, *, github_repo_id=None, root_commit_sha=None, source_identity=None):
         """Fill immutable repository identity after Git/GraphQL evidence is available."""
         if github_repo_id is not None:
             github_repo_id = str(github_repo_id)
@@ -468,6 +675,77 @@ class Store:
         except pymysql.err.IntegrityError as exc:
             if exc.args[0] == 1062 and 'uq_channel_repo_id' in str(exc):
                 raise RefillUnavailable('GitHub repository identity is already bound to another source') from exc
+            raise
+        if source_identity is not None:
+            evidence = dict(source_identity)
+            for key in ('commit_sha', 'tree_sha', 'root_commit_sha'):
+                value = evidence.get(key)
+                if value is not None and (not isinstance(value, str) or len(value) != 40 or any(c not in '0123456789abcdef' for c in value)):
+                    raise ValueError('Git source identity must contain full object IDs')
+            rows = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s', (source_id,))
+            previous = _note_object(_note_object(rows[0]['repo_meta']).get('source_identity')) if rows else {}
+            if any(previous.get(key) != evidence.get(key) for key in ('commit_sha', 'tree_sha', 'root_commit_sha')):
+                self._meta_set(source_id, 'source_identity', dict(previous, **evidence))
+                if grouped():
+                    self.elect_source_origin(source_id)
+
+    def elect_source_origin(self, source_id):
+        """Elect only when repository facts or admission change, using native Git indexes.
+
+        Source row locks serialize election with group reservation. A previously
+        assigned representative stays pinned; otherwise exact Stars win, then ID.
+        """
+        own_transaction = not bool(self.conn.server_status & 1)
+        if own_transaction:
+            self.conn.begin()
+        try:
+            own = self.query('SELECT origin_commit_sha,origin_tree_sha,origin_root_sha FROM data_source_registry WHERE source_id=%s', (source_id,))
+            if not own or not own[0]['origin_commit_sha']:
+                if own_transaction:
+                    self.conn.commit()
+                return source_id
+            commit, tree, root = (own[0][key] for key in ('origin_commit_sha', 'origin_tree_sha', 'origin_root_sha'))
+            members = self.query("SELECT source_id FROM data_source_registry FORCE INDEX (origin_commit) WHERE channel='GitHub' AND origin_commit_sha=%s", (commit,))
+            if tree and root:
+                members += self.query("SELECT source_id FROM data_source_registry FORCE INDEX (origin_tree_root) WHERE channel='GitHub' AND origin_tree_sha=%s AND origin_root_sha=%s", (tree, root))
+            sources = sorted({row['source_id'] for row in members})
+            if not sources:
+                if own_transaction:
+                    self.conn.commit()
+                return source_id
+            matches = self.query('SELECT source_id,repo_meta,repo_star_sort FROM data_source_registry '
+                                 'WHERE source_id IN %s ORDER BY source_id FOR UPDATE', (tuple(sources),))
+            eligible = [row for row in matches if self._group_repo_selected(row['source_id'])]
+            if not eligible:
+                if own_transaction:
+                    self.conn.commit()
+                return source_id
+            assigned = {row['source_id'] for row in self.query('SELECT DISTINCT source_id FROM data_text '
+                'WHERE source_id IN %s AND batch_id IS NOT NULL', (tuple(sources),))}
+            winner = min(eligible, key=lambda row: (row['source_id'] not in assigned,
+                                                   -row['repo_star_sort'] if row['source_id'] not in assigned else 0,
+                                                   row['source_id']))['source_id']
+            for row in matches:
+                evidence = _note_object(_note_object(row['repo_meta']).get('source_identity'))
+                target = winner if row['source_id'] != winner else None
+                if (evidence.get('superseded_by') == target and
+                        evidence.get('origin_basis') == 'identical_commit_or_tree_and_true_root'):
+                    self._refresh_source(row['source_id'], refresh_priority=False)
+                    continue
+                evidence.update(superseded_by=target, origin_basis='identical_commit_or_tree_and_true_root')
+                self._meta_set(row['source_id'], 'source_identity', evidence)
+                if target is not None:
+                    self.execute("UPDATE data_source_registry SET queue_state='idle',queue_ready_at=NULL,"
+                                 "pr_queue_at=NULL,repo_queue_at=NULL,pr_refill_at=NULL WHERE source_id=%s",
+                                 (row['source_id'],))
+                else:
+                    self._refresh_source(row['source_id'], refresh_priority=False)
+            if own_transaction:
+                self.conn.commit()
+            return winner
+        except BaseException:
+            if own_transaction:
+                self.conn.rollback()
             raise
 
     def _alias_add(self, source_id, project):
@@ -608,14 +886,14 @@ class Store:
                     if kind == b'repo' and row.get('_repo_inventory'):
                         note = json.dumps({'inventory': row['_repo_inventory']})
                     elif kind == b'pr':
-                        evidence = {k: row['_' + k] for k in ('repository_id', 'pull_counts', 'pull_signals', 'base_sha', 'head_sha')
+                        evidence = {k: row['_' + k] for k in ('repository_id', 'pull_counts', 'pull_signals', 'base_sha', 'head_sha', 'merged_at')
                                     if row.get('_' + k)}
                         if source_projects[source] != row['project']:
                             evidence['canonical_project'] = row['project']
                         if evidence:
                             note = json.dumps(evidence)
                     rejection = _note_object(row.get('_refill_rejection'))
-                    rejected = kind == b'pr' and rejection.get('reason_code') in ('over_limit', 'trivial_pr_change')
+                    rejected = kind == b'pr' and rejection.get('reason_code') in ('over_limit', 'trivial_pr_change', 'merged_after_cutoff')
                     if rejected:
                         evidence = _note_object(note)
                         evidence['inventory_rejection'] = rejection
@@ -738,8 +1016,77 @@ class Store:
             progress.update(cursor=None, recent_cursors=[])
         return progress
 
+    def _group_repo_selected(self, source_id):
+        return bool(self.query("SELECT c.item_id FROM data_candidate c JOIN data_text t ON t.text_id=c.text_id "
+            "WHERE c.source_id=%s AND c.kind='repo' AND c.status='selected' "
+            "AND t.content_status='selected' AND t.dedup_state='checked' "
+            "AND t.winner_item_id=c.item_id LIMIT 1", (source_id,)))
+
+    def repo_group_state(self, source_id, *, batch_id=None, lock=False):
+        """Read completion from saved inventory and every native candidate, never a page hint."""
+        suffix = ' FOR UPDATE' if lock else ''
+        sources = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s' + suffix,
+                             (source_id,))
+        result = dict(source_id=source_id, ready=False, item_ids=[], reason='source_missing')
+        if not sources:
+            return result
+        meta = _note_object(sources[0]['repo_meta'])
+        progress = _note_object(meta.get('pr_inventory'))
+        result.update(merged_before=progress.get('merged_before'), exhausted=progress.get('exhausted') is True)
+        if source_excluded(meta):
+            result['reason'] = 'same_origin_superseded'
+            return result
+        rows = self.query('SELECT c.item_id,c.kind,c.status,c.reason_code,c.boundary_note,t.content_status,'
+            't.dedup_state,t.winner_item_id,t.batch_id,t.text_id,t.source_id AS text_source_id,t.kind AS text_kind FROM data_candidate c '
+            'LEFT JOIN data_text t ON t.text_id=c.text_id WHERE c.source_id=%s ORDER BY c.item_id' + suffix,
+            (source_id,))
+        selected = [row for row in rows if row['status'] == 'selected' and row['content_status'] == 'selected'
+                    and row['dedup_state'] == 'checked' and row['winner_item_id'] == row['item_id']
+                    and row['text_source_id'] == source_id and row['text_kind'] == row['kind']]
+        repos = [row for row in selected if row['kind'] == 'repo']
+        prs = [row for row in selected if row['kind'] == 'pr' and
+               _note_object(row.get('boundary_note')).get('inventory_merged_before') == progress.get('merged_before')]
+        working = [row['item_id'] for row in rows if row['status'] == 'working']
+        pending = [row['item_id'] for row in rows if row['kind'] == 'pr' and
+                   row['status'] in ('queued', 'passed', 'pending_dedup', 'queued_for_dedup', 'pending_review')]
+        failed = [row['item_id'] for row in rows if row['status'] in ('failed', 'interrupted', 'error')]
+        review = [row['item_id'] for row in rows if row['status'] == 'needs_review']
+        uncovered = [row['item_id'] for row in rows if row['kind'] == 'pr' and
+                     _note_object(row.get('boundary_note')).get('inventory_merged_before') != progress.get('merged_before')]
+        processing = [row['item_id'] for row in rows if row['kind'] == 'pr' and
+                      row['status'] in ('queued', 'passed', 'pending_dedup', 'queued_for_dedup', 'pending_review') and
+                      _note_object(row.get('boundary_note')).get('inventory_merged_before') == progress.get('merged_before')]
+        result.update(item_ids=[row['item_id'] for row in repos + prs], pending_ids=pending,
+                      working_ids=working, processing_ids=processing, failed_ids=failed, review_ids=review, uncovered_ids=uncovered,
+                      repo_count=len(repos), pr_count=len(prs),
+                      closed_reason=progress.get('closed_reason'), sealed=progress.get('sealed'),
+                      coverage_complete=progress.get('coverage_complete'))
+        selected = repos + prs
+        if len(repos) != 1:
+            result['reason'] = 'repo_not_selected'
+        elif not progress.get('merged_before') or not (progress.get('exhausted') is True or progress.get('closed_reason')):
+            result['reason'] = 'inventory_incomplete'
+        elif processing:
+            result['reason'] = 'processing_candidates'
+        elif working or self.query('SELECT IS_USED_LOCK(%s) AS owner', (self._refill_lock_name(source_id),))[0]['owner'] is not None:
+            result['reason'] = 'working_candidates'
+        elif progress.get('sealed') and progress['sealed'] != batch_id:
+            result['reason'] = 'group_already_assigned'
+        elif not prs:
+            result['reason'] = 'no_qualified_pr'
+        elif len({row['text_id'] for row in selected}) != len(selected):
+            result['reason'] = 'shared_text_identity'
+        elif any(row['batch_id'] is not None and row['batch_id'] != batch_id for row in selected):
+            result['reason'] = 'group_already_assigned'
+        else:
+            result.update(ready=True, reason='complete')
+        return result
+
     def claim_refill_source(self, source_id, worker):
         """Own an empty inventory across I/O, without retaining InnoDB row locks."""
+        scope = self.__dict__.get('_collection_source_ids')
+        if scope is not None and source_id not in scope:
+            return None
         if source_id in getattr(self, '_refill_owners', {}):
             return None
         if self.query('SELECT GET_LOCK(%s,0) AS acquired', (self._refill_lock_name(source_id),))[0]['acquired'] != 1:
@@ -747,20 +1094,33 @@ class Store:
         acquired = False
         try:
             self.conn.begin()
-            rows = self.query('SELECT source_id,channel,project,github_repo_id,repo_meta '
+            rows = self.query('SELECT source_id,channel,project,github_repo_id,repo_meta,pr_reprobe_at '
                               'FROM data_source_registry WHERE source_id=%s AND shard_id=%s '
                               'FOR UPDATE', (source_id, self.shard_id))
             state = None
-            if rows and rows[0]['channel'] == 'GitHub':
+            if (rows and rows[0]['channel'] == 'GitHub' and
+                    (not grouped() or (not source_excluded(_note_object(rows[0].get('repo_meta')))
+                                       and self._group_repo_selected(source_id)))):
                 row = rows[0]
                 progress = self._refill_progress_state(row.get('repo_meta'))
-                if (progress.get('exhausted') is not True and progress.get('retry_at', 0) <= time.time()
+                if grouped() and progress.get('merged_before') and progress['merged_before'] != merged_before():
+                    raise ValueError('DATACOLLECT_MERGED_BEFORE differs from the saved repository cutoff')
+                if grouped() and not progress.get('merged_before'):
+                    progress.update(merged_before=merged_before(), cursor=None, exhausted=False, recent_cursors=[], listed_count=0, coverage_complete=False)
+                    self._meta_set(source_id, 'pr_inventory', progress)
+                if (progress.get('exhausted') is not True and not progress.get('closed_reason') and not progress.get('sealed')
+                        and progress.get('retry_at', 0) <= time.time()
+                        and row['pr_reprobe_at'] <= time.time()
                         and not self.query("SELECT item_id FROM data_candidate FORCE INDEX (source_queue) "
-                            "WHERE source_id=%s AND kind='pr' AND status IN ('queued','working') LIMIT 1", (source_id,))):
+                            "WHERE source_id=%s AND kind='pr' AND (status='working' OR (" +
+                            ("status IN ('queued','passed','pending_dedup','queued_for_dedup','pending_review')" if grouped() else "status='queued'") +
+                            (" AND JSON_UNQUOTE(JSON_EXTRACT(boundary_note,'$.inventory_merged_before'))=%s" if grouped() else '') +
+                            ")) LIMIT 1", (source_id, progress.get('merged_before')) if grouped() else (source_id,))):
                     state = dict(source_id=source_id, channel=row['channel'], project=row['project'],
                                  github_repo_id=row.get('github_repo_id'), cursor=progress.get('cursor'),
                                  recent_cursors=progress.get('recent_cursors') or [], exhausted=False,
-                                 direction='DESC', failures=progress.get('failures', 0))
+                                 direction='DESC', failures=progress.get('failures', 0),
+                                 **({'merged_before': progress['merged_before']} if progress.get('merged_before') else {}))
             self.conn.commit()
             if state is not None:
                 self._refill_owners = getattr(self, '_refill_owners', {})
@@ -777,6 +1137,32 @@ class Store:
             if not acquired:
                 self._release_refill_lock(source_id)
                 getattr(self, '_refill_owners', {}).pop(source_id, None)
+
+    def _assign_schedule_page(self, source_id, item_ids):
+        """Assign distinct native candidates once, inside the owning source transaction."""
+        if not item_ids:
+            return None
+        pending = self.query('SELECT item_id FROM data_candidate WHERE source_id=%s '
+                             'AND item_id IN %s AND schedule_page IS NULL ORDER BY item_id',
+                             (source_id, tuple(set(item_ids))))
+        if not pending:
+            return None
+        if len(pending) > 100:
+            raise ValueError('A scheduling page contains at most 100 distinct PRs')
+        meta = _note_object(self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s',
+                                       (source_id,))[0]['repo_meta'])
+        schedule = dict(_note_object(meta.get('pr_schedule')))
+        number = schedule.get('pages', 0) + 1
+        self.execute('UPDATE data_candidate SET schedule_page=%s WHERE source_id=%s '
+                     'AND item_id IN %s AND schedule_page IS NULL',
+                     (number, source_id, tuple(row['item_id'] for row in pending)))
+        schedule.update(pages=number, last_page_size=len(pending))
+        if number <= schedule_settings()['validation_pages']:
+            schedule.update(state='validation', priority=0, continuous=True, retry_at=0)
+        self._meta_set(source_id, 'pr_schedule', schedule)
+        if number <= schedule_settings()['validation_pages']:
+            self.execute('UPDATE data_source_registry SET pr_priority=0 WHERE source_id=%s', (source_id,))
+        return number
 
     def commit_refill_page(self, source_id, worker, expected_cursor, rows, next_cursor, exhausted,
                            *, repo_id=None, project=None, total=None, direction='DESC'):
@@ -798,7 +1184,8 @@ class Store:
         state = self.query('SELECT channel,project,github_repo_id,repo_meta FROM data_source_registry '
                            'WHERE source_id=%s', (source_id,))[0]
         progress = self._refill_progress_state(state.get('repo_meta'))
-        if progress.get('cursor') != expected_cursor or progress.get('exhausted') is True:
+        if (progress.get('cursor') != expected_cursor or progress.get('exhausted') is True
+                or progress.get('closed_reason') or progress.get('sealed')):
             raise TaskOwnershipError('PR inventory cursor has changed; replay from the saved cursor')
         if not exhausted and next_cursor in (progress.get('recent_cursors') or []):
             raise ValueError('PR inventory cursor cycle; saved cursor was not advanced')
@@ -823,6 +1210,13 @@ class Store:
                 raise RefillUnavailable('Repository alias is already bound to a different source')
             self._alias_add(source_id, project)
         rows = list(rows)
+        if grouped():
+            from datetime import datetime
+            cutoff = datetime.fromisoformat(progress['merged_before'].replace('Z', '+00:00'))
+            rows = [row for row in rows if row.get('_merged_at') is None or
+                    datetime.fromisoformat(row['_merged_at'].replace('Z', '+00:00')) <= cutoff]
+        if len({row.get('native_key') for row in rows}) > 100:
+            raise ValueError('A refill page contains at most 100 distinct merged PRs')
         for row in rows:
             identity, _ = self._repo_identity(row)
             if (row.get('channel') != state['channel'] or row.get('kind') != 'pr'
@@ -838,14 +1232,31 @@ class Store:
             current = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s '
                                  'FOR UPDATE', (source_id,))[0]
             progress = self._refill_progress_state(current.get('repo_meta'))
-            if progress.get('cursor') != expected_cursor or progress.get('exhausted') is True:
+            if (progress.get('cursor') != expected_cursor or progress.get('exhausted') is True
+                or progress.get('closed_reason') or progress.get('sealed')):
                 raise TaskOwnershipError('PR inventory cursor has changed; replay from the saved cursor')
             history = progress.get('recent_cursors') or []
             if not exhausted and next_cursor in history:
                 raise ValueError('PR inventory cursor cycle; saved cursor was not advanced')
-            progress = dict(cursor=next_cursor, direction=direction, exhausted=exhausted, failures=0, checked_at=time.time(),
+            if grouped():
+                progress['listed_count'] = progress.get('listed_count', 0) + len(set(ids))
+                if total is not None:
+                    progress['coverage_total'] = total
+                progress['coverage_complete'] = bool(exhausted and total is not None and progress['listed_count'] == total)
+            progress = dict(progress, cursor=next_cursor, direction=direction, exhausted=exhausted, failures=0, checked_at=time.time(),
                             recent_cursors=(history + ([expected_cursor] if expected_cursor else []))[-32:])
             self._meta_set(source_id, 'pr_inventory', progress)
+            if grouped() and ids:
+                self.execute("UPDATE data_candidate SET boundary_note=JSON_SET(COALESCE(boundary_note,JSON_OBJECT()),'$.inventory_merged_before',%s) WHERE source_id=%s AND item_id IN %s", (progress['merged_before'], source_id, tuple(ids)))
+            if grouped():
+                if exhausted:
+                    covered = self.query("SELECT COUNT(*) AS n FROM data_candidate WHERE source_id=%s AND kind='pr' AND JSON_UNQUOTE(JSON_EXTRACT(boundary_note,'$.inventory_merged_before'))=%s", (source_id, progress['merged_before']))[0]['n']
+                    progress.update(listed_count=covered, coverage_complete=total is not None and covered == total)
+                    self._meta_set(source_id, 'pr_inventory', progress)
+            page = self._assign_schedule_page(source_id, ids)
+            if page or exhausted:
+                self.refresh_repo_priority([source_id])
+            self._refresh_source(source_id, refresh_priority=False)
             if total is not None:
                 self.set_repo_volume(source_id, total)
             self.conn.commit()
@@ -892,62 +1303,72 @@ class Store:
             getattr(self, '_refill_owners', {}).pop(source_id, None)
             self._release_refill_lock(source_id)
 
-    def _schedule_stream(self, lane, tier, start, *, kind, local_only, upper=None):
-        """One bounded keyset stream in exactly the order of its covering index."""
+    def _schedule_stream(self, lane, *, kind, local_only=False, reprobe=False):
+        """Read one indexed lane with the exact same tuple used by stream merging."""
         due = lane + '_at'
-        cursor = start
+        ready = {'pr_queue': 'pr_scheduled', 'repo_queue': 'repo_scheduled',
+                 'pr_refill': 'refill_scheduled'}[lane]
+        index = {'pr_queue': 'pr_star_queue', 'repo_queue': 'repo_star_queue',
+                 'pr_refill': 'pr_star_refill'}[lane]
+        columns = [('repo_star_band', '>'), ('repo_pr_band', '>'), ('repo_star_sort', '<')]
+        if kind != 'repo' and lane != 'repo_queue':
+            columns += [('pr_rotation', '>'), ('pr_priority', '>')]
+        columns += [(due, '>'), ('source_id', '>')]
+        cursor = None
         while True:
-            bounds, args = '', [self.shard_id, tier]
+            bounds, args = '', [self.shard_id]
             if cursor is not None:
-                bounds += f' AND ({due}>%s OR ({due}=%s AND source_id>%s))'
-                args.extend((cursor[0], cursor[0], cursor[1]))
-            if upper is not None:
-                bounds += f' AND ({due}<%s OR ({due}=%s AND source_id<=%s))'
-                args.extend((upper[0], upper[0], upper[1]))
+                terms = []
+                for i, (column, direction) in enumerate(columns):
+                    terms.append('(' + ' AND '.join([name + '=%s' for name, _ in columns[:i]] +
+                                                     [column + direction + '%s']) + ')')
+                    args.extend(cursor[:i + 1])
+                bounds = ' AND (' + ' OR '.join(terms) + ')'
             matching = " AND channel='GitHub'" if lane == 'pr_refill' else ''
+            if kind != 'repo' and lane != 'repo_queue':
+                matching += (' AND pr_reprobe_at>0 AND pr_reprobe_at<=UNIX_TIMESTAMP(NOW(6))'
+                             if reprobe else ' AND pr_reprobe_at=0')
             if local_only:
                 matching += (" AND EXISTS (SELECT 1 FROM data_candidate q FORCE INDEX (source_lane) "
-                             "WHERE q.source_id=data_source_registry.source_id AND q.kind=%s "
-                             "AND q.status='queued' AND q.next_run_at<=NOW(6)" + self._without_graphql + ')')
-                args.append(kind)
+                             "WHERE q.source_id=data_source_registry.source_id " + ("AND q.kind=%s " if kind else "") +
+                             "AND q.status='queued' AND q.next_run_at<=NOW(6)" + self._without_graphql +
+                             (" AND (q.kind<>'pr' OR " + self._inventory_candidate_sql('q', 'data_source_registry') + ")" if grouped() else '') + ')')
+                if kind:
+                    args.append(kind)
+            ordering = ','.join(column + (' DESC' if direction == '<' else '') for column, direction in columns)
             try:
-                rows = self.query(f'SELECT source_id,pr_priority,{due} AS schedule_at FROM data_source_registry '
-                    f'FORCE INDEX ({lane}) WHERE shard_id=%s AND pr_priority=%s AND {due}<=NOW(6)' +
-                    bounds + matching + f' ORDER BY {due},source_id LIMIT 32', tuple(args))
+                rows = self.query('SELECT source_id,repo_star_sort,repo_star_band,repo_pr_band,pr_priority,pr_rotation,' + due +
+                    ' AS schedule_at FROM data_source_registry FORCE INDEX (' + index + ') '
+                    'WHERE shard_id=%s AND ' + ready + '=1 AND ' + due + '<=NOW(6)' + bounds + matching+
+                    ' ORDER BY ' + ordering + ' LIMIT 32', tuple(args))
             except pymysql.err.OperationalError as exc:
                 if exc.args[0] in (1054, 1176):
                     raise ValueError('Run datacollect init to add repository scheduling hints; '
                                      'existing five-table records are retained') from exc
                 raise
             if not rows:
-                break
+                return
             for row in rows:
                 yield dict(row, lane=lane)
-            cursor = rows[-1]['schedule_at'], rows[-1]['source_id']
+            last = rows[-1]
+            cursor = tuple(last['schedule_at'] if name == due else last[name] for name, _ in columns)
             if len(rows) < 32:
-                break
+                return
 
     def _ranked_sources(self, kind, *, include_empty=False, local_only=False):
-        """Merge indexed due streams; rotate all tiers without scanning completed repositories."""
+        """Rank Star and PR-volume bands before exact Stars and page feedback."""
         self._source_rank_turn = getattr(self, '_source_rank_turn', self.worker_index) + 1
-        first = 1 if self._source_rank_turn % 8 == 4 else 2 if self._source_rank_turn % 8 == 0 else 0
-        tiers = [first] + [tier for tier in (0, 1, 2) if tier != first]
-        lanes = ['pr_queue', 'pr_refill'] if include_empty else ['repo_queue' if kind == 'repo' else 'pr_queue']
-        positions = getattr(self, '_source_positions', {})
+        lanes = (['repo_queue', 'pr_queue'] + (['pr_refill'] if include_empty else [])) if kind is None else (['pr_queue', 'pr_refill'] if include_empty else ['repo_queue' if kind == 'repo' else 'pr_queue'])
+        streams = [self._schedule_stream(lane, kind=kind, local_only=local_only, reprobe=reprobe)
+                   for lane in lanes for reprobe in ((False,) if lane == 'repo_queue' else (False, True))]
         seen = set()
-        for tier in tiers:
-            start = positions.get((kind, tier))
-            phases = ((start, None), (None, start)) if start is not None else ((None, None),)
-            for lower, upper in phases:
-                streams = [self._schedule_stream(lane, tier, lower, upper=upper,
-                           kind=kind, local_only=local_only) for lane in lanes]
-                for row in heapq.merge(*streams, key=lambda row: (row['schedule_at'], row['source_id'])):
-                    source = row['source_id']
-                    positions[(kind, tier)] = row['schedule_at'], source
-                    self._source_positions = positions
-                    if source not in seen:
-                        seen.add(source)
-                        yield source
+        def order(row):
+            ties = () if kind == 'repo' else ((0, 0) if row['lane'] == 'repo_queue' else (row['pr_rotation'], row['pr_priority']))
+            return (row['repo_star_band'], row['repo_pr_band'], -row['repo_star_sort'], *ties, row['schedule_at'], row['source_id'])
+        for row in heapq.merge(*streams, key=order):
+            if row['source_id'] not in seen:
+                seen.add(row['source_id'])
+                yield row['source_id']
 
     _without_graphql = (" AND ((raw_location IS NOT NULL AND rights_location IS NOT NULL) OR "
                         "(kind='repo' AND raw_location IS NULL AND rights_location IS NULL AND "
@@ -973,8 +1394,8 @@ class Store:
     def _ready_sources(self, *, prioritize=False, include_empty=False, local_only=False):
         """Use global indexed tiers for either lane; preserve mixed custom queues."""
         kind = collection_kind()
-        if kind:
-            yield from self._ranked_sources(kind, include_empty=include_empty and kind == 'pr', local_only=local_only)
+        if kind or grouped():
+            yield from self._ranked_sources(kind, include_empty=include_empty and kind != 'repo', local_only=local_only)
             return
         cursor_at, cursor_id = None, 0
         while True:
@@ -1072,17 +1493,49 @@ class Store:
             refresh_priority = collection_kind() == 'pr' and not getattr(self, '_explicit_claim', False)
         row = self.query("SELECT COUNT(CASE WHEN status='queued' THEN 1 END) AS queued, "
             "MIN(CASE WHEN status='queued' THEN next_run_at END) AS ready_at, "
-            "MIN(CASE WHEN kind='pr' AND status='queued' THEN next_run_at END) AS pr_at, "
+            "MIN(CASE WHEN kind='pr' AND status='queued'" +
+            (" AND " + self._inventory_candidate_sql() if grouped() else "") +
+            " THEN next_run_at END) AS pr_at, "
             "MIN(CASE WHEN kind='repo' AND status='queued' THEN next_run_at END) AS repo_at, "
-            "SUM(kind='pr' AND status='working') AS pr_working "
-            "FROM data_candidate WHERE source_id=%s AND status IN ('queued','working')", (source,))[0]
+            "SUM(kind='pr' AND (status='working'" +
+            (" OR (status IN ('passed','pending_dedup','queued_for_dedup','pending_review') AND " + self._inventory_candidate_sql() + ")" if grouped() else "") +
+            ")) AS pr_working FROM data_candidate WHERE source_id=%s AND status IN "
+            "('queued','working','passed','pending_dedup','queued_for_dedup','pending_review')", (source,))[0]
+        pr_at, repo_at = row.get('pr_at'), row.get('repo_at')
+        current = self.query('SELECT repo_meta,repo_pr_band FROM data_source_registry WHERE source_id=%s', (source,))
+        meta = _note_object(current[0].get('repo_meta')) if current else {}
+        sealed = bool(_note_object(meta.get('pr_inventory')).get('sealed'))
+        pr_blocked = sealed
+        if grouped():
+            unavailable = source_excluded(meta) or sealed
+            pr_blocked = unavailable or not self._group_repo_selected(source)
+            if pr_blocked:
+                pr_at = None
+            if unavailable or (current and current[0].get('repo_pr_band') == 6):
+                repo_at = None
+        if sealed:
+            pr_at = repo_at = None
+        ready = None if sealed else (min((value for value in (pr_at, repo_at) if value is not None), default=None)
+                                    if grouped() else row.get('ready_at'))
         self.execute("UPDATE data_source_registry SET queue_state=%s,queue_ready_at=%s,"
-            "pr_queue_at=%s,repo_queue_at=%s,pr_refill_at=CASE WHEN %s OR %s THEN NULL ELSE " +
-            self._refill_due_sql() + ' END WHERE source_id=%s',
-            ('active' if row['queued'] else 'idle', row.get('ready_at'), row.get('pr_at'), row.get('repo_at'),
-             row.get('pr_at') is not None, bool(row.get('pr_working')), source))
+            "pr_queue_at=%s,repo_queue_at=%s,pr_refill_at=CASE WHEN %s OR %s OR %s THEN NULL ELSE " +
+            self._refill_due_sql() + " END,repo_meta=JSON_SET(COALESCE(repo_meta,JSON_OBJECT()),'$.queue_grouped'," +
+            ('true' if grouped() else 'false') + ') WHERE source_id=%s',
+            ('active' if ready is not None else 'idle', ready, pr_at, repo_at,
+             row.get('pr_at') is not None, bool(row.get('pr_working')), pr_blocked, source))
+        self._apply_pr_cooldown(source)
         if refresh_priority:
-            self.refresh_repo_priority([source])
+            current = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s', (source,))
+            meta = _note_object(current[0].get('repo_meta')) if current else {}
+            schedule = _note_object(meta.get('pr_schedule'))
+            page = schedule.get('pages', 0)
+            exhausted = _note_object(meta.get('pr_inventory')).get('exhausted') is True
+            if page:
+                active = self.query("SELECT item_id FROM data_candidate FORCE INDEX (source_page) "
+                    "WHERE source_id=%s AND schedule_page=%s AND status IN ('queued','working') LIMIT 1",
+                    (source, page))
+                if not active:
+                    self.refresh_repo_priority([source])
 
     def claim_batch(self, ids, worker, bundle=True, *, local_only=False, pr_limit=1, refill=None):
         try:
@@ -1102,19 +1555,27 @@ class Store:
         cap = max_pr_batch()
         if type(pr_limit) is not int or not 1 <= pr_limit <= cap:
             raise ValueError(f'Expected a PR batch size from 1 to {cap}')
+        # Validate the requested batch before recovery can read or mutate DB
+        # state. PR-only workers never inspect Repo processing budgets.
+        if collection_kind() != 'pr':
+            self.restore_repo_cost(ids=ids)
         saved = self._without_graphql if local_only else ''
         # Strict working exclusivity: never auto-reclaim in-flight working rows.
         # Stuck working rows stay locked until explicitly audited and recovered via retry/recover.
         condition = "status='queued' AND next_run_at<=NOW(6)" + saved
         kind = collection_kind()
+        if grouped() and kind == 'pr':
+            merged_before()
         if kind:
             condition += ' AND kind=%s'
-        prioritize = bundle and os.getenv('DATACOLLECT_PR_PRIORITY', '0') == '1'
+        if grouped():
+            condition += " AND (kind<>'pr' OR " + self._inventory_candidate_sql() + ') '
+        prioritize = bundle and os.getenv('DATACOLLECT_PR_PRIORITY', '1' if kind == 'pr' and ids is None else '0') == '1'
         explicit = ids is not None
-        refill = refill if not explicit and bundle and not local_only and kind == 'pr' else None
+        refill = refill if not explicit and bundle and not local_only and (kind == 'pr' or (grouped() and kind is None)) else None
         refill_budget = 4
         self._explicit_claim = explicit
-        continuation = source_continue_limit() if bundle else 0
+        continuation = source_continue_limit() if bundle and (explicit or kind != 'pr') else 0
         last = getattr(self, '_last_pr_batch', None) if continuation else None
         preferred = yielded = None
         feedback = None
@@ -1150,6 +1611,9 @@ class Store:
             if preferred is not None:
                 yield preferred
             for source in source_iter:
+                scope = self.__dict__.get('_collection_source_ids')
+                if scope is not None and source not in scope:
+                    continue
                 if source != preferred and source != yielded:
                     yield source
             if yielded is not None:
@@ -1163,39 +1627,60 @@ class Store:
         for source, revisit in sources:
             self.conn.begin()
             try:
-                check_schedule = not explicit and source in (preferred, yielded)
-                locked = self.query(
-                    'SELECT source_id FROM data_source_registry WHERE source_id=%s' +
-                    ((" AND shard_id=%s AND (pr_queue_at<=NOW(6) OR pr_refill_at<=NOW(6))" if refill else
-                      " AND shard_id=%s AND queue_state='active' AND queue_ready_at<=NOW(6)")
-                     if check_schedule else '') + ' FOR UPDATE SKIP LOCKED',
-                    (source, *((self.shard_id,) if check_schedule else ())))
+                # Stream reads are hints. Recheck all lane and cooldown conditions
+                # after owning this source, including the post-refill reacquisition.
+                schedule_where = ''
+                schedule_args = ()
+                if not explicit:
+                    if kind == 'pr':
+                        schedule_where = (" AND shard_id=%s AND (pr_queue_at<=NOW(6)" +
+                            (" OR pr_refill_at<=NOW(6)" if refill else '') + ") AND "
+                            "pr_reprobe_at<=UNIX_TIMESTAMP(NOW(6))")
+                    elif kind == 'repo':
+                        schedule_where = ' AND shard_id=%s AND repo_queue_at<=NOW(6)'
+                    elif grouped():
+                        schedule_where = " AND shard_id=%s AND (repo_queue_at<=NOW(6) OR pr_queue_at<=NOW(6)" + (" OR pr_refill_at<=NOW(6)" if refill else "") + ")"
+                    else:
+                        schedule_where = " AND shard_id=%s AND queue_state='active' AND queue_ready_at<=NOW(6)"
+                    schedule_args = (self.shard_id,)
+                lock_sql = ('SELECT source_id,repo_meta FROM data_source_registry WHERE source_id=%s' +
+                            schedule_where + ' FOR UPDATE SKIP LOCKED')
+                locked = self.query(lock_sql, (source, *schedule_args))
                 if not locked:
+                    self.conn.rollback()
+                    continue
+                meta = _note_object(locked[0].get('repo_meta'))
+                if (_note_object(meta.get('pr_inventory')).get('sealed') or
+                        (grouped() and (source_excluded(meta) or
+                         (kind == 'pr' and not self._group_repo_selected(source))))):
                     self.conn.rollback()
                     continue
                 if bundle and not revisit and self.query(
                         "SELECT item_id FROM data_candidate FORCE INDEX (source_queue) "
-                        "WHERE source_id=%s AND status='working' AND raw_location IS NULL LIMIT 1",
-                        (source,)):
+                        "WHERE source_id=%s AND status='working' AND raw_location IS NULL" +
+                        (' AND kind=%s' if kind else '') + ' LIMIT 1',
+                        (source, *((kind,) if kind else ()))):
                     self.conn.rollback()
                     deferred.append(source)
                     continue
                 take = min(pr_limit, continuation - last['count']) if source == preferred else pr_limit
-                sql = ('SELECT item_id,status,kind,raw_location,boundary_note FROM data_candidate ' +
+                group_filter = (" AND kind='repo'" if grouped() and kind is None and not self._group_repo_selected(source) else '')
+                sql = ('SELECT item_id,status,kind,raw_location,boundary_note,schedule_page FROM data_candidate ' +
                        ('' if explicit else 'FORCE INDEX (' +
                         ('native_object' if kind == 'repo' else 'source_queue') + ') ') +
-                       'WHERE source_id=%s AND ' + condition +
+                       'WHERE source_id=%s AND ' + condition + group_filter +
                        (' AND item_id IN %s' if explicit else '') +
                        ' ORDER BY item_id LIMIT %s FOR UPDATE SKIP LOCKED')
                 args = (source, *((kind,) if kind else ()), *((tuple(ids),) if explicit else ()),
-                        take * (2 if prioritize else 1))
+                        100 if prioritize or (not explicit and kind == 'pr') else take)
                 rows = self.query(sql, args)
                 if not rows:
                     if kind is None:
                         self._refresh_source(source, refresh_priority=False)
                     pending = refill and self.query(
                         "SELECT item_id FROM data_candidate FORCE INDEX (source_queue) "
-                        "WHERE source_id=%s AND kind='pr' AND status IN ('queued','working') LIMIT 1",
+                        "WHERE source_id=%s AND kind='pr' AND (status='working' OR (status='queued'" +
+                        (" AND " + self._inventory_candidate_sql() if grouped() else '') + ")) LIMIT 1",
                         (source,))
                     self.conn.commit()
                     if not refill or pending:
@@ -1211,8 +1696,7 @@ class Store:
                         continue
                     self._refill_progress = True
                     self.conn.begin()
-                    locked = self.query('SELECT source_id FROM data_source_registry WHERE source_id=%s '
-                                        'FOR UPDATE SKIP LOCKED', (source,))
+                    locked = self.query(lock_sql, (source, *schedule_args))
                     if not locked:
                         self.conn.rollback()
                         if refill_budget == 0:
@@ -1224,6 +1708,20 @@ class Store:
                         if refill_budget == 0:
                             break
                         continue
+                if grouped() and any(row['kind'] == 'pr' for row in rows):
+                    cutoff = _note_object(_note_object(locked[0].get('repo_meta')).get('pr_inventory')).get('merged_before')
+                    if not cutoff or cutoff != merged_before():
+                        raise RefillUnavailable('Repository inventory cutoff differs from DATACOLLECT_MERGED_BEFORE')
+                if not explicit and kind == 'pr' and rows[0]['raw_location'] is None:
+                    first_page = rows[0].get('schedule_page')
+                    if first_page is None:
+                        candidates = [r['item_id'] for r in rows if r.get('schedule_page') is None][
+                            :schedule_settings()['page_size']]
+                        first_page = self._assign_schedule_page(source, candidates)
+                        for row in rows:
+                            if row['item_id'] in candidates:
+                                row['schedule_page'] = first_page
+                    rows = [r for r in rows if r.get('schedule_page') == first_page]
                 if rows[0]['kind'] != 'pr' or rows[0]['raw_location'] is not None:
                     rows = rows[:1]
                 else:
@@ -1245,6 +1743,12 @@ class Store:
                     rows = rows[:actual_take]
                 items = tuple(r['item_id'] for i, r in enumerate(rows)
                               if i == 0 or (r['kind'] == 'pr' and r['raw_location'] is None))
+                if rows[0]['kind'] == 'repo' and self._defer_repo_estimate(items[0], locked[0].get('repo_meta')):
+                    self._refresh_source(source, refresh_priority=False)
+                    self.conn.commit()
+                    if kind is None and not revisit:
+                        deferred.append(source)
+                    continue
                 self.execute(
                     "UPDATE data_candidate SET status='working',worker=%s,attempts=attempts+1,"
                     "lease_until=NULL,reason=NULL WHERE item_id IN %s",
@@ -1256,8 +1760,13 @@ class Store:
                 if prioritize:
                     position = {item: i for i, item in enumerate(items)}
                     claimed.sort(key=lambda r: position[r['item_id']])
+                facts = _note_object(locked[0].get('repo_meta'))
                 for row in claimed:
                     row['attempt_id'] = attempts[row['item_id']]
+                    for key in ('stars', 'merged_prs', 'disk_kb'):
+                        value = facts.get(key)
+                        row['repo_' + key] = value if type(value) is int and value >= 0 else None
+                self._cost_claims = {row['item_id']: row for row in claimed if row['kind'] == 'repo'}
                 self.conn.commit()
                 if continuation and rows[0]['kind'] == 'pr' and rows[0]['raw_location'] is None:
                     count = (last['count'] if last and last['source'] == source
@@ -1289,6 +1798,155 @@ class Store:
             self._refill_progress = self._refill_progress or progressed
             return rows
         return []
+
+    def _defer_repo_estimate(self, item_id, repo_meta):
+        """Called under the source/candidate locks, before allocating an attempt."""
+        from .git_material import RepoCostDeferred, prescreen_repo_cost
+        row = self.query('SELECT kind,raw_location,rights_location FROM data_candidate WHERE item_id=%s',
+                         (item_id,))[0]
+        row['repo_disk_kb'] = _note_object(repo_meta).get('disk_kb')
+        try:
+            prescreen_repo_cost(row)
+        except RepoCostDeferred as exc:
+            facts = json.dumps(dict(kind='estimate', limit=exc.budget_limit, estimate=row['repo_disk_kb']))
+            self.execute("UPDATE data_candidate SET status='cost_deferred',worker=NULL,lease_until=NULL,"
+                         "reason_code='repo_estimate_deferred',reason=%s,processing_note=JSON_SET("
+                         "COALESCE(processing_note,JSON_OBJECT()),'$.repo_cost',CAST(%s AS JSON)) WHERE item_id=%s",
+                         (str(exc)[:512], facts, item_id))
+            return True
+        return False
+
+    def restore_repo_cost(self, *, ids=None, source_ids=None):
+        """Revisit only deferred rows, once per process/policy or a changed source.
+
+        A status-index walk is bounded in memory; each source is restored in a
+        short transaction. Unchanged budgets never create daily empty attempts.
+        """
+        from .git_material import repo_disk_kb_limit, repo_fetch_byte_limit
+        from .resources import byte_budget
+        policy = repo_disk_kb_limit(), repo_fetch_byte_limit(), byte_budget()
+        policy_scope = (self.shard_id, *policy)
+        targeted = ids is not None or source_ids is not None
+        if not targeted and getattr(self, '_repo_cost_policy', None) == policy_scope:
+            return
+        if targeted and not (ids or source_ids):
+            return
+        estimate = "JSON_EXTRACT(s.repo_meta,'$.disk_kb')"
+        previous = "JSON_EXTRACT(c.processing_note,'$.repo_cost.limit')"
+        # A fresh process with the same policy must not lock every deferred
+        # source. Filter potentially recoverable rows before taking any locks.
+        eligibility_sql = ("(c.raw_location IS NOT NULL OR c.rights_location IS NOT NULL OR "
+            "(c.reason_code='repo_estimate_deferred' AND (%s=0 OR "
+            f"JSON_TYPE({estimate}) NOT IN ('INTEGER','UNSIGNED INTEGER') OR {estimate} IS NULL OR "
+            f"CAST(JSON_UNQUOTE({estimate}) AS UNSIGNED)<=%s)) OR "
+            "(c.reason_code='repo_cost_deferred' AND "
+            f"JSON_TYPE({previous}) IN ('INTEGER','UNSIGNED INTEGER') AND "
+            f"CAST(JSON_UNQUOTE({previous}) AS UNSIGNED)<CASE WHEN "
+            "JSON_UNQUOTE(JSON_EXTRACT(c.processing_note,'$.repo_cost.kind'))='codeload_bytes' "
+            "THEN LEAST(%s,134217728) WHEN "
+            "JSON_UNQUOTE(JSON_EXTRACT(c.processing_note,'$.repo_cost.kind'))='extracted_bytes' "
+            "THEN LEAST(%s,536870912) ELSE %s END))")
+        # JSON fact updates may run inside their caller's transaction. Reuse
+        # that transaction so its rollback also rolls back candidate recovery.
+        owns_transaction = not bool(self.conn.server_status & 1)
+        # Use the existing ready(status,next_run_at,PK) index, never a scan
+        # over the much larger ordinary candidate queue.
+        cursor = None
+        while True:
+            hints = self.query(
+                "SELECT c.item_id,c.source_id,c.next_run_at FROM data_candidate c " +
+                ("FORCE INDEX (PRIMARY) " if ids is not None else
+                 "FORCE INDEX (source_queue) " if source_ids is not None else "FORCE INDEX (ready) ") +
+                "STRAIGHT_JOIN data_source_registry s ON s.source_id=c.source_id "
+                "WHERE c.status='cost_deferred' AND c.kind='repo' AND " + eligibility_sql +
+                (' AND s.shard_id=%s' if not targeted else '') +
+                (' AND c.item_id IN %s' if ids is not None else '') +
+                (' AND c.source_id IN %s' if source_ids is not None else '') +
+                (' AND (c.next_run_at>%s OR (c.next_run_at=%s AND c.item_id>%s))' if cursor else '') +
+                ' ORDER BY c.next_run_at,c.item_id LIMIT 256',
+                (policy[0], policy[0], policy[1], policy[2], policy[1],
+                 *((self.shard_id,) if not targeted else ()), *((tuple(ids),) if ids is not None else ()),
+                 *((tuple(source_ids),) if source_ids is not None else ()), *(cursor or ())))
+            if not hints:
+                break
+            cursor = hints[-1]['next_run_at'], hints[-1]['next_run_at'], hints[-1]['item_id']
+            for source in sorted({h['source_id'] for h in hints}):
+                if owns_transaction:
+                    self.conn.begin()
+                try:
+                    locked = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s' +
+                                        (' AND shard_id=%s' if not targeted else '') + ' FOR UPDATE',
+                                        (source, *((self.shard_id,) if not targeted else ())))
+                    if not locked:
+                        if owns_transaction:
+                            self.conn.commit()
+                        continue
+                    meta = locked[0]['repo_meta']
+                    estimate = _note_object(meta).get('disk_kb')
+                    rows = self.query("SELECT item_id,raw_location,rights_location,processing_note,reason_code "
+                        "FROM data_candidate WHERE source_id=%s AND status='cost_deferred' AND item_id IN %s "
+                        'FOR UPDATE', (source, tuple(h['item_id'] for h in hints if h['source_id'] == source)))
+                    restored = []
+                    for row in rows:
+                        facts = _note_object(_note_object(row.get('processing_note')).get('repo_cost'))
+                        known_large = (policy[0] and type(estimate) is int and estimate > policy[0])
+                        actual_limit = facts.get('limit')
+                        limit = (min(policy[2], 512 * 1024 * 1024) if facts.get('kind') == 'extracted_bytes' else
+                                 min(policy[1], 128 * 1024 * 1024) if facts.get('kind') == 'codeload_bytes' else policy[1])
+                        can_restore = (not known_large if row['reason_code'] == 'repo_estimate_deferred' else
+                                       type(actual_limit) is int and limit > actual_limit)
+                        if row.get('raw_location') or row.get('rights_location') or can_restore:
+                            restored.append(row['item_id'])
+                    if restored:
+                        self.execute("UPDATE data_candidate SET status='queued',next_run_at=NOW(6) "
+                                     'WHERE item_id IN %s', (tuple(restored),))
+                        self._refresh_source(source, refresh_priority=False)
+                    if owns_transaction:
+                        self.conn.commit()
+                except BaseException:
+                    if owns_transaction:
+                        self.conn.rollback()
+                    raise
+            if len(hints) < 256:
+                break
+        if not targeted and owns_transaction:
+            self._repo_cost_policy = policy_scope
+
+    def defer_repo_cost(self, row_or_id, reason, *, retry_after=86400,
+                        budget_kind='fetch_bytes', budget_limit=None):
+        """Keep a costly Repo recoverable under its original ID and ownership."""
+        row = row_or_id if isinstance(row_or_id, dict) else getattr(self, '_cost_claims', {}).get(row_or_id)
+        if not row or row.get('kind') != 'repo':
+            raise TaskOwnershipError('Cost deferral requires this Store claim or its owned Repo row')
+        if not isinstance(reason, str) or not reason or retry_after < 1:
+            raise ValueError('Cost deferral requires a reason and positive retry_after')
+        from .git_material import repo_fetch_byte_limit, repo_disk_kb_limit
+        from .resources import byte_budget
+        if budget_kind not in ('estimate', 'fetch_bytes', 'codeload_bytes', 'extracted_bytes'):
+            raise ValueError('Unknown Repo cost budget')
+        budget_limit = budget_limit if budget_limit is not None else (
+            repo_disk_kb_limit() if budget_kind == 'estimate' else
+            min(byte_budget(), 512 * 1024 * 1024) if budget_kind == 'extracted_bytes' else
+            min(repo_fetch_byte_limit(), 128 * 1024 * 1024) if budget_kind == 'codeload_bytes' else
+            repo_fetch_byte_limit())
+        self.conn.begin()
+        try:
+            self.query('SELECT source_id FROM data_source_registry WHERE source_id=%s FOR UPDATE',
+                       (row['source_id'],))
+            self._owned(row)
+            code = 'repo_estimate_deferred' if budget_kind == 'estimate' else 'repo_cost_deferred'
+            facts = json.dumps(dict(kind=budget_kind, limit=budget_limit))
+            self.execute("UPDATE data_candidate SET status='cost_deferred',worker=NULL,lease_until=NULL,"
+                         "reason_code=%s,reason=%s,processing_note=JSON_SET("
+                         "COALESCE(processing_note,JSON_OBJECT()),'$.repo_cost',CAST(%s AS JSON),"
+                         "'$.repo_cost_attempts',COALESCE(JSON_EXTRACT(processing_note,'$.repo_cost_attempts'),0)+1) "
+                         'WHERE item_id=%s', (code, reason[:512], facts, row['item_id']))
+            self._refresh_source(row['source_id'], refresh_priority=False)
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+        return True
 
     def _owned(self, row):
         current = self.query(
@@ -1338,7 +1996,9 @@ class Store:
                 "SELECT native_key FROM data_candidate " + ('' if ids else 'FORCE INDEX (source_queue) ') +
                 "WHERE source_id=%s AND kind='pr' "
                 "AND status='queued' AND next_run_at<=NOW(6) AND raw_location IS NULL " +
-                ('AND item_id IN %s ' if ids else '') + 'ORDER BY item_id LIMIT %s',
+                ('AND item_id IN %s ' if ids else '') +
+                ('AND ' + self._inventory_candidate_sql() + ' ' if grouped() else '') +
+                'ORDER BY item_id LIMIT %s',
                 (row['source_id'], *((tuple(ids),) if ids else ()), limit))
         finally:
             self.conn.rollback()
@@ -1348,7 +2008,9 @@ class Store:
         usage = dict(usage or {})
         error = sys.exc_info()[1]
         if error is not None:
-            usage.setdefault('status', 'interrupted' if isinstance(error, (KeyboardInterrupt, SystemExit)) else 'failed')
+            from .git_material import RepoCostDeferred
+            usage.setdefault('status', 'deferred' if isinstance(error, RepoCostDeferred) else
+                             'interrupted' if isinstance(error, (KeyboardInterrupt, SystemExit)) else 'failed')
             usage.setdefault('error_type', type(error).__name__)
         record = dict(event_id=uuid.uuid4().hex, at=time.time(), item_id=row.get('item_id'), worker=row.get('worker'),
                       attempts=row.get('attempts'), requests=int(requests), bytes_in=int(bytes_in),
@@ -1370,6 +2032,12 @@ class Store:
         self.conn.begin()
         try:
             self._owned(row)
+            current = self.query('SELECT boundary_note FROM data_candidate WHERE item_id=%s', (row['item_id'],))[0]
+            cutoff = _note_object(current.get('boundary_note')).get('inventory_merged_before')
+            if cutoff:
+                note = dict(_note_object(boundary_note))
+                note['inventory_merged_before'] = cutoff
+                boundary_note = json.dumps(note)
             self.execute('UPDATE data_candidate SET raw_location=%s,rights_location=%s,expected_bytes=%s,'
                          'rights_url=%s,boundary_note=%s WHERE item_id=%s',
                          (raw_location, rights_location, expected_bytes, rights_url, boundary_note, row['item_id']))
@@ -1392,6 +2060,10 @@ class Store:
             existing = self.query('SELECT * FROM data_text WHERE text_id=%s FOR SHARE', (plan['text_id'],))
             if not existing:
                 raise ValueError('Stale text id')
+            if grouped() and row and row.get('kind') == 'pr' and existing[0]['winner_item_id'] == row['item_id']:
+                self.execute("UPDATE data_text SET dedup_state='checked',sig_blob=NULL WHERE text_id=%s",
+                             (plan['text_id'],))
+                return plan['text_id']
             if (row is None or existing[0]['winner_item_id'] == row['item_id']) and \
                     buffer_signature and plan.get('sig_blob') and existing[0]['dedup_state'] == 'pending' \
                     and existing[0].get('sig_blob') is None:
@@ -1418,8 +2090,8 @@ class Store:
             info.get('rights_location') or payload.get('rights_location'),
             payload['text_location'],
             (proof or {}).get('location'), (proof or {}).get('sha256'),
-            'pending',
-            payload.get('sig_blob') if buffer_signature else None,
+            'checked' if grouped() and info.get('kind') == 'pr' else 'pending',
+            payload.get('sig_blob') if buffer_signature and not (grouped() and info.get('kind') == 'pr') else None,
             content_status,
         )
         try:
@@ -1486,6 +2158,12 @@ class Store:
                        (row['source_id'],))
             self._owned(row)
             current = self.query('SELECT * FROM data_candidate WHERE item_id=%s', (row['item_id'],))[0]
+            if 'boundary_note' in fields:
+                old_boundary = _note_object(current.get('boundary_note'))
+                if old_boundary.get('inventory_merged_before'):
+                    new_boundary = dict(_note_object(fields['boundary_note']))
+                    new_boundary['inventory_merged_before'] = old_boundary['inventory_merged_before']
+                    fields['boundary_note'] = json.dumps(new_boundary)
             # Apply the freshly assembled metadata before it is copied to data_text.
             merged = dict(current)
             merged.update({k: v for k, v in fields.items() if k in merged})
@@ -1552,7 +2230,8 @@ class Store:
                     # checked flag or prior machine pass can shortcut deduplication.
                     self.execute('UPDATE data_text SET content_status=%s,dedup_state=%s,sig_blob=%s,'
                                  'proof_location=%s,proof_sha256=%s WHERE text_id=%s',
-                                 (content_status, 'pending', plan.get('sig_blob') if status == 'passed' else None,
+                                 (content_status, 'checked' if grouped() and info.get('kind') == 'pr' else 'pending',
+                                  plan.get('sig_blob') if status == 'passed' and not (grouped() and info.get('kind') == 'pr') else None,
                                   (proof_info or {}).get('location'), (proof_info or {}).get('sha256'), text_id))
                 if proof_info is not None and winner == row['item_id']:
                     self.execute('UPDATE data_text SET proof_location=COALESCE(proof_location,%s),'
@@ -1562,6 +2241,17 @@ class Store:
                     status = 'duplicate'
                     reason = 'Exact duplicate of text ' + str(text_id)
                 fields['text_id'] = text_id
+                if duplicate and grouped():
+                    other = self.query('SELECT kind FROM data_text WHERE text_id=%s', (text_id,))[0]
+                    if row.get('kind') == 'pr' or other['kind'] == 'pr':
+                        status, reason = 'needs_review', 'Customer SHA-256 ID conflicts with another native object'
+                        fields['reason_code'] = 'customer_id_conflict'
+                        note = dict(_note_object(fields.get('processing_note') or current.get('processing_note')))
+                        note['customer_id_conflict'] = dict(text_id=text_id, winner_item_id=winner,
+                            text_sha256=bytes(plan['text_sha256']).hex(), text_location=plan['text_location'])
+                        fields['processing_note'] = json.dumps(note)
+                        fields['text_id'] = None
+                        text_id = None
             elif row.get('_recheck') and previous_text:
                 if previous_text['winner_item_id'] == row['item_id']:
                     self.execute("UPDATE data_text SET content_status='rejected',sig_blob=NULL WHERE text_id=%s",
@@ -1589,7 +2279,9 @@ class Store:
         source_id = rows[0]['source_id']
         self.conn.begin()
         try:
-            self.query('SELECT source_id FROM data_source_registry WHERE source_id=%s FOR UPDATE', (source_id,))
+            source = self.query('SELECT source_id,repo_meta FROM data_source_registry WHERE source_id=%s FOR UPDATE', (source_id,))[0]
+            if _note_object(_note_object(source['repo_meta']).get('pr_inventory')).get('sealed'):
+                raise ValueError('Repository group is sealed')
             current = self.query('SELECT * FROM data_candidate WHERE item_id=%s FOR UPDATE', (item_id,))[0]
             if current['status'] != 'needs_review':
                 raise ValueError('Recheck only previous machine deferrals')
@@ -1620,7 +2312,9 @@ class Store:
             raise
 
     def failed_download_counts(self, rows):
-        return {r['item_id']: max(0, r['attempts'] - 1) for r in rows if r['attempts'] > 1}
+        return {r['item_id']: max(0, r['attempts'] - 1 - int(
+            _note_object(r.get('processing_note')).get('repo_cost_attempts', 0)))
+            for r in rows if r['attempts'] > 1}
 
     def fail_downloads(self, rows, reason, delays, *, deferred=False):
         """Preserve failure evidence when scheduling another attempt."""
@@ -1663,7 +2357,9 @@ class Store:
         source_id = peek[0]['source_id']
         self.conn.begin()
         try:
-            self.query('SELECT source_id FROM data_source_registry WHERE source_id=%s FOR UPDATE', (source_id,))
+            source = self.query('SELECT source_id,repo_meta FROM data_source_registry WHERE source_id=%s FOR UPDATE', (source_id,))[0]
+            if _note_object(_note_object(source['repo_meta']).get('pr_inventory')).get('sealed'):
+                raise ValueError('Repository group is sealed')
             rows = self.query('SELECT item_id,source_id,status,worker,attempts FROM data_candidate '
                               'WHERE item_id=%s FOR UPDATE', (item_id,))
             if not rows:

@@ -1,4 +1,5 @@
 import csv
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -295,8 +296,10 @@ def retain(store, row, raw, rights, boundary):
     row['_retained'] = build_boundary(row, raw, rights, boundary, raw_key=raw_key, rights_key=rights_key)
 
 
-def process(store, row, counter, fetcher=None, *, pending=(), prime=False, recheck=False, preview=False):
-    return _process(store, row, counter, fetcher, pending if prime else (), recheck=recheck, preview=preview)
+def process(store, row, counter, fetcher=None, *, pending=(), prime=False, recheck=False, preview=False,
+            fetch_source=None, on_built=None):
+    return _process(store, row, counter, fetcher, pending if prime else (), recheck=recheck, preview=preview,
+                    fetch_source=fetch_source, on_built=on_built)
 
 
 def prefetch_single_commit_git(store, rows):
@@ -385,14 +388,21 @@ def prefetch_single_commit_git(store, rows):
             )
 
 
-def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview=False):
-    from .assembly import AssemblyRejected, DOMAINS, MissingPRFile, build, build_parsed
-    start = time.perf_counter()
+def _load_repo_label(store, row):
+    from .assembly import DOMAINS
     if (row['kind'] == 'pr' and not row.get('raw_location') and row.get('source_id')
             and row.get('domain') not in DOMAINS):
         label = store.repo_label(row['source_id'])
         if label and label['domain'] in DOMAINS:
             row['_repo_label'] = label
+
+
+def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview=False,
+             fetch_source=None, on_built=None):
+    from .assembly import AssemblyRejected, MissingPRFile, build, build_parsed
+    start = time.perf_counter()
+    if fetch_source is None:
+        _load_repo_label(store, row)
     try:
         if batch_tail:
             prefetch_details((row, *batch_tail))
@@ -402,7 +412,7 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
             prescreen_metadata(store, (row, *batch_tail))
             prefetch_single_commit_git(store, (row, *batch_tail))
             prescreen_details(store, (row, *batch_tail))
-        raw, rights, boundary = (fetcher or fetch)(store, row)
+        raw, rights, boundary = (fetch_source or fetcher or fetch)(store, row)
     except SourceRejected as exc:
         if preview:
             return dict(status='rejected', reasons=[str(exc)], reason_code=exc.reason)
@@ -489,6 +499,9 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
         return
     if not pre_screen_enabled:
         del raw, parsed_raw  # Already retained. Release the original before allocating token IDs.
+    # Git restoration is complete; only CPU checks and publication remain.
+    if on_built is not None:
+        on_built()
     cleaned = time.perf_counter()
     metadata = {key: note[key] for key in ('domain', 'primary_language', 'type', 'author', 'public_date')}
     row.update(metadata)
@@ -570,6 +583,53 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
     store.finish(row, status, reason, plan=plan, pre_review=pre_review,
                  processing_note=json.dumps(note, ensure_ascii=False),
                  **metadata, **row['_retained'])
+
+
+class _PROverlap:
+    """One next fetch, with a thread-owned connection and normal fetch rules."""
+    def __init__(self, store, stop):
+        self.store, self.stop = store, stop
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pr-fetch')
+        self.pending = None
+
+    def _fetch(self, row):
+        worker_store = Store()
+        try:
+            if (worker_store.work != self.store.work
+                    or worker_store.database != self.store.database):
+                raise ValueError('PR overlap store environment changed')
+            worker_store.check_fetch_owner(row)
+            _load_repo_label(worker_store, row)
+            return fetch(worker_store, row), row
+        finally:
+            worker_store.close()
+
+    def source(self, store, row):
+        if self.pending is None:
+            _load_repo_label(store, row)
+            return fetch(store, row)
+        item_id, future = self.pending
+        if item_id != row['item_id']:
+            raise ValueError('PR overlap order changed')
+        self.pending = None
+        result, fetched_row = future.result()
+        store.check_fetch_owner(row)
+        # The fetch owns a row copy; apply its consumed metadata only after it
+        # finishes, preserving the label looked up by the main processing stage.
+        label = row.get('_repo_label')
+        row.clear()
+        row.update(fetched_row)
+        if label is not None:
+            row['_repo_label'] = label
+        return result
+
+    def start(self, row):
+        if self.pending is None and not self.stop.is_set():
+            self.pending = (row['item_id'], self.executor.submit(self._fetch, dict(row)))
+
+    def close(self):
+        # Drain before changing interrupted ownership or finishing the batch.
+        self.executor.shutdown(wait=True, cancel_futures=True)
 
 
 def interrupt_batch(store, rows):
@@ -681,46 +741,69 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, ref
                         else:
                             remaining_rows.append(row)
                     rows = remaining_rows
-        for index, row in enumerate(rows):
-            superseded = False
-            try:
-                if fetcher:
-                    process(store, row, counter, fetcher)
-                else:
-                    row['_prefetch_ids'] = ids
-                    if len(rows) > 1:
-                        # Earlier rows may have taken longer than a lease. An
-                        # individual takeover need not invalidate its siblings.
-                        store.check_fetch_owner(row)
-                        process(store, row, counter, pending=rows[index + 1:], prime=index == 0)
-                    else:
-                        process(store, row, counter)
-            except TaskOwnershipError:
-                superseded = True
-            except KeyboardInterrupt:
-                interrupt_batch(store, rows[index:])
-                if once:
-                    raise
-                return results
-            except Exception as exc:
+        overlap = (_PROverlap(store, stop) if fetcher is None
+                   and os.getenv('DATACOLLECT_PR_OVERLAP') == '1'
+                   and len(rows) > 1 and all(r.get('kind') == 'pr' for r in rows) else None)
+        if overlap is not None:
+            for row in rows:
+                row['_prefetch_ids'] = ids
+        try:
+            for index, row in enumerate(rows):
+                superseded = False
                 try:
-                    if not (row.get('_retained') or {}).get('raw_location') and retry_delay(exc, 1) is not None:
-                        superseded = row['item_id'] in download_failed(store, [row], exc)
+                    if fetcher:
+                        process(store, row, counter, fetcher)
                     else:
-                        extra = dict(row.get('_retained', {}))
-                        if isinstance(exc, ResourceLimitError):
-                            extra['processing_note'] = json.dumps(
-                                {'limit_kind': 'process_budget', 'process_budget_exceeded': True})
-                        elif type(exc).__name__ == 'MissingRootLicense':
-                            extra['processing_note'] = json.dumps(
-                                {'missing_root_license': True})
-                        store.finish(row, 'failed', f'{type(exc).__name__}: {str(exc)[:500]}', **extra)
+                        row['_prefetch_ids'] = ids
+                        overlap_options = {}
+                        if overlap is not None:
+                            overlap_options['fetch_source'] = overlap.source
+                            if index + 1 < len(rows):
+                                overlap_options['on_built'] = lambda: overlap.start(rows[index + 1])
+                        if len(rows) > 1:
+                            # Earlier rows may have taken longer than a lease. An
+                            # individual takeover need not invalidate its siblings.
+                            store.check_fetch_owner(row)
+                            process(store, row, counter, pending=rows[index + 1:], prime=index == 0, **overlap_options)
+                        else:
+                            process(store, row, counter, **overlap_options)
                 except TaskOwnershipError:
                     superseded = True
-            result = store.items([row['item_id']])[0]
-            results.append({'item_id': row['item_id'], 'status': 'superseded' if superseded else result['status'],
-                            'token_count': None if superseded else result['token_count']})
-            print(json.dumps(results[-1], ensure_ascii=False), flush=True)
+                except KeyboardInterrupt:
+                    if overlap is not None:
+                        overlap.close()
+                    interrupt_batch(store, rows[index:])
+                    if once:
+                        raise
+                    return results
+                except Exception as exc:
+                    try:
+                        if not (row.get('_retained') or {}).get('raw_location') and retry_delay(exc, 1) is not None:
+                            superseded = row['item_id'] in download_failed(store, [row], exc)
+                        else:
+                            extra = dict(row.get('_retained', {}))
+                            if isinstance(exc, ResourceLimitError):
+                                extra['processing_note'] = json.dumps(
+                                    {'limit_kind': 'process_budget', 'process_budget_exceeded': True})
+                            elif type(exc).__name__ == 'MissingRootLicense':
+                                extra['processing_note'] = json.dumps(
+                                    {'missing_root_license': True})
+                            store.finish(row, 'failed', f'{type(exc).__name__}: {str(exc)[:500]}', **extra)
+                    except TaskOwnershipError:
+                        superseded = True
+                if overlap is not None and overlap.pending is not None and overlap.pending[0] == row['item_id']:
+                    try:
+                        overlap.pending[1].result()
+                    except Exception:
+                        pass
+                    overlap.pending = None
+                result = store.items([row['item_id']])[0]
+                results.append({'item_id': row['item_id'], 'status': 'superseded' if superseded else result['status'],
+                                'token_count': None if superseded else result['token_count']})
+                print(json.dumps(results[-1], ensure_ascii=False), flush=True)
+        finally:
+            if overlap is not None:
+                overlap.close()
         if once:
             break
     return results

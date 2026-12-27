@@ -717,12 +717,14 @@ def max_pr_batch():
 
 def pr_batch_size(rows=None):
     cap = max_pr_batch()
-    value = os.getenv('DATACOLLECT_PR_BATCH', str(PR_BATCH))
+    from .repo_policy import grouped
+    default = 15 if grouped() and pr_slim_mode() else PR_BATCH
+    value = os.getenv('DATACOLLECT_PR_BATCH', str(default))
     if not value.isdecimal() or not 1 <= int(value) <= cap:
         raise ValueError(f'DATACOLLECT_PR_BATCH must be 1..{cap}')
     if rows is not None and 'DATACOLLECT_PR_BATCH' not in os.environ:
-        # The fixed-PR comparison saved points at ten only with inventory
-        # counts. Missing counts retain the smaller five-PR detail request.
+        # The measured fast grouped path uses fifteen with complete counts.
+        # Missing counts retain the smaller five-PR detail request.
         for row in rows:
             try:
                 hints = json.loads(row.get('boundary_note') or '{}').get('pull_counts') or {}

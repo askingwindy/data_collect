@@ -23,7 +23,7 @@ from datacollect.store import ROOT, WORK, Store
 from datacollect.text import CounterTokens
 from datacollect.worker import stop_on_signal
 from scripts import discover_github
-from datacollect.repo_policy import grouped
+from datacollect.repo_policy import grouped, collection_defaults
 
 
 def _apply_defaults(args):
@@ -49,6 +49,8 @@ def _apply_defaults(args):
     os.environ.setdefault('DATACOLLECT_SCANCODE_CACHE', str(work / 'scancode-cache'))
     if getattr(args, 'pr_slim', False):
         os.environ['DATACOLLECT_PR_SLIM'] = '1'
+    if not getattr(args, 'status', False) and not getattr(args, 'stop', False):
+        collection_defaults()
     if getattr(args, 'repo_transport', None):
         os.environ['DATACOLLECT_REPO_TRANSPORT'] = args.repo_transport
     return work
@@ -473,7 +475,7 @@ def build_parser():
     mode.add_argument('--continuous', action='store_true', help='Loop rounds until SIGTERM/SIGINT')
     mode.add_argument('--status', action='store_true', help='Print runner liveness and MySQL ledger status')
     mode.add_argument('--stop', action='store_true', help='Send SIGTERM to active single_machine PID and wait')
-    parser.add_argument('--init', action='store_true', help='Ensure 11 InnoDB tables exist before running')
+    parser.add_argument('--init', action='store_true', help='Ensure 5 InnoDB tables exist before running')
     parser.add_argument('--max-rounds', type=int, help='Stop continuous mode after N rounds')
     parser.add_argument('--sleep', type=float, default=15.0, help='Idle wait seconds in continuous mode')
     parser.add_argument('--timeout', type=float, default=30.0, help='Seconds to wait during --stop')

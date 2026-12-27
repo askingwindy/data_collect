@@ -9,6 +9,13 @@ def grouped():
     return os.getenv('DATACOLLECT_MODE', 'dev') == 'prod' or os.getenv('DATACOLLECT_GROUPED') == '1'
 
 
+def collection_defaults():
+    """Use the measured fast PR path for normal grouped collection commands."""
+    if grouped() and os.getenv('DATACOLLECT_COLLECT_KIND', 'both') != 'repo':
+        os.environ.setdefault('DATACOLLECT_PR_SLIM', '1')
+        os.environ.setdefault('DATACOLLECT_GIT_BATCH', '1')
+
+
 def merged_before(value=None):
     value = value or os.getenv('DATACOLLECT_MERGED_BEFORE')
     if value is None:
@@ -32,7 +39,7 @@ _COMMAND_ENVIRONMENT = (
     'DATACOLLECT_SHARD_IDS', 'DATACOLLECT_SHARD_ID', 'DATACOLLECT_WORKER_INDEX', 'DATACOLLECT_MODE',
     'DATACOLLECT_WORK_ROOT', 'DATACOLLECT_HTTP_PACE_DIR', 'DATACOLLECT_SCANCODE_BIN',
     'DATACOLLECT_SCANCODE_CACHE', 'TYPECODE_LIBMAGIC_PATH', 'TYPECODE_LIBMAGIC_DB_PATH',
-    'DATACOLLECT_PR_SLIM', 'DATACOLLECT_REPO_TRANSPORT',
+    'DATACOLLECT_PR_SLIM', 'DATACOLLECT_GIT_BATCH', 'DATACOLLECT_REPO_TRANSPORT',
 )
 
 

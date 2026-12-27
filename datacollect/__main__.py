@@ -95,9 +95,10 @@ def main():
         print(json.dumps(stats, ensure_ascii=False))
         return
     if args.command == 'run':
-        from .repo_policy import grouped, merged_before
+        from .repo_policy import grouped, merged_before, collection_defaults
         if grouped() and os.getenv('DATACOLLECT_COLLECT_KIND', 'both') != 'repo':
             merged_before()
+        collection_defaults()
     with stop_on_signal() if args.command == 'run' else nullcontext() as stop, closing(Store()) as store:
         if args.command == 'init':
             try:

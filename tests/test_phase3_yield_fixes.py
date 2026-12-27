@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from datacollect.git_material import GitObjects, _prescreen_timeout
 from datacollect.machine_checks import _copyright, _family, _residual_mentions, _text_contact
@@ -124,6 +124,7 @@ class SourceFilterGeneratedAlignmentTests(unittest.TestCase):
 
 class _FakeStore(Store):
     def __init__(self, *, queued=1, finished=0, yielded=0, passed=0, pending=0, rows=None, repo_meta=None):
+        self.conn = Mock(server_status=1)  # Exercise refresh inside the caller's source transaction.
         self.queued = queued
         self.finished = finished
         self.yielded = yielded

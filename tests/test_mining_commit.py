@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from datacollect.store import Store
+from datacollect import repo_origin
 from scripts import mining_daemon as daemon
 from tests.test_mining_search_coverage import leaf, search_state
 from tests.test_repo_only_mining import FakeStore, repo_node
@@ -137,7 +138,8 @@ class MiningCommitMySQLTests(unittest.TestCase):
         name = f'datacollect_mining_commit_{time_ns()}'
         self.admin.execute(f'CREATE DATABASE {name} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci')
         self.addCleanup(self.admin.execute, f'DROP DATABASE {name}')
-        self.enterContext(patch.dict(os.environ, DATACOLLECT_DB_NAME=name, DATACOLLECT_GROUPED='1'))
+        self.enterContext(patch.dict(os.environ, DATACOLLECT_DB_NAME=name, DATACOLLECT_GROUPED='1',
+                                    DATACOLLECT_MERGED_BEFORE='2026-01-01T00:00:00Z'))
         self.db = Store()
         self.addCleanup(self.db.close)
         self.db.init()
@@ -178,6 +180,64 @@ class MiningCommitMySQLTests(unittest.TestCase):
             self.assertEqual(identity['pinned_commit_sha'], 'a' * 40)
             self.assertEqual(identity['commit_sha'], 'a' * 40)
         self.assertEqual(daemon.load_registered(include_alias=False)[1], {'org/high'})
+
+    def test_ordinary_mixed_page_elects_fixed_commit_before_publication(self):
+        first, second, pr = self.db.register_group([
+            dict(daemon.candidate('org/ordinary-first', 'a' * 40), github_repo_id='R_first'),
+            dict(daemon.candidate('org/ordinary-second', 'a' * 40), github_repo_id='R_second'),
+            daemon.candidate('org/ordinary-second', number=7)])
+        self.assert_representative('org/ordinary-first', 'org/ordinary-second')
+        self.assertEqual([row['item_id'] for row in self.db.items([first, second, pr])], [first, second, pr])
+        self.assertEqual(self.db.claim_batch([second, pr], 'superseded'), [])
+
+    def test_pure_pr_registration_does_not_take_repo_named_lock(self):
+        with patch.object(repo_origin, 'mining_lookup', side_effect=AssertionError('Repo lock taken')):
+            item = self.db.register(daemon.candidate('org/pr-only', number=1))
+        self.assertEqual(self.db.items([item])[0]['kind'], 'pr')
+
+    def test_ordinary_repo_holds_lock_through_commit_across_a_visible_pr_gap(self):
+        inserted, release, second_started = threading.Event(), threading.Event(), threading.Event()
+        # Warm the incremental cache before the concurrent registration sequence.
+        self.db.register(daemon.candidate('org/warm-cache', 'f' * 40))
+
+        def publish_first():
+            db = Store()
+            execute = db.executemany
+            def paused(sql, values):
+                result = execute(sql, values)
+                if 'INSERT IGNORE INTO data_candidate' in sql:
+                    inserted.set()
+                    if not release.wait(10):
+                        raise TimeoutError('fixture first Repo release')
+                return result
+            try:
+                with patch.object(db, 'executemany', side_effect=paused):
+                    return db.register(dict(daemon.candidate('org/late-first', 'a' * 40), github_repo_id='R_first'))
+            finally:
+                db.close()
+
+        def publish_second():
+            db = Store()
+            try:
+                second_started.set()
+                return db.register(dict(daemon.candidate('org/later-second', 'a' * 40), github_repo_id='R_second'))
+            finally:
+                db.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(publish_first)
+            try:
+                self.assertTrue(inserted.wait(5))
+                pr = self.db.register(daemon.candidate('org/independent-pr', number=1))
+                second = pool.submit(publish_second)
+                self.assertTrue(second_started.wait(5))
+                self.assertFalse(second.done())
+            finally:
+                release.set()
+            first_id, second_id = first.result(timeout=15), second.result(timeout=15)
+        self.assertLess(first_id, pr)
+        self.assertLess(pr, second_id)
+        self.assert_representative('org/late-first', 'org/later-second')
 
     def test_new_higher_star_batch_replaces_uncollected_representative(self):
         self.register_records([record('org/old', 'R_old', stars=100)])

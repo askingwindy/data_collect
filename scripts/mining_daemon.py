@@ -751,7 +751,7 @@ def _append_repo_manifest(path, rows):
 def screen_batch(candidates, screen_path, interval, min_prs, min_stars, stop_flag, log_path,
                  screen_workers=1, screened_inputs=None, deferred_out=None,
                  exclusion_cache=None, registered_ids=None, facts_out=None, registered_names=None,
-                 excluded_sources=None):
+                 excluded_sources=None, checkpoint_kept=None):
     """Verify repos in REPO_BATCH (20) single-pass GraphQL calls with concurrent workers.
 
     Each kept record includes ``github_repo_id``, ``_repository_id`` and ``_repo_inventory``
@@ -762,13 +762,17 @@ def screen_batch(candidates, screen_path, interval, min_prs, min_stars, stop_fla
     excluded = Counter()
     screened_n = 0
     batch_size = REPO_BATCH
+    unique_candidates = {}
+    for record in candidates:
+        unique_candidates.setdefault(record['project'].lower(), record)
+    candidates = list(unique_candidates.values())
     chunks = [candidates[i:i + batch_size] for i in range(0, len(candidates), batch_size)]
     workers = max(1, int(screen_workers))
     deferred_exc = None
-    folded_ids = {value.casefold() for value in (registered_ids or ()) if isinstance(value, str)}
 
     def _process_chunk(out, chunk, aliases, resp, checked_at):
         nonlocal screened_n
+        kept_start = len(kept)
         meta = {r['project']: r for r in chunk}
         for alias, orig in aliases.items():
             r = resp.get(alias)
@@ -791,9 +795,6 @@ def screen_batch(candidates, screen_path, interval, min_prs, min_stars, stop_fla
                     rec['input'] = orig
                     reason = 'source_explicitly_excluded'
                     excluded[reason] += 1
-                elif (current_id and current_id not in (registered_ids or ())
-                        and current_id.casefold() in folded_ids):
-                    jsonl_rec.update(verdict='defer', reason='github_identity_case_conflict')
                 elif (previous_id and current_id and previous_id != current_id
                         and current_id not in (registered_ids or ())):
                     jsonl_rec.update(verdict='defer', reason='registered_name_identity_conflict')
@@ -823,6 +824,10 @@ def screen_batch(candidates, screen_path, interval, min_prs, min_stars, stop_fla
                 screened_inputs.add(orig.lower())
                 if rec.get('project'):
                     screened_inputs.add(rec['project'].lower())
+        if checkpoint_kept is not None and len(kept) > kept_start:
+            persisted = checkpoint_kept(kept[kept_start:])
+            if persisted is not None:
+                kept[kept_start:] = persisted
         out.flush()
 
     with screen_path.open('a', encoding='utf-8') as out:
@@ -1722,6 +1727,16 @@ def _merge_pending_registration(*groups, preserve_commit=True):
                   row.get('stars') or 0, row.get('merged_prs') or 0), reverse=True)
 
 
+def _checkpoint_archive_registration(path, state, records):
+    """Persist completed screen chunks before the archive queue can drop them."""
+    pending = _merge_pending_registration(state.get('pending_registration') or [], records)
+    updated = dict(state, pending_registration=pending)
+    atomic_write_json(path, updated)
+    state.update(updated)
+    current = {_pending_registration_key(record) for record in records}
+    return [record for record in pending if _pending_registration_key(record) in current]
+
+
 def _search_star_priority(sl):
     """Compare actual star intervals across queues without changing queries/cursors."""
     low, high = _search_star_bounds(sl)
@@ -1748,7 +1763,6 @@ def search_repos_batch(state, state_path, screen_path, target_kept, page_size, s
     requests = points = unknown_requests = 0
     known_facts, seen_in_batch = {}, set()
     zero_ids = set()
-    folded_ids = {value.casefold() for value in (registered_ids or ()) if isinstance(value, str)}
     deferred_exc = None
     deferred_until = 0.0
     workers = process_pool.workers if process_pool is not None else max(1, int(screen_workers))
@@ -1840,12 +1854,6 @@ def search_repos_batch(state, state_path, screen_path, target_kept, page_size, s
                 if not _cached_exclusion(known_seen, logged):
                     records.append(logged)
                     batch_excluded.add(_exclusion_key(logged))
-                local_skipped += 1
-                continue
-            if repo_id and repo_id not in (registered_ids or ()) and repo_id.casefold() in folded_ids:
-                _, logged, _ = evaluate_search_repo_node(node, checked_at=checked_at)
-                logged.update(verdict='defer', reason='github_identity_case_conflict')
-                records.append(logged)
                 local_skipped += 1
                 continue
             name_known = low in (registered_projects or ())
@@ -2031,7 +2039,7 @@ def search_repos_batch(state, state_path, screen_path, target_kept, page_size, s
 
 def _registered_sources_for_rows(store, rows):
     """Resolve this batch by immutable ID, retaining metadata and old names."""
-    projects = sorted({row['project'] for row in rows})
+    projects = sorted({row['project'].lower() for row in rows})
     repo_ids = sorted({row.get('_repository_id') or row.get('github_repo_id') or row.get('repo_id')
                        for row in rows} - {None, ''})
     if not projects:
@@ -2078,7 +2086,6 @@ def register_screened_repos(work_dir, kept, shard_ids, pr_map, log_path, *, rema
     """Register single-pass screened compliant repos directly into MySQL without re-querying GitHub."""
     actionable = []
     registered_repo_ids = set((registered_names or {}).values()) - {None, ''}
-    folded_ids = {value.casefold() for value in registered_repo_ids}
     for record in kept:
         repo_id = record.get('_repository_id') or record.get('github_repo_id') or record.get('repo_id')
         old_id = (registered_names or {}).get(str(record.get('project') or '').lower())
@@ -2088,8 +2095,6 @@ def register_screened_repos(work_dir, kept, shard_ids, pr_map, log_path, *, rema
                 **_explicit_exclusion_record(record.get('project'), repo_id, explicit_reason)))
             continue
         reason = ('zero_merged_prs' if record_count(record) == 0 else
-                  'github_identity_case_conflict' if repo_id and repo_id not in registered_repo_ids
-                  and repo_id.casefold() in folded_ids else
                   'registered_name_identity_conflict' if old_id and repo_id and old_id != repo_id
                   and repo_id not in registered_repo_ids else None)
         if reason:
@@ -2687,6 +2692,7 @@ def main(argv=None):
     queue_path = work_dir / 'daemon-queue.csv'
     gh_state_path = work_dir / 'daemon-gharchive.state.json'
     search_state_path = work_dir / 'daemon-repo-search.state.json'
+    archive_registration_path = work_dir / 'daemon-gharchive-registration.state.json'
 
     stop_flag = {'stop': False}
     search_pool = (SearchProcessPool(args.search_processes, args.quota_floor)
@@ -2716,6 +2722,7 @@ def main(argv=None):
     prefetcher = AsyncGhArchivePrefetcher()
     mode_name = 'repo_only'
     search_state = None
+    archive_registration = {}
     registered_ids = set()
     registered_names = {}
     excluded_sources = {}
@@ -2730,7 +2737,8 @@ def main(argv=None):
             updated_at=time.time(),
             cycles=cycle,
             totals=dict(totals),
-            pending_registration=len((search_state or {}).get('pending_registration') or []),
+            pending_registration=len((search_state if search_state is not None else
+                                      archive_registration).get('pending_registration') or []),
         )
         if args.target_repos > 0:
             payload['target_repos'] = args.target_repos
@@ -2745,9 +2753,14 @@ def main(argv=None):
         search_screened = set(screened)
         all_reg, verified_with_gid, src_n, _ = load_registered(
             registered_ids=registered_ids, registered_names=registered_names, excluded_sources=excluded_sources)
-        seed_initial_queue(work_dir, queue_path, screened, all_reg)
         search_state = (load_repo_search_state(search_state_path, min_stars=args.min_stars)
                         if args.repo_source == 'search' else None)
+        if args.repo_source == 'gharchive' and archive_registration_path.exists():
+            archive_registration = json.loads(archive_registration_path.read_text(encoding='utf-8'))
+        initial_archive_names = {str(record.get(key) or '').lower()
+                                 for record in archive_registration.get('pending_registration') or []
+                                 for key in ('project', 'input') if record.get(key)}
+        seed_initial_queue(work_dir, queue_path, initial_archive_names, all_reg)
         if search_state is not None and (args.min_stars or search_state.get('star_floor_deferred')
                                          or 'min_stars' in search_state):
             _prepare_search_star_floor(search_state, args.min_stars)
@@ -2760,8 +2773,8 @@ def main(argv=None):
                                     pid=os.getpid(), shard_ids=list(shard_ids),
                                     db_repos=src_n, screened=len(screened)))
 
-        # Historical exclusions remain screened. A keep is not proof of DB registration:
-        # after an interrupted page, re-encountered unregistered keeps must still register.
+        # Name deduplication is limited to this turn; historical exclusions are
+        # reused only after a fresh ID and current reason have been established.
         while not stop_flag['stop']:
             cycle += 1
             cycle_t0 = time.monotonic()
@@ -2779,15 +2792,22 @@ def main(argv=None):
                             save_repo_volumes(store, pending_facts, _registered_sources_for_rows(store, pending_facts))
                     search_state['pending_facts'] = []
                     save_repo_search_state(search_state_path, search_state)
-                pending_registration = (search_state or {}).get('pending_registration') or []
+                registration_state = search_state if search_state is not None else archive_registration
+                pending_registration = registration_state.get('pending_registration') or []
+                retried_archive_names = {str(record.get(key) or '').lower()
+                                         for record in pending_registration
+                                         for key in ('project', 'input') if record.get(key)}
                 if pending_registration:
                     remaining = []
                     registered, _ = register_screened_repos(
                         work_dir, pending_registration, shard_ids, {}, log_path, remaining_out=remaining,
                         registered_names=registered_names, excluded_sources=excluded_sources)
-                    search_state['pending_registration'] = remaining
+                    registration_state['pending_registration'] = remaining
                     totals['registered_repos'] += registered
-                    save_repo_search_state(search_state_path, search_state)
+                    if search_state is not None:
+                        save_repo_search_state(search_state_path, search_state)
+                    else:
+                        atomic_write_json(archive_registration_path, archive_registration)
                     if remaining:
                         append_jsonl(log_path, dict(at=time.time(), event='registration_pending',
                             count=len(remaining), projects=[rec['project'] for rec in remaining]))
@@ -2929,10 +2949,15 @@ def main(argv=None):
                     sleep_interruptible(2.0, stop_flag)
                     continue
 
-                queue = [r for r in load_queue(queue_path)
-                         if r['project'].lower() not in screened and r['project'].lower() not in all_reg]
+                archive_seen = set(retried_archive_names)
+                queued_names = {}
+                for record in load_queue(queue_path):
+                    name = record['project'].lower()
+                    if name not in archive_seen and name not in all_reg:
+                        queued_names.setdefault(name, record)
+                queue = list(queued_names.values())
                 _harvest_prefetch(prefetcher, queue, queue_path, pr_map_cache,
-                                  totals, log_path, cycle, screened, all_reg)
+                                  totals, log_path, cycle, archive_seen, all_reg)
 
                 # Step 1: Roll historical GH Archive synchronously if queue is dry (or every N cycles),
                 # otherwise kick off an async background prefetch when below the low-water mark.
@@ -2944,13 +2969,13 @@ def main(argv=None):
                             ))
                             prefetcher.wait(stop_flag)
                         _harvest_prefetch(prefetcher, queue, queue_path, pr_map_cache,
-                                          totals, log_path, cycle, screened, all_reg)
+                                          totals, log_path, cycle, archive_seen, all_reg)
                     else:
                         write_status('backfilling_gharchive', dict(queue_remaining=len(queue), db_repos=src_n,
                                                                    verified_with_gid=verified_count))
                         new_repos, pr_ack, new_pr_map, gh_summary = backfill_gharchive(
                             work_dir, gh_state_path, args.gharchive_days,
-                            verified_with_gid, screened, shard_ids, stop_flag, log_path,
+                            verified_with_gid, archive_seen, shard_ids, stop_flag, log_path,
                             gharchive_workers=args.gharchive_workers,
                         )
                         if gh_summary.get('exhausted'):
@@ -2973,7 +2998,7 @@ def main(argv=None):
                                                                verified_with_gid=verified_count))
                     new_repos, pr_ack, new_pr_map, gh_summary = backfill_gharchive(
                         work_dir, gh_state_path, args.gharchive_days,
-                        verified_with_gid, screened, shard_ids, stop_flag, log_path,
+                        verified_with_gid, archive_seen, shard_ids, stop_flag, log_path,
                         gharchive_workers=args.gharchive_workers,
                     )
                     if gh_summary.get('exhausted'):
@@ -2995,7 +3020,7 @@ def main(argv=None):
                       and not prefetcher.exhausted):
                     if prefetcher.start(
                         work_dir=work_dir, state_path=gh_state_path, days=args.gharchive_days,
-                        verified_with_gid=verified_with_gid, screened=screened,
+                        verified_with_gid=verified_with_gid, screened=archive_seen,
                         shard_ids=shard_ids, stop_flag=stop_flag, log_path=log_path,
                         gharchive_workers=args.gharchive_workers,
                     ):
@@ -3040,12 +3065,12 @@ def main(argv=None):
                         deferred_out=deferred_out,
                         exclusion_cache=screened, registered_ids=registered_ids,
                         registered_names=registered_names, facts_out=known_facts, excluded_sources=excluded_sources,
+                        checkpoint_kept=lambda records: _checkpoint_archive_registration(
+                            archive_registration_path, archive_registration, records),
                     )
                     if known_facts:
                         with closing(Store()) as store:
                             save_repo_volumes(store, known_facts, _registered_sources_for_rows(store, known_facts))
-                    for r in kept:
-                        screened.add(r['project'].lower())
                     remaining_queue = [r for r in batch if r['project'].lower() not in screened_keys] + rest
                     save_queue(queue_path, remaining_queue)
                     totals['screened'] += screened_n
@@ -3054,10 +3079,17 @@ def main(argv=None):
                     if kept and not stop_flag['stop']:
                         write_status('registering_repos', dict(new_compliant_repos=len(kept),
                                                                queue_remaining=len(remaining_queue), db_repos=src_n))
+                        remaining_registration = []
                         reg_repos, reg_prs = register_screened_repos(
                             work_dir, kept, shard_ids, pr_map_cache, log_path, registered_names=registered_names,
-                            excluded_sources=excluded_sources,
+                            excluded_sources=excluded_sources, remaining_out=remaining_registration,
                         )
+                        kept_ids = {_pending_registration_key(rec) for rec in kept}
+                        unattempted = [rec for rec in archive_registration.get('pending_registration') or []
+                                       if _pending_registration_key(rec) not in kept_ids]
+                        archive_registration['pending_registration'] = _merge_pending_registration(
+                            unattempted, remaining_registration)
+                        atomic_write_json(archive_registration_path, archive_registration)
                         totals['registered_repos'] += reg_repos
                         totals['registered_new_repo_prs'] += reg_prs
                         for r in kept:

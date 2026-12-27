@@ -901,8 +901,8 @@ class Store:
             entries.append((identity, row))
         if not entries:
             return []
-        mining = any('_mining_facts' in row for _, row in entries)
-        with repo_origin.mining_lookup(self) if mining else nullcontext() as lookup:
+        repos = any(row['channel'] == 'GitHub' and row['kind'] == 'repo' for _, row in entries)
+        with repo_origin.mining_lookup(self) if repos else nullcontext() as lookup:
             return self._register_entries(entries, shard_ids, lookup)
 
     def _register_entries(self, entries, shard_ids, lookup):
@@ -985,7 +985,9 @@ class Store:
                           for row in normalized_rows if row['kind'] == 'repo' and '_mining_facts' in row}
                 if mining:
                     self.set_repo_facts_batch([dict(facts, source_id=source) for source, facts in mining.items()])
-                    repo_origin.register_pins(self, lookup, mining)
+                repos = {source_ids[row['channel'], row['project']] for row in normalized_rows
+                         if row['channel'] == 'GitHub' and row['kind'] == 'repo'}
+                repo_origin.register_pins(self, lookup, repos)
             for source in sorted(inserted_sources):
                 self._refresh_source(source, refresh_priority=False)
             result = [ids[key] for key in ordered]
@@ -1675,6 +1677,21 @@ class Store:
 
     def _refresh_source(self, source, *, refresh_priority=None):
         """Maintain both lane caches in the same short transaction as candidate state."""
+        own_transaction = not bool(self.conn.server_status & 1)
+        if not own_transaction:
+            return self._refresh_source_locked(source, refresh_priority=refresh_priority)
+        self.conn.begin()
+        try:
+            # Independent fact imports also refresh queues. Serialize their
+            # aggregate with retry/finalization, which lock source before item.
+            self.query('SELECT source_id FROM data_source_registry WHERE source_id=%s FOR UPDATE', (source,))
+            self._refresh_source_locked(source, refresh_priority=refresh_priority)
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+
+    def _refresh_source_locked(self, source, *, refresh_priority=None):
         if refresh_priority is None:
             refresh_priority = collection_kind() == 'pr' and not getattr(self, '_explicit_claim', False)
         row = self.query("SELECT COUNT(CASE WHEN status='queued' THEN 1 END) AS queued, "
@@ -2189,12 +2206,12 @@ class Store:
             'SELECT item_id,status,worker,attempts,(SELECT repo_meta FROM data_source_registry s '
             'WHERE s.source_id=data_candidate.source_id) AS source_meta '
             'FROM data_candidate WHERE item_id=%s FOR UPDATE', (row['item_id'],))
-        if current and explicitly_excluded(_note_object(current[0].get('source_meta'))):
-            raise SourceUnavailable(_note_object(current[0].get('source_meta')))
         if (not current or current[0]['status'] != 'working'
                 or current[0]['worker'] != row['worker']
                 or current[0]['attempts'] != row['attempts']):
             raise TaskOwnershipError('Task no longer owned by this attempt')
+        if explicitly_excluded(_note_object(current[0].get('source_meta'))):
+            raise SourceUnavailable(_note_object(current[0].get('source_meta')))
 
     def require_owner(self, row):
         self._owned(row)
@@ -2220,27 +2237,33 @@ class Store:
         """
         self.conn.begin()
         try:
-            sources = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s FOR UPDATE',
-                                 (row['source_id'],))
-            meta = _note_object(sources[0].get('repo_meta')) if sources else {}
-            current = self.query('SELECT status,worker,attempts FROM data_candidate '
-                                 'WHERE item_id=%s AND source_id=%s FOR UPDATE',
-                                 (row['item_id'], row['source_id']))
-            observed = reason in ('source_excluded', 'same_origin_superseded')
-            if ((not source_excluded(meta) and not observed) or not current or current[0]['status'] != 'working'
-                    or current[0]['worker'] != row['worker'] or current[0]['attempts'] != row['attempts']):
+            if not self._cancel_unavailable_source_locked(row, reason=reason):
                 self.conn.rollback()
                 return False
-            reason = reason if observed else SourceUnavailable(meta).reason
-            self.execute("UPDATE data_candidate SET status='queued',worker=NULL,lease_until=NULL,"
-                "processing_note=JSON_SET(COALESCE(processing_note,JSON_OBJECT()),'$.source_unavailable',CAST(%s AS JSON)) "
-                "WHERE item_id=%s", (json.dumps(dict(reason=reason, attempt=row['attempts'])), row['item_id']))
             self._refresh_source(row['source_id'], refresh_priority=False)
             self.conn.commit()
             return True
         except BaseException:
             self.conn.rollback()
             raise
+
+    def _cancel_unavailable_source_locked(self, row, *, reason=None):
+        """Cancel one owned attempt inside the caller's source-first transaction."""
+        sources = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s FOR UPDATE',
+                             (row['source_id'],))
+        meta = _note_object(sources[0].get('repo_meta')) if sources else {}
+        current = self.query('SELECT status,worker,attempts FROM data_candidate '
+                             'WHERE item_id=%s AND source_id=%s FOR UPDATE',
+                             (row['item_id'], row['source_id']))
+        observed = reason in ('source_excluded', 'same_origin_superseded')
+        if ((not source_excluded(meta) and not observed) or not current or current[0]['status'] != 'working'
+                or current[0]['worker'] != row['worker'] or current[0]['attempts'] != row['attempts']):
+            return False
+        reason = reason if observed else SourceUnavailable(meta).reason
+        self.execute("UPDATE data_candidate SET status='queued',worker=NULL,lease_until=NULL,"
+            "processing_note=JSON_SET(COALESCE(processing_note,JSON_OBJECT()),'$.source_unavailable',CAST(%s AS JSON)) "
+            "WHERE item_id=%s", (json.dumps(dict(reason=reason, attempt=row['attempts'])), row['item_id']))
+        return True
 
     def renew(self, rows):
         """Retained for API compatibility; strict working ownership does not time out."""
@@ -2609,6 +2632,12 @@ class Store:
                 item = row['item_id']
                 try:
                     self._owned(row)
+                except SourceUnavailable as exc:
+                    if self._cancel_unavailable_source_locked(row, reason=exc.reason):
+                        touched.add(row['source_id'])
+                    else:
+                        stale.add(item)
+                    continue
                 except TaskOwnershipError:
                     stale.add(item)
                     continue

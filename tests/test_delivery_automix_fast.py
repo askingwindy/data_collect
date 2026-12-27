@@ -15,13 +15,13 @@ from datacollect.pipeline import process
 from datacollect.selection import record_quality
 from datacollect.store import Store, WORK
 from datacollect.text import CounterTokens
-from tests.assembly_fixtures import material
+from tests.assembly_fixtures import independent_commit, material
 
 
 def _register_lang_material(store, counter, project, path, body, rights=b'Fixture licence'):
     raw_bytes = body.encode('utf-8')
     blob = sha1(f'blob {len(raw_bytes)}\0'.encode() + raw_bytes).hexdigest()
-    data = material(kind='repo', project=project.lower(), text=body)
+    data = material(kind='repo', project=project.lower(), text=body, sha=independent_commit(project))
     data['files'] = [dict(path=path, text=body, blob=blob, size=len(raw_bytes))]
     item_id = store.register(candidate(project, data['sha'], None))
     raw = json.dumps(data).encode()

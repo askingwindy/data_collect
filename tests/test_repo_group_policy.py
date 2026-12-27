@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from datacollect import github_native as gh
 from datacollect.repo_policy import grouped, merged_before
 from datacollect.store import Store
+from tests.assembly_fixtures import independent_commit
 from test_pr_refill import pull, repository
 
 
@@ -359,7 +360,7 @@ class GroupCollectionTests(unittest.TestCase):
             self.db.execute('DELETE FROM ' + table)
 
     def register(self, project='org/engine'):
-        repo, pr = self.db.register_group([gh.candidate(project, sha='a'*40), gh.candidate(project, number=1)])
+        repo, pr = self.db.register_group([gh.candidate(project, sha=independent_commit(project)), gh.candidate(project, number=1)])
         source = self.db.query('SELECT source_id FROM data_candidate WHERE item_id=%s', (repo,))[0]['source_id']
         return repo, pr, source
 

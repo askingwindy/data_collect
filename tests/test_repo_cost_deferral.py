@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from datacollect.github_native import candidate
 from datacollect.store import Store, TaskOwnershipError
+from tests.assembly_fixtures import independent_commit
 from datacollect.throughput import project_yield, star_coverage
 from datacollect.supply_report import supply_report
 from datacollect.git_material import RepoCostDeferred
@@ -49,7 +50,7 @@ class RepoCostSqlTests(unittest.TestCase):
         self.db.init()
 
     def repo(self, name='fixture/repo', disk=21):
-        item = self.db.register(candidate(name, 'a'*40))
+        item = self.db.register(candidate(name, independent_commit(name)))
         source = self.db.items([item])[0]['source_id']
         if disk is not None:
             self.db.set_repo_facts(source, disk_kb=disk)

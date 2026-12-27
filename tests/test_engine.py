@@ -11,7 +11,7 @@ from unittest.mock import patch
 from datacollect.delivery import batch_row, export_delivery, verify_delivery
 from datacollect.pipeline import process, write_once
 from tests.release_fixtures import register_material
-from tests.assembly_fixtures import material
+from tests.assembly_fixtures import independent_commit, material
 from datacollect.github_native import candidate
 from datacollect.selection import record_quality
 from datacollect.store import Store, WORK
@@ -34,7 +34,7 @@ class EngineTests(unittest.TestCase):
         raw = (body if body is not None else f'# {self.name}\n' + (word + ' ') * (10 if short else 33000)).encode()
         project = 'fixtures/' + self.name + '-' + str(number)
         if queued:
-            data = material(project=project, text=raw.decode())
+            data = material(project=project, text=raw.decode(), sha=independent_commit(project))
             item_id = self.db.register(candidate(project, data['sha']))
             write_once(self.folder / f'{item_id}.txt', json.dumps(data).encode())
             return item_id
@@ -75,7 +75,7 @@ class EngineTests(unittest.TestCase):
 
         def fetch(store, row):
             path = self.folder / f'{row["item_id"]}.txt'
-            return path.read_bytes(), b'Licence', dict(sha='a'*40, license_path='LICENSE')
+            return path.read_bytes(), b'Licence', dict(sha=independent_commit(row['project']), license_path='LICENSE')
 
         def work(row):
             db = Store()

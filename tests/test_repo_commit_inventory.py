@@ -65,6 +65,8 @@ class OfflineCommitTests(unittest.TestCase):
         first, low = self.seed('first', 30)
         second, high = self.seed('second', 50)
         _, zero = self.seed('zero', 500, count=0)
+        # Model a historical ledger created before registration elected fixed commits.
+        self.db.execute("UPDATE data_source_registry SET repo_meta=JSON_REMOVE(repo_meta,'$.source_identity')")
         self.db.register(candidate('org/only-pr', number=3))
         self.db.register(candidate('org/first', number=7))
         self.db._meta_set(low, 'discovery', dict(commit_sha='c'*40,tree_sha='d'*40))

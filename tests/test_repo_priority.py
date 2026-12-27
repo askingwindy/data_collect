@@ -10,6 +10,7 @@ import pymysql
 
 from datacollect.github_native import candidate
 from datacollect.store import Store, TaskOwnershipError
+from tests.assembly_fixtures import independent_commit
 
 
 @unittest.skipUnless(os.environ.get('DATACOLLECT_ENGINE_TESTS') == '1', 'Requires isolated MySQL')
@@ -179,7 +180,7 @@ class RepoPriorityTests(unittest.TestCase):
         self.assertEqual(self.db.claim_batch(None, 'one', local_only=True)[0]['item_id'], retained)
         for source, checked in ((sources[0], 0), (sources[1], time.time())):
             project = self.db.query('SELECT project FROM data_source_registry WHERE source_id=%s', (source,))[0]['project']
-            self.db.register(candidate(project, sha='a' * 40) | dict(_repo_inventory={'checked_at': checked}))
+            self.db.register(candidate(project, sha=independent_commit(project)) | dict(_repo_inventory={'checked_at': checked}))
         with patch.dict(os.environ, DATACOLLECT_COLLECT_KIND='repo'):
             self.assertEqual(self.db.claim_batch(None, 'repo', local_only=True)[0]['source_id'], sources[1])
 
@@ -187,7 +188,7 @@ class RepoPriorityTests(unittest.TestCase):
         normal, high = self.source(), self.source(volume=500)
         for source in (normal, high):
             project = self.db.query('SELECT project FROM data_source_registry WHERE source_id=%s', (source,))[0]['project']
-            self.db.register(candidate(project, sha='a' * 40))
+            self.db.register(candidate(project, sha=independent_commit(project)))
         with patch.dict(os.environ, DATACOLLECT_COLLECT_KIND='repo'):
             callback = Mock()
             self.assertEqual(self.db.claim_batch(None, 'repo', refill=callback)[0]['source_id'], high)
@@ -505,7 +506,7 @@ class RepoPriorityTests(unittest.TestCase):
         source = self.source()
         working = self.pr(source, status='working')
         project = self.db.query('SELECT project FROM data_source_registry WHERE source_id=%s', (source,))[0]['project']
-        repo = self.db.register(candidate(project, sha='a' * 40))
+        repo = self.db.register(candidate(project, sha=independent_commit(project)))
         self.db.execute('UPDATE data_source_registry SET pr_queue_at=NULL,repo_queue_at=NULL,pr_refill_at=NOW(6) '
                         'WHERE source_id=%s', (source,))
         self.db.execute('ALTER TABLE data_source_registry DROP INDEX pr_refill')

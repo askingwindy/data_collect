@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from tests.assembly_fixtures import material
+from tests.assembly_fixtures import independent_commit, material
 from datacollect.github_native import candidate
 from datacollect.pipeline import run, fetch, prepare, limit_reason, process
 from datacollect.selection import rebuild
@@ -47,13 +47,13 @@ class AttemptPublicationTests(unittest.TestCase):
         self.db.init()
         self.addCleanup(self.db.close)
         self.project = f'fixture/source-{time.time_ns()}'
-        self.item = self.db.register(candidate(self.project, 'a' * 40))
+        self.item = self.db.register(candidate(self.project, independent_commit(self.project)))
         self.counter = Mock()
         self.counter.count.return_value = 32000
         self.enterContext(patch('builtins.print'))
 
     def download(self, db, row):
-        data = material(project=row['project'])
+        data = material(project=row['project'], sha=independent_commit(row['project']))
         return json.dumps(data).encode(), b'Fixture permission', dict(sha=data['sha'], license_path='LICENSE')
 
     def download_pr(self, db, row):
@@ -139,7 +139,7 @@ class AttemptPublicationTests(unittest.TestCase):
         self.assertEqual(ids[0], self.item)
         self.assertEqual(len(set(ids)), 3)
         row, = self.db.items([self.item])
-        self.assertTrue(row['url'].endswith('a' * 40))
+        self.assertTrue(row['url'].endswith(independent_commit(self.project)))
         for key in ('expected_bytes', 'rights_url', 'primary_language', 'domain', 'type'):
             self.assertIsNone(row[key])
         run(self.db, [self.item], 'first', self.counter, self.download)
@@ -153,7 +153,7 @@ class AttemptPublicationTests(unittest.TestCase):
         pr = self.db.register(candidate(self.project, number=42))
 
         def download(db, row):
-            data = material(row['kind'], project=row['project'])
+            data = material(row['kind'], project=row['project'], sha=independent_commit(row['project']))
             return json.dumps(data).encode(), b'Fixture license', dict(sha=data['sha'], license_path='LICENSE')
 
         self.counter.count.return_value = 32001
@@ -172,7 +172,7 @@ class AttemptPublicationTests(unittest.TestCase):
 
     def test_filtered_repository_is_rejected_and_retains_both_inputs(self):
         def filtered(db, row):
-            data = material(project=row['project'])
+            data = material(project=row['project'], sha=independent_commit(row['project']))
             data['files'][0]['path'] = 'generated.min.js'
             return json.dumps(data).encode(), b'Fixture license', dict(sha=data['sha'], license_path='LICENSE')
 
@@ -208,7 +208,7 @@ class AttemptPublicationTests(unittest.TestCase):
         self.db.finish(self.db.claim([self.item], 'fixture'), 'rejected', 'fixture only')
 
     def test_losing_ownership_does_not_stop_independent_objects(self):
-        other = self.db.register(candidate(self.project + '-other', 'a' * 40))
+        other = self.db.register(candidate(self.project + '-other', independent_commit(self.project + '-other')))
 
         def supersede(db, row):
             if row['item_id'] == self.item:

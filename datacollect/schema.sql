@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS data_source_registry (
   source_id       BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   channel         VARBINARY(64) NOT NULL,
   project         VARBINARY(512) NOT NULL,
-  github_repo_id  VARCHAR(64) NULL,
+  github_repo_id  VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
   root_commit_sha CHAR(40) NULL,
   shard_id        SMALLINT UNSIGNED NOT NULL DEFAULT 1,
   queue_state     ENUM('idle','active') NOT NULL DEFAULT 'idle',

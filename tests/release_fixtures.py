@@ -6,12 +6,13 @@ from pathlib import Path
 from datacollect.assembly import build
 from datacollect.github_native import candidate, license_url
 from datacollect.pipeline import process
-from tests.assembly_fixtures import material, row_for
+from tests.assembly_fixtures import independent_commit, material, row_for
 
 
 def register_material(store, counter, project, text, rights=b'Fixture licence', kind='repo', number=42):
     assert store.simulation and (store.database == 'datacollect_engine_test' or store.database.startswith('datacollect_supply_test_'))
-    data = material(kind=kind, project=project.lower(), text=text, number=number)
+    data = material(kind=kind, project=project.lower(), text=text, number=number,
+                    sha=independent_commit(project))
     item = store.register(candidate(project, data['sha'], number if kind == 'pr' else None))
     raw = json.dumps(data).encode()
     proof = dict(sha=data['sha'], license_path='LICENSE')

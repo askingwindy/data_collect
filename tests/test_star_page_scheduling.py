@@ -10,6 +10,7 @@ from datacollect.github_native import candidate
 from datacollect import github_native as gh
 from datacollect.scheduling import evaluate, page_feedback, merged_band, star_band, settings
 from datacollect.store import Store, TaskOwnershipError
+from tests.assembly_fixtures import independent_commit
 
 
 class PagePolicyTests(unittest.TestCase):
@@ -197,7 +198,7 @@ class StarPageStoreTests(unittest.TestCase):
 
     def _selected_repo(self, source):
         project = self.db.query('SELECT project FROM data_source_registry WHERE source_id=%s', (source,))[0]['project']
-        repo = self.db.register(candidate(project, sha='a'*40))
+        repo = self.db.register(candidate(project, sha=independent_commit(project)))
         text = self.db.execute("INSERT INTO data_text(text_sha256,winner_item_id,source_id,kind,primary_language,domain,text_bytes,line_breaks,token_count,text_location,dedup_state,content_status) VALUES(%s,%s,%s,'repo','Python','Software',100,1,32000,'objects/test','checked','selected')",
                                (sha256(str(repo).encode()).digest(), repo, source))
         self.db.execute("UPDATE data_candidate SET status='selected',text_id=%s WHERE item_id=%s", (text, repo))
@@ -342,7 +343,7 @@ class StarPageStoreTests(unittest.TestCase):
         low=self.source(1000,20001);high=self.source(50000,1)
         for sid in (low,high):
             project=self.db.query('SELECT project FROM data_source_registry WHERE source_id=%s',(sid,))[0]['project']
-            self.db.register(candidate(project,sha='a'*40))
+            self.db.register(candidate(project,sha=independent_commit(project)))
         self.db.execute('UPDATE data_source_registry SET pr_priority=5 WHERE source_id=%s',(high,))
         with patch.dict(os.environ,DATACOLLECT_COLLECT_KIND='repo'):
             self.assertEqual(self.db.claim_batch(None,'repo')[0]['source_id'],high)
@@ -413,7 +414,7 @@ class StarPageStoreTests(unittest.TestCase):
     def test_defer_repo_cost_keeps_original_and_failure_evidence_and_old_attempt_cannot_defer(self):
         sid=self.source(1000,disk=1)
         project=self.db.query('SELECT project FROM data_source_registry WHERE source_id=%s',(sid,))[0]['project']
-        item=self.db.register(candidate(project,sha='a'*40))
+        item=self.db.register(candidate(project,sha=independent_commit(project)))
         with patch.dict(os.environ,DATACOLLECT_COLLECT_KIND='repo'):
             row=self.db.claim_batch(None,'repo')[0]
         self.db.execute("UPDATE data_candidate SET last_error='historic network fault' WHERE item_id=%s",(item,))
@@ -758,7 +759,7 @@ class StarPageStoreTests(unittest.TestCase):
             with self.subTest(busy_kind=busy_kind):
                 sid=self.source(1000)
                 project=self.db.query('SELECT project FROM data_source_registry WHERE source_id=%s',(sid,))[0]['project']
-                repo=self.db.register(candidate(project,sha='a'*40));pr=self.pr(sid)
+                repo=self.db.register(candidate(project,sha=independent_commit(project)));pr=self.pr(sid)
                 busy=repo if busy_kind=='repo' else pr
                 target=pr if busy_kind=='repo' else repo
                 self.db.execute("UPDATE data_candidate SET status='working' WHERE item_id=%s",(busy,))

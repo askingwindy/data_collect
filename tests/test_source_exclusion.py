@@ -8,6 +8,7 @@ from unittest.mock import patch
 from datacollect.github_native import RefillUnavailable, candidate
 from datacollect.repo_policy import excluded, explicitly_excluded
 from datacollect.store import Store, TaskOwnershipError
+from tests.assembly_fixtures import independent_commit
 
 CUTOFF = '2026-12-01T00:00:00Z'
 
@@ -39,7 +40,7 @@ class SourceExclusionTests(unittest.TestCase):
 
     def seed(self, name='org/blocked', prs=True):
         repo_id = 'R_' + name.split('/')[1]
-        rows = [dict(candidate(name, 'a' * 40), github_repo_id=repo_id)]
+        rows = [dict(candidate(name, independent_commit(name)), github_repo_id=repo_id)]
         if prs:
             rows.append(dict(candidate(name, number=1), github_repo_id=repo_id))
         ids = self.db.register_group(rows)

@@ -180,22 +180,37 @@ class RepositoryCacheTests(unittest.TestCase):
                 self.assertEqual(daemon.register_screened_repos(root,
                     [dict(project='org/repo', merged_prs=0, merged_prs_known=True)], (1,), {}, root / 'log'), (0, 0))
 
-    def test_case_colliding_id_is_deferred_even_when_name_is_different(self):
+    def test_case_distinct_id_for_different_name_passes_search_and_registration(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             node = dict(repo_node(2), id='R_CASE', nameWithOwner='org/new-name')
             kept, _, _, _ = self.encounter(root, node, registered_ids={'R_case'},
                                           registered_names={'org/old-name': 'R_case'})
-            self.assertEqual(kept, [])
+            self.assertEqual([r['repo_id'] for r in kept], ['R_CASE'])
             state = json.loads((root / 'state').read_text())
-            self.assertEqual(state['pending_registration'], [])
-            self.assertEqual(json.loads((root / 'screen').read_text())['reason'], 'github_identity_case_conflict')
+            self.assertEqual([r['repo_id'] for r in state['pending_registration']], ['R_CASE'])
             remaining = []
-            with patch.object(daemon, 'Store', side_effect=AssertionError('no registration')):
+            with patch.object(daemon, 'Store', return_value=FakeStore([])), \
+                    patch.object(daemon, 'register_rows', return_value=([101], {})) as register:
                 self.assertEqual(daemon.register_screened_repos(root,
-                    [dict(project='org/new-name', repo_id='R_CASE', merged_prs=2)], (1,), {}, root / 'log',
-                    remaining_out=remaining, registered_names={'org/old-name': 'R_case'}), (0, 0))
+                    kept, (1,), {}, root / 'log', remaining_out=remaining,
+                    registered_names={'org/old-name': 'R_case'}), (1, 0))
+            self.assertEqual(register.call_args.args[1][0]['github_repo_id'], 'R_CASE')
             self.assertEqual(remaining, [])
+
+    def test_case_distinct_id_passes_archive_screening_with_exact_id_exclusions(self):
+        node = dict(repo_node(2), id='R_CASE', nameWithOwner='org/new-name')
+        batch = [dict(project='org/new-name')]
+        for exclusions, expected in (({('id', 'R_case'): ('org/old-name', 'excluded')}, 1),
+                                     ({('id', 'R_CASE'): ('org/new-name', 'excluded')}, 0)):
+            with self.subTest(exclusions=exclusions), TemporaryDirectory() as temp, \
+                    patch.object(daemon, '_fetch_screen_chunk', return_value=(batch,
+                        {'r0': 'org/new-name'}, {'r0': node}, 1, 0)):
+                root = Path(temp)
+                kept, _, _ = daemon.screen_batch(batch, root / 'screen', 0, 0, 0,
+                    {'stop': False}, root / 'log', registered_ids={'R_case'},
+                    registered_names={'org/old-name': 'R_case'}, excluded_sources=exclusions)
+                self.assertEqual(len(kept), expected)
 
     def test_zero_then_positive_on_later_page_can_register_in_same_batch(self):
         with TemporaryDirectory() as temp:

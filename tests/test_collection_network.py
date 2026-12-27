@@ -17,7 +17,7 @@ from datacollect import http_client as http
 from datacollect.__main__ import main
 from datacollect.pipeline import run
 from datacollect.github_native import candidate
-from tests.assembly_fixtures import material
+from tests.assembly_fixtures import independent_commit, material
 from datacollect.store import Store, TaskOwnershipError
 
 
@@ -119,7 +119,7 @@ class RetryTests(unittest.TestCase):
         self.enterContext(patch('builtins.print'))
 
     def register(self, key):
-        return self.db.register(candidate(self.project + key, 'a' * 40))
+        return self.db.register(candidate(self.project + key, independent_commit(self.project + key)))
 
     def due(self, item):
         self.db.execute('UPDATE data_candidate SET next_run_at=NOW(6) WHERE item_id=%s', (item,))
@@ -148,7 +148,7 @@ class RetryTests(unittest.TestCase):
         stop = threading.Event()
         def fetching(*args):
             stop.set()
-            data = material(project=args[1]['project'])
+            data = material(project=args[1]['project'], sha=independent_commit(args[1]['project']))
             return json.dumps(data).encode(), b'fixture', dict(sha=data['sha'], license_path='LICENSE')
         run(self.db, ids, 'worker', self.counter, fetcher=fetching, stop=stop)
         self.assertEqual([r['status'] for r in self.db.items(ids)], ['rejected', 'queued'])

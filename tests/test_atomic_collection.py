@@ -15,7 +15,7 @@ from datacollect.objects import Objects, pair_key, text_key, content_md5
 from datacollect.pipeline import process, run
 from datacollect.github_native import candidate
 from datacollect.store import Store, TaskOwnershipError
-from tests.assembly_fixtures import material
+from tests.assembly_fixtures import independent_commit, material
 
 
 class ObjectTests(unittest.TestCase):
@@ -70,11 +70,12 @@ class AtomicTests(unittest.TestCase):
         self.counter.count.return_value = 32000
 
     def take(self, key, body=None):
-        item = self.db.register(candidate(self.project + key, 'a' * 40))
+        item = self.db.register(candidate(self.project + key, independent_commit(self.project + key)))
         return self.db.claim([item], 'worker')
 
     def collect(self, row, body=None, rights=b'Fixture permission'):
-        source = material(project=row['project'], text=(body or self.body).decode())
+        source = material(project=row['project'], text=(body or self.body).decode(),
+                          sha=independent_commit(row['project']))
         process(self.db, row, self.counter, lambda *_: (json.dumps(source).encode(), rights,
                                                       dict(sha=source['sha'], license_path='LICENSE')))
         return self.db.items([row['item_id']])[0]
@@ -104,7 +105,7 @@ class AtomicTests(unittest.TestCase):
                                            (a['text_id'],))), 1)
 
     def test_interrupted_claim_releases_lease(self):
-        item = self.db.register(candidate(self.project, 'a' * 40))
+        item = self.db.register(candidate(self.project, independent_commit(self.project)))
         with patch('datacollect.pipeline.collect', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             run(self.db, [item], 'continuous', self.counter, once=True)
         row, = self.db.items([item])

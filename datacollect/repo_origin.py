@@ -177,7 +177,7 @@ _cache = None
 
 @contextmanager
 def mining_lookup(store):
-    """Serialize mining publication across processes, without holding locks over network I/O."""
+    """Serialize every Repo publication so the incremental lookup cannot skip a late commit."""
     global _cache_key, _cache
     name = 'dc:repo-pins:' + store.database[:48]
     row = store.query('SELECT @@server_uuid AS server,GET_LOCK(%s,60) AS acquired', (name,))[0]

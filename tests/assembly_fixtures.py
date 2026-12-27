@@ -2,6 +2,11 @@
 from hashlib import sha1
 
 
+def independent_commit(project):
+    """Give unrelated synthetic repositories distinct, stable fixed commits."""
+    return sha1(('fixture repository ' + project.lower()).encode()).hexdigest()
+
+
 def material(kind='repo', project='demo/cache', number=42, text='print(1)\n', sha='a' * 40):
     raw = text.encode('utf-8')
     blob = sha1(f'blob {len(raw)}\0'.encode() + raw).hexdigest()

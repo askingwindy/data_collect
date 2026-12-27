@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from datacollect import github_native, pipeline, pr_refill
 from datacollect.github_native import RefillUnavailable, candidate
 from datacollect.store import SourceUnavailable, Store
+from tests.assembly_fixtures import independent_commit
 
 CUTOFF = '2026-12-01T00:00:00Z'
 
@@ -44,7 +45,7 @@ class SupersededGuardTests(unittest.TestCase):
 
     def seed(self, project='org/source', prs=True):
         identity = 'R_' + project.split('/')[1]
-        rows = [dict(candidate(project, 'a' * 40), github_repo_id=identity)]
+        rows = [dict(candidate(project, independent_commit(project)), github_repo_id=identity)]
         if prs:
             rows.append(dict(candidate(project, number=1), github_repo_id=identity))
         ids = self.db.register_group(rows)

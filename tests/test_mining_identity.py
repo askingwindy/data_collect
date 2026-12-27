@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from datacollect import github_native as gh
 from datacollect.github_native import RefillUnavailable, candidate
 from datacollect.store import Store
+from scripts import mining_daemon as daemon
 
 
 @unittest.skipUnless(os.getenv('DATACOLLECT_MYSQL_TESTS') == '1' and
@@ -40,6 +41,7 @@ class MiningIdentityTests(unittest.TestCase):
         self.assertEqual(self.db.query('SELECT item_id FROM data_candidate'), [{'item_id': self.item}])
 
     def test_case_collation_collision_cannot_create_alias_or_candidate(self):
+        self.legacy_case_insensitive_id()
         collation = self.db.query("SELECT COLLATION_NAME FROM information_schema.COLUMNS WHERE "
             "TABLE_SCHEMA=DATABASE() AND TABLE_NAME='data_source_registry' AND COLUMN_NAME='github_repo_id'")[0]
         self.assertEqual(collation['COLLATION_NAME'], 'utf8mb4_0900_ai_ci')
@@ -48,6 +50,24 @@ class MiningIdentityTests(unittest.TestCase):
         self.assert_original_only()
         # An unrelated repository still registers normally after the single failure.
         self.assertNotEqual(self.db.register(self.row('org/independent', 'R_independent')), self.item)
+
+    def legacy_case_insensitive_id(self):
+        # Only this disposable fixture is changed; init must leave an old schema alone.
+        self.db.execute('ALTER TABLE data_source_registry MODIFY github_repo_id '
+                        'VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL')
+        self.db.init()
+
+    def test_new_schema_keeps_ids_that_differ_only_by_case_distinct(self):
+        collation = self.db.query("SELECT COLLATION_NAME FROM information_schema.COLUMNS WHERE "
+            "TABLE_SCHEMA=DATABASE() AND TABLE_NAME='data_source_registry' AND COLUMN_NAME='github_repo_id'")[0]
+        self.assertEqual(collation['COLLATION_NAME'], 'utf8mb4_bin')
+        other = self.row('org/other', 'R_kgDOcase')
+        other['url'] = other['url'].replace('a' * 40, 'b' * 40)
+        item = self.db.register(other)
+        self.assertNotEqual(item, self.item)
+        self.assertEqual(self.db.lookup(other), item)
+        self.assertEqual(self.db.lookup(self.original), self.item)
+        self.assertEqual(self.db.query('SELECT COUNT(*) AS n FROM data_source_registry')[0]['n'], 2)
 
     def test_same_id_rename_keeps_source_and_registered_object(self):
         renamed = self.row('org/renamed', 'R_kgDOCase')
@@ -61,6 +81,19 @@ class MiningIdentityTests(unittest.TestCase):
         with self.assertRaises(RefillUnavailable):
             self.db.register(self.row('org/original', 'R_rebuilt'))
         self.assert_original_only()
+
+    def test_registered_batch_lowercases_names_and_keeps_platform_ids_exact(self):
+        found = daemon._registered_sources_for_rows(self.db, [dict(project='Org/Original')])
+        self.assertEqual(found['org/original']['source_id'], self.source)
+        for repo_id in ('R_kgDOcase', 'R_other'):
+            self.assertEqual(daemon._registered_sources_for_rows(self.db, [
+                dict(project='Org/Original', github_repo_id=repo_id)]), {})
+        alias = daemon._registered_sources_for_rows(self.db, [
+            dict(project='Org/New-Name', github_repo_id='R_kgDOCase')])
+        self.assertEqual(alias['org/new-name']['source_id'], self.source)
+        self.db._meta_set(self.source, 'source_identity', {'excluded': True})
+        self.assertEqual(daemon._registered_sources_for_rows(self.db, [
+            dict(project='Org/Original', github_repo_id='R_kgDOCase')]), {})
 
     def race_register(self, row):
         query = self.db.query
@@ -77,6 +110,7 @@ class MiningIdentityTests(unittest.TestCase):
             return self.db.register(row)
 
     def test_duplicate_key_id_fallback_rechecks_case_sensitive_identity(self):
+        self.legacy_case_insensitive_id()
         with self.assertRaisesRegex(RefillUnavailable, 'different source identity'):
             self.race_register(self.row('org/racing', 'R_kgDOcase'))
         self.assert_original_only()
@@ -96,6 +130,7 @@ class MiningIdentityTests(unittest.TestCase):
         self.assert_original_only()
 
     def test_lookup_checks_name_id_fallback_and_historical_alias(self):
+        self.legacy_case_insensitive_id()
         self.db._alias_add(self.source, 'org/historical-wrong-alias')
         for project in ('org/original', 'org/not-known', 'org/historical-wrong-alias'):
             with self.subTest(project=project), self.assertRaises(RefillUnavailable):

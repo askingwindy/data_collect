@@ -417,6 +417,7 @@ class CandidateSchedulingTests(unittest.TestCase):
                 self.assertFalse(db._explicit_claim)
                 # The real refresh does not apply an hour delay to this finite scope.
                 actual = object.__new__(Store)
+                actual.conn = Mock(server_status=1)  # The caller already owns the source transaction.
                 actual._explicit_claim = True
                 actual.query = Mock(return_value=[dict(queued=1, ready_at=None)])
                 actual.execute = Mock()

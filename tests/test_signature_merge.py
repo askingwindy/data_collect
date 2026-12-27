@@ -185,8 +185,9 @@ class MergeTests(unittest.TestCase):
     def native(self, project, number, text=None):
         from datacollect.github_native import candidate
         from datacollect.pipeline import process
-        from tests.assembly_fixtures import material
-        data = material('pr' if number else 'repo', project, number or 42, text or self.body)
+        from tests.assembly_fixtures import independent_commit, material
+        data = material('pr' if number else 'repo', project, number or 42, text or self.body,
+                        sha=independent_commit(project))
         item = self.db.register(candidate(project, data['sha'], number))
         raw = json.dumps(data).encode()
         process(self.db, self.db.claim([item], 'fixture'), Mock(count=lambda value: 32000),

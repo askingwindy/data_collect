@@ -825,10 +825,8 @@ def _repository(project, numbers, rows=(), *, cache_dir=None, slim=False):
     expected_ids = set()
     for r in rows:
         note_id = json.loads(r.get('boundary_note') or '{}').get('repository_id')
-        if note_id:
-            expected_ids.add(note_id)
-        elif r.get('github_repo_id'):
-            expected_ids.add(r['github_repo_id'])
+        expected_ids.update(value for value in (
+            note_id, r.get('_registry_github_repo_id'), r.get('github_repo_id')) if value)
     cached = _read_repo_meta(project, next(iter(expected_ids)), cache_dir) if (numbers and len(expected_ids) == 1) else None
     repo_fields = REPO_LIGHT if cached else REPO
     fields = [repo_fields]
@@ -1252,6 +1250,7 @@ def _prefetch(store, row, git, number, head):
     # The current batch is leased. Nearby unclaimed PRs are hints only.
     if '_prefetch_ids' not in row or not row.get('source_id'):
         return
+    git.select_pr_cache()
     if (git.root / 'HEAD').exists() and b' commit ' in git.git(
             'cat-file', '--batch-check', data=(head + '\n').encode()):
         return

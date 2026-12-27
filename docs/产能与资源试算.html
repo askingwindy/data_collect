@@ -18,7 +18,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:right;
 @media print{.budget{break-inside:auto}.scroll table{font-size:12px}.scroll td,.scroll th{padding:5px}.scroll{overflow:visible}.money{print-color-adjust:exact}}
 </style>
 <main>
-<header><div><div class="kicker">DATACOLLECT　/　新加坡　·　人民币</div><h1>仓库与 PR 交付成本及产能</h1><p class="note">本机登记统计截至 2026-12-27 13:06　·　历史真网样本　·　未验证物理多机</p></div><button id="reset" type="button">恢复初始值</button></header>
+<header><div><div class="kicker">DATACOLLECT　/　新加坡　·　人民币</div><h1>仓库与 PR 交付成本及产能</h1><p class="note">本机登记统计截至 2026-12-27 13:06　·　历史真网样本　·　<a href="#single-host">六仓单机对照 ↓</a>　·　未验证物理多机</p></div><button id="reset" type="button">恢复初始值</button></header>
 <div class="summary">
 <div><span>有效生产小时</span><b id="hours">270</b></div>
 <div><span>每天净交付 · 万条</span><b id="daily">106.67</b></div>
@@ -61,10 +61,10 @@ table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:right;
 <p class="note">按每 TiB 约 1,024 计费 GB、每月 30 天估算。OSS 出站按同一计费月累计，超过 10、50、150 TiB 分别按 0.46、0.43、0.40 元/GB。保守忽略免费量。未计另购公网 IP、专线、快照、备份、供应商税费和额外授权。Git 下载主要为入站，ECS 的请求和上传出站需实测补填。</p>
 </details>
 <h3>不同规格下的全组预算</h3>
-<div class="scroll"><table><thead><tr><th>单机</th><th>建议进程</th><th>单台含盘</th><th>10 台</th><th>20 台</th><th>30 台</th><th>40 台</th></tr></thead><tbody id="costRows"></tbody></table></div>
-<p class="note">10～40 台各列已加一台中央机、云盘、OSS 和填入的公网用量。进程数包含整仓进程。2 核机只按轻量 PR 测算，完整交付还要安排整仓处理能力。2 / 4 核默认 100 GiB，8 / 16 核默认 200 GiB。表中金额四舍五入到元。</p>
+<div class="scroll"><table><thead><tr><th>单机</th><th>云端试验进程数</th><th>单台含盘</th><th>10 台</th><th>20 台</th><th>30 台</th><th>40 台</th></tr></thead><tbody id="costRows"></tbody></table></div>
+<p class="note">10～40 台各列已加一台中央机、云盘、OSS 和填入的公网用量。进程数只计采集进程。8 核试到 6 个进程时可按 2 个 Repo 加 4 个 PR 分配。2 核机只按轻量 PR 测算，完整交付还要安排整仓处理能力。2 / 4 核默认 100 GiB，8 / 16 核默认 200 GiB。表中金额四舍五入到元。</p>
 <p class="note" id="hostGoal"></p>
-<p class="note">单机速度和规格分别设置，切换机型不会假定性能按核数增加。常规以 4 核 8G 起测。先比较 2 台 4 核与 1 台 8 核，在相同授权点数和相近仓库上统计每千条合格成品的费用。中央机先兼做验包。</p>
+<p class="note">单机速度和规格分别设置，切换机型不会假定性能按核数增加。云端常规机计划以 4 核 8G 起测。先比较 2 台 4 核与 1 台 8 核，在相同授权点数和相近仓库上统计每千条合格成品的费用。中央机先兼做验包。</p>
 <p class="note"><a href="https://www.aliyun.com/price/ecs/ecs-pricing/zh">ECS、云盘和带宽价</a>　<a href="https://www.aliyun.com/price/detail/oss">OSS 海外价格</a>　<a href="https://help.aliyun.com/zh/oss/traffic-fees">同地域内网费用</a>　均选新加坡。计算型 c7 每小时从 0.614376 元起，通用型 g7 从 4 核 1.504594 元起。最终以账号实时报价为准。</p>
 </form>
 <div class="grid">
@@ -106,14 +106,25 @@ table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:right;
 <p class="note">下表模拟沿用旧的 20 MiB 磁盘估算上限会推迟的供给。现在默认按需取件，实际传输预算与最终正文限制仍分别生效。</p>
 <table><thead><tr><th>仓库范围</th><th>合并 PR</th><th>旧策略会延期</th><th>占比</th></tr></thead>
 <tbody><tr><td>全部已知</td><td>9,225 万</td><td>6,103 万</td><td>66.2%</td></tr><tr><td>万星及以上</td><td>1,096 万</td><td>1,039 万</td><td>94.8%</td></tr></tbody></table>
-<p class="note">尚有 15 个来源缺合并量。登记总量与已排队的 267 万个 PR 有重合，不能相加。</p>
+<p class="note">上表和试算使用 13:06 的登记数，当时有 15 个来源缺合并量。后续补数和排除未重算入此表。登记总量与已排队的 267 万个 PR 有重合，不能相加。</p>
 </section>
 </div>
 </div>
+<section id="single-host" class="panel foot">
+<div class="head"><h2>六仓单机对照</h2><span class="up">独立于上方试算</span></div>
+<p>2026-12-27，本机 8 核 16 GiB，2 个 Repo 与 4 个 PR 进程共用一个 ScanCode 服务（1 个扫描 worker）。固定 6 仓、45 个 PR，从发现到客户格式逐条复验，每组均得到相同的 2 个整仓和 4 个 PR。</p>
+<div class="scroll"><table aria-label="同并发各配置的全程耗时，单位为秒">
+<thead><tr><th>Git 起始状态</th><th>常规 10</th><th>Slim 20 + 批量 Git</th><th>再开启单件前瞻</th></tr></thead>
+<tbody><tr><td>空缓存</td><td>65.047 秒</td><td>59.224 秒</td><td><b>56.216 秒</b></td></tr>
+<tr><td>对象齐全</td><td>35.128 秒</td><td><b>34.548 秒</b></td><td>41.801 秒</td></tr></tbody>
+</table></div>
+<p class="note">分组 PR 默认开启 Slim 和批量 Git，计数齐全时每批最多 20 条，缺计数缩至 5 条，本地 Git 预筛默认关闭。首采小仓优先开前瞻，Git 对象齐全时先关闭。每格仅一轮，最后一轮的导出和复验也更慢。</p>
+<p class="note"><b>空缓存最快轮的单位时间验包量比同并发常规轮提高 15.7%。</b> 384.23 条/小时按 6 条混合成品折算。19 个可比轮次复采同一批，不能累加或将短时速度填入“每台合格 PR / 小时”。<a href="原生代码长文采集与交付方案.html#single-host">取件设置和批量依据 ↗</a>　<a href="项目进度.md#单机取件并发与批量对照">试验记录 ↗</a></p>
+</section>
 <section class="panel foot"><h2>如何读这份测算</h2>
 <ul><li>总量按完整仓库与合格 PR 分别计数。需要的 PR 等于目标减去计入预算的仓库数。每仓合格 PR 至少一条，同仓同号只计一次。</li>
 <li>供给按已合并 PR 总量 × 整仓筛选后的保留比例 × PR 净入包率计算。可用额度除以每条点耗估算 API 处理能力。单机速度按实际投入采集的机数线性放大，未计跨机竞争和尾仓等待。</li>
-<li>样本来自旧流程。新规则要按仓配对、排除纯文档、同源仓选一，尚无相同条件下的真网持续测速。所有计算都不代表采购验收或交期承诺。</li></ul>
+<li>试算预设来自旧流程。按仓配对、排除纯文档、同源仓选一后的持续产能仍待实测。所有计算都不代表采购验收或交期承诺。</li></ul>
 <p class="note"><a href="量产分布式部署与五表改造设计.md">部署与分片测算</a>　<a href="项目进度.md">试验记录</a>　<a href="https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api">GitHub 配额说明</a>　<a href="https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#h-api-terms">API 使用条款</a></p></section>
 </main>
 <script>

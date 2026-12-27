@@ -10,6 +10,7 @@ from .repo_policy import grouped
 from .pair_review import open_pair, transaction
 from .signature_index import BUCKETS, POSTING, split
 from .sample import decode, validate_sample
+from .store import Store
 from .signatures import overlap, same_project_pr, signature, pair_disposition
 
 
@@ -105,7 +106,9 @@ def _candidate_page(store, limit, *, shards=1, shard=0, finalize_only=False, aft
     else:
         # The legacy unscreened path still exists for small manual runs.
         condition = "t.content_status='pending_review' AND t.dedup_state='checked' "
-    sql = ("SELECT t.winner_item_id,t.text_id FROM data_text t WHERE t.text_id>%s AND " + condition +
+    sql = ("SELECT t.winner_item_id,t.text_id FROM data_text t "
+           "JOIN data_source_registry s ON s.source_id=t.source_id WHERE t.text_id>%s AND " + condition +
+           "AND NOT (" + Store._source_excluded_sql('s') + ") " +
            "AND NOT EXISTS (SELECT 1 FROM data_pair_review_task p WHERE p.text_id_a=t.text_id AND p.status<>'done') "
            "AND NOT EXISTS (SELECT 1 FROM data_pair_review_task p WHERE p.text_id_b=t.text_id AND p.status<>'done') " +
            partition + "ORDER BY t.text_id LIMIT %s")

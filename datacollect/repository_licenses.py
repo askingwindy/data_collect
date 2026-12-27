@@ -112,7 +112,8 @@ GRANTS = {
 }
 
 
-# Repository discovery hint from pr_collect. Never a grant for a particular revision or path.
+# Reference list from pr_collect; all current hints use evaluate_spdx below.
+# Neither list is a grant for a particular revision or path.
 OPEN_SPDX = frozenset("""
 mit apache-2.0 bsd-2-clause bsd-3-clause bsd-4-clause isc 0bsd
 gpl-2.0 gpl-3.0 lgpl-2.1 lgpl-3.0 agpl-3.0 mpl-2.0 epl-1.0 epl-2.0
@@ -335,15 +336,8 @@ def evaluate_spdx(expr, *, allowed=None, repo_families=()):
 
 
 def license_hint(spdx):
-    raw = (spdx or '').strip()
-    key = raw.lower()
-    if not key or key == 'none':
-        return 'block'
-    if key == 'noassertion' or key.startswith('licenseref-'):
-        return 'defer' if key == 'noassertion' else 'block'
-    if ' ' in raw or '(' in raw:
-        return evaluate_spdx(raw)['status']
-    return 'allow' if _spdx_key(key) in OPEN_SPDX else 'block'
+    """Platform metadata only; a deferred hint still needs fixed-commit evidence."""
+    return evaluate_spdx(spdx)['status']
 
 
 _SCANCODE_MEMORY = OrderedDict()

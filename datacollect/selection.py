@@ -7,11 +7,11 @@ from hashlib import sha256
 
 from .assembly import _day, build
 from .github_native import license_url
-from .pair_review import open_pair, transaction
+from .pair_review import _with_deadlock_retry, open_pair, transaction
 from .objects import text_key
 from .sample import decode, file_counts, sample, validate_sample
 from .text_review import text_issues
-from .repo_policy import grouped
+from .repo_policy import explicitly_excluded, grouped
 
 
 class QualityHoldError(ValueError):
@@ -248,7 +248,7 @@ def eligible(store, row, require_fresh_quality=True):
     return check_eligibility(store, row, require_fresh_quality).text
 
 
-def _lock_source_sealed_batch(store, source_id):
+def _lock_source_sealed_batch(store, source_id, *, allow_excluded=False):
     """Serialize admissions with whole-group reservation, without closing CPU work early."""
     rows = store.query('SELECT source_id,repo_meta FROM data_source_registry WHERE source_id=%s FOR UPDATE',
                        (source_id,))
@@ -256,7 +256,26 @@ def _lock_source_sealed_batch(store, source_id):
         return None
     raw = rows[0].get('repo_meta')
     meta = raw if isinstance(raw, dict) else json.loads(raw or '{}')
+    if not allow_excluded and explicitly_excluded(meta):
+        raise QualityHoldError('Repository is explicitly excluded', reason_code='source_excluded')
     return (meta.get('pr_inventory') or {}).get('sealed')
+
+
+def _lock_selection_source(store, row, *, allow_excluded=False):
+    # Election can touch several sources. Take their locks in the same order
+    # before locking this text, rather than upgrading an individual source lock.
+    if grouped() and row['kind'] == 'repo':
+        store.lock_source_origin(row['source_id'])
+    return _lock_source_sealed_batch(store, row['source_id'], allow_excluded=allow_excluded)
+
+
+def _refresh_selection_source(store, row):
+    if row['kind'] == 'pr':
+        store.refresh_repo_priority([row['source_id']])
+    else:
+        store._refresh_source(row['source_id'], refresh_priority=False)
+        if grouped():
+            store.elect_source_origin(row['source_id'])
 
 
 def finalize_text(store, text_id):
@@ -284,23 +303,25 @@ def finalize_text(store, text_id):
     except (ValueError, OSError) as exc:
         return dict(text_id=text_id, status='blocked', error=type(exc).__name__,
                     reasons=[getattr(exc, 'reason_code', 'source_validation_failed')])
-    with transaction(store):
-        if _lock_source_sealed_batch(store, row['source_id']):
-            return dict(text_id=text_id, status='blocked', reasons=['repository_group_sealed'])
-        current = store.query('SELECT * FROM data_text WHERE text_id=%s FOR UPDATE', (text_id,))[0]
-        if (current['content_status'] != 'pending_dedup' or current['dedup_state'] != 'checked'
-                or open_pair(store, text_id)):
-            return dict(text_id=text_id, status='ineligible')
-        store.execute("UPDATE data_text SET content_status='selected' WHERE text_id=%s "
-                      "AND content_status='pending_dedup'", (text_id,))
-        store.execute("UPDATE data_candidate SET status='selected', reason='Selected after dedup and machine screen' WHERE item_id=%s", (winner,))
-        if row['kind'] == 'pr':
-            store.refresh_repo_priority([row['source_id']])
-        else:
-            store._refresh_source(row['source_id'], refresh_priority=False)
-    if grouped() and row['kind'] == 'repo':
-        store.elect_source_origin(row['source_id'])
-    return dict(text_id=text_id, item_id=winner, status='selected')
+    def select():
+        with transaction(store):
+            try:
+                sealed_batch = _lock_selection_source(store, row)
+            except QualityHoldError as exc:
+                return dict(text_id=text_id, status='blocked', reasons=[exc.reason_code])
+            if sealed_batch:
+                return dict(text_id=text_id, status='blocked', reasons=['repository_group_sealed'])
+            current = store.query('SELECT * FROM data_text WHERE text_id=%s FOR UPDATE', (text_id,))[0]
+            if (current['content_status'] != 'pending_dedup' or current['dedup_state'] != 'checked'
+                    or current['winner_item_id'] != winner or open_pair(store, text_id)):
+                return dict(text_id=text_id, status='ineligible')
+            store.execute("UPDATE data_text SET content_status='selected' WHERE text_id=%s "
+                          "AND content_status='pending_dedup'", (text_id,))
+            store.execute("UPDATE data_candidate SET status='selected', reason='Selected after dedup and machine screen' WHERE item_id=%s", (winner,))
+            # PR availability must never commit before same-origin election.
+            _refresh_selection_source(store, row)
+        return dict(text_id=text_id, item_id=winner, status='selected')
+    return _with_deadlock_retry(select)
 
 
 def record_quality(store, item_id, decision, reviewer, basis, counter=None, *, review_precondition=None,
@@ -323,7 +344,7 @@ def record_quality(store, item_id, decision, reviewer, basis, counter=None, *, r
         except (ValueError, OSError) as exc:
             raise QualityHoldError(str(exc)) from exc
         with transaction(store):
-            sealed_batch = _lock_source_sealed_batch(store, row['source_id'])
+            sealed_batch = _lock_selection_source(store, row)
             text = store.query('SELECT * FROM data_text WHERE text_id=%s FOR UPDATE', (text_id,))[0]
             if sealed_batch and (text.get('batch_id') != sealed_batch or text['winner_item_id'] != item_id):
                 raise QualityHoldError('Repository group is sealed; new members cannot be selected',
@@ -338,15 +359,13 @@ def record_quality(store, item_id, decision, reviewer, basis, counter=None, *, r
             store.execute("UPDATE data_text SET content_status='selected',winner_item_id=%s "
                           "WHERE text_id=%s", (item_id, text_id))
             store.execute("UPDATE data_candidate SET status='selected' WHERE item_id=%s", (item_id,))
-            if row['kind'] == 'pr':
-                store.refresh_repo_priority([row['source_id']])
+            _refresh_selection_source(store, row)
             event = store.event(item_id, 'selection', 'selected', 'Explicit quality pass')
         return dict(review_id=event, selected_item_id=item_id, requires_delivery_correction=False)
     with transaction(store):
+        _lock_selection_source(store, row, allow_excluded=True)
         text = store.query('SELECT * FROM data_text WHERE text_id=%s FOR UPDATE', (text_id,))[0]
         store.execute("UPDATE data_candidate SET status='quality_rejected' WHERE item_id=%s", (item_id,))
-        if row['kind'] == 'pr':
-            store.refresh_repo_priority([row['source_id']])
         correction = False
         if text.get('batch_id') is not None:
             store.execute("UPDATE output_delivery_batch SET status='correction_required',reason=%s "
@@ -355,6 +374,7 @@ def record_quality(store, item_id, decision, reviewer, basis, counter=None, *, r
             correction = True
         else:
             store.execute("UPDATE data_text SET content_status='rejected' WHERE text_id=%s", (text_id,))
+        _refresh_selection_source(store, row)
         event = store.event(item_id, 'selection', 'quality_rejected', 'Explicit quality rejection')
     return dict(review_id=event, selected_item_id=None, requires_delivery_correction=correction)
 

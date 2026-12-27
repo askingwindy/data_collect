@@ -29,9 +29,13 @@ def merged_before(value=None):
     return parsed.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def explicitly_excluded(meta):
+    return bool((meta.get('source_identity') or {}).get('excluded'))
+
+
 def excluded(meta):
     identity = meta.get('source_identity') or {}
-    return bool(identity.get('superseded_by') or identity.get('excluded'))
+    return bool(identity.get('superseded_by') or explicitly_excluded(meta))
 
 
 _COMMAND_ENVIRONMENT = (

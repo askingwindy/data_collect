@@ -22,8 +22,9 @@ class ReferenceContract(unittest.TestCase):
         self.assertEqual(len(OPEN_SPDX), 37)
         self.assertEqual(license_hint('GPL-3.0-only'), 'allow')
         self.assertEqual(license_hint('NOASSERTION'), 'defer')
-        for spdx in (None, 'NONE', 'LicenseRef-custom'):
-            self.assertEqual(license_hint(spdx), 'block')
+        for spdx in (None, '', 'LicenseRef-custom'):
+            self.assertEqual(license_hint(spdx), 'defer')
+        self.assertEqual(license_hint('NONE'), 'block')
 
     def test_checking_path_and_pack_are_required_for_export(self):
         with patch.dict(os.environ, DATACOLLECT_REFERENCE_PACK=''):

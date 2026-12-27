@@ -31,6 +31,7 @@ def callback(store, worker, *, stop=None):
         try:
             state = store.claim_refill_source(source_id, worker)
             if state is not None and not state.get('exhausted') and state.get('channel') == 'GitHub':
+                store._require_refill_owner(source_id, worker)
                 page = github_native.merged_pr_page(
                     state['project'], state.get('cursor'), repository_id=state.get('github_repo_id'),
                     direction=state.get('direction', 'DESC'), request_info=info,

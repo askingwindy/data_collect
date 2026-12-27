@@ -1260,6 +1260,7 @@ def _prefetch(store, row, git, number, head):
     numbers.extend(int(r['native_key'][5:]) for r in nearby if re.fullmatch(r'pull/[1-9]\d*', r['native_key']))
     if len(numbers) > 1:
         try:
+            store.check_fetch_owner(row)
             git.prefetch(numbers, head=head)
         except (ConnectionError, TimeoutError):
             # A missing remote ref must not disqualify other PRs. Read exact SHAs below.
@@ -1269,6 +1270,15 @@ def _prefetch(store, row, git, number, head):
 def _repo_source(row):
     """Use only a fresh original-site inventory bound to this exact pinned repository."""
     saved = json.loads(row.get('boundary_note') or '{}').get('inventory')
+    expected = row.get('_registry_github_repo_id')
+
+    def checked(repo):
+        if expected and repo.get('id') and repo['id'] != expected:
+            raise ValueError('Repository inventory differs from the registered source identity')
+        return repo
+
+    if saved and saved.get('repository'):
+        checked(saved['repository'])
     if saved and saved.get('mode') == 'ls-remote':
         if saved.get('project') != row['project'] or saved.get('sha') != row['url'].rsplit('/', 1)[-1]:
             raise ValueError('Repository ls-remote inventory differs from the registered identity or commit')
@@ -1276,7 +1286,7 @@ def _repo_source(row):
         if grouped():
             # ls-remote cannot establish fork/mirror/public provenance. Retain
             # the pinned commit but obtain current original-site metadata.
-            return _repository(row['project'], []), None
+            return checked(_repository(row['project'], [])), None
         repo = dict(id=None, nameWithOwner=row['project'], description=None,
                     repositoryTopics={'nodes': []}, _inventory_mode='ls-remote')
         return repo, saved['checked_at']
@@ -1287,7 +1297,7 @@ def _repo_source(row):
             raise ValueError('Repository inventory differs from the registered identity or commit')
         if 0 <= time.time() - saved['checked_at'] < _inventory_ttl():
             return repo, saved['checked_at']
-    repo = _repository(row['project'], [])
+    repo = checked(_repository(row['project'], []))
     if saved and repo.get('id') != saved['repository']['id']:
         raise ValueError('Repository identity changed after inventory')
     return repo, None
@@ -1303,6 +1313,7 @@ def _usage(before, after):
 def collect(store, row):
     from .assembly import DOMAINS
     from .git_material import GitObjects, fetch_codeload_repo, prescreen_repo_cost
+    store.check_fetch_owner(row)
     prescreen_repo_cost(row)
     project, kind = row['project'], row['kind']
     if kind == 'pr':
@@ -1327,6 +1338,9 @@ def collect(store, row):
         else:
             repo = _repository(project, [number], [row], cache_dir=cache_dir, slim=pr_slim_mode())
             pr = _pull_request(row, repo, 'pullRequest')
+        expected = row.get('_registry_github_repo_id')
+        if expected and repo.get('id') != expected and repo.get('_inventory_mode') != 'ls-remote':
+            raise ValueError('Repository response differs from the registered source identity')
         from .repo_policy import grouped
         if grouped():
             public_project(repo)
@@ -1355,6 +1369,7 @@ def collect(store, row):
                     row['_detail_prescreen'] = current['_detail_prescreen']
             if row.get('_detail_prescreen', {}).get('reject') is True:
                 raise LocalGitRejected(row['_detail_prescreen'])
+            store.check_fetch_owner(row)
             detail, commits, files = pull_material(pr, counts, git=git, slim=pr_slim_mode())
             source.update(detail)
             _prefetch(store, row, git, number, detail['sha'])
@@ -1370,6 +1385,7 @@ def collect(store, row):
         codeload_bytes = None
         root_commit = None
         identity = None
+        store.check_fetch_owner(row)
         if kind == 'repo' and os.getenv('DATACOLLECT_REPO_TRANSPORT',
                                       'selective' if os.getenv('DATACOLLECT_MODE') == 'prod' else 'git') == 'codeload':
             loaded = fetch_codeload_repo(store.work, project, source['sha'])
@@ -1401,7 +1417,7 @@ def collect(store, row):
             if not source['engineering_evidence']['passed']:
                 from .engineering import SourceRejected
                 raise SourceRejected(source['engineering_evidence']['reason'], 'Repository engineering boundary: ' + source['engineering_evidence']['reason'])
-        if row.get('source_id') and (repo.get('id') or root_commit):
+        if row.get('source_id') and (identity or root_commit or (repo.get('id') and not expected)):
             store.set_source_identity(row['source_id'], github_repo_id=repo.get('id'),
                                       root_commit_sha=root_commit, **({'source_identity': identity} if identity else {}))
         witness = source['licenses'][0]

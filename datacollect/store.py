@@ -9,13 +9,14 @@ from datetime import date
 from hashlib import sha256
 from itertools import chain
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import pymysql
 
 from .objects import Objects, proof_key
-from .repo_policy import grouped, merged_before, excluded as source_excluded
+from . import repo_origin
+from .repo_policy import grouped, merged_before, excluded as source_excluded, explicitly_excluded
 from .scheduling import evaluate as evaluate_schedule, page_feedback, settings as schedule_settings
 from .github_native import INVENTORY_TTL, RefillUnavailable, max_pr_batch, normalize, pr_batch_size
 
@@ -36,6 +37,13 @@ BINARY = {'text_sha256', 'native_key_sha256', 'sha_a', 'sha_b', 'evidence_sha256
 
 class TaskOwnershipError(ValueError):
     """A superseded execution cannot publish files or change current item state."""
+
+
+class SourceUnavailable(TaskOwnershipError):
+    """The attempt still owns its record, but must stop starting source I/O."""
+    def __init__(self, meta):
+        self.reason = 'source_excluded' if explicitly_excluded(meta) else 'same_origin_superseded'
+        super().__init__(self.reason + ': repository is no longer available for collection')
 
 
 def node_id():
@@ -321,21 +329,34 @@ class Store:
                 "JSON_EXTRACT(" + meta + ",'$.pr_inventory.merged_before')")
 
     @staticmethod
-    def _group_unavailable_sql(source='s', *, sealed_only=False):
+    def _source_excluded_sql(source='s'):
+        prefix = source + '.' if source else ''
+        return ("COALESCE(JSON_UNQUOTE(JSON_EXTRACT(" + prefix +
+                "repo_meta,'$.source_identity.excluded')),'') NOT IN ('','null','false','0')")
+
+    @staticmethod
+    def _source_unavailable_sql(source='s'):
+        prefix = source + '.' if source else ''
+        return '(' + Store._source_excluded_sql(source) + ' OR ' + (
+            "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(" + prefix +
+            "repo_meta,'$.source_identity.superseded_by')),'') NOT IN ('','null','false','0'))")
+
+    @staticmethod
+    def _group_unavailable_sql(source='s'):
         sealed = ("COALESCE(JSON_UNQUOTE(JSON_EXTRACT(" + source +
                   ".repo_meta,'$.pr_inventory.sealed')),'') NOT IN ('','null','false','0')")
-        if sealed_only:
-            return '(' + sealed + ')'
-        return ("(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(" + source + ".repo_meta,'$.source_identity.superseded_by')),'') NOT IN ('','null','false','0') "
-                "OR COALESCE(JSON_UNQUOTE(JSON_EXTRACT(" + source + ".repo_meta,'$.source_identity.excluded')),'') NOT IN ('','null','false','0') "
-                "OR " + sealed + ")")
+        return '(' + sealed + ' OR ' + Store._source_unavailable_sql(source) + ')'
 
     @staticmethod
     def _schedule_repair_sql(alias=''):
         return ("(NOT (JSON_EXTRACT(" + alias + "repo_meta,'$.queue_grouped') <=> " +
                 ("true" if grouped() else "false") + ") OR (" + alias +
                 "queue_state='active' AND " + alias + "pr_queue_at IS NULL AND " +
-                alias + "repo_queue_at IS NULL))")
+                alias + "repo_queue_at IS NULL) OR (" +
+                Store._source_unavailable_sql(alias.rstrip('.')) + " AND (" +
+                alias + "queue_state<>'idle' OR " + alias + "queue_ready_at IS NOT NULL OR " +
+                alias + "pr_queue_at IS NOT NULL OR " + alias + "repo_queue_at IS NOT NULL OR " +
+                alias + "pr_refill_at IS NOT NULL)))")
 
     def _backfill_source_schedule(self):
         """Recompute lane hints, retaining IDs, outcomes, inventory and cooldowns.
@@ -345,7 +366,7 @@ class Store:
         inventory discovery or enter the grouped collection lane.
         """
         eligible = self._inventory_candidate_sql('c', 'seed') if grouped() else 'true'
-        unavailable = self._group_unavailable_sql(sealed_only=not grouped())
+        unavailable = self._group_unavailable_sql()
         inflight = ("(c.status='working' OR (c.status IN ('passed','pending_dedup','queued_for_dedup','pending_review') AND " + eligible + "))") if grouped() else "c.status='working'"
         allowed = ("NOT " + unavailable + " AND EXISTS (SELECT 1 FROM data_candidate r "
                    "JOIN data_text t ON t.text_id=r.text_id WHERE r.source_id=s.source_id "
@@ -521,9 +542,12 @@ class Store:
             for source, record in combined.items():
                 if 'merged_prs' in record:
                     self._refresh_source(source, refresh_priority=False)
-            changed_stars = [source for source, record in combined.items() if 'stars' in record]
-            for offset in range(0, len(changed_stars), 1000):
-                for row in self.query('SELECT source_id FROM data_source_registry WHERE source_id IN %s AND origin_commit_sha IS NOT NULL', (tuple(changed_stars[offset:offset + 1000]),)):
+        changed = [source for source, record in combined.items() if 'stars' in record or 'merged_prs' in record]
+        for offset in range(0, len(changed), 1000):
+            for row in self.query("SELECT source_id,JSON_EXTRACT(repo_meta,'$.source_identity.pinned_commit_sha') AS pin "
+                    "FROM data_source_registry WHERE source_id IN %s AND origin_commit_sha IS NOT NULL",
+                    (tuple(changed[offset:offset + 1000]),)):
+                if row['pin'] or (grouped() and 'stars' in combined[row['source_id']]):
                     self.elect_source_origin(row['source_id'])
         return count
 
@@ -532,6 +556,31 @@ class Store:
         if type(merged_prs) is not int or merged_prs < 0:
             raise ValueError('merged_prs must be a nonnegative integer')
         return self.set_repo_facts(source_id, merged_prs=merged_prs)
+
+    def set_repo_discovery_batch(self, records):
+        """Save observed default commit/tree pairs without changing verified origin evidence."""
+        combined = {}
+        for record in records:
+            source = record.get('source_id')
+            repo_id = record.get('github_repo_id')
+            commit, tree = record.get('commit_sha'), record.get('tree_sha')
+            if (type(source) is not int or source < 1 or not isinstance(repo_id, str) or not repo_id
+                    or any(not isinstance(oid, str) or len(oid) != 40
+                           or any(c not in '0123456789abcdefABCDEF' for c in oid)
+                           for oid in (commit, tree))):
+                raise ValueError('Repository discovery requires source ID, GitHub ID and a commit/tree pair')
+            combined[source] = dict(source_id=source, github_repo_id=repo_id,
+                                    commit_sha=commit.lower(), tree_sha=tree.lower())
+        values = list(combined.values())
+        sql = ("UPDATE JSON_TABLE(CAST(%s AS JSON),'$[*]' COLUMNS("
+               "source_id BIGINT PATH '$.source_id',github_repo_id VARCHAR(255) PATH '$.github_repo_id',"
+               "commit_sha CHAR(40) PATH '$.commit_sha',tree_sha CHAR(40) PATH '$.tree_sha')) f "
+               "JOIN data_source_registry s ON s.source_id=f.source_id AND BINARY s.github_repo_id=BINARY f.github_repo_id "
+               "SET s.repo_meta=JSON_SET(COALESCE(s.repo_meta,JSON_OBJECT()),'$.discovery',"
+               "JSON_OBJECT('commit_sha',f.commit_sha,'tree_sha',f.tree_sha))")
+        for offset in range(0, len(values), 1000):
+            self.execute(sql, (json.dumps(values[offset:offset + 1000]),))
+        return len(values)
 
     def refresh_repo_priority(self, source_ids, *, feedback=None, force=False):
         # Share the candidate/source transaction when called by finalization;
@@ -601,6 +650,7 @@ class Store:
                 inventory = dict(_note_object(meta.get('pr_inventory')))
                 if not inventory.get('closed_reason') and not inventory.get('sealed'):
                     inventory.update(closed_reason='low_yield', closed_at=time.time())
+                    meta['pr_inventory'] = inventory
                     self._meta_set(source, 'pr_inventory', inventory)
                     self._refresh_source(source, refresh_priority=False)
             if not grouped() and not due and previous.get('state') != 'awaiting_package' and result['state'] != 'awaiting_package':
@@ -637,6 +687,8 @@ class Store:
             # Finalization can remove the last pipeline blocker while the cached
             # refill hint is NULL. Rebuild eligibility, then apply its cooldown.
             self._refresh_source(source, refresh_priority=False)
+            if grouped() and (exhausted or (meta.get('pr_inventory') or {}).get('closed_reason')):
+                self.fallback_origin(source, meta=meta)
 
     def _apply_pr_cooldown(self, source):
         self.execute("UPDATE data_source_registry SET pr_queue_at=IF(pr_queue_at IS NULL,NULL,"
@@ -669,77 +721,55 @@ class Store:
             if len(root_commit_sha) != 40 or any(c not in '0123456789abcdef' for c in root_commit_sha):
                 raise ValueError('root_commit_sha must be a 40-character hexadecimal Git commit')
         try:
-            self.execute('UPDATE data_source_registry SET github_repo_id=COALESCE(github_repo_id,%s), '
-                         'root_commit_sha=COALESCE(root_commit_sha,%s) WHERE source_id=%s',
-                         (github_repo_id, root_commit_sha, source_id))
+            with self.conn.cursor() as cur:
+                cur.execute('UPDATE data_source_registry SET github_repo_id=COALESCE(github_repo_id,%s), '
+                    'root_commit_sha=COALESCE(root_commit_sha,%s) WHERE source_id=%s '
+                    'AND (%s IS NULL OR github_repo_id IS NULL OR BINARY github_repo_id=BINARY %s)',
+                    (github_repo_id, root_commit_sha, source_id, github_repo_id, github_repo_id))
+                unchanged = cur.rowcount == 0
         except pymysql.err.IntegrityError as exc:
             if exc.args[0] == 1062 and 'uq_channel_repo_id' in str(exc):
                 raise RefillUnavailable('GitHub repository identity is already bound to another source') from exc
             raise
+        if github_repo_id is not None and unchanged:
+            current = self.query('SELECT github_repo_id FROM data_source_registry WHERE source_id=%s', (source_id,))
+            if not current or current[0]['github_repo_id'] != github_repo_id:
+                raise RefillUnavailable('Repository source is bound to a different GitHub identity')
         if source_identity is not None:
             evidence = dict(source_identity)
             for key in ('commit_sha', 'tree_sha', 'root_commit_sha'):
                 value = evidence.get(key)
                 if value is not None and (not isinstance(value, str) or len(value) != 40 or any(c not in '0123456789abcdef' for c in value)):
                     raise ValueError('Git source identity must contain full object IDs')
+            # A concurrent mining election may have changed superseded_by. Merge only the
+            # Git fields, never replace the whole source identity from a stale read.
             rows = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s', (source_id,))
             previous = _note_object(_note_object(rows[0]['repo_meta']).get('source_identity')) if rows else {}
+            if previous.get('pinned_commit_sha') and previous['pinned_commit_sha'] != evidence.get('commit_sha'):
+                raise ValueError('Git identity conflicts with the pinned repository candidate')
             if any(previous.get(key) != evidence.get(key) for key in ('commit_sha', 'tree_sha', 'root_commit_sha')):
-                self._meta_set(source_id, 'source_identity', dict(previous, **evidence))
-                if grouped():
+                self.execute("UPDATE data_source_registry SET repo_meta=JSON_SET(COALESCE(repo_meta,JSON_OBJECT()),"
+                    "'$.source_identity',JSON_SET(COALESCE(JSON_EXTRACT(repo_meta,'$.source_identity'),JSON_OBJECT()),"
+                    "'$.commit_sha',%s,'$.tree_sha',%s,'$.root_commit_sha',%s)) WHERE source_id=%s",
+                    (evidence.get('commit_sha'), evidence.get('tree_sha'), evidence.get('root_commit_sha'), source_id))
+                if grouped() or previous.get('pinned_commit_sha'):
                     self.elect_source_origin(source_id)
 
-    def elect_source_origin(self, source_id):
-        """Elect only when repository facts or admission change, using native Git indexes.
+    def lock_source_origin(self, source_id):
+        """Lock the exact Git group in source order before touching candidate or text rows."""
+        sources = repo_origin.related_sources(self, [source_id])
+        return self.query('SELECT source_id,repo_meta,repo_star_sort,repo_pr_band,origin_commit_sha '
+                          'FROM data_source_registry WHERE source_id IN %s ORDER BY source_id FOR UPDATE',
+                          (sources,))
 
-        Source row locks serialize election with group reservation. A previously
-        assigned representative stays pinned; otherwise exact Stars win, then ID.
-        """
+    def elect_source_origin(self, source_id):
+        """Resolve a native Git match without publishing intermediate PR eligibility."""
         own_transaction = not bool(self.conn.server_status & 1)
         if own_transaction:
             self.conn.begin()
         try:
-            own = self.query('SELECT origin_commit_sha,origin_tree_sha,origin_root_sha FROM data_source_registry WHERE source_id=%s', (source_id,))
-            if not own or not own[0]['origin_commit_sha']:
-                if own_transaction:
-                    self.conn.commit()
-                return source_id
-            commit, tree, root = (own[0][key] for key in ('origin_commit_sha', 'origin_tree_sha', 'origin_root_sha'))
-            members = self.query("SELECT source_id FROM data_source_registry FORCE INDEX (origin_commit) WHERE channel='GitHub' AND origin_commit_sha=%s", (commit,))
-            if tree and root:
-                members += self.query("SELECT source_id FROM data_source_registry FORCE INDEX (origin_tree_root) WHERE channel='GitHub' AND origin_tree_sha=%s AND origin_root_sha=%s", (tree, root))
-            sources = sorted({row['source_id'] for row in members})
-            if not sources:
-                if own_transaction:
-                    self.conn.commit()
-                return source_id
-            matches = self.query('SELECT source_id,repo_meta,repo_star_sort FROM data_source_registry '
-                                 'WHERE source_id IN %s ORDER BY source_id FOR UPDATE', (tuple(sources),))
-            eligible = [row for row in matches if self._group_repo_selected(row['source_id'])]
-            if not eligible:
-                if own_transaction:
-                    self.conn.commit()
-                return source_id
-            assigned = {row['source_id'] for row in self.query('SELECT DISTINCT source_id FROM data_text '
-                'WHERE source_id IN %s AND batch_id IS NOT NULL', (tuple(sources),))}
-            winner = min(eligible, key=lambda row: (row['source_id'] not in assigned,
-                                                   -row['repo_star_sort'] if row['source_id'] not in assigned else 0,
-                                                   row['source_id']))['source_id']
-            for row in matches:
-                evidence = _note_object(_note_object(row['repo_meta']).get('source_identity'))
-                target = winner if row['source_id'] != winner else None
-                if (evidence.get('superseded_by') == target and
-                        evidence.get('origin_basis') == 'identical_commit_or_tree_and_true_root'):
-                    self._refresh_source(row['source_id'], refresh_priority=False)
-                    continue
-                evidence.update(superseded_by=target, origin_basis='identical_commit_or_tree_and_true_root')
-                self._meta_set(row['source_id'], 'source_identity', evidence)
-                if target is not None:
-                    self.execute("UPDATE data_source_registry SET queue_state='idle',queue_ready_at=NULL,"
-                                 "pr_queue_at=NULL,repo_queue_at=NULL,pr_refill_at=NULL WHERE source_id=%s",
-                                 (row['source_id'],))
-                else:
-                    self._refresh_source(row['source_id'], refresh_priority=False)
+            matches = self.lock_source_origin(source_id)
+            winner = repo_origin.elect(self, matches, source_id)
             if own_transaction:
                 self.conn.commit()
             return winner
@@ -747,6 +777,20 @@ class Store:
             if own_transaction:
                 self.conn.rollback()
             raise
+
+    def fallback_origin(self, source_id, *, meta=None, repo=False):
+        """Try the next fixed candidate only on a terminal Repo or closed empty PR inventory."""
+        if meta is None:
+            found = self.query("SELECT repo_meta FROM data_source_registry WHERE source_id=%s "
+                               "AND JSON_EXTRACT(repo_meta,'$.source_identity.pinned_commit_sha') IS NOT NULL",
+                               (source_id,))
+            if not found:
+                return
+            meta = _note_object(found[0]['repo_meta'])
+        identity = meta.get('source_identity') or {}
+        if (identity.get('pinned_commit_sha') and not identity.get('superseded_by') and
+                (repo or repo_origin.closed_without_pr(self, source_id, meta))):
+            self.elect_source_origin(source_id)
 
     def _alias_add(self, source_id, project):
         self.execute("UPDATE data_source_registry SET repo_meta=JSON_SET("
@@ -769,6 +813,8 @@ class Store:
         for row in rows:
             repo, root = self._repo_identity(row)
             old = identities.setdefault((row['channel'], row['project']), [repo, root])
+            if repo is not None and old[0] not in (None, repo):
+                raise RefillUnavailable('Repository page contains conflicting GitHub identities')
             if old[0] is None and repo is not None:
                 old[0] = repo
             if old[1] is None and root is not None:
@@ -783,18 +829,17 @@ class Store:
                     raise RefillUnavailable('Repository name is already bound to a different GitHub identity')
                 source_id = existing[0]['source_id']
                 result[(channel, project)] = source_id
-                if repo is not None or root is not None:
-                    self.execute(
-                        'UPDATE data_source_registry SET github_repo_id=COALESCE(github_repo_id,%s),'
-                        ' root_commit_sha=COALESCE(root_commit_sha,%s) WHERE source_id=%s',
-                        (repo, root, source_id))
+                if root is not None or (repo is not None and existing[0]['github_repo_id'] is None):
+                    self.set_source_identity(source_id, github_repo_id=repo, root_commit_sha=root)
                 continue
             alias = None
             if repo is not None:
                 rows_alias = self.query(
-                    'SELECT source_id FROM data_source_registry WHERE channel=%s AND github_repo_id=%s',
+                    'SELECT source_id,github_repo_id FROM data_source_registry WHERE channel=%s AND github_repo_id=%s',
                     (channel, repo))
                 if rows_alias:
+                    if rows_alias[0]['github_repo_id'] != repo:
+                        raise RefillUnavailable('GitHub repository ID collides with a different source identity')
                     alias = rows_alias[0]['source_id']
             if alias is not None:
                 result[(channel, project)] = alias
@@ -813,17 +858,23 @@ class Store:
                 if exc.args[0] != 1062:
                     raise
                 existing = self.query(
-                    'SELECT source_id FROM data_source_registry WHERE channel=%s AND project=%s',
+                    'SELECT source_id,github_repo_id FROM data_source_registry WHERE channel=%s AND project=%s',
                     (channel, project))
+                if existing and repo is not None and existing[0]['github_repo_id'] not in (None, repo):
+                    raise RefillUnavailable('Repository name is already bound to a different GitHub identity') from exc
                 if not existing and repo is not None:
                     existing = self.query(
-                        'SELECT source_id FROM data_source_registry WHERE channel=%s AND github_repo_id=%s',
+                        'SELECT source_id,github_repo_id FROM data_source_registry WHERE channel=%s AND github_repo_id=%s',
                         (channel, repo))
                     if existing:
+                        if existing[0]['github_repo_id'] != repo:
+                            raise RefillUnavailable('GitHub repository ID collides with a different source identity') from exc
                         self._alias_add(existing[0]['source_id'], project)
                 if not existing:
                     raise
                 source_id = existing[0]['source_id']
+                if root is not None or (repo is not None and existing[0]['github_repo_id'] is None):
+                    self.set_source_identity(source_id, github_repo_id=repo, root_commit_sha=root)
             result[(channel, project)] = source_id
         return result
 
@@ -850,14 +901,27 @@ class Store:
             entries.append((identity, row))
         if not entries:
             return []
+        mining = any('_mining_facts' in row for _, row in entries)
+        with repo_origin.mining_lookup(self) if mining else nullcontext() as lookup:
+            return self._register_entries(entries, shard_ids, lookup)
+
+    def _register_entries(self, entries, shard_ids, lookup):
         normalized_rows = [row for _, row in entries]
         self.conn.begin()
         try:
+            if lookup is not None:
+                repo_origin.lock_existing(self, lookup, normalized_rows)
             source_ids = self._resolve_sources(normalized_rows, shard_ids)
             all_sources = sorted(set(source_ids.values()))
-            locked_sources = self.query('SELECT source_id,project FROM data_source_registry WHERE source_id IN %s '
+            locked_sources = self.query('SELECT source_id,project,repo_meta FROM data_source_registry WHERE source_id IN %s '
                                         'ORDER BY source_id FOR UPDATE', (all_sources,))
             source_projects = {row['source_id']: row['project'] for row in locked_sources}
+            if any(explicitly_excluded(_note_object(row.get('repo_meta'))) for row in locked_sources):
+                raise RefillUnavailable('source_excluded: repository is explicitly excluded from collection')
+            blocked = {r['source_id'] for r in locked_sources if source_excluded(_note_object(r['repo_meta']))}
+            if blocked and any(row['kind'] != 'repo' and source_ids[row['channel'], row['project']] in blocked
+                               for row in normalized_rows):
+                raise RefillUnavailable('same_origin_superseded: source cannot receive PR candidates')
             ordered, unique = [], {}
             for identity, row in entries:
                 key = (source_ids[row['channel'], row['project']], row['kind'].encode(),
@@ -916,6 +980,12 @@ class Store:
                     if row['native_key'] != unique[key]['native_key']:
                         raise ValueError('Source digest conflicts with original key')
                     ids[key] = row['item_id']
+            if lookup is not None:
+                mining = {source_ids[row['channel'], row['project']]: row['_mining_facts']
+                          for row in normalized_rows if row['kind'] == 'repo' and '_mining_facts' in row}
+                if mining:
+                    self.set_repo_facts_batch([dict(facts, source_id=source) for source, facts in mining.items()])
+                    repo_origin.register_pins(self, lookup, mining)
             for source in sorted(inserted_sources):
                 self._refresh_source(source, refresh_priority=False)
             result = [ids[key] for key in ordered]
@@ -938,16 +1008,16 @@ class Store:
         if not (self.simulation and row.get('channel') == 'Test'):
             row = normalize(row)
         digest = sha256(row['native_key'].encode()).digest()
+        repo, _ = self._repo_identity(row)
         result = self.query(
-            'SELECT item_id,native_key FROM data_candidate c JOIN data_source_registry s USING (source_id) '
+            'SELECT item_id,native_key,s.github_repo_id FROM data_candidate c JOIN data_source_registry s USING (source_id) '
             'WHERE s.channel=%s AND s.project=%s AND c.kind=%s AND c.native_key_sha256=%s',
             (row['channel'], row['project'], row['kind'], digest))
         if not result:
             # A renamed repository is reachable through its immutable platform id.
-            repo = row.get('github_repo_id') or row.get('_repository_id')
             if repo is not None:
                 result = self.query(
-                    'SELECT item_id,native_key FROM data_candidate c JOIN data_source_registry s USING (source_id) '
+                    'SELECT item_id,native_key,s.github_repo_id FROM data_candidate c JOIN data_source_registry s USING (source_id) '
                     'WHERE s.channel=%s AND s.github_repo_id=%s AND c.kind=%s AND c.native_key_sha256=%s',
                     (row['channel'], str(repo), row['kind'], digest))
             if not result:
@@ -956,12 +1026,16 @@ class Store:
                     "AND JSON_CONTAINS(COALESCE(JSON_EXTRACT(repo_meta,'$.aliases'),JSON_ARRAY()), "
                     'JSON_QUOTE(%s)) LIMIT 1', (row['channel'], row['project']))
                 if alias:
+                    if repo is None:
+                        raise RefillUnavailable('Repository alias requires a verified GitHub repository identity')
                     result = self.query(
-                        'SELECT item_id,native_key FROM data_candidate c JOIN data_source_registry s '
+                        'SELECT item_id,native_key,s.github_repo_id FROM data_candidate c JOIN data_source_registry s '
                         'USING (source_id) WHERE s.channel=%s AND JSON_VALID(s.repo_meta) '
                         "AND JSON_CONTAINS(COALESCE(JSON_EXTRACT(s.repo_meta,'$.aliases'),JSON_ARRAY()), "
                         'JSON_QUOTE(%s)) AND c.kind=%s AND c.native_key_sha256=%s',
                         (row['channel'], row['project'], row['kind'], digest))
+        if result and repo is not None and result[0]['github_repo_id'] != repo:
+            raise RefillUnavailable('Registered candidate belongs to a different GitHub repository identity')
         if result and result[0]['native_key'] != row['native_key']:
             raise ValueError('Source digest conflicts with original path')
         if not result:
@@ -975,7 +1049,8 @@ class Store:
                 return []
         where = '' if ids is None else ' WHERE c.item_id IN (' + ','.join(['%s'] * len(ids)) + ')'
         rows = self.query(
-            'SELECT c.*,s.channel,s.project,t.text_location,t.text_bytes,t.line_breaks,t.token_count,'
+            'SELECT c.*,s.channel,s.project,s.github_repo_id AS _registry_github_repo_id,'
+            't.text_location,t.text_bytes,t.line_breaks,t.token_count,'
             't.text_sha256,t.dedup_state,t.content_status,t.proof_location,t.proof_sha256,'
             't.batch_id,t.part_no,t.line_no,t.winner_item_id,t.sig_blob AS text_sig_blob '
             'FROM data_candidate c JOIN data_source_registry s USING(source_id) '
@@ -999,8 +1074,11 @@ class Store:
 
     def _require_refill_owner(self, source_id, worker):
         name = self._refill_lock_name(source_id)
-        owned = self.query('SELECT IS_USED_LOCK(%s)=CONNECTION_ID() AS owned', (name,))[0]['owned']
-        if owned != 1 or getattr(self, '_refill_owners', {}).get(source_id) != worker:
+        rows = self.query('SELECT IS_USED_LOCK(%s)=CONNECTION_ID() AS owned,repo_meta '
+                          'FROM data_source_registry WHERE source_id=%s', (name, source_id))
+        if rows and source_excluded(_note_object(rows[0].get('repo_meta'))):
+            raise SourceUnavailable(_note_object(rows[0].get('repo_meta')))
+        if not rows or rows[0]['owned'] != 1 or getattr(self, '_refill_owners', {}).get(source_id) != worker:
             raise TaskOwnershipError('PR inventory is no longer owned by this collector')
 
     def _release_refill_lock(self, source_id):
@@ -1033,6 +1111,9 @@ class Store:
         meta = _note_object(sources[0]['repo_meta'])
         progress = _note_object(meta.get('pr_inventory'))
         result.update(merged_before=progress.get('merged_before'), exhausted=progress.get('exhausted') is True)
+        if explicitly_excluded(meta):
+            result['reason'] = 'source_excluded'
+            return result
         if source_excluded(meta):
             result['reason'] = 'same_origin_superseded'
             return result
@@ -1099,8 +1180,8 @@ class Store:
                               'FOR UPDATE', (source_id, self.shard_id))
             state = None
             if (rows and rows[0]['channel'] == 'GitHub' and
-                    (not grouped() or (not source_excluded(_note_object(rows[0].get('repo_meta')))
-                                       and self._group_repo_selected(source_id)))):
+                    not source_excluded(_note_object(rows[0].get('repo_meta'))) and
+                    (not grouped() or self._group_repo_selected(source_id))):
                 row = rows[0]
                 progress = self._refill_progress_state(row.get('repo_meta'))
                 if grouped() and progress.get('merged_before') and progress['merged_before'] != merged_before():
@@ -1209,7 +1290,7 @@ class Store:
             if conflicts and conflicts[0]['source_id'] != source_id:
                 raise RefillUnavailable('Repository alias is already bound to a different source')
             self._alias_add(source_id, project)
-        rows = list(rows)
+        rows = [normalize(row) for row in rows]
         if grouped():
             from datetime import datetime
             cutoff = datetime.fromisoformat(progress['merged_before'].replace('Z', '+00:00'))
@@ -1220,17 +1301,23 @@ class Store:
         for row in rows:
             identity, _ = self._repo_identity(row)
             if (row.get('channel') != state['channel'] or row.get('kind') != 'pr'
+                    or (project is not None and row['project'] != project.lower())
                     or (identity is not None and state.get('github_repo_id') is not None
                         and identity != state['github_repo_id'])
                     or (row.get('project') != state['project'] and
                         (identity is None or identity != state.get('github_repo_id')))):
                 raise ValueError('Refill rows must belong to the claimed repository')
         ids = self.register_group(rows, shard_ids=(self.shard_id,)) if rows else []
+        if ids and self.query('SELECT item_id FROM data_candidate WHERE item_id IN %s AND source_id<>%s LIMIT 1',
+                              (tuple(ids), source_id)):
+            raise RefillUnavailable('Refill candidates must remain bound to the claimed repository')
         self.conn.begin()
         try:
             self._require_refill_owner(source_id, worker)
             current = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s '
                                  'FOR UPDATE', (source_id,))[0]
+            if source_excluded(_note_object(current.get('repo_meta'))):
+                raise SourceUnavailable(_note_object(current.get('repo_meta')))
             progress = self._refill_progress_state(current.get('repo_meta'))
             if (progress.get('cursor') != expected_cursor or progress.get('exhausted') is True
                 or progress.get('closed_reason') or progress.get('sealed')):
@@ -1238,6 +1325,8 @@ class Store:
             history = progress.get('recent_cursors') or []
             if not exhausted and next_cursor in history:
                 raise ValueError('PR inventory cursor cycle; saved cursor was not advanced')
+            self._merge_refill_evidence(source_id, rows, ids, state,
+                                        progress.get('merged_before') if grouped() else None)
             if grouped():
                 progress['listed_count'] = progress.get('listed_count', 0) + len(set(ids))
                 if total is not None:
@@ -1246,8 +1335,6 @@ class Store:
             progress = dict(progress, cursor=next_cursor, direction=direction, exhausted=exhausted, failures=0, checked_at=time.time(),
                             recent_cursors=(history + ([expected_cursor] if expected_cursor else []))[-32:])
             self._meta_set(source_id, 'pr_inventory', progress)
-            if grouped() and ids:
-                self.execute("UPDATE data_candidate SET boundary_note=JSON_SET(COALESCE(boundary_note,JSON_OBJECT()),'$.inventory_merged_before',%s) WHERE source_id=%s AND item_id IN %s", (progress['merged_before'], source_id, tuple(ids)))
             if grouped():
                 if exhausted:
                     covered = self.query("SELECT COUNT(*) AS n FROM data_candidate WHERE source_id=%s AND kind='pr' AND JSON_UNQUOTE(JSON_EXTRACT(boundary_note,'$.inventory_merged_before'))=%s", (source_id, progress['merged_before']))[0]['n']
@@ -1259,11 +1346,107 @@ class Store:
             self._refresh_source(source_id, refresh_priority=False)
             if total is not None:
                 self.set_repo_volume(source_id, total)
+            if grouped() and exhausted:
+                self.fallback_origin(source_id)
             self.conn.commit()
         except BaseException:
             self.conn.rollback()
             raise
         return ids
+
+    def _merge_refill_evidence(self, source_id, rows, ids, source, cutoff):
+        """Merge current inventory hints under the page publication lock.
+
+        Stable facts never change on replay. Counts are mutable hints, and REST
+        review_comments remains distinct from GraphQL reviews/reviewThreads.
+        Conflicting objects retain their original evidence and audit binding.
+        """
+        if not ids:
+            return
+        incoming = {}
+        for item_id, row in zip(ids, rows):
+            if item_id in incoming and incoming[item_id] != row:
+                raise ValueError('Conflicting duplicate PR evidence in refill page')
+            incoming[item_id] = row
+        saved = self.query('SELECT item_id,kind,native_key,url,boundary_note,status,attempts,worker,'
+                           'reason,reason_code,last_error,raw_location,rights_location,text_id,'
+                           '(processing_note IS NOT NULL) AS has_processing '
+                           'FROM data_candidate WHERE source_id=%s AND item_id IN %s '
+                           'ORDER BY item_id FOR UPDATE', (source_id, tuple(incoming)))
+        if len(saved) != len(incoming):
+            raise RefillUnavailable('Refill candidate disappeared from the claimed repository')
+        cutoff_ids = []
+        for old in saved:
+            row = incoming[old['item_id']]
+            note = dict(_note_object(old.get('boundary_note')))
+            evidence = {k: row['_' + k] for k in
+                        ('repository_id', 'base_sha', 'head_sha', 'merged_at') if row.get('_' + k)}
+            if source.get('github_repo_id'):
+                evidence.setdefault('repository_id', source['github_repo_id'])
+            conflicts = {key: dict(saved=note[key], incoming=value) for key, value in evidence.items()
+                         if note.get(key) is not None and note[key] != value}
+            if cutoff and note.get('inventory_merged_before') not in (None, cutoff):
+                conflicts['inventory_merged_before'] = dict(saved=note['inventory_merged_before'], incoming=cutoff)
+            canonical = note.get('canonical_project') or source['project']
+            try:
+                normalize(dict(old, channel=source['channel'], project=canonical))
+            except ValueError:
+                conflicts['url'] = dict(saved=old['url'], incoming=row['url'])
+            backed = old.get('has_processing') or any(old.get(key) is not None for key in
+                                                     ('raw_location', 'rights_location', 'text_id'))
+            pristine = (old['status'] == 'queued' and old['attempts'] == 0 and not backed
+                        and not any(old.get(key) for key in ('worker', 'reason', 'reason_code', 'last_error')))
+            if conflicts:
+                # JSONL is the existing per-object evidence log. Do not mutate
+                # a boundary already used by an attempt or proof to report it.
+                self.event(old['item_id'], 'refill_evidence', 'conflict', json.dumps(conflicts))
+                if old['status'] == 'queued':
+                    if pristine:
+                        self.execute("UPDATE data_candidate SET status='needs_review',reason_code='inventory_conflict',"
+                                     "reason='Conflicting PR inventory evidence; see refill_evidence audit' WHERE item_id=%s",
+                                     (old['item_id'],))
+                    else:
+                        # Preserve retry reasons, attempts and original locations.
+                        self.execute("UPDATE data_candidate SET status='needs_review' WHERE item_id=%s", (old['item_id'],))
+                continue
+            if cutoff and not note.get('inventory_merged_before'):
+                cutoff_ids.append(old['item_id'])
+            # Completed/raw-backed records retain the boundary used to build
+            # their original material. Their result is never reinterpreted here.
+            if backed or old['status'] not in ('queued', 'failed', 'interrupted', 'rejected'):
+                continue
+            note.update(evidence)
+            for key in ('pull_counts', 'pull_signals'):
+                current = _note_object(row.get('_' + key))
+                if current:
+                    previous = _note_object(note.get(key))
+                    if key == 'pull_counts':
+                        # Do not relabel historical REST zeros as fresh GraphQL
+                        # evidence when this page leaves that measure unknown.
+                        if previous and previous != current:
+                            note.setdefault('registration_pull_counts', previous)
+                        note[key] = {k: v for k, v in current.items() if v is not None}
+                    else:
+                        note[key] = dict(previous) | {k: v for k, v in current.items() if v is not None}
+            if row['project'] != source['project'] or 'canonical_project' in note:
+                if evidence.get('repository_id') != source.get('github_repo_id'):
+                    raise RefillUnavailable('Repository rename requires matching verified identity')
+                note['canonical_project'] = row['project']
+            rejection = _note_object(row.get('_refill_rejection'))
+            rejected = pristine and rejection.get('reason_code') in ('over_limit', 'trivial_pr_change')
+            if rejected:
+                note['inventory_rejection'] = rejection
+            if note != _note_object(old.get('boundary_note')) or old['url'] != row['url']:
+                self.execute('UPDATE data_candidate SET boundary_note=%s,url=%s WHERE item_id=%s',
+                             (json.dumps(note), row['url'], old['item_id']))
+            if rejected:
+                self.execute("UPDATE data_candidate SET status='rejected',reason_code=%s,reason=%s WHERE item_id=%s",
+                             (rejection['reason_code'], str(rejection.get('reason') or rejection['reason_code'])[:512],
+                              old['item_id']))
+        if cutoff_ids:
+            self.execute("UPDATE data_candidate SET boundary_note=JSON_SET(COALESCE(boundary_note,JSON_OBJECT()),"
+                         "'$.inventory_merged_before',%s) WHERE source_id=%s AND item_id IN %s",
+                         (cutoff, source_id, tuple(cutoff_ids)))
 
     def release_refill_source(self, source_id, worker, *, retry_after=0, error=None, unavailable=False, failure=True):
         """Always clear local ownership; failed requests back off per repository."""
@@ -1325,6 +1508,7 @@ class Store:
                     args.extend(cursor[:i + 1])
                 bounds = ' AND (' + ' OR '.join(terms) + ')'
             matching = " AND channel='GitHub'" if lane == 'pr_refill' else ''
+            matching += ' AND NOT (' + self._source_unavailable_sql('') + ')'
             if kind != 'repo' and lane != 'repo_queue':
                 matching += (' AND pr_reprobe_at>0 AND pr_reprobe_at<=UNIX_TIMESTAMP(NOW(6))'
                              if reprobe else ' AND pr_reprobe_at=0')
@@ -1381,7 +1565,8 @@ class Store:
         kind = collection_kind()
         row = self.query(
             "SELECT TIMESTAMPDIFF(MICROSECOND,NOW(6),MIN(next_run_at)) AS remaining "
-            "FROM data_candidate WHERE status='queued' AND item_id IN %s" +
+            "FROM data_candidate JOIN data_source_registry s USING(source_id) "
+            "WHERE status='queued' AND item_id IN %s AND NOT " + self._source_unavailable_sql('s') +
             (' AND kind=%s' if kind else '') +
             (self._without_graphql if local_only else ''),
             (tuple(ids), *((kind,) if kind else ())))[0]
@@ -1402,6 +1587,7 @@ class Store:
             hints = self.query(
                 "SELECT source_id, queue_ready_at FROM data_source_registry FORCE INDEX (by_shard_queue) "
                 "WHERE shard_id=%s AND queue_state='active' AND queue_ready_at<=NOW(6)" +
+                ' AND NOT (' + self._source_unavailable_sql('') + ')' +
                 (" AND EXISTS (SELECT 1 FROM data_candidate q FORCE INDEX (source_queue) "
                  "WHERE q.source_id=data_source_registry.source_id AND q.status='queued' "
                  "AND q.next_run_at<=NOW(6)" + self._without_graphql + ')' if local_only else '') +
@@ -1505,7 +1691,8 @@ class Store:
         current = self.query('SELECT repo_meta,repo_pr_band FROM data_source_registry WHERE source_id=%s', (source,))
         meta = _note_object(current[0].get('repo_meta')) if current else {}
         sealed = bool(_note_object(meta.get('pr_inventory')).get('sealed'))
-        pr_blocked = sealed
+        blocked = sealed or source_excluded(meta)
+        pr_blocked = blocked
         if grouped():
             unavailable = source_excluded(meta) or sealed
             pr_blocked = unavailable or not self._group_repo_selected(source)
@@ -1513,9 +1700,9 @@ class Store:
                 pr_at = None
             if unavailable or (current and current[0].get('repo_pr_band') == 6):
                 repo_at = None
-        if sealed:
+        if blocked:
             pr_at = repo_at = None
-        ready = None if sealed else (min((value for value in (pr_at, repo_at) if value is not None), default=None)
+        ready = None if blocked else (min((value for value in (pr_at, repo_at) if value is not None), default=None)
                                     if grouped() else row.get('ready_at'))
         self.execute("UPDATE data_source_registry SET queue_state=%s,queue_ready_at=%s,"
             "pr_queue_at=%s,repo_queue_at=%s,pr_refill_at=CASE WHEN %s OR %s OR %s THEN NULL ELSE " +
@@ -1543,6 +1730,17 @@ class Store:
         finally:
             self._explicit_claim = False
 
+    def _report_inventory_cutoff(self, source, saved, configured):
+        # Keep the saved boundary intact. Report each conflict once per worker
+        # connection; the locked metadata is still rechecked on every claim.
+        reported = self.__dict__.setdefault('_reported_inventory_cutoffs', set())
+        conflict = (source, json.dumps(saved, sort_keys=True), configured)
+        if conflict not in reported:
+            reported.add(conflict)
+            print(json.dumps(dict(stage='collection_claim', source_id=source,
+                status='skipped', reason_code='inventory_cutoff_conflict',
+                saved_merged_before=saved, configured_merged_before=configured)), flush=True)
+
     def _claim_batch(self, ids, worker, bundle=True, *, local_only=False, pr_limit=1, refill=None):
         """Claim one lane; optional continuation uses machine passes, not delivery acceptance."""
         self._explicit_claim = False
@@ -1550,6 +1748,7 @@ class Store:
         if ids is not None and not ids:
             return []
         kind = collection_kind()
+        cutoff = merged_before() if grouped() and kind != 'repo' else None
         adaptive = kind != 'repo' and pr_limit is None
         if kind == 'repo':
             # Every Repo claim is a single object, independent of PR tuning.
@@ -1568,8 +1767,6 @@ class Store:
         # Strict working exclusivity: never auto-reclaim in-flight working rows.
         # Stuck working rows stay locked until explicitly audited and recovered via retry/recover.
         condition = "status='queued' AND next_run_at<=NOW(6)" + saved
-        if grouped() and kind == 'pr':
-            merged_before()
         if kind:
             condition += ' AND kind=%s'
         if grouped():
@@ -1655,10 +1852,18 @@ class Store:
                     continue
                 meta = _note_object(locked[0].get('repo_meta'))
                 if (_note_object(meta.get('pr_inventory')).get('sealed') or
-                        (grouped() and (source_excluded(meta) or
-                         (kind == 'pr' and not self._group_repo_selected(source))))):
+                        source_excluded(meta) or
+                        (grouped() and kind == 'pr' and not self._group_repo_selected(source))):
                     self.conn.rollback()
                     continue
+                saved_cutoff = _note_object(meta.get('pr_inventory')).get('merged_before')
+                cutoff_conflict = cutoff is not None and saved_cutoff is not None and saved_cutoff != cutoff
+                if cutoff_conflict and kind == 'pr' and not explicit:
+                    self.conn.rollback()
+                    self._report_inventory_cutoff(source, saved_cutoff, cutoff)
+                    continue
+                if cutoff_conflict and not explicit:
+                    self._report_inventory_cutoff(source, saved_cutoff, cutoff)
                 if bundle and not revisit and self.query(
                         "SELECT item_id FROM data_candidate FORCE INDEX (source_queue) "
                         "WHERE source_id=%s AND status='working' AND raw_location IS NULL" +
@@ -1668,7 +1873,20 @@ class Store:
                     deferred.append(source)
                     continue
                 take = min(pr_limit, continuation - last['count']) if source == preferred else pr_limit
-                group_filter = (" AND kind='repo'" if grouped() and kind is None and not self._group_repo_selected(source) else '')
+                group_filter = (" AND kind='repo'" if grouped() and kind is None and
+                                (not self._group_repo_selected(source) or (cutoff_conflict and not explicit)) else '')
+                if grouped() and explicit and kind != 'repo' and not group_filter:
+                    # An uncovered legacy row remains unclaimable. A saved,
+                    # conflicting boundary on a named PR needs an explicit
+                    # error rather than disappearing behind the SQL filter.
+                    named = self.query("SELECT item_id,boundary_note FROM data_candidate "
+                        "WHERE source_id=%s AND item_id IN %s AND kind='pr' "
+                        "AND status='queued' AND next_run_at<=NOW(6)" + saved + ' FOR UPDATE',
+                        (source, tuple(ids)))
+                    if any(_note_object(row.get('boundary_note')).get('inventory_merged_before') and
+                           _note_object(row.get('boundary_note'))['inventory_merged_before'] != saved_cutoff
+                           for row in named):
+                        raise RefillUnavailable('Candidate inventory cutoff differs from the saved repository cutoff')
                 sql = ('SELECT item_id,status,kind,raw_location,boundary_note,schedule_page FROM data_candidate ' +
                        ('' if explicit else 'FORCE INDEX (' +
                         ('native_object' if kind == 'repo' else 'source_queue') + ') ') +
@@ -1687,7 +1905,7 @@ class Store:
                         (" AND " + self._inventory_candidate_sql() if grouped() else '') + ")) LIMIT 1",
                         (source,))
                     self.conn.commit()
-                    if not refill or pending:
+                    if not refill or pending or cutoff_conflict or group_filter:
                         continue
                     # Never keep a source/candidate row lock while the callback
                     # talks to GitHub. Each claim has a bounded request budget.
@@ -1706,6 +1924,11 @@ class Store:
                         if refill_budget == 0:
                             break
                         continue
+                    meta = _note_object(locked[0].get('repo_meta'))
+                    if (source_excluded(meta) or _note_object(meta.get('pr_inventory')).get('sealed') or
+                            (grouped() and kind == 'pr' and not self._group_repo_selected(source))):
+                        self.conn.rollback()
+                        continue
                     rows = self.query(sql, args)
                     if not rows:
                         self.conn.commit()
@@ -1713,9 +1936,13 @@ class Store:
                             break
                         continue
                 if grouped() and any(row['kind'] == 'pr' for row in rows):
-                    cutoff = _note_object(_note_object(locked[0].get('repo_meta')).get('pr_inventory')).get('merged_before')
-                    if not cutoff or cutoff != merged_before():
-                        raise RefillUnavailable('Repository inventory cutoff differs from DATACOLLECT_MERGED_BEFORE')
+                    saved_cutoff = _note_object(_note_object(locked[0].get('repo_meta')).get('pr_inventory')).get('merged_before')
+                    if not saved_cutoff or saved_cutoff != cutoff:
+                        if explicit:
+                            raise RefillUnavailable('Repository inventory cutoff differs from DATACOLLECT_MERGED_BEFORE')
+                        self.conn.rollback()
+                        self._report_inventory_cutoff(source, saved_cutoff, cutoff)
+                        continue
                 if not explicit and kind == 'pr' and rows[0]['raw_location'] is None:
                     first_page = rows[0].get('schedule_page')
                     if first_page is None:
@@ -1862,7 +2089,8 @@ class Store:
                 ("FORCE INDEX (PRIMARY) " if ids is not None else
                  "FORCE INDEX (source_queue) " if source_ids is not None else "FORCE INDEX (ready) ") +
                 "STRAIGHT_JOIN data_source_registry s ON s.source_id=c.source_id "
-                "WHERE c.status='cost_deferred' AND c.kind='repo' AND " + eligibility_sql +
+                "WHERE c.status='cost_deferred' AND c.kind='repo' AND NOT (" +
+                self._source_unavailable_sql('s') + ') AND ' + eligibility_sql +
                 (' AND s.shard_id=%s' if not targeted else '') +
                 (' AND c.item_id IN %s' if ids is not None else '') +
                 (' AND c.source_id IN %s' if source_ids is not None else '') +
@@ -1886,6 +2114,10 @@ class Store:
                             self.conn.commit()
                         continue
                     meta = locked[0]['repo_meta']
+                    if source_excluded(_note_object(meta)):
+                        if owns_transaction:
+                            self.conn.commit()
+                        continue
                     estimate = _note_object(meta).get('disk_kb')
                     rows = self.query("SELECT item_id,raw_location,rights_location,processing_note,reason_code "
                         "FROM data_candidate WHERE source_id=%s AND status='cost_deferred' AND item_id IN %s "
@@ -1954,8 +2186,11 @@ class Store:
 
     def _owned(self, row):
         current = self.query(
-            'SELECT item_id,status,worker,attempts '
+            'SELECT item_id,status,worker,attempts,(SELECT repo_meta FROM data_source_registry s '
+            'WHERE s.source_id=data_candidate.source_id) AS source_meta '
             'FROM data_candidate WHERE item_id=%s FOR UPDATE', (row['item_id'],))
+        if current and explicitly_excluded(_note_object(current[0].get('source_meta'))):
+            raise SourceUnavailable(_note_object(current[0].get('source_meta')))
         if (not current or current[0]['status'] != 'working'
                 or current[0]['worker'] != row['worker']
                 or current[0]['attempts'] != row['attempts']):
@@ -1967,12 +2202,45 @@ class Store:
     def check_fetch_owner(self, row):
         """A fresh nonlocking read before I/O. Writes also acquire the candidate row first."""
         current = self.query(
-            'SELECT item_id,status,worker,attempts '
+            'SELECT item_id,status,worker,attempts,(SELECT repo_meta FROM data_source_registry s '
+            'WHERE s.source_id=data_candidate.source_id) AS source_meta '
             'FROM data_candidate WHERE item_id=%s', (row['item_id'],))
         if (not current or current[0]['status'] != 'working'
                 or current[0]['worker'] != row['worker']
                 or current[0]['attempts'] != row['attempts']):
             raise TaskOwnershipError('Task no longer owned by this attempt')
+        if source_excluded(_note_object(current[0].get('source_meta'))):
+            raise SourceUnavailable(_note_object(current[0].get('source_meta')))
+
+    def cancel_unavailable_source(self, row, *, reason=None):
+        """Return only this owned attempt to its original queue when its source stops.
+
+        Keep originals, failures and attempt counts. A later representative election
+        can make the same candidate runnable again without manufacturing a new item.
+        """
+        self.conn.begin()
+        try:
+            sources = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s FOR UPDATE',
+                                 (row['source_id'],))
+            meta = _note_object(sources[0].get('repo_meta')) if sources else {}
+            current = self.query('SELECT status,worker,attempts FROM data_candidate '
+                                 'WHERE item_id=%s AND source_id=%s FOR UPDATE',
+                                 (row['item_id'], row['source_id']))
+            observed = reason in ('source_excluded', 'same_origin_superseded')
+            if ((not source_excluded(meta) and not observed) or not current or current[0]['status'] != 'working'
+                    or current[0]['worker'] != row['worker'] or current[0]['attempts'] != row['attempts']):
+                self.conn.rollback()
+                return False
+            reason = reason if observed else SourceUnavailable(meta).reason
+            self.execute("UPDATE data_candidate SET status='queued',worker=NULL,lease_until=NULL,"
+                "processing_note=JSON_SET(COALESCE(processing_note,JSON_OBJECT()),'$.source_unavailable',CAST(%s AS JSON)) "
+                "WHERE item_id=%s", (json.dumps(dict(reason=reason, attempt=row['attempts'])), row['item_id']))
+            self._refresh_source(row['source_id'], refresh_priority=False)
+            self.conn.commit()
+            return True
+        except BaseException:
+            self.conn.rollback()
+            raise
 
     def renew(self, rows):
         """Retained for API compatibility; strict working ownership does not time out."""
@@ -2158,8 +2426,8 @@ class Store:
             proof_info = self._proof(plan, pre_review, row['item_id'])
         self.conn.begin()
         try:
-            self.query('SELECT source_id FROM data_source_registry WHERE source_id=%s FOR UPDATE',
-                       (row['source_id'],))
+            locked_source = self.query('SELECT source_id,repo_meta FROM data_source_registry WHERE source_id=%s FOR UPDATE',
+                                       (row['source_id'],))[0]
             self._owned(row)
             current = self.query('SELECT * FROM data_candidate WHERE item_id=%s', (row['item_id'],))[0]
             if 'boundary_note' in fields:
@@ -2268,7 +2536,11 @@ class Store:
             self.execute('UPDATE data_candidate SET status=%s,reason=%s,lease_until=NULL' + assignments +
                          ' WHERE item_id=%s', (status, reason, *fields.values(), row['item_id']))
             self._refresh_source(row['source_id'], refresh_priority=(row.get('kind') == 'pr' and status in (
-                'passed','selected','needs_review','pending_review','rejected','quality_rejected','duplicate')))
+                'passed','selected','needs_review','pending_review','rejected','quality_rejected','duplicate',
+                'failed','interrupted','error')))
+            if status in repo_origin.FINAL:
+                self.fallback_origin(row['source_id'], meta=_note_object(locked_source['repo_meta']),
+                                     repo=row.get('kind') == 'repo')
             self.conn.commit()
             return text_id
         except BaseException:
@@ -2332,7 +2604,7 @@ class Store:
             if sources:
                 self.query('SELECT source_id FROM data_source_registry WHERE source_id IN %s '
                            'ORDER BY source_id FOR UPDATE', (sources,))
-            touched = set()
+            touched, pr_sources = set(), set()
             for row in ordered_rows:
                 item = row['item_id']
                 try:
@@ -2346,8 +2618,10 @@ class Store:
                              "next_run_at=TIMESTAMPADD(SECOND,%s,NOW(6)) WHERE item_id=%s",
                              (status, reason, code, err_text, delays[item] or 0, item))
                 touched.add(row['source_id'])
+                if row.get('kind') == 'pr' and status == 'failed':
+                    pr_sources.add(row['source_id'])
             for source in sorted(touched):
-                self._refresh_source(source, refresh_priority=False)
+                self._refresh_source(source, refresh_priority=source in pr_sources)
             self.conn.commit()
             return stale
         except BaseException:

@@ -62,13 +62,18 @@ def record_facts(record):
 
 def save_repo_volumes(store, records, sources):
     """Persist facts by immutable ID in bounded batches, never changing identity."""
-    facts = {}
+    facts, discovery = {}, {}
     for record in records:
         project = str(record.get('project') or '').strip().lower()
         repo_id = record.get('repo_id') or record.get('github_repo_id') or record.get('_repository_id')
         source = sources.get(project)
         if not repo_id or not source or source.get('github_repo_id') != repo_id:
             continue
+        commit, tree = record.get('discovery_commit_sha'), record.get('discovery_tree_sha')
+        if all(isinstance(oid, str) and len(oid) == 40
+               and all(c in '0123456789abcdefABCDEF' for c in oid) for oid in (commit, tree)):
+            discovery[source['source_id']] = dict(source_id=source['source_id'], github_repo_id=repo_id,
+                                                 commit_sha=commit, tree_sha=tree)
         values = {k: v for k, v in record_facts(record).items() if v is not None}
         if not values:
             continue
@@ -84,6 +89,8 @@ def save_repo_volumes(store, records, sources):
     updates = [row for row in updates if len(row) > 1]
     if updates:
         store.set_repo_facts_batch(updates)
+    if discovery:
+        store.set_repo_discovery_batch(list(discovery.values()))
     return set(facts)
 
 

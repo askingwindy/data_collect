@@ -257,6 +257,15 @@ def _settle(store, seeds):
             decision = task.get('decision') or 'independent'
             store.execute("UPDATE data_pair_review_task SET status='done',decision=%s,"
                           "lease_until=NULL WHERE task_id=%s", (decision, task['task_id']))
+    if rejected:
+        # A near-duplicate denial lives on data_text, not data_candidate.
+        # Commit the fallback in this retryable settlement, even after a delayed comparison.
+        for loser in store.query("SELECT DISTINCT t.source_id FROM data_text t "
+                "JOIN data_source_registry s ON s.source_id=t.source_id WHERE t.text_id IN %s "
+                "AND t.kind='repo' AND t.content_status='dup_rejected' "
+                "AND JSON_EXTRACT(s.repo_meta,'$.source_identity.pinned_commit_sha') IS NOT NULL "
+                "ORDER BY t.source_id", (tuple(rejected),)):
+            store.fallback_origin(loser['source_id'], repo=True)
     return rejected
 
 

@@ -18,6 +18,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
@@ -35,11 +36,11 @@ from datacollect.gharchive import read_hour
 from datacollect.github_native import FIELDS, REPO_BATCH, candidate, graphql, public_project
 from datacollect.http_client import HostDeferred, get_bytes
 from datacollect.pipeline import register_rows
-from datacollect.repository_licenses import ALLOWED_SPDX, BLOCKED_SPDX
+from datacollect.repository_licenses import ALLOWED_SPDX, canonical_spdx, evaluate_spdx, license_hint
 from datacollect.search_plan import NON_ENGINEERING, PROHIBITED
 from datacollect.store import Store
 from scripts.catalog_projects import ASSETS
-from scripts.import_repo_volume import merged_count, save_repo_volumes
+from scripts.import_repo_volume import merged_count, record_count, record_facts, save_repo_volumes
 from scripts.discover_gharchive import archive_scope, save as save_archive
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,12 +50,13 @@ RESTRICTED_LIC_TERMS = (
 )
 _REPO_EVIDENCE_FIELDS = (
     'id', 'nameWithOwner', 'owner', 'isPrivate', 'isFork', 'isMirror', 'isArchived',
-    'description', 'licenseInfo', 'defaultBranchRef', 'repositoryTopics',
+    'description', 'licenseInfo', 'defaultBranchRef', 'repositoryTopics', 'languages',
 )
 SCREEN_REPO_FIELDS = (
     'id nameWithOwner owner{__typename} isPrivate isFork isMirror isArchived isDisabled '
-    'description licenseInfo{spdxId name} defaultBranchRef{target{oid}} '
+    'description licenseInfo{spdxId name} defaultBranchRef{target{... on Commit{oid tree{oid}}}} '
     'repositoryTopics(first:100){nodes{topic{name}}} '
+    'languages(first:10,orderBy:{field:SIZE,direction:DESC}){totalCount totalSize edges{size node{name}} pageInfo{hasNextPage}} '
     'stargazerCount diskUsage primaryLanguage{name} pullRequests(states:[MERGED]){totalCount}'
 )
 # Known GitHub Events API schema transition where `merged` was stripped -> 0 PRs.
@@ -68,8 +70,9 @@ GHARCHIVE_REFILL_TARGET_REPOS = 40_000
 # Speedup B: GraphQL permissive-license adaptive-slice repository search.
 SEARCH_REPO_FIELDS = (
     'id nameWithOwner owner{__typename} isPrivate isFork isMirror isArchived isDisabled '
-    'description licenseInfo{spdxId name} defaultBranchRef{target{oid}} '
+    'description licenseInfo{spdxId name} defaultBranchRef{target{... on Commit{oid tree{oid}}}} '
     'repositoryTopics(first:20){nodes{topic{name}}} '
+    'languages(first:10,orderBy:{field:SIZE,direction:DESC}){totalCount totalSize edges{size node{name}} pageInfo{hasNextPage}} '
     'stargazerCount diskUsage primaryLanguage{name} pullRequests(states:[MERGED]){totalCount}'
 )
 SEARCH_LICENSES = (
@@ -204,7 +207,26 @@ def graphql_quota(stop_flag, log_path=None, *, quota_floor=0, probe_single=False
         return None
 
 
-def load_screened(path, *, verdicts=None, ignore_low_volume=False):
+def _exclusion_key(record):
+    """Cache evidence by ID; name-only historical evidence needs a fresh verdict."""
+    reason = record.get('reason')
+    if record.get('verdict') != 'exclude' or not reason or reason in ('low_volume', 'zero_merged_prs'):
+        return None
+    repo_id = record.get('repo_id') or record.get('github_repo_id') or record.get('_repository_id')
+    if repo_id:
+        return ('repository', repo_id, reason)
+    name = str(record.get('project') or record.get('input') or '').lower()
+    return ('legacy_name', name, reason) if name else None
+
+
+def _cached_exclusion(cache, record):
+    key = _exclusion_key(record)
+    return bool(key and (key in cache or
+                ('legacy_name', str(record.get('project') or record.get('input') or '').lower(),
+                 record['reason']) in cache))
+
+
+def load_screened(path, *, verdicts=None, ignore_low_volume=False, identities=False):
     done = set()
     if path.exists():
         with path.open(encoding='utf-8') as f:
@@ -221,6 +243,11 @@ def load_screened(path, *, verdicts=None, ignore_low_volume=False):
                     continue
                 if verdicts is not None and rec.get('verdict') not in verdicts:
                     continue
+                if identities:
+                    key = _exclusion_key(rec)
+                    if key:
+                        done.add(key)
+                    continue
                 for k in ('input', 'project'):
                     v = rec.get(k)
                     if isinstance(v, str) and v:
@@ -228,15 +255,54 @@ def load_screened(path, *, verdicts=None, ignore_low_volume=False):
     return done
 
 
-def load_registered(*, include_alias=True, registered_ids=None):
+def _registered_exclusion(project, repo_id, exclusions):
+    """A known platform ID takes precedence; a reused name never inherits its old exclusion."""
+    if repo_id and ('id', repo_id) in (exclusions or {}):
+        return exclusions['id', repo_id][1]
+    previous = (exclusions or {}).get(('name', str(project or '').lower()))
+    if previous and (not repo_id or not previous[0] or previous[0] == repo_id):
+        return previous[1]
+    return None
+
+
+def _record_exclusion(record, exclusions):
+    repo_id = record.get('_repository_id') or record.get('github_repo_id') or record.get('repo_id')
+    return _registered_exclusion(record.get('project'), repo_id, exclusions)
+
+
+def _explicit_exclusion_record(project, repo_id, reason):
+    return dict(input=project, project=project, repo_id=repo_id, verdict='exclude',
+                reason='source_explicitly_excluded', exclusion_reason=reason)
+
+
+def load_registered(*, include_alias=True, registered_ids=None, registered_names=None,
+                    excluded_sources=None):
     """Return (all_registered_lower, verified_with_gid_lower, total_sources, cand_summary)."""
     with closing(Store()) as s:
-        rows = s.query('SELECT project, github_repo_id FROM data_source_registry')
+        rows = s.query("SELECT project, github_repo_id, "
+                       "JSON_EXTRACT(repo_meta,'$.source_identity.excluded') AS explicitly_excluded, "
+                       "JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.source_identity.superseded_by')) AS superseded_by, "
+                       "JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.source_identity.exclusion_reason')) AS exclusion_reason "
+                       "FROM data_source_registry")
+        excluded = [r for r in rows if r.get('explicitly_excluded') in (True, 1, 'true')]
+        if excluded_sources is not None:
+            excluded_sources.clear()
+            for row in excluded:
+                repo_id = row.get('github_repo_id')
+                reason = row.get('exclusion_reason') or 'source_explicitly_excluded'
+                excluded_sources['name', row['project'].lower()] = (repo_id, reason)
+                if repo_id:
+                    excluded_sources['id', repo_id] = (repo_id, reason)
         if registered_ids is not None:
             registered_ids.clear()
             registered_ids.update(r['github_repo_id'] for r in rows if r['github_repo_id'])
+        if registered_names is not None:
+            registered_names.clear()
+            registered_names.update((r['project'].lower(), r.get('github_repo_id')) for r in rows)
         all_reg = {r['project'].lower() for r in rows}
-        verified = {r['project'].lower() for r in rows if r['github_repo_id']}
+        verified = {r['project'].lower() for r in rows if r['github_repo_id']
+                    and r.get('explicitly_excluded') not in (True, 1, 'true')
+                    and r.get('superseded_by') in (None, '', 'null', 'false', '0', False, 0)}
         cands = s.query('SELECT kind, status, COUNT(*) AS n FROM data_candidate GROUP BY kind, status')
         src_n = len(rows)
     if 'react/react' in all_reg:
@@ -683,7 +749,9 @@ def _append_repo_manifest(path, rows):
 
 
 def screen_batch(candidates, screen_path, interval, min_prs, min_stars, stop_flag, log_path,
-                 screen_workers=1, screened_inputs=None, deferred_out=None):
+                 screen_workers=1, screened_inputs=None, deferred_out=None,
+                 exclusion_cache=None, registered_ids=None, facts_out=None, registered_names=None,
+                 excluded_sources=None):
     """Verify repos in REPO_BATCH (20) single-pass GraphQL calls with concurrent workers.
 
     Each kept record includes ``github_repo_id``, ``_repository_id`` and ``_repo_inventory``
@@ -697,6 +765,7 @@ def screen_batch(candidates, screen_path, interval, min_prs, min_stars, stop_fla
     chunks = [candidates[i:i + batch_size] for i in range(0, len(candidates), batch_size)]
     workers = max(1, int(screen_workers))
     deferred_exc = None
+    folded_ids = {value.casefold() for value in (registered_ids or ()) if isinstance(value, str)}
 
     def _process_chunk(out, chunk, aliases, resp, checked_at):
         nonlocal screened_n
@@ -709,57 +778,47 @@ def screen_batch(candidates, screen_path, interval, min_prs, min_stars, stop_fla
                 excluded['not_found'] += 1
                 jsonl_rec = rec
             else:
-                canon = r['nameWithOwner']
-                spdx = (r.get('licenseInfo') or {}).get('spdxId') or ''
-                lic_name = (r.get('licenseInfo') or {}).get('name') or ''
-                merged = merged_count((r.get('pullRequests') or {}).get('totalCount'))
-                lang = (r.get('primaryLanguage') or {}).get('name') or ''
-                stars = merged_count(r.get('stargazerCount'))
-                disk_kb = merged_count(r.get('diskUsage'))
-                head_oid = ((r.get('defaultBranchRef') or {}).get('target') or {}).get('oid')
-                rec = dict(
-                    input=orig, project=canon, repo_id=r.get('id'),
-                    stars=stars, disk_kb=disk_kb, lang=lang,
-                    spdx=spdx, license_name=lic_name, merged_prs=merged, merged_prs_known=merged is not None,
-                    archive_prs_window=src.get('archive_prs', 0),
-                )
-                low_spdx = spdx.lower().strip()
-                if r['isPrivate'] or r['isFork'] or r['isMirror'] or not head_oid:
-                    rec.update(verdict='exclude', reason='not_original_public_or_empty')
-                    excluded['not_original_public'] += 1
-                    jsonl_rec = rec
-                elif r['isArchived'] or r['isDisabled']:
-                    rec.update(verdict='exclude', reason='archived_or_disabled')
-                    excluded['archived_or_disabled'] += 1
-                    jsonl_rec = rec
-                elif PROHIBITED.search(canon) or NON_ENGINEERING.search(canon) or ASSETS.search(canon):
-                    rec.update(verdict='exclude', reason='prohibited_or_non_engineering')
-                    excluded['prohibited_or_non_engineering'] += 1
-                    jsonl_rec = rec
-                elif low_spdx in BLOCKED_SPDX or any(k in lic_name.lower() for k in RESTRICTED_LIC_TERMS):
-                    rec.update(verdict='exclude', reason=f'blocked_license:{spdx or lic_name}')
-                    excluded['blocked_license'] += 1
-                    jsonl_rec = rec
-                elif low_spdx not in ALLOWED_SPDX:
-                    rec.update(verdict='exclude', reason=f'unverified_license:{spdx or "none"}')
-                    excluded['unverified_license'] += 1
-                    jsonl_rec = rec
-                else:
-                    repo_evidence = {k: v for k, v in r.items() if k in _REPO_EVIDENCE_FIELDS}
-                    rec.update(verdict='keep', reason=spdx)
-                    jsonl_rec = dict(rec)
-                    # Attach single-pass registration payload on kept record only (not in JSONL).
-                    rec['github_repo_id'] = r.get('id')
-                    rec['_repository_id'] = r.get('id')
-                    rec['_repo_inventory'] = dict(
-                        repository=repo_evidence,
-                        checked_at=checked_at,
-                        github_repo_id=r.get('id'),
-                    )
-                    rec['_head_oid'] = head_oid
+                rec, jsonl_rec, reason = evaluate_search_repo_node(
+                    r, checked_at=checked_at, archive_prs=src.get('archive_prs', 0))
+                for record in (rec, jsonl_rec):
+                    record.update(input=orig, archive_prs_window=src.get('archive_prs', 0),
+                                  discovery_source='gharchive')
+                current_id = r.get('id')
+                previous_id = (registered_names or {}).get(r['nameWithOwner'].lower())
+                explicit_reason = _registered_exclusion(r['nameWithOwner'], current_id, excluded_sources)
+                if explicit_reason:
+                    rec = jsonl_rec = _explicit_exclusion_record(r['nameWithOwner'], current_id, explicit_reason)
+                    rec['input'] = orig
+                    reason = 'source_explicitly_excluded'
+                    excluded[reason] += 1
+                elif (current_id and current_id not in (registered_ids or ())
+                        and current_id.casefold() in folded_ids):
+                    jsonl_rec.update(verdict='defer', reason='github_identity_case_conflict')
+                elif (previous_id and current_id and previous_id != current_id
+                        and current_id not in (registered_ids or ())):
+                    jsonl_rec.update(verdict='defer', reason='registered_name_identity_conflict')
+                elif current_id and current_id in (registered_ids or ()):
+                    jsonl_rec['verdict'] = 'known'
+                    if facts_out is not None:
+                        facts_out.append(dict(jsonl_rec))
+                elif reason is None:
                     kept.append(rec)
-            out.write(json.dumps(jsonl_rec, ensure_ascii=False) + '\n')
-            screened_n += 1
+                else:
+                    excluded[reason] += 1
+            cached = exclusion_cache is not None and _cached_exclusion(exclusion_cache, jsonl_rec)
+            if not cached:
+                out.write(json.dumps(jsonl_rec, ensure_ascii=False) + '\n')
+            else:
+                counter_key = reason if r else 'not_found'
+                excluded[counter_key] -= 1
+                if excluded[counter_key] == 0:
+                    del excluded[counter_key]
+            if exclusion_cache is not None:
+                key = _exclusion_key(jsonl_rec)
+                if key:
+                    exclusion_cache.add(key)
+            if not cached:
+                screened_n += 1
             if screened_inputs is not None:
                 screened_inputs.add(orig.lower())
                 if rec.get('project'):
@@ -905,25 +964,107 @@ def split_search_slice(slice_obj, *, allow_time_split=True, observed_stars=None)
     return None
 
 
+def _search_star_bounds(sl):
+    raw = (sl.get('stars') or SEARCH_TIERS[int(sl['tier'])][0]).removeprefix('stars:')
+    if raw.startswith('>='):
+        return int(raw[2:]), float('inf')
+    if '..' in raw:
+        return tuple(map(int, raw.split('..')))
+    value = int(raw)
+    return value, value
+
+
+def _apply_search_star_floor(state, min_stars):
+    """Park excluded query ranges without completing them or altering live cursors."""
+    if not min_stars:
+        return state
+    for key in ('pending', 'priority_pending', 'remaining_pending'):
+        if key not in state:
+            continue
+        active = []
+        extra_parts = 0
+        for index, sl in enumerate(state[key]):
+            deferred_index = index + extra_parts
+            low, high = _search_star_bounds(sl)
+            if low >= min_stars:
+                active.append(sl)
+                continue
+            reason = 'below_min_stars'
+            if high >= min_stars:
+                if sl.get('legacy'):
+                    reason = 'legacy_crosses_min_stars'
+                elif sl.get('cursor') is not None or sl.get('fetched') or sl.get('cursor_history'):
+                    reason = 'cursor_crosses_min_stars'
+                else:
+                    upper = f'>={min_stars}' if high == float('inf') else f'{min_stars}..{high}'
+                    active.append(dict(sl, stars='stars:' + upper))
+                    sl = dict(sl, stars=f'stars:{low}..{min_stars - 1}')
+                    deferred_index += 1
+                    extra_parts += 1
+            state.setdefault('star_floor_deferred', []).append(
+                dict(queue=key, index=deferred_index, slice=sl, reason=reason))
+        state[key] = active
+    return state
+
+
+def _prepare_search_star_floor(state, min_stars, end_day=None):
+    """Reconsider parked ranges once per invocation, including a lowered floor."""
+    if min_stars or 'min_stars' in state:
+        state['min_stars'] = min_stars
+    deferred = state.pop('star_floor_deferred', [])
+    for record in sorted(deferred, key=lambda record: record['index']):
+        state.setdefault(record['queue'], []).insert(record['index'], record['slice'])
+    if deferred:
+        state['exhausted'] = False
+    return _advance_search_tiers_if_needed(state, min_stars=min_stars,
+        end_day=end_day or (date.fromisoformat(state['end_day']) if state.get('end_day') else None))
+
+
 def search_progress(state):
     """Use the same queue and coverage counts in every daemon phase."""
     return dict(search_pending_slices=sum(len(state.get(key) or ()) for key in
                                         ('pending', 'priority_pending', 'remaining_pending')),
                 search_uncovered_slices=len(state.get('uncovered_slices') or ()),
-                search_coverage_complete=bool(state.get('exhausted')) and not state.get('uncovered_slices'))
+                search_min_stars=int(state.get('min_stars') or 0),
+                search_star_floor_deferred_slices=len(state.get('star_floor_deferred') or ()),
+                search_star_floor_deferred_crossing_slices=sum(
+                    record['reason'] != 'below_min_stars' for record in state.get('star_floor_deferred') or ()),
+                search_star_floor_next_band=state.get('star_floor_next_band'),
+                search_coverage_scope=dict(min_stars=int(state.get('min_stars') or 0),
+                    license_scope=state.get('license_scope', 'unspecified'),
+                    legacy_query_limits_preserved=bool(state.get('legacy_search')) or any(
+                        sl.get('legacy') for key in ('pending', 'priority_pending', 'remaining_pending')
+                        for sl in state.get(key) or ()) or any(
+                        record['slice'].get('legacy') for record in state.get('star_floor_deferred') or ())),
+                search_coverage_complete=bool(state.get('exhausted'))
+                    and not state.get('uncovered_slices') and not state.get('star_floor_deferred')
+                    and not state.get('min_stars'))
 
 
-def _advance_search_tiers_if_needed(state, end_day=None):
+def _advance_search_tiers_if_needed(state, end_day=None, min_stars=0):
+    state.pop('star_floor_next_band', None)
+    _apply_search_star_floor(state, min_stars)
     if state.get('legacy_tail') and not state.get('pending'):
         state['exhausted'] = not bool(state.get('priority_pending'))
         return state
     tiers = LEGACY_SEARCH_TIERS if state.get('legacy_search') else SEARCH_TIERS
     while not state.get('pending'):
         next_tier = int(state.get('tier_idx', 0)) + 1
+        if next_tier < len(tiers) and min_stars:
+            _, high = _search_star_bounds(dict(tier=next_tier, stars=tiers[next_tier][0]))
+            if high < min_stars:
+                # Keep the frontier: lowering the floor will seed this band later.
+                state['star_floor_next_band'] = tiers[next_tier][0]
+                state['exhausted'] = not bool(state.get('priority_pending') or state.get('remaining_pending'))
+                return state
         if next_tier >= len(tiers):
             if state.get('remaining_pending'):
                 state['pending'] = state.pop('remaining_pending')
                 state['legacy_tail'] = True
+                _apply_search_star_floor(state, min_stars)
+                if not state['pending']:
+                    state['exhausted'] = not bool(state.get('priority_pending'))
+                    return state
                 break
             state['exhausted'] = not bool(state.get('priority_pending'))
             return state
@@ -933,6 +1074,7 @@ def _advance_search_tiers_if_needed(state, end_day=None):
             state['pending'] = _legacy_tier_slices(next_tier, end_day=end_day)
         else:
             state['pending'] = seed_tier_slices(next_tier, end_day=end_day)
+        _apply_search_star_floor(state, min_stars)
     state['exhausted'] = False
     return state
 
@@ -954,7 +1096,7 @@ def _legacy_tier_slices(tier_idx, end_day=None):
             for slices in per_license if i < len(slices)]
 
 
-def load_repo_search_state(path, end_day=None):
+def load_repo_search_state(path, end_day=None, min_stars=0):
     if path.exists():
         try:
             st = json.loads(path.read_text(encoding='utf-8'))
@@ -987,7 +1129,7 @@ def load_repo_search_state(path, end_day=None):
                     st['priority_pending'] = sorted(st.get('priority_pending', []) + extra,
                                                     key=lambda sl: int(sl['tier']))
                     st['priority_end_day'] = current_day.isoformat()
-                return _advance_search_tiers_if_needed(st, end_day=end_day)
+                return _prepare_search_star_floor(st, min_stars, end_day=current_day)
         except (ValueError, OSError, KeyError, IndexError, TypeError) as exc:
             raise ValueError('Invalid repository-search checkpoint; file retained') from exc
         raise ValueError('Invalid repository-search checkpoint; file retained')
@@ -1005,6 +1147,8 @@ def load_repo_search_state(path, end_day=None):
         exhausted=False,
         updated_at=time.time(),
     )
+    if min_stars:
+        _prepare_search_star_floor(st, min_stars)
     atomic_write_json(path, st)
     return st
 
@@ -1204,7 +1348,75 @@ def _fetch_search_page(query_str, cursor, page_size, stop_flag, log_path):
     raise last_exc
 
 
-def evaluate_search_repo_node(r, *, min_size=500, checked_at=0.0):
+_DOCUMENT_LANGUAGES = {'Markdown', 'Text', 'reStructuredText', 'AsciiDoc', 'Org'}
+_STUDY_TOPICS = {
+    'learning': {'learning-resources', 'learn-to-code', 'study-guide', 'programming-exercises'},
+    'interview': {'interview-questions', 'coding-interview', 'interview-preparation', 'technical-interview', 'leetcode'},
+    'list': {'awesome-list', 'curated-list', 'curated-resources', 'resource-list'},
+    'notes': {'study-notes', 'lecture-notes', 'programming-notes', 'personal-notes', 'learning-notes', 'research-notes'},
+    'tutorial': {'tutorial', 'tutorials', 'programming-tutorials'},
+    'roadmap': {'roadmap', 'learning-roadmap', 'developer-roadmap'},
+    'cheatsheet': {'cheatsheet', 'cheatsheets', 'cheat-sheet', 'cheat-sheets'},
+}
+_STUDY_PURPOSE = {
+    'list': re.compile(r'^(?:(?:a|an|the)\s+)?(?:(?:curated|ranked|comprehensive|awesome)\s+)?'
+                       r'(?:list|collection|directory)\s+(?:of|for)\b', re.I),
+    'notes': re.compile(r'^(?:(?:my|personal|handwritten)\s+)?(?:'
+                        r'(?:study|lecture|research|programming|learning|course)\s+notes\b|'
+                        r'notes\s+(?:for|on|from)\b|(?:学习|研究|课堂|课程|读书)笔记)', re.I),
+    'learning': re.compile(r'^(?:(?:a|the)\s+)?(?:study\s+guide\s+(?:for|to)\b|'
+                           r'(?:collection|list)\s+of\s+.{0,70}learning\s+resources\b|'
+                           r'learning\s+resources\s+(?:for|on)\b)', re.I),
+    'interview': re.compile(r'^(?:(?:a|the)\s+)?(?:'
+                            r'(?:collection|list|bank)\s+of\s+.{0,60}interview\s+questions\b|'
+                            r'(?:my\s+)?leetcode\s+(?:solutions|answers)\b|'
+                            r'(?:coding|technical)\s+interview\s+(?:questions|answers)\b)', re.I),
+    'tutorial': re.compile(r'^(?:(?:a|the)\s+)?(?:collection|list)\s+of\s+.{0,70}\btutorials\b', re.I),
+    'roadmap': re.compile(r'^(?:(?:a|the)\s+)?learning\s+roadmap\s+for\b', re.I),
+    'cheatsheet': re.compile(r'^(?:(?:a|the)\s+)?(?:collection|list)\s+of\s+.{0,70}\bcheat[- ]?sheets\b', re.I),
+}
+
+
+def _language_facts(repo):
+    """Only a complete, internally consistent connection supports coarse rejection."""
+    connection = repo.get('languages') or {}
+    if not isinstance(connection, dict):
+        connection = {}
+    edges = connection.get('edges') or []
+    sizes = {}
+    valid = isinstance(edges, list) and bool(edges)
+    for edge in edges if isinstance(edges, list) else ():
+        name = ((edge.get('node') or {}).get('name') if isinstance(edge, dict) else None)
+        size = merged_count(edge.get('size')) if isinstance(edge, dict) else None
+        if not isinstance(name, str) or not name or size is None or name in sizes:
+            valid = False
+            continue
+        sizes[name] = size
+    total = merged_count(connection.get('totalSize'))
+    count = merged_count(connection.get('totalCount'))
+    complete = bool(valid and (connection.get('pageInfo') or {}).get('hasNextPage') is False
+                    and count == len(sizes) and total is not None and total > 0
+                    and sum(sizes.values()) == total)
+    return dict(languages=sizes, language_bytes=total, languages_complete=complete)
+
+
+def _topic_evidence(repo):
+    """Specific educational/list topics need matching purpose, never a lone generic tag."""
+    topics = {str((node.get('topic') or {}).get('name') or '').lower()
+              for node in (repo.get('repositoryTopics') or {}).get('nodes') or ()
+              if isinstance(node, dict)}
+    description = (repo.get('description') or '').strip()
+    description = re.sub(r'^(?:(?::[\w+-]+:)|[^\w\u4e00-\u9fff])+', '', description)
+    for family, terms in _STUDY_TOPICS.items():
+        matching = sorted(topics & terms)
+        pattern = _STUDY_PURPOSE[family]
+        match = pattern.search(description)
+        if matching and match:
+            return dict(topics=matching, purpose=match.group(0))
+    return None
+
+
+def evaluate_search_repo_node(r, *, min_size=500, checked_at=0.0, archive_prs=0, merged_conflict=False):
     """Apply source compliance; legacy min_size never rejects a discovered repo."""
     canon = r['nameWithOwner']
     spdx = (r.get('licenseInfo') or {}).get('spdxId') or ''
@@ -1213,15 +1425,31 @@ def evaluate_search_repo_node(r, *, min_size=500, checked_at=0.0):
     stars = merged_count(r.get('stargazerCount'))
     disk_kb = merged_count(r.get('diskUsage'))
     head_oid = ((r.get('defaultBranchRef') or {}).get('target') or {}).get('oid')
+    tree_oid = ((((r.get('defaultBranchRef') or {}).get('target') or {}).get('tree') or {}).get('oid'))
+    merged = merged_count((r.get('pullRequests') or {}).get('totalCount'))
+    conflict = bool(merged_conflict or merged == 0 and (merged_count(archive_prs) or 0) > 0)
+    if conflict:
+        merged = None
+    languages = _language_facts(r)
     rec = dict(
         input=canon, project=canon, repo_id=r.get('id'),
         stars=stars, disk_kb=disk_kb, lang=lang,
         spdx=spdx, license_name=lic_name,
-        merged_prs=merged_count((r.get('pullRequests') or {}).get('totalCount')),
-        merged_prs_known=merged_count((r.get('pullRequests') or {}).get('totalCount')) is not None,
+        merged_prs=merged, merged_prs_known=merged is not None,
+        merged_prs_conflict=conflict, checked_at=checked_at, **languages,
+        discovery_commit_sha=head_oid, discovery_tree_sha=tree_oid,
         archive_prs_window=0, discovery_source='graphql_search',
     )
-    low_spdx = spdx.lower().strip()
+    hint = license_hint(spdx)
+    restricted_name = any(k in lic_name.lower() for k in RESTRICTED_LIC_TERMS)
+    # Preserve contradictory restricted-name evidence, while a name describing
+    # an alternative of the same allowed OR expression is not a separate grant.
+    if restricted_name and hint == 'allow':
+        named = evaluate_spdx(canonical_spdx(lic_name))
+        declared = evaluate_spdx(spdx)
+        restricted_name = not (named['status'] == 'allow' or
+            named['all_ids'] and set(map(str.lower, named['all_ids'])) <=
+            set(map(str.lower, declared['all_ids'])))
     if r.get('isPrivate') or r.get('isFork') or r.get('isMirror') or not head_oid:
         rec.update(verdict='exclude', reason='not_original_public_or_empty')
         return rec, rec, 'not_original_public'
@@ -1231,14 +1459,24 @@ def evaluate_search_repo_node(r, *, min_size=500, checked_at=0.0):
     if PROHIBITED.search(canon) or NON_ENGINEERING.search(canon) or ASSETS.search(canon):
         rec.update(verdict='exclude', reason='prohibited_or_non_engineering')
         return rec, rec, 'prohibited_or_non_engineering'
-    if low_spdx in BLOCKED_SPDX or any(k in lic_name.lower() for k in RESTRICTED_LIC_TERMS):
+    if hint == 'block' or restricted_name:
         rec.update(verdict='exclude', reason=f'blocked_license:{spdx or lic_name}')
         return rec, rec, 'blocked_license'
-    if low_spdx not in ALLOWED_SPDX:
-        rec.update(verdict='exclude', reason=f'unverified_license:{spdx or "none"}')
-        return rec, rec, 'unverified_license'
+    topic_evidence = _topic_evidence(r)
+    if topic_evidence:
+        rec.update(verdict='exclude', reason='non_engineering_topics', screen_evidence=topic_evidence)
+        return rec, rec, 'non_engineering_topics'
+    primary = (r.get('primaryLanguage') or {}).get('name')
+    if (languages['languages_complete'] and set(languages['languages']) <= _DOCUMENT_LANGUAGES
+            and (not primary or primary in _DOCUMENT_LANGUAGES)):
+        rec.update(verdict='exclude', reason='pure_documentation')
+        return rec, rec, 'pure_documentation'
+    if merged == 0:
+        rec.update(verdict='defer', reason='zero_merged_prs')
+        return rec, rec, 'zero_merged_prs'
     repo_evidence = {k: v for k, v in r.items() if k in _REPO_EVIDENCE_FIELDS}
-    rec.update(verdict='keep', reason=spdx)
+    rec.update(verdict='keep', reason=spdx if hint == 'allow' else
+               f'license_requires_fixed_review:{spdx or "unknown"}')
     jsonl_rec = dict(rec)
     rec['github_repo_id'] = r.get('id')
     rec['_repository_id'] = r.get('id')
@@ -1456,27 +1694,37 @@ def _run_search_slice_turn(slice_obj, page_size, max_pages, stop_flag, log_path)
     )
 
 
-def _merge_pending_registration(*groups):
-    """Keep each original unresolved repository once when a new page is saved."""
+def _pending_registration_key(record):
+    repo_id = record.get('_repository_id') or record.get('github_repo_id') or record.get('repo_id')
+    return ('id', repo_id) if repo_id else ('name', str(record.get('project') or '').lower())
+
+
+def _merge_pending_registration(*groups, preserve_commit=True):
+    """Keep immutable identities once, retaining the first unresolved fixed commit."""
     records = {}
     for group in groups:
         for record in group:
-            key = (record.get('_repository_id') or record.get('github_repo_id') or record.get('repo_id'),
-                   str(record.get('project') or '').lower())
-            records[key] = record
+            key = _pending_registration_key(record)
+            previous = records.get(key)
+            merged = dict(record)
+            if previous is not None and preserve_commit:
+                inventory = previous.get('_repo_inventory') or {}
+                repository = inventory.get('repository') or {}
+                head = (previous.get('_head_oid')
+                        or (((repository.get('defaultBranchRef') or {}).get('target') or {}).get('oid')))
+                if head:
+                    merged['_head_oid'] = head
+                    merged['project'] = previous['project']
+                    if inventory:
+                        merged['_repo_inventory'] = inventory
+            records[key] = merged
     return sorted(records.values(), key=lambda row: (row.get('stars') is not None,
                   row.get('stars') or 0, row.get('merged_prs') or 0), reverse=True)
 
 
 def _search_star_priority(sl):
     """Compare actual star intervals across queues without changing queries/cursors."""
-    raw = (sl.get('stars') or SEARCH_TIERS[int(sl['tier'])][0]).removeprefix('stars:')
-    if raw.startswith('>='):
-        low, high = int(raw[2:]), float('inf')
-    elif '..' in raw:
-        low, high = map(int, raw.split('..'))
-    else:
-        low = high = int(raw)
+    low, high = _search_star_bounds(sl)
     # Old unsorted cursors finish unchanged after modern high-star supplementation.
     return bool(sl.get('legacy')), -high, -low
 
@@ -1484,7 +1732,8 @@ def _search_star_priority(sl):
 def search_repos_batch(state, state_path, screen_path, target_kept, page_size, screen_workers,
                        known_seen, stop_flag, log_path, *, max_pages_per_turn=3, max_pages_per_batch=200,
                        deferred_out=None, registered_projects=None, registered_ids=None, excluded_seen=None,
-                       process_pool=None, quota_floor=0):
+                       process_pool=None, quota_floor=0, min_stars=0, registered_names=None,
+                       excluded_sources=None):
     """Dispatch bounded single pages; the parent alone commits cursors and screening.
 
     A working copy keeps the last durable checkpoint intact on merge/write failure.
@@ -1492,12 +1741,14 @@ def search_repos_batch(state, state_path, screen_path, target_kept, page_size, s
     """
     original_state = state
     state = deepcopy(state)
-    batch_seen = set()
+    _prepare_search_star_floor(state, min_stars)
     batch_excluded = set()
     kept, excluded = [], Counter()
     scanned_n = pages_done = skipped_known = peak_inflight = 0
     requests = points = unknown_requests = 0
     known_facts, seen_in_batch = {}, set()
+    zero_ids = set()
+    folded_ids = {value.casefold() for value in (registered_ids or ()) if isinstance(value, str)}
     deferred_exc = None
     deferred_until = 0.0
     workers = process_pool.workers if process_pool is not None else max(1, int(screen_workers))
@@ -1525,11 +1776,13 @@ def search_repos_batch(state, state_path, screen_path, target_kept, page_size, s
 
     def _pop_next_slice():
         # Never advance a band whose final slice is currently in flight.
+        _apply_search_star_floor(state, min_stars)
         if not state.get('pending') and not pending_futs:
-            _advance_search_tiers_if_needed(state, end_day=end_day)
+            _advance_search_tiers_if_needed(state, end_day=end_day, min_stars=min_stars)
         while True:
             choices = [(_search_star_priority(sl), key, i, sl)
-                       for key in ('pending', 'priority_pending')
+                       for key in (('pending', 'priority_pending', 'remaining_pending') if min_stars
+                                   else ('pending', 'priority_pending'))
                        for i, sl in enumerate(state.get(key) or ())]
             if not choices:
                 return None
@@ -1568,30 +1821,67 @@ def search_repos_batch(state, state_path, screen_path, target_kept, page_size, s
         records, additions, exclusions, identities, facts = [], [], [], [], {}
         local_skipped = 0
         _, min_size = SEARCH_TIERS[int(sl['tier'])]
+        positive_ids = {node.get('id') for node, _ in turn['nodes']
+                        if (merged_count((node.get('pullRequests') or {}).get('totalCount')) or 0) > 0}
         for node, checked_at in turn['nodes']:
             low = node['nameWithOwner'].lower()
             repo_id = node.get('id')
             identity = repo_id or low
+            if identity in zero_ids and merged_count((node.get('pullRequests') or {}).get('totalCount')) != 0:
+                seen_in_batch.discard(identity)
+                zero_ids.discard(identity)
             if identity in seen_in_batch or identity in identities:
                 local_skipped += 1
                 continue
             identities.append(identity)
-            if low in (registered_projects or ()) or (repo_id and repo_id in (registered_ids or ())):
+            explicit_reason = _registered_exclusion(node['nameWithOwner'], repo_id, excluded_sources)
+            if explicit_reason:
+                logged = _explicit_exclusion_record(node['nameWithOwner'], repo_id, explicit_reason)
+                if not _cached_exclusion(known_seen, logged):
+                    records.append(logged)
+                    batch_excluded.add(_exclusion_key(logged))
+                local_skipped += 1
+                continue
+            if repo_id and repo_id not in (registered_ids or ()) and repo_id.casefold() in folded_ids:
+                _, logged, _ = evaluate_search_repo_node(node, checked_at=checked_at)
+                logged.update(verdict='defer', reason='github_identity_case_conflict')
+                records.append(logged)
+                local_skipped += 1
+                continue
+            name_known = low in (registered_projects or ())
+            name_id = (registered_names or {}).get(low)
+            name_conflict = bool(name_known and registered_names is not None and repo_id and name_id
+                                 and repo_id != name_id and repo_id not in (registered_ids or ()))
+            if name_conflict:
+                _, logged, _ = evaluate_search_repo_node(node, checked_at=checked_at)
+                logged.update(verdict='defer', reason='registered_name_identity_conflict')
+                records.append(logged)
+                local_skipped += 1
+                continue
+            if name_known or (repo_id and repo_id in (registered_ids or ())):
                 local_skipped += 1
                 _, logged, _ = evaluate_search_repo_node(node, checked_at=checked_at)
                 logged['verdict'] = 'known'
                 records.append(logged)
                 facts[identity] = logged
                 continue
-            if low in known_seen or low in batch_seen:
+            if low in known_seen:
                 local_skipped += 1
                 continue
-            rec, logged, excl_key = evaluate_search_repo_node(node, min_size=min_size, checked_at=checked_at)
+            rec, logged, excl_key = evaluate_search_repo_node(
+                node, min_size=min_size, checked_at=checked_at,
+                merged_conflict=repo_id in positive_ids and
+                merged_count((node.get('pullRequests') or {}).get('totalCount')) == 0)
+            if _cached_exclusion(known_seen, logged):
+                local_skipped += 1
+                continue
             records.append(logged)
             if excl_key is None:
                 additions.append((low, rec))
             else:
-                exclusions.append((low, excl_key))
+                exclusions.append((low, excl_key, _exclusion_key(logged)))
+                if excl_key == 'zero_merged_prs':
+                    zero_ids.add(identity)
         if turn.get('uncovered'):
             append_jsonl(log_path, dict(at=time.time(), event='search_uncovered_slice', slice=turn['uncovered']))
         out.write(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in records))
@@ -1608,10 +1898,10 @@ def search_repos_batch(state, state_path, screen_path, target_kept, page_size, s
         seen_in_batch.update(identities)
         known_facts.update(facts)
         kept.extend(rec for _, rec in additions)
-        batch_seen.update(low for low, _ in additions + exclusions)
-        for low, reason in exclusions:
+        for low, reason, cache_key in exclusions:
             excluded[reason] += 1
-            batch_excluded.add(low)
+            if cache_key:
+                batch_excluded.add(cache_key)
         deferred = turn.get('deferred_exc')
         if deferred is not None:
             _defer(deferred)
@@ -1702,15 +1992,18 @@ def search_repos_batch(state, state_path, screen_path, target_kept, page_size, s
         if broken_pool and process_pool is not None:
             process_pool.invalidate()
 
-    _advance_search_tiers_if_needed(state, end_day=end_day)
+    _advance_search_tiers_if_needed(state, end_day=end_day, min_stars=min_stars)
     kept.sort(key=lambda row: (row.get('stars') is not None, row.get('stars') or 0,
                               row.get('merged_prs') is not None, row.get('merged_prs') or 0), reverse=True)
     state['pending_registration'] = _merge_pending_registration(state.get('pending_registration') or [], kept)
-    state['pending_facts'] = _merge_pending_registration(state.get('pending_facts') or [], known_facts.values())
+    current_keys = {_pending_registration_key(row) for row in kept}
+    kept = [row for row in state['pending_registration'] if _pending_registration_key(row) in current_keys]
+    state['pending_facts'] = _merge_pending_registration(
+        state.get('pending_facts') or [], known_facts.values(), preserve_commit=False)
     save_repo_search_state(state_path, state)
     original_state.clear()
     original_state.update(state)
-    known_seen.update(batch_seen)
+    known_seen.update(batch_excluded)
     if excluded_seen is not None:
         excluded_seen.update(batch_excluded)
     if deferred_exc is not None:
@@ -1725,6 +2018,11 @@ def search_repos_batch(state, state_path, screen_path, target_kept, page_size, s
         pending_slices=progress['search_pending_slices'],
         uncovered_slices=len(state.get('uncovered_slices') or ()),
         coverage_complete=progress['search_coverage_complete'],
+        min_stars=progress['search_min_stars'],
+        star_floor_deferred_slices=progress['search_star_floor_deferred_slices'],
+        star_floor_deferred_crossing_slices=progress['search_star_floor_deferred_crossing_slices'],
+        star_floor_next_band=progress['search_star_floor_next_band'],
+        coverage_scope=progress['search_coverage_scope'],
         priority_pending_slices=len(state.get('priority_pending') or ()),
         star_bands=state.get('star_bands') or [tier[0] for tier in SEARCH_TIERS],
         completed_slices=int(state.get('completed_slices', 0)), exhausted=bool(state.get('exhausted', False)))
@@ -1749,6 +2047,14 @@ def _registered_sources_for_rows(store, rows):
     )
     by_name, by_id = defaultdict(list), defaultdict(list)
     for source in registry:
+        meta = source.get('repo_meta') or {}
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except ValueError:
+                meta = {}
+        if isinstance(meta, dict) and (meta.get('source_identity') or {}).get('excluded') is True:
+            continue
         by_name[source['project'].lower()].append(source)
         if source.get('github_repo_id'):
             by_id[source['github_repo_id']].append(source)
@@ -1767,8 +2073,31 @@ def _registered_sources_for_rows(store, rows):
     return sources
 
 
-def register_screened_repos(work_dir, kept, shard_ids, pr_map, log_path, *, remaining_out=None):
+def register_screened_repos(work_dir, kept, shard_ids, pr_map, log_path, *, remaining_out=None,
+                            registered_names=None, excluded_sources=None):
     """Register single-pass screened compliant repos directly into MySQL without re-querying GitHub."""
+    actionable = []
+    registered_repo_ids = set((registered_names or {}).values()) - {None, ''}
+    folded_ids = {value.casefold() for value in registered_repo_ids}
+    for record in kept:
+        repo_id = record.get('_repository_id') or record.get('github_repo_id') or record.get('repo_id')
+        old_id = (registered_names or {}).get(str(record.get('project') or '').lower())
+        explicit_reason = _record_exclusion(record, excluded_sources)
+        if explicit_reason:
+            append_jsonl(log_path, dict(at=time.time(), event='register_screened_deferred',
+                **_explicit_exclusion_record(record.get('project'), repo_id, explicit_reason)))
+            continue
+        reason = ('zero_merged_prs' if record_count(record) == 0 else
+                  'github_identity_case_conflict' if repo_id and repo_id not in registered_repo_ids
+                  and repo_id.casefold() in folded_ids else
+                  'registered_name_identity_conflict' if old_id and repo_id and old_id != repo_id
+                  and repo_id not in registered_repo_ids else None)
+        if reason:
+            append_jsonl(log_path, dict(at=time.time(), event='register_screened_deferred',
+                                        project=record.get('project'), repo_id=repo_id, reason=reason))
+        else:
+            actionable.append(record)
+    kept = _merge_pending_registration(actionable)
     if not kept:
         return 0, 0
     unique_rows = {}
@@ -1782,6 +2111,7 @@ def register_screened_repos(work_dir, kept, shard_ids, pr_map, log_path, *, rema
                         or (((repo_ev.get('defaultBranchRef') or {}).get('target') or {}).get('oid')))
             canon = public_project(repo_ev) if repo_ev else rec['project']
             row = candidate(canon, sha=head_oid)
+            row['_mining_facts'] = {key: value for key, value in record_facts(rec).items() if value is not None}
             if repo_id:
                 row['github_repo_id'] = repo_id
                 row['_repository_id'] = repo_id
@@ -2275,7 +2605,8 @@ def main(argv=None):
     parser.add_argument('--search-batch-kept', type=int, default=2000,
                         help='Target new compliant repos per cycle in --repo-source search mode (default 2000)')
     parser.add_argument('--min-prs', type=int, default=50, help='Legacy option, accepted but not used as a repository rejection rule')
-    parser.add_argument('--min-stars', type=int, default=500, help='Legacy option, accepted but not used as a repository rejection rule')
+    parser.add_argument('--min-stars', type=int, default=0,
+                        help='Explicit repository-search star floor; lower slices stay resumable (default 0)')
     parser.add_argument('--mega-min-prs', type=int, default=500, help='Legacy option, accepted; this miner does not expand PRs')
     parser.add_argument('--pr-expand-repos', type=int, default=6, help='Legacy option, accepted; this miner does not expand PRs')
     parser.add_argument('--pr-pages', type=int, default=4, help='Legacy option, accepted; this miner does not expand PRs')
@@ -2323,6 +2654,10 @@ def main(argv=None):
         parser.error('--search-processes requires --repo-source search')
     if args.quota_floor < 0:
         parser.error('--quota-floor must be >= 0')
+    if args.min_stars < 0:
+        parser.error('--min-stars must be >= 0')
+    if args.min_stars and args.repo_source != 'search':
+        parser.error('--min-stars requires --repo-source search')
     if args.screen_workers < 1:
         parser.error('--screen-workers must be >= 1')
     if args.gharchive_chunk_days < 1:
@@ -2382,6 +2717,8 @@ def main(argv=None):
     mode_name = 'repo_only'
     search_state = None
     registered_ids = set()
+    registered_names = {}
+    excluded_sources = {}
 
     def write_status(phase, extra=None):
         payload = dict(
@@ -2404,12 +2741,17 @@ def main(argv=None):
         atomic_write_json(status_path, payload)
 
     try:
-        screened = load_screened(screen_path)
-        search_screened = load_screened(screen_path, verdicts={'exclude'}, ignore_low_volume=True)
-        all_reg, verified_with_gid, src_n, _ = load_registered(registered_ids=registered_ids)
+        screened = load_screened(screen_path, identities=True)
+        search_screened = set(screened)
+        all_reg, verified_with_gid, src_n, _ = load_registered(
+            registered_ids=registered_ids, registered_names=registered_names, excluded_sources=excluded_sources)
         seed_initial_queue(work_dir, queue_path, screened, all_reg)
-        search_state = (load_repo_search_state(search_state_path)
+        search_state = (load_repo_search_state(search_state_path, min_stars=args.min_stars)
                         if args.repo_source == 'search' else None)
+        if search_state is not None and (args.min_stars or search_state.get('star_floor_deferred')
+                                         or 'min_stars' in search_state):
+            _prepare_search_star_floor(search_state, args.min_stars)
+            save_repo_search_state(search_state_path, search_state)
         write_status('started', dict(initial_db_repos=src_n, initial_screened=len(screened),
                                      repo_source=args.repo_source))
         append_jsonl(log_path, dict(at=time.time(), event='started', mode=mode_name,
@@ -2425,19 +2767,24 @@ def main(argv=None):
             cycle_t0 = time.monotonic()
             try:
                 all_reg, verified_with_gid, src_n, _ = load_registered(
-                    include_alias=False, registered_ids=registered_ids)
+                    include_alias=False, registered_ids=registered_ids, registered_names=registered_names,
+                    excluded_sources=excluded_sources)
                 verified_count = _verified_repo_count(verified_with_gid)
                 pending_facts = (search_state or {}).get('pending_facts') or []
                 if pending_facts:
-                    with closing(Store()) as store:
-                        save_repo_volumes(store, pending_facts, _registered_sources_for_rows(store, pending_facts))
+                    pending_facts = [record for record in pending_facts
+                                     if not _record_exclusion(record, excluded_sources)]
+                    if pending_facts:
+                        with closing(Store()) as store:
+                            save_repo_volumes(store, pending_facts, _registered_sources_for_rows(store, pending_facts))
                     search_state['pending_facts'] = []
                     save_repo_search_state(search_state_path, search_state)
                 pending_registration = (search_state or {}).get('pending_registration') or []
                 if pending_registration:
                     remaining = []
                     registered, _ = register_screened_repos(
-                        work_dir, pending_registration, shard_ids, {}, log_path, remaining_out=remaining)
+                        work_dir, pending_registration, shard_ids, {}, log_path, remaining_out=remaining,
+                        registered_names=registered_names, excluded_sources=excluded_sources)
                     search_state['pending_registration'] = remaining
                     totals['registered_repos'] += registered
                     save_repo_search_state(search_state_path, search_state)
@@ -2445,7 +2792,8 @@ def main(argv=None):
                         append_jsonl(log_path, dict(at=time.time(), event='registration_pending',
                             count=len(remaining), projects=[rec['project'] for rec in remaining]))
                     all_reg, verified_with_gid, src_n, _ = load_registered(
-                        include_alias=False, registered_ids=registered_ids)
+                        include_alias=False, registered_ids=registered_ids, registered_names=registered_names,
+                        excluded_sources=excluded_sources)
                     verified_count = _verified_repo_count(verified_with_gid)
                 if select_mining_phase(verified_count, args.target_repos) == 'repo_target_reached':
                     stop_reason = 'repo_target_reached'
@@ -2461,6 +2809,8 @@ def main(argv=None):
                     stop_reason = 'search_exhausted_with_pending_registration' if pending else 'search_exhausted'
                     if search_state.get('uncovered_slices'):
                         stop_reason = 'search_exhausted_with_uncovered_slices' + ('_and_pending_registration' if pending else '')
+                    if search_state.get('star_floor_deferred') or search_state.get('star_floor_next_band'):
+                        stop_reason = 'search_min_stars_reached' + ('_with_pending_registration' if pending else '')
                     append_jsonl(log_path, dict(at=time.time(), event=stop_reason,
                         pending_registration=len(pending), **search_progress(search_state)))
                     break
@@ -2502,8 +2852,10 @@ def main(argv=None):
                         search_state, search_state_path, screen_path,
                         args.search_batch_kept, args.search_page_size, args.screen_workers,
                         known_seen, stop_flag, log_path, deferred_out=deferred_out,
-                        registered_projects=all_reg, registered_ids=registered_ids,
+                        registered_projects=all_reg, registered_ids=registered_ids, registered_names=registered_names,
+                        excluded_sources=excluded_sources,
                         excluded_seen=search_screened, process_pool=search_pool, quota_floor=args.quota_floor,
+                        min_stars=args.min_stars,
                     )
                     screened.update(search_screened)
                     totals['screened'] += screened_n
@@ -2532,6 +2884,7 @@ def main(argv=None):
                         remaining = []
                         reg_repos, reg_prs = register_screened_repos(
                             work_dir, kept, shard_ids, {}, log_path, remaining_out=remaining,
+                            registered_names=registered_names, excluded_sources=excluded_sources,
                         )
                         totals['registered_repos'] += reg_repos
                         totals['registered_new_repo_prs'] += reg_prs
@@ -2680,12 +3033,17 @@ def main(argv=None):
                                                    graphql_remaining=rl['remaining'] if rl else None))
                     screened_keys = set()
                     deferred_out = {}
+                    known_facts = []
                     kept, excluded, screened_n = screen_batch(
                         batch, screen_path, args.interval, args.min_prs, args.min_stars, stop_flag, log_path,
                         screen_workers=args.screen_workers, screened_inputs=screened_keys,
                         deferred_out=deferred_out,
+                        exclusion_cache=screened, registered_ids=registered_ids,
+                        registered_names=registered_names, facts_out=known_facts, excluded_sources=excluded_sources,
                     )
-                    screened.update(screened_keys)
+                    if known_facts:
+                        with closing(Store()) as store:
+                            save_repo_volumes(store, known_facts, _registered_sources_for_rows(store, known_facts))
                     for r in kept:
                         screened.add(r['project'].lower())
                     remaining_queue = [r for r in batch if r['project'].lower() not in screened_keys] + rest
@@ -2697,7 +3055,8 @@ def main(argv=None):
                         write_status('registering_repos', dict(new_compliant_repos=len(kept),
                                                                queue_remaining=len(remaining_queue), db_repos=src_n))
                         reg_repos, reg_prs = register_screened_repos(
-                            work_dir, kept, shard_ids, pr_map_cache, log_path,
+                            work_dir, kept, shard_ids, pr_map_cache, log_path, registered_names=registered_names,
+                            excluded_sources=excluded_sources,
                         )
                         totals['registered_repos'] += reg_repos
                         totals['registered_new_repo_prs'] += reg_prs

@@ -183,7 +183,7 @@ class SearchCoverageTests(unittest.TestCase):
                     offset = int(cursor or 0)
                     nodes = []
                     for number in range(offset, offset + 100):
-                        node = repo_node(number)
+                        node = repo_node(number + 1)
                         node.update(id=f'R_{number}', nameWithOwner=f'org/repo{number}')
                         nodes.append(node)
                     return dict(repositoryCount=1001, nodes=nodes,
@@ -274,7 +274,7 @@ class SearchScreeningRecoveryTests(unittest.TestCase):
                     pageInfo=dict(hasNextPage=False)), 1, 0)):
                 daemon.search_repos_batch(state, root / 'state', root / 'screen', 10, 50, 1,
                     set(), {'stop': False}, root / 'log', excluded_seen=seen)
-                self.assertEqual(seen, {'org/bad'})
+                self.assertEqual(seen, {('repository', 'R_bad', 'not_original_public_or_empty')})
                 self.assertEqual(state['pending_facts'], [])
                 # A later natural encounter after the pending record was lost still registers a keep.
                 state = search_state([leaf()])
@@ -330,7 +330,7 @@ class SearchScreeningRecoveryTests(unittest.TestCase):
             self.assertEqual(daemon.load_queue(root / 'queue'), [{'project': 'org/new', 'archive_prs': 3}])
             blocked = dict(repo_node(), id='R_blocked', nameWithOwner='org/blocked')
             with patch.object(daemon, '_fetch_search_page', return_value=(dict(
-                    repositoryCount=2, nodes=[repo_node(0), blocked], pageInfo=dict(hasNextPage=False)), 1, 0)):
+                    repositoryCount=2, nodes=[repo_node(1), blocked], pageInfo=dict(hasNextPage=False)), 1, 0)):
                 kept, _, _, _ = daemon.search_repos_batch(search_state([leaf()]), root / 'state', path,
                     1, 50, 1, seen, {'stop': False}, root / 'log', excluded_seen=seen)
             self.assertEqual([r['project'] for r in kept], ['org/repo'])

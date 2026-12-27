@@ -13,7 +13,7 @@ from scripts import import_repo_volume as volume
 from scripts import mining_daemon as daemon
 
 
-def repo_node(count=0):
+def repo_node(count=1):
     return dict(id='R_repo', nameWithOwner='org/repo', owner={'__typename': 'Organization'},
                 isPrivate=False, isFork=False, isMirror=False, isArchived=False,
                 isDisabled=False, description='engineering library',
@@ -75,13 +75,13 @@ class RepoOnlyMiningTests(unittest.TestCase):
         for count in (0, 7, None):
             node = repo_node(count)
             kept, logged, excluded = daemon.evaluate_search_repo_node(node)
-            self.assertIsNone(excluded)
+            self.assertEqual(excluded, 'zero_merged_prs' if count == 0 else None)
             self.assertEqual(kept['merged_prs'], count)
             self.assertEqual(logged['merged_prs_known'], count is not None)
         node.pop('pullRequests')
         self.assertIsNone(daemon.evaluate_search_repo_node(node)[0]['merged_prs'])
 
-    def test_low_pr_count_does_not_reject_compliant_repo(self):
+    def test_true_zero_pr_count_defers_this_encounter(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             with patch.object(daemon, '_fetch_screen_chunk',
@@ -90,10 +90,12 @@ class RepoOnlyMiningTests(unittest.TestCase):
                 kept, excluded, screened = daemon.screen_batch(
                     [{'project': 'org/repo'}], root / 'screen.jsonl', 0, 50, 500,
                     {'stop': False}, root / 'log.jsonl')
-            self.assertEqual(len(kept), 1)
+            self.assertEqual(len(kept), 0)
             self.assertEqual(screened, 1)
-            self.assertEqual(dict(excluded), {})
-            self.assertEqual(kept[0]['merged_prs'], 0)
+            self.assertEqual(dict(excluded), {'zero_merged_prs': 1})
+            record = json.loads((root / 'screen.jsonl').read_text())
+            self.assertEqual(record['verdict'], 'defer')
+            self.assertEqual(record['merged_prs'], 0)
 
     def test_discovered_repo_size_is_metadata_and_both_paths_keep_real_total(self):
         self.assertIn('pullRequests(states:[MERGED]){totalCount}', daemon.SCREEN_REPO_FIELDS)

@@ -105,7 +105,18 @@ def register_page(store, rows, errors):
     """Report only successfully acknowledged identities; failed peers stay eligible to retry."""
     if not rows or store is None:
         return rows
-    ids, failed = register_rows(store, rows)
+    # Include the observed facts in the same Repo registration transaction as
+    # fixed-commit election. Manifest rows and PR-only pages keep their format.
+    registrations = []
+    for row in rows:
+        if row.get('kind') == 'repo':
+            repo = (row.get('_repo_inventory') or {}).get('repository') or {}
+            observed = dict(stars=repo.get('stargazerCount'), disk_kb=repo.get('diskUsage'),
+                            merged_prs=(repo.get('mergedInventory') or {}).get('totalCount'))
+            row = dict(row, _mining_facts={key: value for key, value in observed.items()
+                                           if type(value) is int and value >= 0})
+        registrations.append(row)
+    ids, failed = register_rows(store, registrations)
     if failed:
         for index, error in failed.items():
             row = rows[index]
@@ -118,19 +129,6 @@ def register_page(store, rows, errors):
             or any(type(item) is not int or item <= 0 for item in ids) or len(set(ids)) != len(rows)):
         errors.append(dict(project=rows[0]['project'], error='Incomplete or conflicting GitHub registration results'))
         return []
-    from datacollect.repo_policy import grouped
-    if grouped():
-        facts = []
-        for item, row in zip(ids, rows):
-            repo = (row.get('_repo_inventory') or {}).get('repository') or {}
-            observed = dict(stars=repo.get('stargazerCount'), disk_kb=repo.get('diskUsage'),
-                            merged_prs=(repo.get('mergedInventory') or {}).get('totalCount'))
-            observed = {key: value for key, value in observed.items() if type(value) is int and value >= 0}
-            if observed:
-                source = store.query('SELECT source_id FROM data_candidate WHERE item_id=%s', (item,))[0]['source_id']
-                facts.append(dict(source_id=source, **observed))
-        if facts:
-            store.set_repo_facts_batch(facts)
     return rows
 
 

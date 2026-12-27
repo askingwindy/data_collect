@@ -20,6 +20,7 @@ if not __package__:
 
 from datacollect import dedup, delivery, http_client, machine_review, pair_review, pipeline
 from datacollect.store import ROOT, WORK, Store
+from datacollect import store as store_module
 from datacollect.text import CounterTokens
 from datacollect.worker import stop_on_signal
 from scripts import discover_github
@@ -371,7 +372,8 @@ def run_round(args, work: Path, counter: CounterTokens, stop) -> dict:
                 projects.extend(entry.get('projects', []))
             args._collection_projects = sorted(set(projects))
             store._collection_source_ids = {row['source_id'] for row in store.query(
-                'SELECT source_id FROM data_source_registry WHERE project IN %s', (tuple(projects),))} if projects else set()
+                'SELECT source_id FROM data_source_registry WHERE project IN %s AND NOT (' +
+                store_module.Store._source_excluded_sql('') + ')', (tuple(projects),))} if projects else set()
         statuses = Counter()
         batches = 0
         phases = 2 if grouped() and args.line == 'both' else 1
@@ -424,10 +426,12 @@ def run_round(args, work: Path, counter: CounterTokens, stop) -> dict:
                     if scope is not None:
                         state = 'pending_dedup' if finalize_only else 'pending_review'
                         review_options['items'] = [row['winner_item_id'] for row in store.query(
-                            "SELECT winner_item_id FROM data_text WHERE source_id IN %s "
-                            "AND content_status=%s AND dedup_state='checked' " +
-                            ('AND proof_location IS NOT NULL ' if finalize_only else '') +
-                            "ORDER BY text_id LIMIT %s", (tuple(scope) or (-1,), state, args.review_limit))]
+                            "SELECT t.winner_item_id FROM data_text t "
+                            "JOIN data_source_registry s ON s.source_id=t.source_id "
+                            "WHERE t.source_id IN %s AND t.content_status=%s AND t.dedup_state='checked' " +
+                            'AND NOT (' + store_module.Store._source_excluded_sql('s') + ') ' +
+                            ('AND t.proof_location IS NOT NULL ' if finalize_only else '') +
+                            "ORDER BY t.text_id LIMIT %s", (tuple(scope) or (-1,), state, args.review_limit))]
                 review = machine_review.run_batch(store, history, counter, stop, apply=True,
                                                   limit=args.review_limit, **review_options)
                 summary['machine_review'] = dict(Counter(summary.get('machine_review', {})) + Counter(review['counts']))

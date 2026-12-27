@@ -320,16 +320,18 @@ class RepoPolicyTests(unittest.TestCase):
         row = gh.candidate('org/engine', sha='a'*40)
         row['_repo_inventory'] = dict(repository=repo)
         store = Mock()
-        store.query.return_value = [dict(source_id=77)]
         with patch.dict(os.environ, DATACOLLECT_GROUPED='1'), \
-                patch.object(discover_github, 'register_rows', return_value=([9], {})), \
+                patch.object(discover_github, 'register_rows', return_value=([9], {})) as register, \
                 patch.object(gh, 'graphql', return_value=dict(repository=repo)) as request:
             discover_github.register_page(store, [row], [])
             gh.repository_page(['org/engine'])
         query = request.call_args.args[0]
         self.assertIn('stargazerCount', query)
         self.assertIn('mergedInventory:pullRequests', query)
-        store.set_repo_facts_batch.assert_called_once_with([dict(source_id=77, stars=1234, disk_kb=4567, merged_prs=89)])
+        self.assertEqual(register.call_args.args[1],
+                         [dict(row, _mining_facts=dict(stars=1234, disk_kb=4567, merged_prs=89))])
+        store.set_repo_facts_batch.assert_not_called()
+        self.assertNotIn('_mining_facts', row)
 
 
 @unittest.skipUnless(os.getenv('DATACOLLECT_ENGINE_TESTS') == '1', 'isolated MySQL required')

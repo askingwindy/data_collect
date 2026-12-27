@@ -606,7 +606,8 @@ class MiningDaemonTrack2aUpgradeTests(unittest.TestCase):
         for rec in lines:
             self.assertNotIn('_repo_inventory', rec)
             self.assertNotIn('_repository_id', rec)
-        self.assertGreaterEqual(excluded['unverified_license'], REPO_BATCH // 2)
+        self.assertEqual(excluded['unverified_license'], 0)
+        self.assertGreaterEqual(sum(item['spdx'] == 'NOASSERTION' for item in kept), REPO_BATCH // 2)
 
     def test_graphql_quota_supports_token_pool_without_single_token(self):
         tokens_file = self.root / 'tokens.json'

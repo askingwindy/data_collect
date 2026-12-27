@@ -22,7 +22,7 @@ from .http_client import MAX_WAIT, HostDeferred, github_wait, retry_delay
 from .objects import text_key
 from .resources import ResourceLimitError, check_bytes
 from .signatures import signature
-from .store import Store, TaskOwnershipError, collection_kind
+from .store import Store, TaskOwnershipError, SourceUnavailable, collection_kind
 from .text import length_status, same_text
 
 
@@ -404,6 +404,8 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
     if fetch_source is None:
         _load_repo_label(store, row)
     try:
+        if fetcher is None:
+            store.check_fetch_owner(row)
         if batch_tail:
             prefetch_details((row, *batch_tail))
             # The shared request may have outlived the lease. Do not start
@@ -413,6 +415,9 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
             prefetch_single_commit_git(store, (row, *batch_tail))
             prescreen_details(store, (row, *batch_tail))
         raw, rights, boundary = (fetch_source or fetcher or fetch)(store, row)
+    except SourceUnavailable as exc:
+        store.cancel_unavailable_source(row, reason=exc.reason)
+        return
     except SourceRejected as exc:
         if preview:
             return dict(status='rejected', reasons=[str(exc)], reason_code=exc.reason)
@@ -636,6 +641,8 @@ def interrupt_batch(store, rows):
     for pending in rows:
         try:
             store.finish(pending, 'interrupted', 'Operator interrupt', **pending.get('_retained', {}))
+        except SourceUnavailable as exc:
+            store.cancel_unavailable_source(pending, reason=exc.reason)
         except TaskOwnershipError:
             pass
 
@@ -697,6 +704,8 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, ref
                 git = None
                 prescreen_started = time.perf_counter()
                 try:
+                    for row in unretained_prs:
+                        store.check_fetch_owner(row)
                     git = GitObjects(store.work, unretained_prs[0]['project'])
                     verdicts = git.prescreen_pr_batch(unretained_prs)
                 except KeyboardInterrupt:
@@ -732,6 +741,8 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, ref
                                     processing_note=json.dumps({'local_git_prescreen': dict(
                                         verdict, stage='before_details')}, ensure_ascii=False),
                                 )
+                            except SourceUnavailable as exc:
+                                store.cancel_unavailable_source(row, reason=exc.reason)
                             except TaskOwnershipError:
                                 superseded = True
                             result = store.items([row['item_id']])[0]
@@ -770,6 +781,8 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, ref
                             process(store, row, counter, pending=rows[index + 1:], prime=index == 0, **overlap_options)
                         else:
                             process(store, row, counter, **overlap_options)
+                except SourceUnavailable as exc:
+                    store.cancel_unavailable_source(row, reason=exc.reason)
                 except TaskOwnershipError:
                     superseded = True
                 except KeyboardInterrupt:
@@ -792,6 +805,8 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, ref
                                 extra['processing_note'] = json.dumps(
                                     {'missing_root_license': True})
                             store.finish(row, 'failed', f'{type(exc).__name__}: {str(exc)[:500]}', **extra)
+                    except SourceUnavailable as exc:
+                        store.cancel_unavailable_source(row, reason=exc.reason)
                     except TaskOwnershipError:
                         superseded = True
                 if overlap is not None and overlap.pending is not None and overlap.pending[0] == row['item_id']:

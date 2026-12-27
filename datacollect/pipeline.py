@@ -22,7 +22,7 @@ from .http_client import MAX_WAIT, HostDeferred, github_wait, retry_delay
 from .objects import text_key
 from .resources import ResourceLimitError, check_bytes
 from .signatures import signature
-from .store import Store, TaskOwnershipError
+from .store import Store, TaskOwnershipError, collection_kind
 from .text import length_status, same_text
 
 
@@ -662,7 +662,10 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, ref
 
     results = []
     stop = stop or Event()
-    batch_size = 1 if fetcher else (pr_batch_size() if 'DATACOLLECT_PR_BATCH' in os.environ else None)
+    # Repo workers share process configuration with PR workers but always claim
+    # one repository; PR-only settings must not constrain that independent lane.
+    batch_size = (1 if fetcher or collection_kind() == 'repo' else
+                  pr_batch_size() if 'DATACOLLECT_PR_BATCH' in os.environ else None)
     replenish = pr_refill.callback(store, worker, stop=stop) if pr_refill.enabled(
         ids, fetcher, allowed=refill) else None
     while not stop.is_set():

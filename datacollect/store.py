@@ -1549,21 +1549,25 @@ class Store:
         self._refill_progress = False
         if ids is not None and not ids:
             return []
-        adaptive = pr_limit is None
-        if adaptive:
-            pr_limit = pr_batch_size()
-        cap = max_pr_batch()
-        if type(pr_limit) is not int or not 1 <= pr_limit <= cap:
-            raise ValueError(f'Expected a PR batch size from 1 to {cap}')
+        kind = collection_kind()
+        adaptive = kind != 'repo' and pr_limit is None
+        if kind == 'repo':
+            # Every Repo claim is a single object, independent of PR tuning.
+            pr_limit = 1
+        else:
+            if adaptive:
+                pr_limit = pr_batch_size()
+            cap = max_pr_batch()
+            if type(pr_limit) is not int or not 1 <= pr_limit <= cap:
+                raise ValueError(f'Expected a PR batch size from 1 to {cap}')
         # Validate the requested batch before recovery can read or mutate DB
         # state. PR-only workers never inspect Repo processing budgets.
-        if collection_kind() != 'pr':
+        if kind != 'pr':
             self.restore_repo_cost(ids=ids)
         saved = self._without_graphql if local_only else ''
         # Strict working exclusivity: never auto-reclaim in-flight working rows.
         # Stuck working rows stay locked until explicitly audited and recovered via retry/recover.
         condition = "status='queued' AND next_run_at<=NOW(6)" + saved
-        kind = collection_kind()
         if grouped() and kind == 'pr':
             merged_before()
         if kind:

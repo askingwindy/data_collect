@@ -14,7 +14,7 @@ class GroupedFastDefaultsTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {}, clear=True))
 
-    def rows(self, count=15):
+    def rows(self, count=20):
         return [dict(gh.candidate('org/fixture', number=n), boundary_note=json.dumps(dict(
             pull_counts=dict(commits=1, reviewThreads=0, closingIssuesReferences=0))))
             for n in range(1, count + 1)]
@@ -24,15 +24,15 @@ class GroupedFastDefaultsTests(unittest.TestCase):
         collection_defaults()
         self.assertEqual(os.environ['DATACOLLECT_GIT_BATCH'], '1')
         self.assertNotIn('DATACOLLECT_LOCAL_GIT_PRESCREEN', os.environ)
-        self.assertEqual(gh.pr_batch_size(), 15)
-        self.assertEqual(gh.pr_batch_size(self.rows()), 15)
+        self.assertEqual(gh.pr_batch_size(), 20)
+        self.assertEqual(gh.pr_batch_size(self.rows()), 20)
         self.assertEqual(gh.pr_batch_size(self.rows() + [{}]), 5)
         rows = self.rows()
         with patch.object(gh, '_repository', return_value=repo(**{
-                f'p{n}': dict(number=n) for n in range(1, 16)})) as query:
+                f'p{n}': dict(number=n) for n in range(1, 21)})) as query:
             gh.prefetch_details(rows)
         query.assert_called_once()
-        self.assertEqual(query.call_args.args[1], list(range(1, 16)))
+        self.assertEqual(query.call_args.args[1], list(range(1, 21)))
         self.assertTrue(all('_detail' in row for row in rows))
 
     def test_explicit_zero_and_batch_overrides_and_diagnostics(self):
@@ -46,6 +46,9 @@ class GroupedFastDefaultsTests(unittest.TestCase):
         self.assertEqual(gh.pr_batch_size([{}]), 5)
         os.environ.update(DATACOLLECT_PR_SLIM='1', DATACOLLECT_PR_BATCH='20')
         self.assertEqual(gh.pr_batch_size([{}]), 20)
+        os.environ['DATACOLLECT_PR_BATCH'] = '15'
+        self.assertEqual(gh.pr_batch_size(self.rows()), 15)
+        self.assertEqual(gh.pr_batch_size([{}]), 15)
         os.environ.pop('DATACOLLECT_PR_BATCH')
         os.environ['DATACOLLECT_GROUPED'] = '0'
         self.assertEqual(gh.pr_batch_size(self.rows()), 10)
@@ -60,7 +63,7 @@ class GroupedFastDefaultsTests(unittest.TestCase):
         def database():
             self.assertEqual(os.environ['DATACOLLECT_PR_SLIM'], '1')
             self.assertEqual(os.environ['DATACOLLECT_GIT_BATCH'], '1')
-            self.assertEqual(gh.pr_batch_size(), 15)
+            self.assertEqual(gh.pr_batch_size(), 20)
             raise RuntimeError('offline fixture')
         with patch('sys.argv', ['datacollect', 'run', '--line', 'pr']), patch.object(cli, 'Store', side_effect=database):
             with self.assertRaisesRegex(RuntimeError, 'offline fixture'):
@@ -78,7 +81,7 @@ class GroupedFastDefaultsTests(unittest.TestCase):
             def invoke():
                 single_machine._apply_defaults(SimpleNamespace(line='pr'))
                 self.assertEqual(os.environ['DATACOLLECT_GIT_BATCH'], '1')
-                self.assertEqual(gh.pr_batch_size(), 15)
+                self.assertEqual(gh.pr_batch_size(), 20)
             invoke()
             self.assertEqual(dict(os.environ), before)
             self.assertEqual(gh.pr_batch_size(), 10)

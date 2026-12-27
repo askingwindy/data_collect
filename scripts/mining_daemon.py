@@ -31,7 +31,7 @@ import urllib.request
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from datacollect import github_auth, http_client
+from datacollect import github_auth, http_client, repo_origin
 from datacollect.gharchive import read_hour
 from datacollect.github_native import FIELDS, REPO_BATCH, candidate, graphql, public_project
 from datacollect.http_client import HostDeferred, get_bytes
@@ -293,6 +293,8 @@ def load_registered(*, include_alias=True, registered_ids=None, registered_names
                 excluded_sources['name', row['project'].lower()] = (repo_id, reason)
                 if repo_id:
                     excluded_sources['id', repo_id] = (repo_id, reason)
+            if any(row.get('exclusion_reason') == 'repository_identity_mismatch' for row in excluded):
+                excluded_sources.update(repo_origin.identity_exclusions(s))
         if registered_ids is not None:
             registered_ids.clear()
             registered_ids.update(r['github_repo_id'] for r in rows if r['github_repo_id'])

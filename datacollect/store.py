@@ -490,6 +490,9 @@ class Store:
         self.execute('UPDATE data_source_registry SET repo_meta=JSON_SET('
                      'COALESCE(repo_meta,JSON_OBJECT()),%s,CAST(%s AS JSON)) WHERE source_id=%s',
                      ('$.' + key, json.dumps(value, ensure_ascii=False), source_id))
+        if (key == 'source_identity' and isinstance(value, dict) and value.get('excluded')
+                and value.get('exclusion_reason') == 'repository_identity_mismatch'):
+            repo_origin.clear_identity_exclusions()
         if key == 'pr_inventory':
             self._refresh_source(source_id, refresh_priority=False)
 
@@ -819,6 +822,16 @@ class Store:
                 old[0] = repo
             if old[1] is None and root is not None:
                 old[1] = root
+        encounters = []
+        for row in rows:
+            if row['channel'] == 'GitHub':
+                repo = identities[row['channel'], row['project']][0]
+                repo = repo or _note_object(_note_object(row.get('_repo_inventory')).get('repository')).get('id')
+                encounters.append(('id', str(repo)) if repo else ('name', row['project'].lower()))
+        if encounters:
+            exclusions = repo_origin.identity_exclusions(self, encounters)
+            if any(key in exclusions for key in encounters):
+                raise RefillUnavailable('source_excluded: repository identity conflict is explicitly excluded')
         result = {}
         for channel, project in keys:
             repo, root = identities[(channel, project)]

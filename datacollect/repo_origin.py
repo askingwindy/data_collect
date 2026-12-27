@@ -173,6 +173,71 @@ class CommitLookup:
 # The daemon opens a fresh connection for each page. Only one ledger is cached per process.
 _cache_key = None
 _cache = None
+_exclusion_cache = None
+
+
+def clear_identity_exclusions():
+    global _exclusion_cache
+    _exclusion_cache = None
+
+
+def _identity_exclusion_keys(rows):
+    """Keep only the two exact IDs proved by an explicitly excluded fixed Repo."""
+    result = {}
+    for row in rows:
+        identity = metadata(row).get('source_identity') or {}
+        if not identity.get('excluded') or identity.get('exclusion_reason') != 'repository_identity_mismatch':
+            continue
+        note = row.get('boundary_note') or {}
+        if isinstance(note, str):
+            note = json.loads(note)
+        repo = (note.get('inventory') or {}).get('repository') or {}
+        primary, other = row.get('github_repo_id'), repo.get('id')
+        if (not isinstance(primary, str) or not isinstance(other, str) or primary == other
+                or primary.lower() != other.lower() or not pinned_commit(row.get('url'))):
+            continue
+        reason = identity['exclusion_reason']
+        for repo_id in (primary, other):
+            result['id', repo_id] = (repo_id, reason, row['source_id'])
+        # The immutable candidate URL also covers an original CSV without an ID.
+        names = {row['url'].split('/')[3] + '/' + row['url'].split('/')[4]}
+        if isinstance(repo.get('nameWithOwner'), str):
+            names.add(repo['nameWithOwner'])
+        for name in names:
+            result['name', name.lower()] = (other, reason, row['source_id'])
+    return result
+
+
+def identity_exclusions(store, encounters=None):
+    """Load conflict evidence once per server/database, then reread only matched sources.
+
+    Source-exclusion maintenance outside this process requires restarting writers,
+    just like the daemon's registered-source cache. Never infer other case variants.
+    """
+    global _exclusion_cache
+    server = getattr(store, '_identity_server', None)
+    if server is None:
+        server = store.query('SELECT @@server_uuid AS server')[0]['server']
+        store._identity_server = server
+    key = (server, store.database)
+    select = ("SELECT s.source_id,s.github_repo_id,s.repo_meta,c.boundary_note,c.url "
+              "FROM data_source_registry s JOIN data_candidate c ON c.source_id=s.source_id "
+              "AND c.kind='repo' AND c.native_key='repo' WHERE ")
+    cache = _exclusion_cache
+    if cache is None or key != cache[0]:
+        rows = store.query(select + "s.channel='GitHub' AND "
+            "JSON_UNQUOTE(JSON_EXTRACT(s.repo_meta,'$.source_identity.exclusion_reason'))="
+            "'repository_identity_mismatch'")
+        cache = key, {row['source_id']: row for row in rows}
+        _exclusion_cache = cache
+    result = _identity_exclusion_keys(cache[1].values())
+    matched = {result[item][2] for item in (encounters or ()) if item in result}
+    if matched:
+        current = {source: row for source, row in cache[1].items() if source not in matched}
+        for row in store.query(select + 's.source_id IN %s', (tuple(sorted(matched)),)):
+            current[row['source_id']] = row
+        result = _identity_exclusion_keys(current.values())
+    return {item: value[:2] for item, value in result.items()}
 
 
 @contextmanager
@@ -185,6 +250,7 @@ def mining_lookup(store):
         raise ValueError('Repository registration busy, retry the same pending page')
     try:
         key = (row['server'], store.database)
+        store._identity_server = row['server']
         if key != _cache_key:
             _cache_key, _cache = key, CommitLookup()
         lookup = _cache

@@ -224,13 +224,14 @@ class MiningIdentityTests(unittest.TestCase):
                 defaultBranchRef={'target': {'oid': head}})
             row['boundary_note'] = json.dumps({'inventory': {'checked_at': time(), 'repository': repository}})
 
-            def material(source, *_):
+            def material(git, source):
                 source.update(files=[{'path': 'src/runtime.py', 'text': 'def run(): return 1\n'}],
                     licenses=[{'path': 'LICENSE', 'text': 'fixture license'}], first_date_basis='fixture')
+                return Mock()
 
             with patch.dict(os.environ, DATACOLLECT_GROUPED='1', DATACOLLECT_REPO_TRANSPORT='git'), \
                     patch('datacollect.git_material.GitObjects', return_value=git), \
-                    patch.object(git, 'read', side_effect=material), \
+                    patch('datacollect.repo_stream.read_git_repo', side_effect=material), \
                     patch.object(gh, '_repository') as discovery, \
                     patch.object(self.db, 'record_traffic'), \
                     patch.object(self.db, 'elect_source_origin', wraps=self.db.elect_source_origin) as election:

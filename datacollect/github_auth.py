@@ -2,6 +2,8 @@
 
 Supports single DATACOLLECT_GITHUB_TOKEN (backwards-compatible default) or
 DATACOLLECT_GITHUB_TOKENS_FILE (JSON array of PAT or GitHub App Installation entries).
+Assigned pools select this node only; prod requires assignments. PAT entries use
+either an inline token or token_env resolved only on the assigned node.
 """
 from base64 import urlsafe_b64encode
 from copy import deepcopy
@@ -10,6 +12,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import socket
 import threading
 import time
 import uuid
@@ -150,58 +153,139 @@ def reset_pool_cache():
         _STATS.clear()
 
 
+def _credential_node():
+    node = os.getenv('DATACOLLECT_NODE_ID', socket.gethostname()).strip()
+    if not node:
+        raise ValueError('DATACOLLECT_NODE_ID must be non-empty')
+    return node
+
+
+def _secret_digest(secret):
+    return sha256(secret.encode('utf-8')).hexdigest()
+
+
+def _env_signature(entries):
+    return tuple((entry['token_env'], _secret_digest(os.getenv(entry['token_env'], '')))
+                 for entry in entries if 'token_env' in entry)
+
+
+def _valid_secret(secret, *, assigned=False):
+    return (isinstance(secret, str) and bool(secret) and secret.isascii() and secret.isprintable()
+            and (not assigned or not any(ch.isspace() for ch in secret)))
+
+
+def _parse_entries(raw, *, node, assigned):
+    seen, secrets, env_names, installations = set(), set(), set(), set()
+    selected = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not item['id'].strip():
+            raise ValueError('Each token pool entry requires a non-empty string id')
+        tid = item['id'].strip()
+        identity = tid.casefold() if assigned else tid
+        if identity in seen:
+            raise ValueError('Duplicate token pool id')
+        seen.add(identity)
+        if assigned and (not isinstance(item.get('node'), str) or not item['node'].strip()):
+            raise ValueError('Each assigned token pool entry requires a non-empty string node')
+        local = not assigned or item['node'].strip() == node
+        kind = item.get('type', 'token')
+        if kind == 'token':
+            if ('token' in item) == ('token_env' in item):
+                raise ValueError('Each PAT entry requires exactly one of token or token_env')
+            entry = dict(id=tid, type='token')
+            if 'token' in item:
+                secret = item['token']
+                if not _valid_secret(secret, assigned=assigned):
+                    raise ValueError('Invalid token value in token pool')
+                if assigned and secret in secrets:
+                    raise ValueError('Duplicate token value in token pool')
+                secrets.add(secret)
+                entry['token'] = secret
+            else:
+                name = item['token_env']
+                if (not isinstance(name, str) or not name or not name.isascii()
+                        or not (name[0].isalpha() or name[0] == '_')
+                        or not all(ch.isalnum() or ch == '_' for ch in name)):
+                    raise ValueError('Invalid token_env name in token pool')
+                if assigned and name in env_names:
+                    raise ValueError('Duplicate token_env in token pool')
+                env_names.add(name)
+                entry['token_env'] = name
+        elif kind == 'github_app':
+            for field in ('app_id', 'installation_id', 'private_key_path'):
+                if not item.get(field):
+                    raise ValueError(f'GitHub App entry missing {field}')
+            installation = str(item['installation_id']).strip()
+            installation_key = str(int(installation)) if installation.isdecimal() else installation
+            if assigned and installation_key in installations:
+                raise ValueError('Duplicate GitHub App installation in token pool')
+            installations.add(installation_key)
+            entry = dict(id=tid, type='github_app', app_id=str(item['app_id']),
+                         installation_id=installation, private_key_path=str(item['private_key_path']))
+        else:
+            raise ValueError('Unsupported token pool type')
+        if local:
+            selected.append(entry)
+    # Foreign environment names are intentionally never resolved on this node.
+    for entry in selected:
+        if 'token_env' in entry:
+            secret = os.getenv(entry['token_env'], '')
+            if not _valid_secret(secret, assigned=assigned):
+                raise ValueError('Missing or invalid local token_env credential')
+            if assigned and secret in secrets:
+                raise ValueError('Duplicate resolved token value in token pool')
+            secrets.add(secret)
+            entry['token'] = secret
+    return selected
+
+
 def _load_entries():
     global _POOL_CACHE, _POOL_SIGNATURE
     tokens_file = os.getenv('DATACOLLECT_GITHUB_TOKENS_FILE', '').strip()
-    single = os.getenv('DATACOLLECT_GITHUB_TOKEN', '')
-    sig = (tokens_file, sha256(single.encode('utf-8')).hexdigest() if single else '')
+    mode = os.getenv('DATACOLLECT_MODE', 'dev')
+    node = _credential_node()
+    if mode == 'prod' and not tokens_file:
+        raise ValueError('prod requires DATACOLLECT_GITHUB_TOKENS_FILE with node assignments')
+    single = os.getenv('DATACOLLECT_GITHUB_TOKEN', '') if not tokens_file else ''
+    sig = (mode, node, tokens_file, _secret_digest(single) if single else '')
     if tokens_file:
         path = Path(tokens_file)
-        if not path.is_file():
-            raise ValueError('DATACOLLECT_GITHUB_TOKENS_FILE does not exist')
-        st = path.stat()
-        sig = (tokens_file, st.st_mtime_ns, st.st_size)
+        try:
+            if not path.is_file():
+                raise ValueError('DATACOLLECT_GITHUB_TOKENS_FILE must be a regular file')
+            st = path.stat()
+        except OSError:
+            raise ValueError('DATACOLLECT_GITHUB_TOKENS_FILE is not readable') from None
+        sig += (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
     with _LOCK:
-        if _POOL_CACHE is not None and _POOL_SIGNATURE == sig:
+        if (_POOL_CACHE is not None and _POOL_SIGNATURE[:-1] == sig
+                and _POOL_SIGNATURE[-1] == _env_signature(_POOL_CACHE)):
             return _POOL_CACHE
     entries = []
     if tokens_file:
-        raw = json.loads(Path(tokens_file).read_text(encoding='utf-8'))
+        try:
+            raw = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, UnicodeError, ValueError):
+            raise ValueError('DATACOLLECT_GITHUB_TOKENS_FILE must contain valid JSON') from None
         if not isinstance(raw, list) or not raw:
             raise ValueError('DATACOLLECT_GITHUB_TOKENS_FILE must be a non-empty JSON array')
-        seen = set()
-        for item in raw:
-            if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not item['id'].strip():
-                raise ValueError('Each token pool entry requires a non-empty string id')
-            tid = item['id'].strip()
-            if tid in seen:
-                raise ValueError(f'Duplicate token pool id: {tid}')
-            seen.add(tid)
-            kind = item.get('type', 'token')
-            if kind == 'token':
-                secret = item.get('token', '')
-                if not isinstance(secret, str) or not secret or not secret.isascii() or not secret.isprintable():
-                    raise ValueError(f'Invalid token value for entry {tid}')
-                entries.append(dict(id=tid, type='token', token=secret))
-            elif kind == 'github_app':
-                for field in ('app_id', 'installation_id', 'private_key_path'):
-                    if not item.get(field):
-                        raise ValueError(f'GitHub App entry {tid} missing {field}')
-                entries.append(dict(
-                    id=tid, type='github_app',
-                    app_id=str(item['app_id']),
-                    installation_id=str(item['installation_id']),
-                    private_key_path=str(item['private_key_path']),
-                ))
-            else:
-                raise ValueError(f'Unsupported token pool type for {tid}: {kind}')
+        assigned = mode == 'prod' or any(isinstance(item, dict) and 'node' in item for item in raw)
+        entries = _parse_entries(raw, node=node, assigned=assigned)
+        if mode == 'prod' and not entries:
+            raise ValueError('No GitHub credentials assigned to this node')
     elif single:
-        if not single.isascii() or not single.isprintable():
+        if not _valid_secret(single):
             raise ValueError('Invalid DATACOLLECT_GITHUB_TOKEN')
         entries.append(dict(id='default', type='token', token=single))
     with _LOCK:
+        signature = sig + (_env_signature(entries),)
+        if _POOL_SIGNATURE != signature:
+            _APP_CACHE.clear()
         _POOL_CACHE = entries
-        _POOL_SIGNATURE = sig
+        _POOL_SIGNATURE = signature
+        for entry in entries:
+            if entry['type'] == 'github_app':
+                entry['_pool_signature'] = _POOL_SIGNATURE
     return entries
 
 
@@ -679,11 +763,23 @@ def record_graphql_success(token_id: str, *, budget_s: float = 45.0):
 def _exchange_installation_token(entry, *, opener=None, now=None):
     ts = time.time() if now is None else now
     tid = entry['id']
+    key_path = Path(entry['private_key_path'])
+    try:
+        key_stat = key_path.stat()
+        key_signature = (key_stat.st_mtime_ns, key_stat.st_ctime_ns, key_stat.st_size, key_stat.st_ino)
+    except OSError:
+        raise ValueError('GitHub App private key is not readable') from None
+    cache_key = (entry.get('_pool_signature'), tid, entry['app_id'], entry['installation_id'],
+                 str(key_path), key_signature)
     with _LOCK:
         cached = _APP_CACHE.get(tid)
-        if cached and cached['expires_at'] - 300 > ts:
+        if cached and cached['signature'] == cache_key and cached['expires_at'] - 300 > ts:
             return cached['token']
-    jwt_token = _sign_app_jwt(entry['app_id'], entry['private_key_path'], now=ts)
+        _APP_CACHE.pop(tid, None)
+    try:
+        jwt_token = _sign_app_jwt(entry['app_id'], entry['private_key_path'], now=ts)
+    except (OSError, TypeError, ValueError):
+        raise ValueError('Invalid GitHub App private key configuration') from None
     url = f"https://api.github.com/app/installations/{entry['installation_id']}/access_tokens"
     if opener is not None:
         resp = opener(url, jwt_token)
@@ -705,12 +801,12 @@ def _exchange_installation_token(entry, *, opener=None, now=None):
             raw.close()
     token = resp.get('token', '')
     expires_raw = resp.get('expires_at', '')
-    if not token or not token.isascii() or not token.isprintable():
+    if not _valid_secret(token, assigned=True):
         raise RuntimeError(f'Invalid GitHub App installation token for {tid}')
     from datetime import datetime
     expires_at = datetime.fromisoformat(expires_raw.replace('Z', '+00:00')).timestamp() if expires_raw else ts + 3600
     with _LOCK:
-        _APP_CACHE[tid] = {'token': token, 'expires_at': expires_at}
+        _APP_CACHE[tid] = {'signature': cache_key, 'token': token, 'expires_at': expires_at}
     return token
 
 

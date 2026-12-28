@@ -1,10 +1,12 @@
 """ScanCode uncertainty and exact-blob cache behavior, without executing ScanCode."""
 from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 import json
 from pathlib import Path
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -38,6 +40,55 @@ class ScanCodeFallbackTests(unittest.TestCase):
 
     def tearDown(self):
         licenses._SCANCODE_MEMORY.clear()
+
+    def test_socket_scan_needs_no_client_binary_and_cache_tracks_actual_scanner(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'scanner.sock'
+            cache = Path(tmp) / 'cache'
+
+            def run(binary, output, target, timeout, **kwargs):
+                self.assertIsNone(binary)
+                output.write_text(json.dumps(detection(text=target.read_bytes())))
+
+            identity = dict(engine='scancode', python='/service/python', cli_path='/service/scancode/cli.py')
+            def service_identity(*args):
+                path.stat()
+                return dict(identity)
+
+            with patch.dict(os.environ, {'DATACOLLECT_SCANCODE_SOCKET': str(path)}, clear=True), \
+                    patch.object(licenses.shutil, 'which', return_value=None), \
+                    patch.object(licenses, '_scancode_socket_identity', side_effect=service_identity), \
+                    patch.object(licenses, '_run_scancode', side_effect=run) as scan:
+                with socket.socket(socket.AF_UNIX) as service:
+                    service.bind(str(path))
+                    for _ in range(2):
+                        self.assertEqual(licenses.scan_license(b'terms', cache_dir=cache)['status'], 'allow')
+                    self.assertEqual(scan.call_count, 1)
+                    # Keep the old inode live while replacing its public name.
+                    path.unlink()
+                    with socket.socket(socket.AF_UNIX) as replacement:
+                        replacement.bind(str(path))
+                        licenses._SCANCODE_MEMORY.clear()
+                        self.assertEqual(licenses.scan_license(b'terms', cache_dir=cache)['status'], 'allow')
+                        self.assertEqual(scan.call_count, 1)
+                        identity['cli_path'] = '/another-install/scancode/cli.py'
+                        self.assertEqual(licenses.scan_license(b'terms', cache_dir=cache)['status'], 'allow')
+                        self.assertEqual(scan.call_count, 2)
+                path.unlink()
+                self.assertEqual(licenses.scan_license(b'terms', cache_dir=cache)['status'], 'unavailable')
+                self.assertEqual(scan.call_count, 2)
+
+    def test_unreachable_socket_does_not_reuse_or_cache_a_failed_scan(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'scanner.sock'
+            with socket.socket(socket.AF_UNIX) as service:
+                service.bind(str(path))
+                with patch.dict(os.environ, {'DATACOLLECT_SCANCODE_SOCKET': str(path)}, clear=True), \
+                        patch.object(licenses, '_run_scancode', side_effect=ConnectionRefusedError):
+                    result = licenses.scan_license(b'terms', cache_dir=Path(tmp) / 'cache')
+            self.assertEqual(result['status'], 'unavailable')
+            self.assertEqual(result['reason'], 'scancode_socket_unavailable')
+            self.assertFalse((Path(tmp) / 'cache').exists())
 
     def test_no_match_is_uncertain_but_empty_material_has_no_grant(self):
         for payload in ('', 'NONE', {}, {'files': [{'detected_license_expression_spdx': None}]}):
@@ -245,8 +296,10 @@ class ScanWindowTests(unittest.TestCase):
                 options['scan_window'] = licenses.ScanWindow()
                 licenses.scan_license(b'terms', **options)
                 self.assertEqual(scan.call_count, 3)
-                with patch.dict(os.environ, DATACOLLECT_SCANCODE_SOCKET=str(Path(tmp) / 'new.sock')):
-                    licenses.scan_license(b'terms', **options)
+                with patch.dict(os.environ, DATACOLLECT_SCANCODE_SOCKET=str(Path(tmp) / 'new.sock')), \
+                     patch.object(licenses, '_scancode_socket_identity', return_value={
+                         'engine': 'scancode', 'python': '/service/python', 'cli_path': '/service/cli.py'}):
+                    self.assertEqual(licenses.scan_license(b'terms', **options)['status'], 'error')
                 self.assertEqual(scan.call_count, 4)
 
     def test_concurrent_same_input_shares_one_failed_attempt(self):
@@ -352,6 +405,7 @@ class ScanCodeProcessTests(unittest.TestCase):
         package = self.root / 'scancode'
         package.mkdir()
         (package / '__init__.py').touch()
+        (package / 'detection.json').write_text(json.dumps(detection(text=b'terms')))
         (package / 'cli.py').write_text('''import json, os, time
 from pathlib import Path
 count = 0
@@ -363,7 +417,8 @@ class CLI:
         if text == 'slow': time.sleep(3)
         if text == 'error': raise ValueError('single file failed')
         Path(args[args.index('--json-pp') + 1]).write_text(json.dumps(
-            dict(text=text, count=count, pid=os.getpid(), args=args)))
+            dict(text=text, count=count, pid=os.getpid(), args=args,
+                 **json.loads(Path(__file__).with_name('detection.json').read_text()))))
         return 0
 scancode = CLI()
 ''')
@@ -380,9 +435,12 @@ if __name__ == "__main__":
 ''')
         self.environment = patch.dict(os.environ, PYTHONPATH=str(self.root))
         self.environment.start()
+        os.environ.pop('DATACOLLECT_SCANCODE_SOCKET', None)
+        licenses._SCANCODE_MEMORY.clear()
 
     def tearDown(self):
         licenses._close_scancode_worker()
+        licenses._SCANCODE_MEMORY.clear()
         self.environment.stop()
         self.tmp.cleanup()
 
@@ -393,6 +451,94 @@ if __name__ == "__main__":
             target.write_text(text)
             licenses._run_scancode(self.binary, output, target, timeout)
             return json.loads(output.read_text())
+
+    @contextmanager
+    def service(self, path):
+        import time
+        server = subprocess.Popen(
+            [sys.executable, '-m', 'datacollect.repository_licenses',
+             '--scancode-server', str(path), '--workers', '1'],
+            env=dict(os.environ, DATACOLLECT_SCANCODE_BIN=str(self.binary),
+                     PYTHONPATH=str(self.root) + os.pathsep + str(Path(__file__).resolve().parents[1])),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 5
+            while not path.exists() and server.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(path.exists(), 'isolated ScanCode service did not start')
+            yield server
+        finally:
+            server.terminate()
+            server.wait(timeout=5)
+
+    def test_socket_disk_cache_survives_restart_but_not_scanner_change(self):
+        path, cache = self.root / 'scanner.sock', self.root / 'cache'
+        with patch.dict(os.environ, DATACOLLECT_SCANCODE_SOCKET=str(path),
+                        DATACOLLECT_SCANCODE_BIN='/unrelated-client-scanner'), \
+                patch.object(licenses.shutil, 'which', side_effect=AssertionError('client binary lookup')):
+            with self.service(path):
+                scanner = licenses._scancode_socket_identity(str(path), 5)
+                self.assertEqual(scanner['cli_path'], str((self.root / 'scancode' / 'cli.py').resolve()))
+                self.assertEqual(licenses.scan_license(b'terms', cache_dir=cache)['status'], 'allow')
+                evidence = next(cache.glob('*.json')).read_bytes()
+            licenses._SCANCODE_MEMORY.clear()
+            with self.service(path), patch.object(licenses, '_run_scancode',
+                                                 side_effect=AssertionError('cached bytes rescanned')):
+                self.assertEqual(licenses._scancode_socket_identity(str(path), 5), scanner)
+                self.assertEqual(licenses.scan_license(b'terms', cache_dir=cache)['status'], 'allow')
+                with patch.object(licenses, 'ALLOWED_SPDX', frozenset()):
+                    self.assertEqual(licenses.scan_license(b'terms', cache_dir=cache)['status'], 'defer')
+                self.assertEqual(next(cache.glob('*.json')).read_bytes(), evidence)
+            # An installation update must rescan even at the same socket path.
+            with (self.root / 'scancode' / 'cli.py').open('a') as stream:
+                stream.write('\n# updated scanner installation\n')
+            with self.service(path), patch.object(licenses, '_run_scancode', wraps=licenses._run_scancode) as run:
+                self.assertNotEqual(licenses._scancode_socket_identity(str(path), 5), scanner)
+                self.assertEqual(licenses.scan_license(b'terms', cache_dir=cache)['status'], 'allow')
+                run.assert_called_once()
+            self.assertEqual(licenses.scan_license(b'terms', cache_dir=cache)['reason'],
+                             'scancode_socket_unavailable')
+
+    def test_restart_between_identity_and_scan_cannot_cache_new_scanner_as_old(self):
+        path, cache = self.root / 'scanner.sock', self.root / 'cache'
+        with patch.dict(os.environ, DATACOLLECT_SCANCODE_SOCKET=str(path)):
+            with self.service(path):
+                old_scanner = licenses._scancode_socket_identity(str(path), 5)
+            with (self.root / 'scancode' / 'cli.py').open('a') as stream:
+                stream.write('\n# another scanner installation\n')
+            with self.service(path):
+                with patch.object(licenses, '_scancode_socket_identity', return_value=old_scanner):
+                    result = licenses.scan_license(b'terms', cache_dir=cache)
+                self.assertEqual(result['status'], 'error')
+                self.assertFalse(cache.exists())
+                self.assertFalse(licenses._SCANCODE_MEMORY)
+                self.assertEqual(licenses.scan_license(b'terms', cache_dir=cache)['status'], 'allow')
+
+    def test_socket_failure_and_wrong_engine_do_not_persist(self):
+        path, cache = self.root / 'scanner.sock', self.root / 'cache'
+        with patch.dict(os.environ, DATACOLLECT_SCANCODE_SOCKET=str(path)):
+            with self.service(path):
+                self.assertEqual(licenses.scan_license(b'error', cache_dir=cache)['status'], 'error')
+                self.assertFalse(cache.exists())
+                with patch.object(licenses, '_scancode_socket_request', return_value=b'{"engine":"other"}'):
+                    self.assertEqual(licenses.scan_license(b'terms', cache_dir=cache)['status'], 'unavailable')
+                self.assertFalse(cache.exists())
+                self.assertEqual(licenses.scan_license(b'terms', cache_dir=cache)['status'], 'allow')
+
+    def test_replacement_worker_cannot_change_the_running_services_identity(self):
+        path, cache = self.root / 'scanner.sock', self.root / 'cache'
+        with patch.dict(os.environ, DATACOLLECT_SCANCODE_SOCKET=str(path)):
+            with self.service(path):
+                self.scan('probe')
+                with (self.root / 'scancode' / 'cli.py').open('a') as stream:
+                    stream.write('\n# changed while the service was running\n')
+                # A timed out scan retires the old worker. Its replacement must
+                # not issue evidence under the running service's old identity.
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.scan('slow', timeout=0.1)
+                result = licenses.scan_license(b'terms', cache_dir=cache)
+                self.assertEqual(result['status'], 'error')
+                self.assertFalse(cache.exists())
 
     def test_reuses_initialization_but_keeps_inputs_and_full_options_independent(self):
         first, second = self.scan('first material'), self.scan('different material')

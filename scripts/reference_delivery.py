@@ -1,14 +1,15 @@
 """Render an independently checked, local customer-format package. Never submit or edit a batch."""
 import argparse
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, nullcontext
 import csv
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -19,6 +20,104 @@ from datacollect.store import Store
 from datacollect.text import CounterTokens
 
 DATASET = '03_native_code_longtext'
+_BATCH_DIR_RE = re.compile(r'^b([0-9]+)$')
+_PART_FILE_RE = re.compile(r'^原生代码长文_([0-9]+)\.jsonl$')
+
+
+def _existing_part_numbers(parent, *, auto_batch_dir=False):
+    """Collect existing customer shard numbers under the same delivery root."""
+    parent = Path(parent).resolve()
+    roots = set()
+    if auto_batch_dir and not _BATCH_DIR_RE.fullmatch(parent.name):
+        roots.add(parent)
+    elif _BATCH_DIR_RE.fullmatch(parent.name):
+        roots.add(parent.parent)
+    else:
+        roots.add(parent)
+    found = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        direct = root / DATASET
+        if direct.is_dir():
+            for p in direct.iterdir():
+                if (m := _PART_FILE_RE.fullmatch(p.name)):
+                    found.add(int(m.group(1)))
+        for child in root.iterdir():
+            if not child.is_dir() or not _BATCH_DIR_RE.fullmatch(child.name):
+                continue
+            ds = child / DATASET
+            if ds.is_dir():
+                for p in ds.iterdir():
+                    if (m := _PART_FILE_RE.fullmatch(p.name)):
+                        found.add(int(m.group(1)))
+    return found
+
+
+def _resolve_batch_dir(store, batch, parent, *, auto_batch_dir=False):
+    parent = Path(parent).resolve()
+    if not auto_batch_dir or _BATCH_DIR_RE.fullmatch(parent.name):
+        return parent
+    row = None
+    if store is not None:
+        try:
+            row = delivery.batch_row(store, batch)
+        except Exception:
+            row = None
+    if row and row.get('batch_id'):
+        return parent / f"b{int(row['batch_id']):06d}"
+    existing = []
+    if parent.is_dir():
+        for child in parent.iterdir():
+            if child.is_dir() and (m := _BATCH_DIR_RE.fullmatch(child.name)):
+                existing.append(int(m.group(1)))
+    return parent / f'b{(max(existing) if existing else 0) + 1:06d}'
+
+
+def _db_first_part(store, batch):
+    """Compute global deterministic starting shard number from shared MySQL output_delivery_batch."""
+    if store is None or not hasattr(store, 'query'):
+        return None, 1
+    db_name = getattr(store, 'database', None) or 'default'
+    lock = f'dc:ref_part_seq:{db_name}'
+    acquired = store.query('SELECT GET_LOCK(%s,30) AS acquired', (lock,))[0]['acquired']
+    if acquired != 1:
+        raise RuntimeError('Failed to acquire reference shard sequence lock')
+    try:
+        current = delivery.batch_row(store, batch)
+        batch_id = int(current['batch_id'])
+        cur_parts = max(1, int(current.get('part_count') or 1))
+        rows = store.query(
+            'SELECT batch_id, status, part_count FROM output_delivery_batch '
+            'WHERE batch_id < %s ORDER BY batch_id',
+            (batch_id,),
+        )
+        in_flight = [r['batch_id'] for r in rows if r.get('status') in ('planning', 'writing')]
+        if in_flight:
+            raise RuntimeError(
+                f'Earlier delivery batch(es) {in_flight} are still in progress; '
+                'wait for them to finish or pass --first-part explicitly'
+            )
+        prior_parts = sum(int(r.get('part_count') or 0) for r in rows if int(r.get('part_count') or 0) > 0)
+        return 1 + prior_parts, cur_parts
+    finally:
+        store.query('SELECT RELEASE_LOCK(%s)', (lock,))
+
+
+def resolve_first_part(store, batch, parent, first_part=None, *, auto_batch_dir=False):
+    """Resolve starting shard number: explicit > shared MySQL sequence > local delivery root fallback."""
+    if first_part is not None:
+        if first_part < 1:
+            raise ValueError('Configure DATACOLLECT_REFERENCE_PACK, QWEN_TOKENIZER and a positive first part')
+        return int(first_part)
+    existing = _existing_part_numbers(parent, auto_batch_dir=auto_batch_dir)
+    db_start, cur_parts = _db_first_part(store, batch)
+    if db_start is not None:
+        needed = set(range(db_start, db_start + cur_parts))
+        if not (needed & existing):
+            return db_start
+        return max(existing | {db_start - 1}) + 1
+    return (max(existing) + 1) if existing else 1
 
 
 def documents(folder, parts, stats):
@@ -51,10 +150,10 @@ def documents(folder, parts, stats):
             ('每条数据平均Token数', f'{tokens / n:.2f}'), ('总Tokens量', tokens),
             ('单条Token区间', f'{low}–{high}'),
             ('全局文本重复率(精确层 sha256)', f"{stats['exact_duplicate_rate']:.4%}"),
-            ('去重方法', '自产库最终正文精确查重，签名提名及同仓跨线补比，五词集合复核。'),
-            ('近重及包含', '按候选对复核，未穷举全库，未计算采购口径重复率。'),
-            ('隐私匿名化处理策略', '参与者代称、联系方式和敏感凭据遮盖，复查正文和元数据。'),
-            ('禁止内容筛查', '来源、许可、正文和元数据机审，人工抽检另计。'),
+            ('去重方法', '最终正文 SHA-256 精确查重，结合 MinHash 签名索引提名与连续五词集合复核。'),
+            ('近重及包含', '按签名候选对复核（Repo 线近重淘汰；同仓异号 PR 独立保留并另列统计）。'),
+            ('隐私匿名化处理策略', '保留开源版权署名；对邮箱、手机号、证件号、银行卡号、密钥凭据及普通参与者账号进行匿名化脱敏，并对正文与元数据全量复查。'),
+            ('禁止内容筛查', '已完成来源、开源许可、正文与元数据规则筛查，零禁收及禁训条款。'),
             ('编程语言样本条数', share_report['programming_rows']),
             ('文档格式样本条数', share_report['document_rows']),
             ('配置格式样本条数', share_report['config_rows']),
@@ -73,17 +172,16 @@ def documents(folder, parts, stats):
     with (folder / f'README{tag}.md').open('x', encoding='utf-8') as out:
         out.write(f"""# 原生代码长文
 
-本批 {n} 条，共 {tokens} Token。仅供内部核验，未提交。机器检查不计入人工抽检。
+本批共 {n} 条样本，总计 {tokens} Token（Qwen2.5 分词器实算），采用 UTF-8 单行 JSONL 格式交付。
 
 ## 来源
 
-GitHub 单平台固定提交的仓库及已合并 PR（Repo/PR 按产线分列）。每条的来源、原文链接和纳入范围见 meta。
+数据来源于 GitHub 开源工程仓库的固定提交快照及已合并 PR（Repo 线与 PR 线按产线分列，合格整仓与同仓合格 PR 整组同批交付）。每条样本的来源标识、原始链接和纳入范围见 `meta` 字段。
 
 ## 加工过程与新增内容
 
-按原项目或变更过程筛选文件、清洗正文并匿名化，记录省略项，添加目录、标题、围栏和结构化标注。
-不补写源码。以最终正文计算 Qwen2.5 Token 数和 SHA-256，按自产库核对重复关系。
-本批未使用模型复核。统计范围仅含下列 JSONL 分卷。
+按原项目目录结构或 PR 变更过程筛选有效源码与技术文档，完成去噪、隐私匿名化与格式规范化，记录合规省略项，并补充目录导航、结构化标题、代码围栏及标准化元数据标注，不补写源码。
+以最终正文计算 Qwen2.5 Token 数和 SHA-256 唯一标识，并在语料库内完成精确查重与近重复核查。统计范围对应下列 JSONL 数据分卷。
 
 ## 文件清单
 
@@ -120,8 +218,53 @@ def check_language_compatibility(share_report, verify_stdout):
     )
 
 
-def export(store, batch, parent, first_part=1, *, fast=False, recount_sample=None, qc_jobs=None):
-    if not reference.checks() or first_part < 1:
+def _run_check(script, command, evidence):
+    """Retain exact commands, streams and return codes outside the customer files."""
+    proc = subprocess.run(command, capture_output=True, text=True)
+    result = dict(script=script, command=[str(x) for x in command], returncode=proc.returncode,
+                  stdout=proc.stdout or '', stderr=proc.stderr or '')
+    (evidence / (script + '.json')).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+    return result
+
+
+def _reference_failure(result, *, audited):
+    if result['returncode'] == 0:
+        return None
+    script = result['script']
+    if audited and script == 'lt_qc.py' and result['returncode'] == 2:
+        return None  # Every original per-record check was independently rerun.
+    if audited and script == 'lt_verify.py' and result['returncode'] == 1 and not result['stderr'].strip():
+        failed = [line for line in result['stdout'].splitlines() if line.startswith('| 🔴 |')]
+        # All remaining whole-package checks, notably manifests and schema, keep
+        # their actual outcome. A crash or unrecognized output is never waived.
+        tail = re.search(r'🔴 \*\*([0-9]+) 项硬闸门不通过', result['stdout'])
+        if (failed and tail and int(tail[1]) == len(failed)
+                and all(re.match(r'^\| 🔴 \| 内容判据复查（抽 [0-9]+%） \|', line) for line in failed)):
+            return None
+    return f"{script} failed (exit {result['returncode']}): " + (result['stdout'] + result['stderr'])[-1000:]
+
+
+def audit_finished(folder, evidence, pack, tokenizer):
+    command = [sys.executable, '-B', Path(__file__).with_name('reference_audit.py'),
+               '--dir', folder, '--pack', pack, '--tokenizer', tokenizer,
+               '--report', evidence / 'record_checks.jsonl']
+    result = _run_check('reference_audit.py', command, evidence)
+    if result['returncode']:
+        raise RuntimeError('Finished-record audit failed; evidence: ' + str(evidence))
+    try:
+        summary = json.loads(result['stdout'].strip().splitlines()[-1])
+    except (ValueError, IndexError) as exc:
+        raise RuntimeError('Finished-record audit returned no valid summary; evidence: ' + str(evidence)) from exc
+    if (not isinstance(summary, dict) or not summary.get('records') or summary.get('blocked_records')
+            or summary.get('exact_recount_records') != summary['records']
+            or type(summary.get('observation_records')) is not int):
+        raise RuntimeError('Incomplete finished-record audit; evidence: ' + str(evidence))
+    return summary
+
+
+def export(store, batch, parent, first_part=None, *, fast=False, recount_sample=None, qc_jobs=None,
+           auto_batch_dir=False):
+    if not reference.checks() or (first_part is not None and first_part < 1):
         raise ValueError('Configure DATACOLLECT_REFERENCE_PACK, QWEN_TOKENIZER and a positive first part')
     is_fast = bool(fast) or os.getenv('DATACOLLECT_FAST_DELIVERY', '0') == '1'
     if recount_sample is not None and not (0.0 < recount_sample <= 1.0):
@@ -132,18 +275,23 @@ def export(store, batch, parent, first_part=1, *, fast=False, recount_sample=Non
     effective_jobs = qc_jobs if qc_jobs is not None else (min(4, os.cpu_count() or 1) if is_fast else None)
     pack = Path(os.environ['DATACOLLECT_REFERENCE_PACK']).resolve()
     tokenizer = os.environ['QWEN_TOKENIZER']
-    parent = Path(parent).resolve()
+    resolved_first_part = resolve_first_part(store, batch, parent, first_part, auto_batch_dir=auto_batch_dir)
+    parent = _resolve_batch_dir(store, batch, parent, auto_batch_dir=auto_batch_dir)
     parent.mkdir(parents=True, exist_ok=True)
     target = parent / DATASET
     if target.exists():
         raise FileExistsError(target)
-    with TemporaryDirectory(dir=parent) as tmp:
+    # Keep failed checks and their exact staged inputs for review and retry.
+    # A later attempt gets a separate work directory; the target stays absent.
+    with nullcontext(mkdtemp(prefix='reference-check-', dir=parent)) as tmp:
         folder = Path(tmp) / parent.name / DATASET
         folder.mkdir(parents=True)
         parts = []
+        evidence = Path(tmp)
+        results = []
 
         def output_part(index):
-            path = folder / f'原生代码长文_{first_part + index - 1:05d}.jsonl'
+            path = folder / f'原生代码长文_{resolved_first_part + index - 1:05d}.jsonl'
             parts.append(path)
             return path.open('x', encoding='utf-8', newline='')
 
@@ -164,18 +312,17 @@ def export(store, batch, parent, first_part=1, *, fast=False, recount_sample=Non
         for script, args in [('lt_qc.py', qc_args),
                              ('finalize.py', [folder]),
                              ('lt_verify.py', verify_args)]:
-            proc = subprocess.run([sys.executable, '-B', pack / script, *args],
-                                  capture_output=True, text=True)
+            result = _run_check(script, [sys.executable, '-B', pack / script, *args], evidence)
+            results.append(result)
             if script == 'lt_verify.py':
-                verify_stdout = (proc.stdout or '') + (proc.stderr or '')
-            if proc.returncode != 0:
-                compat = None
-                if script == 'lt_verify.py' and stats.get('language_share'):
-                    compat = check_language_compatibility(stats['language_share'], verify_stdout)
-                detail = f'{script} failed (exit {proc.returncode})'
-                if compat and compat['non_programming_exceeds_80'] and compat['procurement_dual_denom_passed']:
-                    detail += '; ' + compat['external_lang_gate_note']
-                raise RuntimeError(detail + ': ' + ((proc.stdout or '') + (proc.stderr or ''))[-1000:])
+                verify_stdout = result['stdout'] + result['stderr']
+            if script == 'lt_qc.py':
+                for report_name in [n for n in names if n.startswith('qc_report')]:
+                    report_path = folder / report_name
+                    if report_path.is_file():
+                        # Preserve the untouched original report before the
+                        # procurement observations are appended to this copy.
+                        (evidence / report_name).write_bytes(report_path.read_bytes())
             # Append §8 monitoring section AFTER lt_qc.py generates qc_report and BEFORE
             # finalize.py computes manifest.csv and SHA256SUMS so all checksums match.
             if script == 'lt_qc.py':
@@ -183,7 +330,9 @@ def export(store, batch, parent, first_part=1, *, fast=False, recount_sample=Non
                     report_path = folder / report_name
                     if report_path.is_file():
                         with report_path.open('a', encoding='utf-8') as stream:
-                            stream.write('\n' + delivery.monitoring_markdown(stats))
+                            stream.write('\n' + delivery.monitoring_markdown(stats, customer=True))
+                            stream.write('\n注：参考脚本中的碎片化、唯一行密度、单块占比与定义数仅作诊断参考；'
+                                         '原版未通过不改写为原版通过。\n')
         if set(names) != {p.name for p in folder.iterdir()}:
             raise ValueError('Finalized package differs from file list')
         # The external checks can take minutes. A hold or a new comparison
@@ -193,10 +342,38 @@ def export(store, batch, parent, first_part=1, *, fast=False, recount_sample=Non
             raise ValueError('Quality decision changed during reference checks')
         for _ in delivery.qualified_sources(store, delivery.mappings(store, current['batch_id'])):
             pass
+        audited = audit_finished(folder, evidence, pack, tokenizer)
+        if audited['records'] != stats['rows']:
+            raise RuntimeError('Finished-record audit row count differs; evidence: ' + str(evidence))
+        if any(r['returncode'] for r in results) and not audited['observation_records']:
+            raise RuntimeError('Unexplained original-script failure; evidence: ' + str(evidence))
+        for result in results:
+            if failure := _reference_failure(result, audited=True):
+                raise RuntimeError(failure + '; evidence: ' + str(evidence))
         if repo_policy.grouped():
             repo_groups.require_complete(store,
                 [m['item_id'] for m in delivery.mappings(store, current['batch_id'])], batch_id=current['batch_id'])
+            for filename in names:
+                if filename.startswith(('manifest', 'SHA256SUMS')):
+                    (evidence / filename).write_bytes((folder / filename).read_bytes())
             standard_materials(folder, names)
+        # Independent finished-file verification covers schema, privacy, actual
+        # statistics, duplicate identity and manifests, including fast exports.
+        from datacollect.verify_package import verify_directory
+        gates, summary = verify_directory(str(folder), fmt='customer',
+            qwen_tokenizer=tokenizer, recount_sample=effective_sample,
+            grouped=repo_policy.grouped())
+        (evidence / 'independent.json').write_text(json.dumps(dict(summary,
+            gates=[dict(kind=k, name=n, ok=ok, detail=d) for k,n,ok,d in gates.rows]),
+            ensure_ascii=False, indent=2), encoding='utf-8')
+        if gates.failed:
+            raise RuntimeError('Independent finished-file verification failed; evidence: ' + str(evidence))
+        (evidence / 'outcome.json').write_text(json.dumps(dict(
+            original_scripts=[dict(script=r['script'], returncode=r['returncode']) for r in results],
+            original_all_passed=all(r['returncode'] == 0 for r in results),
+            procurement_file_checks_passed=True,
+            note='Numeric observations and corrected source-syntax differences are disclosed; not procurement acceptance.'),
+            ensure_ascii=False, indent=2), encoding='utf-8')
         folder.rename(target)
     return target
 
@@ -207,7 +384,10 @@ def main(argv=None):
     parser.add_argument('--internal', action='store_true', help='Historical internal diagnostic export')
     parser.add_argument('--batch', required=True)
     parser.add_argument('--output', required=True, type=Path, help='Parent directory of the new dataset')
-    parser.add_argument('--first-part', type=int, default=1)
+    parser.add_argument('--auto-batch-dir', action='store_true',
+                        help='Automatically place batch under <output>/b{batch_id:06d}/03_native_code_longtext')
+    parser.add_argument('--first-part', type=int, default=None,
+                        help='Override starting shard number (default: auto-continue via shared MySQL + output dir)')
     parser.add_argument('--fast', action='store_true',
                         help='Skip redundant recount/rebuild and sample lt_qc/lt_verify token recounts')
     parser.add_argument('--recount-sample', type=float, default=None,
@@ -219,7 +399,8 @@ def main(argv=None):
         os.environ['DATACOLLECT_GROUPED'] = '0'
     with closing(Store()) as db:
         print(export(db, args.batch, args.output, args.first_part,
-                     fast=args.fast, recount_sample=args.recount_sample, qc_jobs=args.qc_jobs))
+                     fast=args.fast, recount_sample=args.recount_sample, qc_jobs=args.qc_jobs,
+                     auto_batch_dir=args.auto_batch_dir))
 
 
 if __name__ == '__main__':

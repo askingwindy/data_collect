@@ -1,9 +1,10 @@
 """Independent quality decisions and qualified full-text representative selection."""
 import json
+from contextlib import ExitStack
 import math
 from dataclasses import dataclass
 from datetime import date
-from hashlib import sha256
+from hashlib import file_digest, sha256
 
 from .assembly import _day, build
 from .github_native import license_url
@@ -99,6 +100,19 @@ def _same_assembly(saved, rebuilt):
 
 
 def rebuild(store, row, *, body=None, text=None):
+    """Recreate saved inputs, staging a Repo file at a time for independent export."""
+    from .objects import supports_file_io
+    from .repo_stream import stage_source_json
+    with ExitStack() as resources:
+        if (body is None and row['kind'] == 'repo'
+                and supports_file_io(store.objects, 'materialize_file')):
+            path = resources.enter_context(store.objects.materialize_file(row['raw_location']))
+            body = stage_source_json(path, store.work)
+            resources.callback(body.close)
+        return _rebuild(store, row, body=body, text=text)
+
+
+def _rebuild(store, row, *, body=None, text=None):
     """Recreate the text and all emitted facts using only retained inputs."""
     if row['channel'] != 'GitHub' or row['kind'] not in ('repo', 'pr'):
         raise ValueError('Only GitHub repository and merged PR records can be released')
@@ -108,12 +122,14 @@ def rebuild(store, row, *, body=None, text=None):
         text = store.objects.read(row['text_location']).decode('utf-8')
     boundary = decode(row['boundary_note'] or '{}')
     saved = decode(row['processing_note'] or '{}')
+    from .repo_stream import StagedRepoRaw
+    digest = body.sha256 if isinstance(body, StagedRepoRaw) else sha256(body).hexdigest()
     if (not isinstance(boundary, dict) or not isinstance(saved, dict)
             or len(body) != row['expected_bytes'] or boundary.get('received_bytes') != len(body)
-            or sha256(body).hexdigest() != boundary.get('raw_sha256')):
+            or digest != boundary.get('raw_sha256')):
         raise ValueError('Retained material differs from the recorded original')
     try:
-        raw = decode(body.decode('utf-8'))
+        raw = body.source if isinstance(body, StagedRepoRaw) else decode(body.decode('utf-8'))
         if not isinstance(raw, dict) or raw.get('sha') != boundary.get('sha'):
             raise ValueError('Source commit disagrees with retained material')
         for field in ('native_key', 'url', 'expected_bytes'):
@@ -131,8 +147,12 @@ def rebuild(store, row, *, body=None, text=None):
         manifests = {m['path']: m['blob'] for m in raw.get('license_manifests', [])}
         if manifests != boundary.get('license_manifest_blobs', {}):
             raise QualityHoldError('Retained package license declarations changed')
-        del raw
-        rebuilt, note = build(row, body)
+        if isinstance(body, StagedRepoRaw):
+            from .assembly import build_parsed
+            rebuilt, note = build_parsed(row, raw)
+        else:
+            del raw
+            rebuilt, note = build(row, body)
     except (KeyError, TypeError, AttributeError, IndexError) as exc:
         raise ValueError('Invalid retained material') from exc
     if rebuilt != text:
@@ -186,6 +206,21 @@ def verify_proof(store, row):
     return proof
 
 
+def verify_original_input(store, row, boundary):
+    """Independently read the saved original without materializing a whole Repo."""
+    from .objects import supports_file_io
+    if row['kind'] == 'repo' and supports_file_io(store.objects, 'materialize_file'):
+        with store.objects.materialize_file(row['raw_location']) as path:
+            size = path.stat().st_size
+            with path.open('rb') as stream:
+                digest = file_digest(stream, 'sha256').hexdigest()
+    else:
+        original = store.objects.read(row['raw_location'])
+        size, digest = len(original), sha256(original).hexdigest()
+    if size != row['expected_bytes'] or digest != boundary['raw_sha256']:
+        raise ValueError('Retained original differs from reviewed material')
+
+
 def checked_source(store, row, decision=None, *, review_cutoff=0, verify_original=False):
     """Check stored source facts against the committed body or its exported row."""
     if row['channel'] == 'Test' and not store.simulation:
@@ -204,10 +239,7 @@ def checked_source(store, row, decision=None, *, review_cutoff=0, verify_origina
     rights = store.objects.read(row['rights_location'])
     boundary = check_evidence(row, rights, decision)
     if verify_original:
-        original = store.objects.read(row['raw_location'])
-        if len(original) != row['expected_bytes'] or sha256(original).hexdigest() != boundary['raw_sha256']:
-            raise ValueError('Retained original differs from reviewed material')
-        del original
+        verify_original_input(store, row, boundary)
     note = decode(row.get('processing_note') or '{}')
     if not isinstance(note, dict) or not isinstance(note.get('assembly'), dict):
         raise ValueError('Missing processing evidence')
@@ -227,12 +259,27 @@ def checked_source(store, row, decision=None, *, review_cutoff=0, verify_origina
           or ('created_at' in boundary and note['public_date'] is not None
               and _day(boundary['created_at']) != note['public_date'])):
         raise ValueError('PR dates differ from retained source evidence')
-    data = store.objects.read(row['text_location'])
-    if (row['text_location'] != text_key(row['text_sha256']) or len(data) != row['text_bytes']
-            or data.count(b'\n') != row['line_breaks'] or sha256(data).digest() != row['text_sha256']):
-        raise ValueError('Stored body differs from the recorded final text')
+    from .objects import supports_file_io
+    if row['kind'] == 'repo' and supports_file_io(store.objects, 'materialize_file'):
+        digest, size, breaks = sha256(), 0, 0
+        with store.objects.materialize_file(row['text_location']) as path:
+            with path.open('rb') as stream:
+                while block := stream.read(1 << 20):
+                    digest.update(block)
+                    size += len(block)
+                    breaks += block.count(b'\n')
+            if (row['text_location'] != text_key(row['text_sha256']) or size != row['text_bytes']
+                    or breaks != row['line_breaks'] or digest.digest() != row['text_sha256']):
+                raise ValueError('Stored body differs from the recorded final text')
+            with path.open(encoding='utf-8', newline='') as stream:
+                text = stream.read()
+    else:
+        data = store.objects.read(row['text_location'])
+        if (row['text_location'] != text_key(row['text_sha256']) or len(data) != row['text_bytes']
+                or data.count(b'\n') != row['line_breaks'] or sha256(data).digest() != row['text_sha256']):
+            raise ValueError('Stored body differs from the recorded final text')
+        text = data.decode('utf-8')
     verify_proof(store, row)
-    text = data.decode('utf-8')
     return CheckedSource(rights, binding(row), text, note, boundary, review_cutoff)
 
 
@@ -278,6 +325,15 @@ def _refresh_selection_source(store, row):
             store.elect_source_origin(row['source_id'])
 
 
+def reference_collection_issues(row, checked, *, record=None):
+    """Recompute the active export target's limits from the finished body."""
+    from .reference import checks, collection_issues
+    gate = checks()
+    if gate is None or row['kind'] not in ('repo', 'pr'):
+        return []
+    return collection_issues(record if record is not None else sample(row, checked.text), gate)
+
+
 def finalize_text(store, text_id):
     """Select one fully deduplicated pending text. Never reads raw/ or runs ScanCode."""
     rows = store.query('SELECT * FROM data_text WHERE text_id=%s', (text_id,))
@@ -299,10 +355,37 @@ def finalize_text(store, text_id):
         return dict(text_id=text_id, status='blocked', reasons=['machine_proof_missing'])
     try:
         checked = checked_source(store, row, None)
-        validate_sample(sample(row, checked.text))
+        record = sample(row, checked.text)
+        validate_sample(record)
     except (ValueError, OSError) as exc:
         return dict(text_id=text_id, status='blocked', error=type(exc).__name__,
                     reasons=[getattr(exc, 'reason_code', 'source_validation_failed')])
+    compatibility = reference_collection_issues(row, checked, record=record)
+    if compatibility:
+        def defer():
+            with transaction(store):
+                try:
+                    sealed_batch = _lock_selection_source(store, row)
+                except QualityHoldError as exc:
+                    return dict(text_id=text_id, status='blocked', reasons=[exc.reason_code])
+                if sealed_batch:
+                    return dict(text_id=text_id, status='blocked', reasons=['repository_group_sealed'])
+                current = store.query('SELECT * FROM data_text WHERE text_id=%s FOR UPDATE', (text_id,))[0]
+                if (current['content_status'] != 'pending_dedup' or current['winner_item_id'] != winner):
+                    return dict(text_id=text_id, status='ineligible')
+                note = dict(decode(row.get('processing_note') or '{}'))
+                summary = dict(note.get('machine_screen_summary') or {})
+                summary.update(quality_passed=True, reference_delivery_issues=compatibility)
+                note['machine_screen_summary'] = summary
+                store.execute("UPDATE data_text SET content_status='held',sig_blob=NULL WHERE text_id=%s", (text_id,))
+                store.execute("UPDATE data_candidate SET status='needs_review',reason_code='reference_delivery_incompatible',"
+                              "reason='Quality passed; reference export deferred',processing_note=%s WHERE item_id=%s",
+                              (json.dumps(note, ensure_ascii=False), winner))
+                _refresh_selection_source(store, row)
+            store.event(winner, 'reference_collection', 'deferred', json.dumps(compatibility, ensure_ascii=False))
+            return dict(text_id=text_id, item_id=winner, status='needs_review',
+                        reasons=[issue['reason_code'] for issue in compatibility])
+        return _with_deadlock_retry(defer)
     def select():
         with transaction(store):
             try:
@@ -340,7 +423,12 @@ def record_quality(store, item_id, decision, reviewer, basis, counter=None, *, r
         raise ValueError('Synthetic tests cannot enter real quality selection')
     if decision == 'passed':
         try:
-            checked_source(store, row, None)
+            checked = checked_source(store, row, None)
+            if reference_collection_issues(row, checked):
+                raise QualityHoldError('Quality passed; active reference export requires compatibility review',
+                                       reason_code='reference_delivery_incompatible')
+        except QualityHoldError:
+            raise
         except (ValueError, OSError) as exc:
             raise QualityHoldError(str(exc)) from exc
         with transaction(store):

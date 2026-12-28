@@ -476,7 +476,7 @@ class GitHubTests(unittest.TestCase):
             opener.return_value.open.assert_called_once()
 
     def test_slim_first_pages_use_existing_nested_budget_and_keep_unknowns(self):
-        unknown = gh._pull_fields(gh.first_pages([{}])[0], slim=True)
+        unknown = gh._pull_fields(gh.first_pages([{}], slim=True)[0], slim=True)
         self.assertIn('reviewThreads(first:6)', unknown)
         self.assertIn('closingIssuesReferences(first:1)', unknown)
         self.assertIn('comments(first:10)', unknown)
@@ -484,13 +484,13 @@ class GitHubTests(unittest.TestCase):
         self.assertIn('comments(first:32)', unknown)
         hints = dict(boundary_note=json.dumps(dict(pull_counts=dict(
             commits=1, reviewThreads=0, closingIssuesReferences=0, review_comments=99))))
-        empty = gh._pull_fields(gh.first_pages([hints])[0], slim=True)
+        empty = gh._pull_fields(gh.first_pages([hints], slim=True)[0], slim=True)
         self.assertIn('reviewThreads(first:1){' + gh.PAGE + ' nodes{id}}', empty)
         self.assertIn('closingIssuesReferences(first:1)', empty)
         self.assertNotIn('timelineItems', empty)
         # REST review-comment counts provide no thread boundary evidence.
         rest_only = dict(boundary_note=json.dumps(dict(pull_counts=dict(review_comments=0))))
-        self.assertEqual(gh._pull_fields(gh.first_pages([rest_only])[0], slim=True), unknown)
+        self.assertEqual(gh._pull_fields(gh.first_pages([rest_only], slim=True)[0], slim=True), unknown)
 
     def test_slim_missing_inventory_children_and_later_pages_match_full_material(self):
         commit = dict(commit=dict(oid='b'*40, message='Change'))
@@ -541,15 +541,14 @@ class GitHubTests(unittest.TestCase):
         replies = [dict(node=dict(id='P', headRefOid='b'*40, changedFiles=2,
                                  commits=page(first, total=2, cursor='commits'),
                                  files=page(one, total=2, cursor='files'))),
-                   dict(node=dict(id='P', commits=page(last, total=2))),
-                   dict(node=dict(id='P', files=page(two, total=2)))]
+                   dict(node=dict(id='P', commits=page(last, total=2), files=page(two, total=2)))]
         counts = {}
         with patch.object(gh, 'graphql', side_effect=replies) as api:
             self.assertEqual(gh.pull_material(slim, counts, slim=True), expected)
-        self.assertEqual(api.call_count, 3)
-        self.assertIn('commits(first:100)', api.call_args_list[0].args[0])
-        self.assertIn('files(first:100)', api.call_args_list[0].args[0])
-        self.assertEqual([c.kwargs.get('after') for c in api.call_args_list], [None, 'commits', 'files'])
+        self.assertEqual(api.call_count, 2)
+        self.assertIn('commits(first:100,after:$commitsAfter)', api.call_args_list[0].args[0])
+        self.assertIn('files(first:100,after:$filesAfter)', api.call_args_list[0].args[0])
+        self.assertEqual(api.call_args_list[1].kwargs, dict(id='P', commitsAfter='commits', filesAfter='files'))
         self.assertEqual((counts['commits'], counts['files']), (2, 2))
 
     def test_slim_combined_fallback_rejects_changed_identity_boundary_or_incomplete_pages(self):
@@ -903,6 +902,7 @@ class GitHubTests(unittest.TestCase):
             with patch.dict(os.environ, DATACOLLECT_MODE=mode, DATACOLLECT_DB_NAME='same',
                             DATACOLLECT_DB_SOCKET=socket, DATACOLLECT_DB_HOST=host, DATACOLLECT_DB_PORT=port), \
                     patch.object(discover_github, 'Store', return_value=db) as store, \
+                    patch.object(discover_github, 'check_graphql'), \
                     patch.object(gh, 'graphql', return_value=dict(repository=repo())):
                 self.assertEqual(discover_github.main(args), 0)
                 with patch.dict(os.environ, changed), patch('sys.stderr'), self.assertRaises(SystemExit):

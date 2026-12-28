@@ -1,4 +1,4 @@
-"""Relative object keys shared by dev files and the configured OSS prefix."""
+"""Relative object keys shared by local files and the configured OSS prefix."""
 from contextlib import contextmanager
 from base64 import b64encode
 import gzip
@@ -6,6 +6,7 @@ from hashlib import md5, file_digest
 import json
 from pathlib import Path
 import os
+import shutil
 import tempfile
 
 try:
@@ -18,6 +19,15 @@ COMPRESS_PREFIXES = ('raw/', 'rights/', 'text/', 'pairs/', 'proof/')
 COMPRESS_MIN_BYTES = 256
 ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 GZIP_MAGIC = b'\x1f\x8b'
+STREAM_BYTES = 1024 * 1024
+
+
+def production_storage():
+    """Choose prod storage explicitly; an OSS error must never select local files."""
+    value = os.getenv('DATACOLLECT_OBJECT_STORAGE', 'oss')
+    if value not in ('local', 'oss'):
+        raise ValueError('DATACOLLECT_OBJECT_STORAGE must be local or oss')
+    return value
 
 
 def _maybe_compress(key, data):
@@ -46,6 +56,39 @@ def content_md5(data):
     return b64encode(md5(data, usedforsecurity=False).digest()).decode('ascii')
 
 
+def _same_files(left, right):
+    """Compare decoded object bytes without keeping a complete object in RAM."""
+    with Path(left).open('rb') as a, Path(right).open('rb') as b:
+        while True:
+            first, second = a.read(STREAM_BYTES), b.read(STREAM_BYTES)
+            if first != second:
+                return False
+            if not first:
+                return True
+
+
+def _copy_file(source, target):
+    with Path(source).open('rb') as incoming, Path(target).open('wb') as outgoing:
+        shutil.copyfileobj(incoming, outgoing, STREAM_BYTES)
+        outgoing.flush()
+        os.fsync(outgoing.fileno())
+
+
+def _compressed_file(key, source, target):
+    """Apply the existing prefix/size/benefit policy with streaming codecs."""
+    if (os.getenv('DATACOLLECT_COMPRESS_OBJECTS', '1') == '0'
+            or not key.startswith(COMPRESS_PREFIXES)
+            or source.stat().st_size < COMPRESS_MIN_BYTES):
+        return source
+    packed = _zstd.open(target, 'wb') if _zstd is not None else gzip.open(target, 'wb', compresslevel=6)
+    with source.open('rb') as incoming, packed as outgoing:
+        shutil.copyfileobj(incoming, outgoing, STREAM_BYTES)
+    # The compressor's footer is complete before publication/readback.
+    with target.open('rb') as stream:
+        os.fsync(stream.fileno())
+    return target if target.stat().st_size < source.stat().st_size else source
+
+
 def text_key(digest):
     name = digest.hex()
     return f'text/{name[:2]}/{name}.txt'
@@ -68,6 +111,15 @@ def checked(key):
     return key
 
 
+def supports_file_io(objects, method):
+    """Detect streaming methods without tripping over dynamic unittest.mock attributes."""
+    if isinstance(objects, Objects):
+        return True
+    if type(objects).__module__ == 'unittest.mock':
+        return method in getattr(objects, '__dict__', ())
+    return callable(getattr(objects, method, None))
+
+
 class Objects:
     def __init__(self, root, bucket=None, prefix=''):
         self.root, self.bucket = Path(root), bucket
@@ -79,11 +131,18 @@ class Objects:
             return cls(work)
         if mode != 'prod':
             raise ValueError('DATACOLLECT_MODE must be dev or prod')
-        import oss2
-        from oss2.credentials import EnvironmentVariableCredentialsProvider
+        if production_storage() == 'local':
+            return cls(Path(work) / 'objects')
+        return cls.configured_oss(work)
+
+    @classmethod
+    def configured_oss(cls, work):
+        """Open OSS independently of prod's current local-retention setting."""
         endpoint, bucket, prefix = (os.getenv('DATACOLLECT_OSS_' + k) for k in ('ENDPOINT', 'BUCKET', 'PREFIX'))
         if not all((endpoint, bucket, prefix)):
             raise ValueError('prod requires OSS endpoint, bucket and prefix')
+        import oss2
+        from oss2.credentials import EnvironmentVariableCredentialsProvider
         credentials = EnvironmentVariableCredentialsProvider()
         credentials.get_credentials()
         return cls(work, oss2.Bucket(oss2.ProviderAuth(credentials), endpoint, bucket), prefix)
@@ -146,6 +205,78 @@ class Objects:
         if self.read(key) != data:
             raise ValueError(f'Object readback differs: {key}')
         return key
+
+    def put_file(self, key, source):
+        """Store complete file content with bounded memory and immutable keys."""
+        checked(key)
+        source = Path(source)
+        target = self.root / key
+        # Local staging shares the destination filesystem for atomic no-replace
+        # hard links. The stable plain copy is also the readback authority.
+        staging_root = target.parent if self.bucket is None else self.root
+        staging_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=staging_root, prefix='.writing-') as tmp:
+            plain, compressed = Path(tmp) / 'plain', Path(tmp) / 'compressed'
+            _copy_file(source, plain)
+            stored = _compressed_file(key, plain, compressed)
+            if self.bucket is None:
+                try:
+                    os.link(stored, target)
+                except FileExistsError:
+                    pass
+            else:
+                try:
+                    self._upload_file(key, stored, {'x-oss-forbid-overwrite': 'true'})
+                    return key
+                except Exception as exc:
+                    if getattr(exc, 'status', None) != 409:
+                        raise OSError(f'OSS write failed for {key}') from exc
+            with self.materialize_file(key) as existing:
+                if not _same_files(existing, plain):
+                    raise ValueError(f'Object readback differs: {key}')
+        return key
+
+    def put_text(self, key, text):
+        """Encode a whole logical text object in bounded UTF-8 chunks."""
+        checked(key)
+        if not isinstance(text, str):
+            raise TypeError('Expected text as str')
+        self.root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.root, prefix='.encoding-') as tmp:
+            source = Path(tmp) / 'text'
+            with source.open('wb') as stream:
+                # Slicing by Unicode code points preserves all UTF-8 sequences.
+                for start in range(0, len(text), STREAM_BYTES // 4):
+                    stream.write(text[start:start + STREAM_BYTES // 4].encode('utf-8'))
+            return self.put_file(key, source)
+
+    @contextmanager
+    def materialize_file(self, key):
+        """Yield a temporary decoded file for plain, gzip, and zstd objects."""
+        checked(key)
+        self.root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.root, prefix='.reading-') as tmp:
+            packed, decoded = Path(tmp) / 'stored', Path(tmp) / 'decoded'
+            if self.bucket is None:
+                packed = self.root / key
+            else:
+                try:
+                    self.bucket.get_object_to_file(self.prefix + key, str(packed))
+                except Exception as exc:
+                    raise OSError(f'OSS read failed for {key}') from exc
+            with packed.open('rb') as stream:
+                magic = stream.read(len(ZSTD_MAGIC))
+            if key.startswith(COMPRESS_PREFIXES) and magic.startswith(ZSTD_MAGIC):
+                if _zstd is None:
+                    raise RuntimeError('zstd-compressed object requires Python compression.zstd')
+                with _zstd.open(packed, 'rb') as incoming, decoded.open('wb') as outgoing:
+                    shutil.copyfileobj(incoming, outgoing, STREAM_BYTES)
+            elif key.startswith(COMPRESS_PREFIXES) and magic.startswith(GZIP_MAGIC):
+                with gzip.open(packed, 'rb') as incoming, decoded.open('wb') as outgoing:
+                    shutil.copyfileobj(incoming, outgoing, STREAM_BYTES)
+            else:
+                _copy_file(packed, decoded)
+            yield decoded
 
     @contextmanager
     def local(self, key):

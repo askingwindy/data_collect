@@ -155,7 +155,7 @@ class FiveTableFlowTests(unittest.TestCase):
         rows = project_yield(self.db, 'pr')
         self.assertEqual(len(rows), 1)
         cols = ['project', 'kind', 'scope', 'stars', 'star_band', 'registered', 'finished', 'failed',
-                'estimate_deferred', 'fetch_deferred',
+                'estimate_deferred', 'fetch_deferred', 'process_deferred',
                 'pending_review', 'reached_min', 'reached_min_pct', 'machine_selected',
                 'internal_verified', 'internal_verified_pct', *PROJECT_TRAFFIC, *EFFICIENCY,
                 'traffic_note', 'machine_passed', 'status_counts',

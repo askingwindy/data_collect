@@ -1,5 +1,6 @@
 """InnoDB task store for a single physical environment (five-table layout)."""
 import json
+import errno
 import heapq
 import os
 import sys
@@ -101,6 +102,34 @@ def _note_object(value):
         except (ValueError, TypeError):
             return {}
     return value if isinstance(value, dict) else {}
+
+
+def _inventory_rejection(row, *, allow_cutoff=False):
+    """Accept cached-body negatives only with matching current inventory facts."""
+    rejection = _note_object(row.get('_refill_rejection'))
+    reason = rejection.get('reason_code')
+    if reason in ('over_limit', 'trivial_pr_change') or (allow_cutoff and reason == 'merged_after_cutoff'):
+        return rejection
+    if reason != 'token_short' or rejection.get('stage') != 'inventory' or rejection.get('evidence') != 'cached_pr_body':
+        return {}
+    head = rejection.get('head_sha')
+    if (not isinstance(head, str) or len(head) != 40 or any(c not in '0123456789abcdef' for c in head.lower())
+            or head != row.get('_head_sha') or not isinstance(rejection.get('repository_id'), str)
+            or not rejection['repository_id']
+            or rejection['repository_id'] != row.get('_repository_id')
+            or type(rejection.get('commit_count')) is not int or rejection['commit_count'] != 1):
+        return {}
+    discussion = _note_object(rejection.get('discussion_counts'))
+    counts = _note_object(row.get('_pull_counts'))
+    if (counts.get('source') != 'graphql' or type(counts.get('commits')) is not int or counts['commits'] != 1
+            or any(type(discussion.get(key)) is not int or discussion[key] != 0
+                   or type(counts.get(key)) is not int or counts[key] != 0
+                   for key in ('comments', 'reviews', 'reviewThreads', 'closingIssuesReferences'))):
+        return {}
+    actual = rejection.get('body_bytes')
+    if type(actual) is int and 0 <= actual < 32000:
+        return rejection
+    return {}
 
 
 def _post_paths(row):
@@ -265,6 +294,7 @@ class Store:
                 'origin_root_sha': "CHAR(40) CHARACTER SET ascii COLLATE ascii_bin GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.source_identity.root_commit_sha'))='STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.source_identity.root_commit_sha')) ELSE NULL END) STORED",
                 'repo_star_sort': "BIGINT GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.stars')) IN ('INTEGER','UNSIGNED INTEGER') THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.stars')) AS SIGNED) ELSE -1 END) STORED",
                 'repo_star_band': "TINYINT GENERATED ALWAYS AS (CASE WHEN repo_star_sort>=100000 THEN 0 WHEN repo_star_sort>=50000 THEN 1 WHEN repo_star_sort>=10000 THEN 2 WHEN repo_star_sort>=1000 THEN 3 WHEN repo_star_sort>=0 THEN 4 ELSE 5 END) STORED",
+                'repo_pr_sort': "BIGINT GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.merged_prs')) IN ('INTEGER','UNSIGNED INTEGER') AND JSON_EXTRACT(repo_meta,'$.merged_prs')>=0 AND JSON_EXTRACT(repo_meta,'$.merged_prs')<=9223372036854775807 THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS SIGNED) ELSE -1 END) STORED",
                 'repo_pr_band': "TINYINT GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.merged_prs')) NOT IN ('INTEGER','UNSIGNED INTEGER') OR JSON_EXTRACT(repo_meta,'$.merged_prs') IS NULL THEN 5 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>20000 THEN 0 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>10000 THEN 1 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>5000 THEN 2 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>1000 THEN 3 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>0 THEN 4 ELSE 6 END) STORED",
                 'pr_reprobe_at': "DECIMAL(20,6) GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.pr_schedule.retry_at')) IN ('INTEGER','UNSIGNED INTEGER','DOUBLE','DECIMAL') AND JSON_EXTRACT(repo_meta,'$.pr_schedule.retry_at')>0 AND JSON_EXTRACT(repo_meta,'$.pr_schedule.retry_at')<253402300800 THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.pr_schedule.retry_at')) AS DECIMAL(20,6)) ELSE 0 END) STORED",
                 'pr_scheduled': 'TINYINT GENERATED ALWAYS AS (pr_queue_at IS NOT NULL) STORED',
@@ -277,9 +307,9 @@ class Store:
               'pr_queue': '(shard_id,pr_priority,pr_queue_at,source_id)',
               'repo_queue': '(shard_id,pr_priority,repo_queue_at,source_id)',
               'pr_refill': '(shard_id,pr_priority,pr_refill_at,source_id)',
-              'pr_star_queue': '(shard_id,pr_scheduled,pr_reprobe_at,repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority,pr_queue_at,source_id)',
-              'repo_star_queue': '(shard_id,repo_scheduled,repo_star_band,repo_pr_band,repo_star_sort DESC,repo_queue_at,source_id)',
-              'pr_star_refill': '(shard_id,refill_scheduled,pr_reprobe_at,repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority,pr_refill_at,source_id)'}),
+              'pr_star_queue': '(shard_id,pr_scheduled,pr_reprobe_at,repo_star_band,repo_pr_sort DESC,repo_star_sort DESC,pr_rotation,pr_priority,pr_queue_at,source_id)',
+              'repo_star_queue': '(shard_id,repo_scheduled,repo_star_band,repo_pr_sort DESC,repo_star_sort DESC,repo_queue_at,source_id)',
+              'pr_star_refill': '(shard_id,refill_scheduled,pr_reprobe_at,repo_star_band,repo_pr_sort DESC,repo_star_sort DESC,pr_rotation,pr_priority,pr_refill_at,source_id)'}),
             ('data_candidate', {'schedule_page': 'INT UNSIGNED NULL'}, {'source_page': '(source_id,schedule_page,item_id)', 'source_recent': '(source_id,kind,status,updated_at DESC,item_id DESC)',
                                     'source_lane': '(source_id,kind,status,next_run_at,item_id)'})):
             column_rows = self.query('SELECT COLUMN_NAME,COLUMN_TYPE FROM information_schema.COLUMNS '
@@ -289,10 +319,12 @@ class Store:
             if table == 'data_source_registry' and any(r['COLUMN_NAME'] == 'pr_rotation' and
                     r['COLUMN_TYPE'].lower() != 'bigint unsigned' for r in column_rows):
                 alterations.append('MODIFY COLUMN pr_rotation BIGINT UNSIGNED NOT NULL DEFAULT 0')
-            existing = {}
-            for row in self.query('SELECT INDEX_NAME,COLUMN_NAME,COLLATION FROM information_schema.STATISTICS '
+            existing, invisible = {}, set()
+            for row in self.query('SELECT INDEX_NAME,COLUMN_NAME,COLLATION,IS_VISIBLE FROM information_schema.STATISTICS '
                 'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s ORDER BY INDEX_NAME,SEQ_IN_INDEX', (table,)):
                 existing.setdefault(row['INDEX_NAME'], []).append((row['COLUMN_NAME'], row.get('COLLATION', 'A')))
+                if row.get('IS_VISIBLE', 'YES') != 'YES':
+                    invisible.add(row['INDEX_NAME'])
             alterations.extend(f'ADD COLUMN {name} {definition}'
                               for name, definition in columns.items() if name not in present)
             for name, definition in indexes.items():
@@ -302,6 +334,8 @@ class Store:
                     if name in existing:
                         alterations.append(f'DROP INDEX {name}')
                     alterations.append(f'ADD INDEX {name} {definition}')
+                elif name in invisible:
+                    alterations.append(f'ALTER INDEX {name} VISIBLE')
             if alterations:
                 statements.append(f'ALTER TABLE {table} ' + ', '.join(alterations))
         return statements
@@ -417,17 +451,22 @@ class Store:
             self._recover_source_schedule()
 
     def schema_report(self):
-        """Read the actual table inventory needed by the five-table acceptance gate."""
+        """Read table inventory, identity collation and the existing scheduling contract."""
         rows = self.query(
             "SELECT TABLE_NAME,TABLE_TYPE,ENGINE FROM information_schema.TABLES "
             "WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME")
         fks = self.query(
             "SELECT COUNT(*) AS n FROM information_schema.TABLE_CONSTRAINTS "
             "WHERE TABLE_SCHEMA=DATABASE() AND CONSTRAINT_TYPE='FOREIGN KEY'")
+        identity = self.query(
+            "SELECT COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
+            "AND TABLE_NAME='data_source_registry' AND COLUMN_NAME='github_repo_id'")
         return dict(tables=[r['TABLE_NAME'] for r in rows if r['TABLE_TYPE'] == 'BASE TABLE'],
                     engines={r['TABLE_NAME']: r['ENGINE'] for r in rows if r['TABLE_TYPE'] == 'BASE TABLE'},
                     views=[r['TABLE_NAME'] for r in rows if r['TABLE_TYPE'] != 'BASE TABLE'],
-                    foreign_keys=int(fks[0]['n']))
+                    foreign_keys=int(fks[0]['n']),
+                    github_repo_id_collation=identity[0]['COLLATION_NAME'] if identity else None,
+                    scheduling_ready=not self._queue_ddl())
 
     def set_metadata(self, item_id, *, public_date=None, author=None, vuln_related=None, reviewer, basis):
         """Record explicitly verified optional facts; never change assigned metadata."""
@@ -969,8 +1008,8 @@ class Store:
                             evidence['canonical_project'] = row['project']
                         if evidence:
                             note = json.dumps(evidence)
-                    rejection = _note_object(row.get('_refill_rejection'))
-                    rejected = kind == b'pr' and rejection.get('reason_code') in ('over_limit', 'trivial_pr_change', 'merged_after_cutoff')
+                    rejection = _inventory_rejection(row, allow_cutoff=True)
+                    rejected = kind == b'pr' and bool(rejection)
                     if rejected:
                         evidence = _note_object(note)
                         evidence['inventory_rejection'] = rejection
@@ -1447,8 +1486,8 @@ class Store:
                 if evidence.get('repository_id') != source.get('github_repo_id'):
                     raise RefillUnavailable('Repository rename requires matching verified identity')
                 note['canonical_project'] = row['project']
-            rejection = _note_object(row.get('_refill_rejection'))
-            rejected = pristine and rejection.get('reason_code') in ('over_limit', 'trivial_pr_change')
+            rejection = _inventory_rejection(row)
+            rejected = pristine and bool(rejection)
             if rejected:
                 note['inventory_rejection'] = rejection
             if note != _note_object(old.get('boundary_note')) or old['url'] != row['url']:
@@ -1508,7 +1547,7 @@ class Store:
                  'pr_refill': 'refill_scheduled'}[lane]
         index = {'pr_queue': 'pr_star_queue', 'repo_queue': 'repo_star_queue',
                  'pr_refill': 'pr_star_refill'}[lane]
-        columns = [('repo_star_band', '>'), ('repo_pr_band', '>'), ('repo_star_sort', '<')]
+        columns = [('repo_star_band', '>'), ('repo_pr_sort', '<'), ('repo_star_sort', '<')]
         if kind != 'repo' and lane != 'repo_queue':
             columns += [('pr_rotation', '>'), ('pr_priority', '>')]
         columns += [(due, '>'), ('source_id', '>')]
@@ -1536,7 +1575,7 @@ class Store:
                     args.append(kind)
             ordering = ','.join(column + (' DESC' if direction == '<' else '') for column, direction in columns)
             try:
-                rows = self.query('SELECT source_id,repo_star_sort,repo_star_band,repo_pr_band,pr_priority,pr_rotation,' + due +
+                rows = self.query('SELECT source_id,repo_star_sort,repo_star_band,repo_pr_sort,pr_priority,pr_rotation,' + due +
                     ' AS schedule_at FROM data_source_registry FORCE INDEX (' + index + ') '
                     'WHERE shard_id=%s AND ' + ready + '=1 AND ' + due + '<=NOW(6)' + bounds + matching+
                     ' ORDER BY ' + ordering + ' LIMIT 32', tuple(args))
@@ -1555,7 +1594,7 @@ class Store:
                 return
 
     def _ranked_sources(self, kind, *, include_empty=False, local_only=False):
-        """Rank Star and PR-volume bands before exact Stars and page feedback."""
+        """Rank Star bands, exact merged-PR counts and Stars before page feedback."""
         self._source_rank_turn = getattr(self, '_source_rank_turn', self.worker_index) + 1
         lanes = (['repo_queue', 'pr_queue'] + (['pr_refill'] if include_empty else [])) if kind is None else (['pr_queue', 'pr_refill'] if include_empty else ['repo_queue' if kind == 'repo' else 'pr_queue'])
         streams = [self._schedule_stream(lane, kind=kind, local_only=local_only, reprobe=reprobe)
@@ -1563,7 +1602,7 @@ class Store:
         seen = set()
         def order(row):
             ties = () if kind == 'repo' else ((0, 0) if row['lane'] == 'repo_queue' else (row['pr_rotation'], row['pr_priority']))
-            return (row['repo_star_band'], row['repo_pr_band'], -row['repo_star_sort'], *ties, row['schedule_at'], row['source_id'])
+            return (row['repo_star_band'], -row['repo_pr_sort'], -row['repo_star_sort'], *ties, row['schedule_at'], row['source_id'])
         for row in heapq.merge(*streams, key=order):
             if row['source_id'] not in seen:
                 seen.add(row['source_id'])
@@ -2086,8 +2125,13 @@ class Store:
         from .git_material import repo_disk_kb_limit, repo_fetch_byte_limit
         from .resources import byte_budget
         policy = repo_disk_kb_limit(), repo_fetch_byte_limit(), byte_budget()
-        policy_scope = (self.shard_id, *policy)
         targeted = ids is not None or source_ids is not None
+        explicit_ids = ids is not None
+        # A code-default change is not authorization to resume historical IDs.
+        estimate_enabled = explicit_ids or 'DATACOLLECT_REPO_MAX_DISK_KB' in os.environ
+        fetch_enabled = explicit_ids or 'DATACOLLECT_REPO_FETCH_MAX_BYTES' in os.environ
+        process_enabled = explicit_ids or 'DATACOLLECT_PROCESS_MAX_BYTES' in os.environ
+        policy_scope = (self.shard_id, *policy, estimate_enabled, fetch_enabled, process_enabled)
         if not targeted and getattr(self, '_repo_cost_policy', None) == policy_scope:
             return
         if targeted and not (ids or source_ids):
@@ -2096,17 +2140,20 @@ class Store:
         previous = "JSON_EXTRACT(c.processing_note,'$.repo_cost.limit')"
         # A fresh process with the same policy must not lock every deferred
         # source. Filter potentially recoverable rows before taking any locks.
-        eligibility_sql = ("(c.raw_location IS NOT NULL OR c.rights_location IS NOT NULL OR "
-            "(c.reason_code='repo_estimate_deferred' AND (%s=0 OR "
+        cost_kind = "JSON_UNQUOTE(JSON_EXTRACT(c.processing_note,'$.repo_cost.kind'))"
+        eligibility_sql = ("((c.reason_code<>'repo_process_deferred' AND "
+            "(c.raw_location IS NOT NULL OR c.rights_location IS NOT NULL)) OR "
+            "(%s=1 AND c.reason_code='repo_estimate_deferred' AND (%s=0 OR "
             f"JSON_TYPE({estimate}) NOT IN ('INTEGER','UNSIGNED INTEGER') OR {estimate} IS NULL OR "
             f"CAST(JSON_UNQUOTE({estimate}) AS UNSIGNED)<=%s)) OR "
             "(c.reason_code='repo_cost_deferred' AND "
-            f"JSON_TYPE({previous}) IN ('INTEGER','UNSIGNED INTEGER') AND "
-            f"CAST(JSON_UNQUOTE({previous}) AS UNSIGNED)<CASE WHEN "
-            "JSON_UNQUOTE(JSON_EXTRACT(c.processing_note,'$.repo_cost.kind'))='codeload_bytes' "
-            "THEN LEAST(%s,134217728) WHEN "
-            "JSON_UNQUOTE(JSON_EXTRACT(c.processing_note,'$.repo_cost.kind'))='extracted_bytes' "
-            "THEN LEAST(%s,536870912) ELSE %s END))")
+            f"JSON_TYPE({previous}) IN ('INTEGER','UNSIGNED INTEGER') AND ("
+            f"(%s=1 AND ({cost_kind} IS NULL OR {cost_kind} IN ('fetch_bytes','codeload_bytes')) AND "
+            f"(%s=0 OR CAST(JSON_UNQUOTE({previous}) AS UNSIGNED)<%s)) OR "
+            f"(%s=1 AND {cost_kind}='extracted_bytes'))) OR "
+            "(c.reason_code='repo_process_deferred' AND (%s=1 OR "
+            f"(%s=1 AND JSON_TYPE({previous}) IN ('INTEGER','UNSIGNED INTEGER') AND "
+            f"CAST(JSON_UNQUOTE({previous}) AS UNSIGNED)<%s))))")
         # JSON fact updates may run inside their caller's transaction. Reuse
         # that transaction so its rollback also rolls back candidate recovery.
         owns_transaction = not bool(self.conn.server_status & 1)
@@ -2126,7 +2173,8 @@ class Store:
                 (' AND c.source_id IN %s' if source_ids is not None else '') +
                 (' AND (c.next_run_at>%s OR (c.next_run_at=%s AND c.item_id>%s))' if cursor else '') +
                 ' ORDER BY c.next_run_at,c.item_id LIMIT 256',
-                (policy[0], policy[0], policy[1], policy[2], policy[1],
+                (int(estimate_enabled), policy[0], policy[0], int(fetch_enabled), policy[1], policy[1],
+                 int(explicit_ids), int(explicit_ids), int(process_enabled), policy[2],
                  *((self.shard_id,) if not targeted else ()), *((tuple(ids),) if ids is not None else ()),
                  *((tuple(source_ids),) if source_ids is not None else ()), *(cursor or ())))
             if not hints:
@@ -2157,11 +2205,17 @@ class Store:
                         facts = _note_object(_note_object(row.get('processing_note')).get('repo_cost'))
                         known_large = (policy[0] and type(estimate) is int and estimate > policy[0])
                         actual_limit = facts.get('limit')
-                        limit = (min(policy[2], 512 * 1024 * 1024) if facts.get('kind') == 'extracted_bytes' else
-                                 min(policy[1], 128 * 1024 * 1024) if facts.get('kind') == 'codeload_bytes' else policy[1])
-                        can_restore = (not known_large if row['reason_code'] == 'repo_estimate_deferred' else
-                                       type(actual_limit) is int and limit > actual_limit)
-                        if row.get('raw_location') or row.get('rights_location') or can_restore:
+                        if row['reason_code'] == 'repo_process_deferred':
+                            can_restore = (explicit_ids or (process_enabled and type(actual_limit) is int
+                                                       and policy[2] > actual_limit))
+                        elif row['reason_code'] == 'repo_estimate_deferred':
+                            can_restore = estimate_enabled and not known_large
+                        else:
+                            can_restore = (explicit_ids if facts.get('kind') == 'extracted_bytes' else
+                                           fetch_enabled and type(actual_limit) is int and
+                                           (policy[1] == 0 or policy[1] > actual_limit))
+                        retained = bool(row.get('raw_location') or row.get('rights_location'))
+                        if can_restore or (retained and row['reason_code'] != 'repo_process_deferred'):
                             restored.append(row['item_id'])
                     if restored:
                         self.execute("UPDATE data_candidate SET status='queued',next_run_at=NOW(6) "
@@ -2188,19 +2242,20 @@ class Store:
             raise ValueError('Cost deferral requires a reason and positive retry_after')
         from .git_material import repo_fetch_byte_limit, repo_disk_kb_limit
         from .resources import byte_budget
-        if budget_kind not in ('estimate', 'fetch_bytes', 'codeload_bytes', 'extracted_bytes'):
+        if budget_kind not in ('estimate', 'fetch_bytes', 'codeload_bytes', 'extracted_bytes', 'process_resources'):
             raise ValueError('Unknown Repo cost budget')
         budget_limit = budget_limit if budget_limit is not None else (
             repo_disk_kb_limit() if budget_kind == 'estimate' else
-            min(byte_budget(), 512 * 1024 * 1024) if budget_kind == 'extracted_bytes' else
-            min(repo_fetch_byte_limit(), 128 * 1024 * 1024) if budget_kind == 'codeload_bytes' else
+            byte_budget() if budget_kind == 'process_resources' else
+            0 if budget_kind == 'extracted_bytes' else
             repo_fetch_byte_limit())
         self.conn.begin()
         try:
             self.query('SELECT source_id FROM data_source_registry WHERE source_id=%s FOR UPDATE',
                        (row['source_id'],))
             self._owned(row)
-            code = 'repo_estimate_deferred' if budget_kind == 'estimate' else 'repo_cost_deferred'
+            code = ('repo_estimate_deferred' if budget_kind == 'estimate' else
+                    'repo_process_deferred' if budget_kind == 'process_resources' else 'repo_cost_deferred')
             facts = json.dumps(dict(kind=budget_kind, limit=budget_limit))
             self.execute("UPDATE data_candidate SET status='cost_deferred',worker=NULL,lease_until=NULL,"
                          "reason_code=%s,reason=%s,processing_note=JSON_SET("
@@ -2317,7 +2372,11 @@ class Store:
         error = sys.exc_info()[1]
         if error is not None:
             from .git_material import RepoCostDeferred
-            usage.setdefault('status', 'deferred' if isinstance(error, RepoCostDeferred) else
+            from .resources import ResourceLimitError
+            resource_failure = row.get('kind') == 'repo' and (
+                isinstance(error, (ResourceLimitError, MemoryError)) or
+                isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT))
+            usage.setdefault('status', 'deferred' if isinstance(error, RepoCostDeferred) or resource_failure else
                              'interrupted' if isinstance(error, (KeyboardInterrupt, SystemExit)) else 'failed')
             usage.setdefault('error_type', type(error).__name__)
         record = dict(event_id=uuid.uuid4().hex, at=time.time(), item_id=row.get('item_id'), worker=row.get('worker'),
@@ -2426,7 +2485,11 @@ class Store:
 
     def _proof(self, plan, pre_review, item_id):
         """Upload content-addressed passed pre-screen proof BEFORE opening the DB transaction."""
-        if not pre_review or pre_review[1] != 'passed' or not isinstance(pre_review[2], dict):
+        if not pre_review or not isinstance(pre_review[2], dict):
+            return None
+        reference_hold = (pre_review[1] == 'needs_review' and pre_review[2].get('passed') is True
+                          and bool(pre_review[2].get('reference_delivery_issues')))
+        if pre_review[1] != 'passed' and not reference_hold:
             return None
         if pre_review[2].get('passed') is not True:
             raise ValueError('Passed machine evidence must contain passed=true')
@@ -2440,6 +2503,9 @@ class Store:
     @staticmethod
     def _reason_code(status, reason, pre_review=None):
         if pre_review is not None and isinstance(pre_review[2], dict):
+            if (pre_review[1] == 'needs_review' and pre_review[2].get('passed') is True
+                    and pre_review[2].get('reference_delivery_issues')):
+                return 'reference_delivery_incompatible'
             reasons = pre_review[2].get('reasons') or []
             if reasons:
                 return str(reasons[0])[:64]
@@ -2458,7 +2524,7 @@ class Store:
             raise ValueError('Unknown item fields')
         # Upload passed proof outside the MySQL transaction so slow OSS I/O never holds row locks.
         proof_info = None
-        if plan and pre_review is not None and pre_review[1] == 'passed':
+        if plan and pre_review is not None:
             proof_info = self._proof(plan, pre_review, row['item_id'])
         self.conn.begin()
         try:

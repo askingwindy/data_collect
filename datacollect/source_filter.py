@@ -1,15 +1,16 @@
 """Shared per-path and per-text decisions for GitHub trees and PR diffs."""
 import ast
 import html
+import json
 import re
 from itertools import chain
 from pathlib import PurePosixPath
-from urllib.parse import parse_qsl, quote
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from . import reference
 from .cleaning import normalize_chars
 from .generated import generated_header
-from .text import EMAIL, context_scan, find_pii_candidates, home_paths, unexplained_replacement
+from .text import EMAIL, context_scan, find_pii_candidates, home_paths, unexplained_replacement, _decoded_view, _original_offset
 
 
 PR_FILE_LIMIT = 500_000
@@ -31,7 +32,7 @@ _EXTENSIONS = {
     'Racket': 'rkt rktl', 'Scheme': 'scm ss', 'Common Lisp': 'lisp lsp cl',
     'Emacs Lisp': 'el', 'Elm': 'elm', 'PureScript': 'purs', 'Gleam': 'gleam',
     'Move': 'move', 'Haxe': 'hx', 'VHDL': 'vhd vhdl', 'Verilog': 'sv svh vh',
-    'Tcl': 'tcl', 'AWK': 'awk', 'Fish': 'fish', 'Nix': 'nix', 'Dhall': 'dhall',
+    'Tcl': 'tcl', 'AWK': 'awk', 'Fish': 'fish', 'Vim Script': 'vim', 'Nix': 'nix', 'Dhall': 'dhall',
     'QML': 'qml', 'Pascal': 'pas pp', 'COBOL': 'cob cbl', 'Ballerina': 'bal',
     'Vue': 'vue', 'Svelte': 'svelte', 'XML': 'xml xsl', 'JSON': 'json jsonc',
     'YAML': 'yml yaml', 'TOML': 'toml', 'CMake': 'cmake', 'Makefile': 'mk',
@@ -46,7 +47,7 @@ _EXTENSIONS = {
 }
 SUFFIXES = {ext: lang for lang, exts in _EXTENSIONS.items() for ext in exts.split()}
 _NAMES = {'dockerfile': 'Dockerfile', 'makefile': 'Makefile', 'gnumakefile': 'Makefile',
-          'cmakelists.txt': 'CMake', 'jenkinsfile': 'Groovy', 'authors': 'Text', 'contributors': 'Text', 'readme': 'Text', 'kconfig': 'Kconfig'}
+          'cmakelists.txt': 'CMake', 'jenkinsfile': 'Groovy', 'authors': 'Text', 'contributors': 'Text', 'readme': 'Text', 'changelog': 'Text', 'changes': 'Text', 'history': 'Text', 'news': 'Text', 'kconfig': 'Kconfig'}
 LANGUAGES = set(_EXTENSIONS) | set(_NAMES.values()) | DOCUMENTS
 LANGUAGES.update({'V', 'Coq'})
 
@@ -69,6 +70,8 @@ def language_for(path, text=None):
     name = name.lower()
     language = _NAMES.get(name) or SUFFIXES.get(PurePosixPath(name).suffix[1:])
     if text is not None:
+        if language is None and (bang := re.match(r'^#![^\n]*\b(bash|sh|zsh|dash|ksh|python[0-9.]*)\b', text)):
+            return 'Python' if bang[1].startswith('python') else 'Shell'
         suffix = PurePosixPath(name).suffix
         if suffix == '.h' and re.search(r'\b(?:namespace|template|class)\b|\bstd::', text):
             return 'C++'
@@ -86,6 +89,12 @@ def language_for(path, text=None):
         if re.search(r'(?m)^\s*(?:Theorem|Lemma|Definition|Inductive|Require|Proof)\b', text):
             return 'Coq'
     return language
+
+
+def language_needs_text(path):
+    """Only unknown and content-disambiguated suffixes require a body read."""
+    return (language_for(path) is None
+            or PurePosixPath(path).suffix.lower() in {'.h', '.m', '.pl', '.r'})
 
 
 _ASSETS = set('png jpg jpeg webp gif svg bmp tiff ico avif psd ai pdf eps mp3 wav flac ogg '
@@ -300,7 +309,7 @@ def clean_prose(value, *, discussion=False, language=None):
 
 _HANDLE = re.compile(r'(?<![A-Za-z0-9_.%+@/\\])@([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_/-])')
 _ADDRESS = re.compile(r'(?i)\b(?:thanks(?: to)?|ask|contact|ping|cc|consult|users?|reviewers?|maintainers?|'
-                      r'contributors?|authors?|reviewed by|discuss(?: this)? with)'
+                      r'contributors?|authors?|reviewed by|written by|authored by|created by|follow(?: me)?|discuss(?: this)? with)'
                       r'\s*[:：,]?\s*$|(?:联系|感谢|咨询|请教)\s*$')
 _PERSON_ROLE = re.compile(r'(?i)\s*(?:(?:approved|reviewed|commented|reported|replied)\b|'
                           r'in the (?:review thread|discussion)\b|\((?:lead |core )?'
@@ -326,7 +335,7 @@ _NAME_ANCHOR = re.compile(
     r'(?:作者|编写者?|维护者|评审人?|提交者?|审核人?|贡献者?|撰写者?)[ \t]*[:：][ \t]*|'
     r'(?:thanks[ \t]+to|thank[ \t]+you[ \t]+to|ask|contact|ping)[ \t]+|'
     r'(?:感谢|请联系|咨询|请教)[ \t]*))'
-    r'(?P<name>[A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+){1,2}|[\u4e00-\u9fff]{2,4})'
+    r"(?P<name>[A-Z][A-Za-z]*(?:['’-][A-Za-z]+)?\.?(?:[ \t]+[A-Z][A-Za-z]*(?:['’-][A-Za-z]+)?\.?){1,3}|[\u4e00-\u9fff]{2,4})"
     r'(?=(?:[ \t]*(?:<|[(（,，。.;；!！:/]|$|\b(?:for|about|in|on|to|and|or)\b)))',
     re.I,
 )
@@ -361,10 +370,10 @@ def _is_person_name(name):
     if re.fullmatch(r'[\u4e00-\u9fff]{2,4}', name):
         return name not in _CN_NAME_STOPWORDS and not any(w in name for w in ('公司', '团队', '社区', '项目', '系统', '测试'))
     parts = name.split()
-    if not (2 <= len(parts) <= 3):
+    if not (2 <= len(parts) <= 4):
         return False
     # Ordinary English personal names in strong anchors use Title Case words.
-    if not all(p[0].isupper() and p[1:].islower() for p in parts):
+    if not all(re.fullmatch(r"[A-Z](?:[a-z]+(?:['’-][A-Z]?[a-z]+)*|\.)?", p) for p in parts):
         return False
     if any(p.lower() in _EN_NAME_STOPWORDS for p in parts):
         return False
@@ -688,6 +697,133 @@ def anonymous_share(url):
     return _share(url) is not None
 
 
+_URL_TOKEN = re.compile(r'https?://[^\s<>"\'`\[\]]+', re.I)
+_SOCIAL_HOSTS = {'twitter.com', 'x.com', 't.me', 'telegram.me', 'linkedin.com'}
+_SOCIAL_ROUTES = {'intent', 'share', 'search', 'hashtag', 'hashtags', 'home', 'explore', 'i', 'settings'}
+_ANON_LOGIN = re.compile(r'(?i)ANON_USER_[1-9]\d*')
+
+
+def social_url_targets(url):
+    """Exact raw URL offsets of account targets; functional routes carry no identity."""
+    raw = url.rstrip(').,;]')
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return []
+    host = (parsed.hostname or '').lower().removeprefix('www.')
+    if re.fullmatch(r'[a-z]{2}\.linkedin\.com', host):
+        host = 'linkedin.com'
+    if host == 'mobile.twitter.com':
+        host = 'twitter.com'
+    if parsed.username or parsed.password:
+        return []
+    targets = []
+    start = raw.find(parsed.path, raw.find('://') + 3) if parsed.path else -1
+    segments = list(re.finditer(r'[^/]+', parsed.path))
+    if host in {'twitter.com', 'x.com', 't.me', 'telegram.me'} and segments:
+        first = segments[0]
+        if first[0].lower() not in _SOCIAL_ROUTES and re.fullmatch(r'@?[A-Za-z0-9_-]+', first[0]):
+            targets.append((start + first.start(), start + first.end(), first[0].lstrip('@')))
+    elif host == 'linkedin.com' and len(segments) > 1 and segments[0][0].lower() == 'in':
+        segment = segments[1]
+        if re.fullmatch(r'[A-Za-z0-9_%.-]+', segment[0]):
+            targets.append((start + segment.start(), start + segment.end(), unquote(segment[0])))
+    elif host.endswith('shields.io') and re.fullmatch(r'(?:img\.)?shields\.io', host):
+        badge = re.search(r'/twitter/follow/(?P<login>[A-Za-z0-9_-]+)', parsed.path)
+        if badge:
+            targets.append((start + badge.start('login'), start + badge.end('login'), badge['login']))
+    if host in {'twitter.com', 'x.com', 't.me', 'telegram.me'} and parsed.query:
+        qstart = raw.find('?') + 1
+        for parameter in re.finditer(r'(?:^|&(?:amp;)?)((?:screen_name|user|username|via|related))=([^&#]*)', parsed.query, re.I):
+            value, mapping = _decoded_view(parameter[2])
+            if re.search(r'%(?![0-9A-Fa-f]{2})|%25', parameter[2]):
+                continue
+            for account in re.finditer(r'(?:^|,)(?:@)?(?P<login>[A-Za-z0-9_-]+)(?P<description>:[^,]*)?(?=,|$)', value):
+                # Related's optional description is another display surface of
+                # the same identity. Replacing it together avoids leaked names.
+                begin = _original_offset(account.start('login'), mapping)
+                finish = _original_offset(account.end(), mapping)
+                targets.append((qstart + parameter.start(2) + begin,
+                                qstart + parameter.start(2) + finish, account['login']))
+        for parameter in re.finditer(r'(?:^|&(?:amp;)?)text=([^&#]*)', parsed.query, re.I):
+            decoded, mapping = _decoded_view(parameter[1])
+            if re.search(r'%(?![0-9A-Fa-f]{2})|%25', parameter[1]):
+                continue
+            for handle in _HANDLE.finditer(decoded.replace('+', ' ')):
+                a, b = _original_offset(handle.start(1), mapping), _original_offset(handle.end(1), mapping)
+                targets.append((qstart + parameter.start(1) + a, qstart + parameter.start(1) + b, handle[1]))
+    return targets
+
+
+def social_url_safe(url):
+    """Final-body check: known functional route or explicitly anonymous target only."""
+    try:
+        parsed = urlsplit(html.unescape(url.rstrip(').,;]')))
+    except ValueError:
+        return False
+    host = (parsed.hostname or '').lower().removeprefix('www.')
+    if re.fullmatch(r'[a-z]{2}\.linkedin\.com', host):
+        host = 'linkedin.com'
+    if host == 'mobile.twitter.com':
+        host = 'twitter.com'
+    if host not in _SOCIAL_HOSTS:
+        return False
+    if parsed.path in ('', '/'):
+        # A platform root names no account. Accept only that exact root, with
+        # no credentials, target parameters, fragment or alternate port.
+        try:
+            port = parsed.port
+        except ValueError:
+            return False
+        return (parsed.username is None and parsed.password is None and port is None
+                and '?' not in url and '#' not in url)
+    targets = social_url_targets(url)
+    if any(not _ANON_LOGIN.fullmatch(value) for _, _, value in targets):
+        return False
+    path = parsed.path.strip('/').split('/')[0].lower()
+    if host == 'linkedin.com':
+        return bool(targets) or path in {'company', 'school'}
+    if not targets and path not in _SOCIAL_ROUTES:
+        return False
+    # Every account-bearing field is checked even if the path was anonymous.
+    try:
+        fields = parse_qsl(parsed.query, errors='strict')
+    except (ValueError, UnicodeError):
+        return False
+    keys = [key.lower() for key, _ in fields]
+    if any(keys.count(key) > 1 for key in {'text', 'url', 'via', 'related', 'screen_name', 'user', 'username'}):
+        return False
+    for key, value in fields:
+        if key.lower() in {'screen_name', 'user', 'username', 'via', 'related'} and value:
+            if not (re.fullmatch(r'@?ANON_USER_[1-9]\d*(?:,@?ANON_USER_[1-9]\d*)*', value)
+                    or re.fullmatch(r'\$\{[^{}]+\}|\{\{[^{}]+\}\}', value)):
+                return False
+        if key.lower() == 'text':
+            if find_pii_candidates(value) or re.search(r'%[0-9a-fA-F]{2}|%(?![0-9a-fA-F]{2})', value):
+                return False
+            handles = _HANDLE.findall(value)
+            if value.count('@') != len(handles) or any(not _ANON_LOGIN.fullmatch(login) for login in handles):
+                return False
+    return True
+
+
+def _technical_comment_tag(line, handle, participants):
+    """JSDoc/LuaDoc tag positions, never arbitrary prose containing a tag name."""
+    if handle[1].lower() in participants or _ADDRESS.search(line[:handle.start()]):
+        return False
+    before, after = line[:handle.start()], line[handle.end():]
+    if not re.fullmatch(r'[ \t]*(?:///?|/\*\*?|\*|---?)[ \t]*', before):
+        return False
+    name = handle[1]
+    if name in {'private', 'public', 'protected', 'internal', 'readonly', 'override', 'async', 'abstract'}:
+        return bool(re.fullmatch(r'[ \t]*(?:\*/)?[ \t]*', after))
+    if name == 'api':
+        return bool(re.fullmatch(r'[ \t]+(?:public|private|protected)[ \t]*(?:\*/)?[ \t]*', after))
+    if before.lstrip().startswith('--') and name in {'class', 'field', 'type', 'param', 'return', 'returns', 'alias', 'generic', 'overload', 'vararg', 'see', 'diagnostic', 'module'}:
+        return bool(re.match(r'[ \t]+[A-Za-z_({[\\]', after))
+    return False
+
+
 _NAME_HINT = re.compile(
     r'(?i)(?<![A-Za-z0-9_])(?:@?author|authored\s+by|written\s+by|created\s+by|maintainer|reviewed\s+by|'
     r'committed\s+by|signed-off-by|co-authored-by|acked-by|reported-by|tested-by|'
@@ -702,15 +838,39 @@ class Mentions:
         self.owner = project.split('/')[0].lower()
         self.users = {}
         self.review_required = False
+        # Unlike transient syntax markers, these ambiguities cannot be
+        # reconstructed after an identity-bearing label has been replaced.
+        self.unresolved_identity_reviews = set()
+        self.semantic_review_required = False
         self.annotation_types = set()
         self.annotation_wildcards = False
         self.package_scopes = set()
         self.xml_tokens = set()
         self.event_names = set()
         self.input_fixtures = set()
+        self.template_names = set()
+        self.schema_attributes = set()
+        self.social_users = set()
+        self.author_manifests = {}
 
     def learn_sources(self, data):
         """Use actual same-sample imports/declarations as annotation syntax evidence."""
+        # A field named author also occurs in functional JSON fixtures. Only
+        # complete, fixed manifest files establish an attribution-only source.
+        for file in data.get('files', []):
+            path = file['path']
+            if (PurePosixPath(path).name != 'package.json'
+                    or {'test', 'tests', 'fixture', 'fixtures', '__fixtures__', '__tests__', 'snapshots'}
+                    .intersection(part.lower() for part in PurePosixPath(path).parts[:-1])):
+                continue
+            body = file.get('text') or ''
+            try:
+                manifest = json.loads(normalize_chars(body))
+            except (ValueError, TypeError):
+                continue
+            if (isinstance(manifest, dict) and isinstance(manifest.get('name'), str)
+                    and manifest['name'].strip() and isinstance(manifest.get('author'), str)):
+                self.author_manifests[path] = (normalize_chars(body), manifest['author'])
         sources = chain(((f['path'], f.get('text') or '') for f in data.get('files', [])),
                         ((p['path'], '\n'.join(line[1:] for line in (p.get('diff') or '').splitlines()
                                             if line[:1] in ('+', '-', ' ') and
@@ -718,6 +878,9 @@ class Mentions:
                          for commit in data.get('commits', []) for p in commit['patches']))
         for path, body in sources:
             language = language_for(path)
+            self.template_names.update(re.findall(r'\{\{[~ \t]*@([a-z][\w]*)', body))
+            if path.endswith('.prisma'):
+                self.schema_attributes.update(re.findall(r'(?<!@)@([A-Za-z][\w]*)\(', body))
             # Vue bindings and typed event tables provide actual syntax evidence,
             # including for short inline references elsewhere in this sample.
             if language in DOCUMENTS or path.endswith('.vue'):
@@ -764,6 +927,159 @@ class Mentions:
         if key and _is_person_name(display_name.strip()):
             self.users.setdefault(key, alias)
 
+    @staticmethod
+    def _social_code_dependency(text, match):
+        before, after = text[:match.start()], text[match.end():]
+        call = r'(?:fetch|requests\.(?:get|post)|axios\.(?:get|post)|http\.(?:Get|NewRequest))'
+        if re.search(call + r'\([ \t]*[\"\']$', before):
+            return True
+        assigned = re.search(r'\b([A-Za-z_]\w*)[ \t]*=(?!=)[ \t]*[\"\']$', before)
+        if assigned:
+            name = re.escape(assigned[1])
+            if re.search(call + r'\([ \t]*' + name + r'\b', after):
+                return True
+            if re.search(r'(?i)\b(?:assert|expect)\b', after) and re.search(
+                    r'(?i)(?:sha(?:1|256|384|512)|hash)[\w.]*\([^\n;]*\b' + name + r'\b', after):
+                return True
+        return False
+
+    def social_links(self, text, *, code=False):
+        """Anonymize URL targets with the same aliases as displayed accounts."""
+        def replace(match):
+            value = match[0]
+            targets = social_url_targets(value)
+            if not targets:
+                return value
+            chunks, previous = [], 0
+            for begin, end, login in sorted(set(targets)):
+                anonymous = _ANON_LOGIN.fullmatch(login)
+                if anonymous and value[begin:end] == login:
+                    continue
+                if not anonymous:
+                    self.social_users.add(login.lower())
+                chunks.extend((value[previous:begin], login if anonymous else self.author(login)))
+                previous = end
+            if not previous:
+                return value
+            if code and (self._social_code_dependency(text, match)
+                         or re.search(r'/(?:status|statuses)/[0-9]+', value)
+                         or any(re.search(r'[\"\']' + re.escape(login) + r'[\"\']',
+                                          text[:match.start()] + text[match.end():], re.I)
+                                for _, _, login in targets if not _ANON_LOGIN.fullmatch(login))):
+                self.semantic_review_required = True
+            return ''.join(chunks) + value[previous:]
+        text = _URL_TOKEN.sub(replace, text)
+        if code:
+            return text
+        # Reuse account aliases in visible labels and badge descriptions. Only
+        # labels tied to an explicit social URL are touched, never source names.
+        def display(match):
+            targets = social_url_targets(match['url'])
+            aliases = {value for _, _, value in targets if _ANON_LOGIN.fullmatch(value)}
+            if len(aliases) != 1:
+                return match[0]
+            alias = next(iter(aliases))
+            label = match['label']
+            if _is_person_name(label.strip()):
+                self._alias_name(label.strip(), alias)
+                label = alias
+            else:
+                for login, by in self.users.items():
+                    if by == alias:
+                        label = re.sub(r'(?<![\w-])' + re.escape(login) + r'(?![\w-])', by, label, flags=re.I)
+            return match[0][:match.start('label') - match.start()] + label + match[0][match.end('label') - match.start():]
+        return re.sub(r'\[(?P<label>[^]\n]*)\]\((?P<url>https?://[^\s<>]+)\)', display, text)
+
+    @staticmethod
+    def _author_identity_dependency(text, match, identities):
+        """An untouched expected value must not silently diverge from author."""
+        for literal in re.finditer(r'"(?:\\.|[^"\\])*"', text):
+            if match.start() <= literal.start() and literal.end() <= match.end():
+                continue
+            try:
+                value = json.loads(literal[0])
+            except ValueError:
+                continue
+            if value in identities:
+                return True
+        return False
+
+    def author_metadata(self, text, *, path=None, code=False):
+        """Wash attribution; non-manifest or dependent JSON strings need review."""
+        evidence = self.author_manifests.get(path)
+        confirmed = evidence is not None and evidence[0] == text
+
+        def replace(match):
+            value = match['value']
+            name = re.split(r'[<(]', value, maxsplit=1)[0].strip()
+            if not _is_person_name(name):
+                return match[0]
+            profile = re.search(r'https?://(?:www\.)?github\.com/([\w-]+)/?(?=[ )]|$)', value, re.I)
+            identities = {value, name}
+            if profile:
+                identities.add(profile[1])
+            identities.update(re.findall(r'https?://[^ ()<>]+', value))
+            if code and (not confirmed or evidence[1] != value
+                         or self._author_identity_dependency(text, match, identities)):
+                self.semantic_review_required = True
+            by = self.author(profile[1] if profile else name)
+            self._alias_name(name, by)
+            value = by + value[len(name):]
+            value = re.sub(r'https?://[^ ()<>]+', by, value)
+            return match['prefix'] + value + '"'
+        return re.sub(r'(?P<prefix>"author"[ \t]*:[ \t]*")(?P<value>[^"\n]+)"', replace, text)
+
+    def _roster_line(self, line):
+        """Explicit contributor lists bind names, account labels and profile URLs."""
+        if _COPYRIGHT_LINE.search(line):
+            return line
+        def link(match):
+            url, label = match['url'], match['label']
+            try:
+                parsed = urlsplit(url)
+            except ValueError:
+                return match[0]
+            if re.search(r'/(?:blob|tree|pull|issues?|commit|releases|packages?|sponsors)/', parsed.path):
+                return match[0]
+            profile = re.fullmatch(r'https?://(?:www\.)?github\.com/([\w-]+)/?', url, re.I)
+            plain = re.sub(r'<[^>]*>', '', label).strip()
+            if profile and plain.startswith('@') and plain[1:].lower() != profile[1].lower():
+                self.review_required = True
+                self.unresolved_identity_reviews.add('profile_label_target_mismatch')
+            if not profile and not (_is_person_name(plain) or re.search(r'<img\b[^>]*\balt=', label, re.I)):
+                return match[0]
+            if profile and _ANON_LOGIN.fullmatch(profile[1]):
+                return match[0]
+            by = self.author(profile[1] if profile else plain or url)
+            self._alias_name(plain, by)
+            return by
+        line = re.sub(r'<a\b[^>]*\bhref=["\'](?P<url>https?://[^"\']+)["\'][^>]*>(?P<label>.*?)</a>', link, line, flags=re.I)
+        line = re.sub(r'\[(?P<label>[^]\n]+)\]\((?P<url>https?://[^ )]+)\)', link, line)
+        line = _HANDLE.sub(lambda m: m[0] if _ANON_LOGIN.fullmatch(m[1]) else '@' + self.author(m[1]), line)
+        line = re.sub(r'(?P<prefix>\()(?P<name>[^(),]+)(?=,[ \t]*(?:author|maintainer|contributor)\b)',
+                      lambda m: m['prefix'] + self.author(m['name']) if _is_person_name(m['name'].strip()) else m[0], line, flags=re.I)
+        return self._mask_author_names(line)
+
+    def _documented_technical_handle(self, name, before, after, line):
+        """Only explicit technical descriptions resolve short literal tokens."""
+        if name.lower() in self.participants or _ADDRESS.search(before) or _PERSON_ROLE.match(after):
+            return False
+        if name in self.template_names and re.search(r'(?i)\b(?:data|values?|reference|each|iteration|template|handlebars)\b', line):
+            return True
+        if name in self.schema_attributes and re.search(r'(?i)\b(?:prisma|schema|attribute|default|value)\b', line):
+            return True
+        if re.fullmatch(r'(?:N|[1-9][0-9]*)', name) and re.search(r'(?i)\b(?:refs?|ids?|snapshot|nodes?|SDK)\b', line):
+            return True
+        if re.search(r'(?i)\bbrowser events?\b', line) and re.fullmatch(r'[a-z]+', name):
+            return True
+        # Template data variables in explicit iteration descriptions have a
+        # separate namespace from social accounts, including change notes.
+        if name in {'index', 'first', 'last', 'key', 'root', 'data'} and re.search(
+                r'(?i)\b(?:each iteration|iteration on|current)\b.*\b(?:objects|values)\b|'
+                r'given expression.*reference', line):
+            return True
+        return False
+
     def _mask_author_names(self, line):
         if _COPYRIGHT_LINE.search(line) or not _NAME_HINT.search(line):
             return line
@@ -786,6 +1102,7 @@ class Mentions:
         return line
 
     def _prose(self, line, participants=None, language=None):
+        line = self.social_links(line)
         if ('@' not in line and 'github.com/' not in line.lower() and participants is None
                 and not _NAME_HINT.search(line)):
             return line
@@ -796,6 +1113,9 @@ class Mentions:
                 return m[0]
             if label.startswith('@') and label[1:].lower() != login.lower():
                 self.review_required = True
+                self.unresolved_identity_reviews.add('profile_label_target_mismatch')
+            if _ANON_LOGIN.fullmatch(login):
+                return m[0]
             return ('@' if label.startswith('@') else '') + self.author(login)
 
         def login(m):
@@ -841,6 +1161,8 @@ class Mentions:
             # Keep only the compiler directive itself, scanning its explanation.
             if m[1].startswith('ts-') and (directive := _TS_DIRECTIVE.match(m.string)) and directive.end() == m.end():
                 return m[0]
+            if _technical_comment_tag(m.string, m, self.participants):
+                return m[0]
             name = m[1].lower()
             before, after = m.string[:m.start()], m.string[m.end():]
             if (m[1] in self.xml_tokens and name not in self.participants and after.startswith('@')):
@@ -855,10 +1177,13 @@ class Mentions:
             addressed = _ADDRESS.search(before) or _PERSON_ROLE.match(after)
             if name.startswith('ts-') and ts_description(m[1], before, after):
                 return m[0]
-            issue_credit = False
+            issue_credit = bool(re.search(r'(?i)\b(?:thanks|credit|contribut(?:or|ion)|authored|written)\b[^@]*$', before)
+                                or (re.match(r'[ \t]*[-*][ \t]+', m.string)
+                                    and before.rstrip().endswith('(')
+                                    and re.fullmatch(r'\)[.! \t]*', after)))
             if name == self.owner and line.endswith(m.string):
                 credit = _ISSUE_CREDIT.search(m.string)
-                issue_credit = credit is not None and credit.start() < m.start()
+                issue_credit = issue_credit or (credit is not None and credit.start() < m.start())
             if (m[1] == 'this' and not addressed and name not in self.participants
                     and ((re.fullmatch(r'[ \t]*(?://|/\*\*?|\*)[ \t]*', before)
                           and re.match(r'\s+tag\b', after))
@@ -872,7 +1197,7 @@ class Mentions:
                 return m[0]
             # An earlier issue credit does not resolve a later ambiguous owner reference.
             if ((name == self.owner and name not in self.participants
-                 and not issue_credit and not (addressed and name in self.users))
+                 and not issue_credit and not addressed and name not in self.social_users)
                     or (name not in self.users and participants is None
                         and not before.strip() and not after.strip())):
                 self.review_required = True
@@ -898,9 +1223,12 @@ class Mentions:
                 return line[:signer.start(2)] + by + line[signer.end(2):]
 
         def share(m):
+            if social_url_safe(m['url']):
+                return m[0]
             dest = _share(m['url'], self)
             if dest is None:
                 self.review_required = True
+                self.unresolved_identity_reviews.add('unresolved_share_link')
                 return m[0]
             return m[0].replace(m['url'], dest)
 
@@ -934,6 +1262,8 @@ class Mentions:
                             and not re.search(r'(?i)\b(?:example|annotation|decorator|syntax)\s*:?\s*$',
                                               line[:part.start()]))):
                     token = token.replace(handle[0], '@' + self.author(handle[1]))
+                elif self._documented_technical_handle(handle[1], line[:part.start()], line[part.end():], line):
+                    pass
                 elif ts_description(handle[1], line[:part.start()], line[part.end():]):
                     pass
                 elif (handle[1].lower() not in self.participants
@@ -979,18 +1309,21 @@ class Mentions:
             text = _ASSIGNEE.sub(lambda m: m[1] + self.author(m[2]) if m[2].lower() in self.participants else m[0], text)
         return self.document(text, _comment_gutter=True)
 
-    def code(self, text, language):
+    def code(self, text, language, *, path=None):
+        if language is None:
+            language = language_for('', text)
         if not (('@' in text and _HANDLE.search(text)) or 'github.com/' in text.lower()
-                or (self.participants and _ASSIGNEE.search(text)) or _NAME_HINT.search(text)):
+                or 'http' in text.lower() or (self.participants and _ASSIGNEE.search(text)) or _NAME_HINT.search(text)):
             return text
+        text = self.author_metadata(text, path=path, code=True) if language == 'JSON' else text
         _, regions, _ = context_scan(text, language)
         chunks, pos = [], 0
         for r in regions:
             if r['kind'] == 'comment':
                 begin, end = r['start_offset'], r['end_offset']
-                chunks.extend((text[pos:begin], self._comment(text[begin:end])))
+                chunks.extend((self.social_links(text[pos:begin], code=True), self._comment(text[begin:end])))
                 pos = end
-        return ''.join(chunks) + text[pos:]
+        return ''.join(chunks) + self.social_links(text[pos:], code=True)
 
     def _fenced_comment(self, body):
         # Parse the entire example so a // inside a multiline template literal
@@ -1040,7 +1373,9 @@ class Mentions:
         if (line.startswith(('    ', '\t')) and language != 'Text'
                 and not (language == 'Markdown' and _BYLINE.search(line))):
             return line, ''
-        literal = _LITERAL.search(line)
+        literal = next((m for m in _LITERAL.finditer(line)
+                        if not any(span.start() <= m.start() < span.end()
+                                   for span in _LITERAL_SPAN.finditer(line))), None)
         if literal:
             tag, org, tex = literal.groups()
             end = (f'</{tag}>' if tag else f'#+end_{org}' if org else '\\end{' + tex + '}').lower()
@@ -1073,6 +1408,7 @@ class Mentions:
                     pos = match.end('login')
             if pos:
                 text = ''.join(chunks) + text[pos:]
+        text = self.author_metadata(self.social_links(text))
         if '@' not in text and participants is None and 'github.com/' not in text.lower() and not _NAME_HINT.search(text):
             return text
         # Some projects store reStructuredText as .txt. A tilde underline
@@ -1082,7 +1418,12 @@ class Mentions:
                         for title, rule in re.findall(r'(?m)^(\S[^\n]*)\n(~{5,})$', text))):
             language = 'reStructuredText'
         lines, block, directives, block_start = text.split('\n'), '', [], None
+        roster = False
         for i, line in enumerate(lines):
+            if not block and re.match(r'^#{1,6}[ \t]+', line):
+                roster = bool(re.search(r'(?i)\b(?:authors?|contributors?|acknowledg(?:e)?ments?|credits?|sponsors?)\b|致谢|贡献者|作者', line))
+            if roster and not block and not re.match(r'^#{1,6}[ \t]+', line):
+                line = self._roster_line(line)
             previous_block = block
             lines[i], block = self._line(
                 line, block, participants, language, directives, comment_gutter=_comment_gutter
@@ -1105,6 +1446,7 @@ class Mentions:
         return '\n'.join(lines)
 
     def patch(self, path, diff):
+        diff = self.social_links(diff, code=language_for(path) not in DOCUMENTS)
         if ('@' not in diff.replace('@@', '') and 'github.com/' not in diff.lower()
                 and not _ASSIGNEE.search(diff) and not _NAME_HINT.search(diff)):
             return diff

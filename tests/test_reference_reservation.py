@@ -25,16 +25,18 @@ class ReferenceReservationTests(unittest.TestCase):
         gate.LANGS.is_known.return_value = False
         record = dict(text='## 变更后的文件\n### a.ini\ncode\n',
                       meta=dict(primary_language='Groovy', assembly=dict(method='pull-request', parts=[{}, {}, {}])))
-        issues = reference.reservation_issues(gate, record)
+        with patch.object(reference, 'record_issues', return_value=[]):
+            issues = reference.reservation_issues(gate, record)
         self.assertEqual([i['reason_code'] for i in issues],
                          ['reference_low_entropy', 'reference_low_density', 'reference_unknown_language'])
         gate.Q.density_shape_reject.assert_called_once_with(record['text'], [])
         gate.Q.record_reject.assert_called_once_with(record['text'], 'repo', n_files=3, lang='Groovy')
         record['text'] = '## 文件: a.py\n甲\n## 文件: b.py\n乙\n'
-        reference.reservation_issues(gate, record)
+        with patch.object(reference, 'record_issues', return_value=[]):
+            reference.reservation_issues(gate, record)
         self.assertEqual(gate.Q.density_shape_reject.call_args.args[1], [5,5])
 
-    def run_auto_mix(self, enabled=True, existing=None):
+    def run_auto_mix(self, enabled=True, existing=None, *, blocking=True):
         store = Mock(database='db', simulation=True)
         rows = {i: dict(item_id=i, text_id=i, status='selected', content_status='selected',
                         winner_item_id=i, dedup_state='checked') for i in (1,2,3)}
@@ -53,7 +55,7 @@ class ReferenceReservationTests(unittest.TestCase):
             exclusions.append(set(kwargs['exclude_ids']))
             return [2,3] if 1 in kwargs['exclude_ids'] else [1,2]
         def issues(gate, obj):
-            return [dict(reason_code='reference_low_entropy',detail='low_entropy:0.051')] if obj['id']=='hash1' else []
+            return [dict(reason_code='reference_low_entropy',detail='low_entropy:0.051', blocking=blocking)] if obj['id']=='hash1' else []
         with patch.object(delivery, 'select_balanced_ids', side_effect=select), \
                 patch.object(delivery, 'checked_source', return_value=Mock(text='body')), \
                 patch.object(delivery, 'formal_sample', side_effect=lambda row,text: dict(id='hash'+str(row['item_id']))), \
@@ -80,6 +82,11 @@ class ReferenceReservationTests(unittest.TestCase):
         evidence=json.loads(store.event.call_args.args[3])
         self.assertEqual(evidence['issues'][0]['reason_code'],'reference_low_entropy')
         self.assertEqual(evidence['text_sha256'],'hash1')
+
+    def test_diagnostic_only_keeps_object_and_group_eligible(self):
+        store, exclusions, _ = self.run_auto_mix(blocking=False)
+        self.assertEqual(exclusions, [set()])
+        self.assertEqual(store.event.call_args.args[:3], (1, 'reference_reservation', 'observed'))
 
     def test_without_reference_no_compatibility_filter(self):
         store, exclusions, check = self.run_auto_mix(enabled=False)

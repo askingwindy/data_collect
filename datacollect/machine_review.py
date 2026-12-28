@@ -147,21 +147,30 @@ def review_one(store, item, history=None, counter=None, *, apply=False, recheck=
         try:
             pipeline.process(store, claimed, counter, pipeline.fetch, recheck=True)
         except Exception as exc:
+            from .worker import raise_schema_error
             # Keep the original evidence and allow another explicit recheck of
             # a tool failure; a stopped process retains normal working ownership.
-            store.event(item, 'machine_recheck', 'failed', type(exc).__name__)
-            recovery = dict(claimed)
-            recovery.pop('_recheck', None)
-            store.finish(recovery, 'needs_review', source.get('reason') or 'Machine recheck failed',
-                         last_error=type(exc).__name__)
+            try:
+                store.event(item, 'machine_recheck', 'failed', type(exc).__name__)
+                recovery = dict(claimed)
+                recovery.pop('_recheck', None)
+                store.finish(recovery, 'needs_review', source.get('reason') or 'Machine recheck failed',
+                             last_error=type(exc).__name__)
+            finally:
+                raise_schema_error(exc)
             raise
         current = store.items([item])[0]
         store.event(item, 'machine_recheck', current['status'], json.dumps({
             key: current.get(key) for key in ('text_id', 'reason', 'processing_note')}, default=str))
         # Successful rechecks enqueue signatures. Merge and direct-pair CPU
         # checks, then the normal finalizer, are the only route to selection.
-        return dict(item_id=item, text_id=current.get('text_id'), status=(
+        result = dict(item_id=item, text_id=current.get('text_id'), status=(
             'queued_for_dedup' if current['status'] == 'passed' else current['status']))
+        if current.get('reason_code') == 'reference_delivery_incompatible':
+            note = decode(current.get('processing_note') or '{}')
+            result['reasons'] = [issue['reason_code'] for issue in
+                (note.get('machine_screen_summary') or {}).get('reference_delivery_issues', [])]
+        return result
     text_id = source.get('text_id')
     if not text_id:
         return dict(item_id=item, status='ineligible')
@@ -181,26 +190,71 @@ def review_one(store, item, history=None, counter=None, *, apply=False, recheck=
         from . import machine_checks
         from .objects import proof_key
         checked = selection.checked_source(store, source, None)
-        raw = store.objects.read(source['raw_location'])
-        proof = machine_checks.assess(source, checked.text, checked.rights, checked.note, raw)
+        from .objects import supports_file_io
+        if source['kind'] == 'repo' and supports_file_io(store.objects, 'materialize_file'):
+            from .repo_stream import stage_source_json
+            with store.objects.materialize_file(source['raw_location']) as path:
+                raw = stage_source_json(path, store.work)
+            try:
+                if raw.sha256 != checked.boundary.get('raw_sha256') or len(raw) != source['expected_bytes']:
+                    raise ValueError('Retained source changed during machine review')
+                proof = machine_checks.assess(source, checked.text, checked.rights, checked.note,
+                                              raw, parsed=raw.source)
+            finally:
+                raw.close()
+        else:
+            raw = store.objects.read(source['raw_location'])
+            proof = machine_checks.assess(source, checked.text, checked.rights, checked.note, raw)
         proof['rights_sha256'] = checked.boundary.get('rights_sha256')
         proof['text_sha256'] = source['text_sha256'].hex()
         proof['raw_sha256'] = checked.boundary.get('raw_sha256')
         proof['rights_url'] = source['rights_url']
         proof['token_count'] = source['token_count']
-        if proof['passed'] is not True:
-            disposition = proof.get('disposition') or 'needs_review'
+        compatibility = proof.get('reference_delivery_issues') or []
+        reference_hold = proof['passed'] is True and bool(compatibility)
+        if proof['passed'] is not True or reference_hold:
+            disposition = 'needs_review' if reference_hold else (proof.get('disposition') or 'needs_review')
+            held_proof = None
+            if apply and reference_hold:
+                held_proof = store._proof(None, ('machine_screen', 'needs_review', proof), item)
             if apply:
                 new_status = 'rejected' if disposition == 'reject' else 'held'
                 with transaction(store):
+                    if reference_hold:
+                        try:
+                            sealed_batch = selection._lock_selection_source(store, source)
+                        except selection.QualityHoldError as exc:
+                            return dict(result, status='blocked', reasons=[exc.reason_code])
+                        if sealed_batch:
+                            return dict(result, status='blocked', reasons=['repository_group_sealed'])
+                        current = store.query('SELECT content_status,winner_item_id FROM data_text '
+                                              'WHERE text_id=%s FOR UPDATE', (text_id,))
+                        if (not current or current[0]['content_status'] != 'pending_review'
+                                or current[0]['winner_item_id'] != item):
+                            return dict(result, status='ineligible')
                     store.execute('UPDATE data_text SET content_status=%s WHERE text_id=%s '
                                   "AND content_status='pending_review'", (new_status, text_id))
                     store.execute('UPDATE data_candidate SET status=%s WHERE item_id=%s',
                                   ('rejected' if disposition == 'reject' else 'needs_review', item))
-                    if source['kind'] == 'pr':
+                    if reference_hold:
+                        note = dict(decode(source.get('processing_note') or '{}'))
+                        summary = dict(note.get('machine_screen_summary') or {})
+                        summary.update(quality_passed=True, reference_delivery_issues=compatibility)
+                        note['machine_screen_summary'] = summary
+                        store.execute('UPDATE data_text SET proof_location=%s,proof_sha256=%s,sig_blob=NULL WHERE text_id=%s',
+                                      (held_proof['location'], held_proof['sha256'], text_id))
+                        store.execute("UPDATE data_candidate SET reason_code='reference_delivery_incompatible',"
+                                      "reason='Quality passed; reference export deferred',processing_note=%s WHERE item_id=%s",
+                                      (json.dumps(note, ensure_ascii=False), item))
+                        if source['kind'] == 'pr':
+                            store.refresh_repo_priority([source['source_id']])
+                        else:
+                            store._refresh_source(source['source_id'], refresh_priority=False)
+                    elif source['kind'] == 'pr':
                         store.refresh_repo_priority([source['source_id']])
             return dict(result, status='rejected' if disposition == 'reject' else 'needs_review',
-                        reasons=list(proof.get('reasons') or []))
+                        reasons=([issue['reason_code'] for issue in compatibility] if reference_hold
+                                 else list(proof.get('reasons') or [])))
         if not apply:
             return dict(result, status='would_select')
         payload = json.dumps(dict(proof, item_id=item), ensure_ascii=False, sort_keys=True).encode()
@@ -218,6 +272,11 @@ def review_one(store, item, history=None, counter=None, *, apply=False, recheck=
     if not apply:
         eligible = (source.get('content_status') == 'pending_dedup'
                     and source.get('dedup_state') == 'checked' and bool(source.get('proof_location')))
+        if eligible:
+            checked = selection.checked_source(store, source, None)
+            compatibility = selection.reference_collection_issues(source, checked)
+            if compatibility:
+                return dict(result, status='needs_review', reasons=[issue['reason_code'] for issue in compatibility])
         return dict(result, status='would_select' if eligible else 'blocked')
     outcome = selection.finalize_text(store, text_id)
     if outcome.get('status') == 'selected':
@@ -244,9 +303,13 @@ def run_batch(store, history, counter, stop, *, apply=False, items=None, limit=1
             result = review_one(store, item, history, counter, apply=apply, recheck=recheck,
                                 finalize_only=finalize_only)
         except (selection.QualityHoldError, FileNotFoundError, ValueError) as exc:
+            from .worker import raise_schema_error
+            raise_schema_error(exc)
             result = dict(item_id=item, status='blocked', error=type(exc).__name__,
                           reasons=[getattr(exc, 'reason_code', 'source_validation_failed')])
         except Exception as exc:
+            from .worker import raise_schema_error
+            raise_schema_error(exc)
             result = dict(item_id=item, status='error', error=type(exc).__name__)
         rows.append(result)
     result = dict(counts=Counter(row['status'] for row in rows), suspended=0, items=rows)

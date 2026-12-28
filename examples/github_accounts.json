@@ -1,0 +1,5 @@
+[
+  {"id": "example-collector-a", "node": "S2", "token_env": "GH_COLLECTOR_A"},
+  {"id": "example-collector-b", "node": "S2", "token_env": "GH_COLLECTOR_B"},
+  {"id": "example-collector-c", "node": "S3", "token_env": "GH_COLLECTOR_C"}
+]

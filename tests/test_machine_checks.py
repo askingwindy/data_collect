@@ -1,4 +1,6 @@
 import json
+import os
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -292,6 +294,63 @@ class MachineChecks(unittest.TestCase):
                      '[Apache-2.0](./LICENSE)', '[MIT License](./LICENSE) or GPLv3'):
             self.hold('license_conflict', key='README.md', text=DOC + 'Licensed under ' + link)
 
+    def test_github_markdown_grant_requires_fixed_root_file_and_matching_label(self):
+        root = dict(path='LICENSE', text=MIT.decode(), mode='100644', blob=sha1(
+            f'blob {len(MIT)}\0'.encode() + MIT).hexdigest())
+        target = 'https://github.com/demo/cache/blob/master/LICENSE'
+        statement = f'Released under the [MIT License]({target})\n'
+        params = dict(key='README.md', text=DOC + statement, extra_files=[root])
+        self.assertTrue(evaluate(**params)['passed'])
+        for ref in ('main', PIN):
+            self.assertTrue(evaluate(**dict(params, text=DOC + statement.replace('master', ref)))['passed'])
+        for text in (statement.replace('demo/cache', 'other/cache'),
+                     statement.replace('/LICENSE)', '/src/LICENSE)'),
+                     statement.replace('/LICENSE)', '/COPYING)'),
+                     statement.replace('/master/', '/' + 'b' * 40 + '/'),
+                     statement.replace('/master/', '/v1/'),
+                     statement.replace('MIT License', 'Apache-2.0'),
+                     statement.replace('MIT License', 'GPL-3.0-only'),
+                     statement.rstrip() + ' or GPLv3\n',
+                     statement.rstrip() + ' with additional terms\n',
+                     statement.replace('/LICENSE)', '/LICENSE?raw=1)'),
+                     statement.replace('/LICENSE)', '/LICENSE#terms)')):
+            with self.subTest(text=text):
+                self.hold('license_conflict', **dict(params, text=DOC + text))
+        self.hold('license_conflict', **dict(params, key='docs/README.md'))
+        self.hold('license_conflict', **dict(params, extra_files=[]))
+        for changes in (dict(mode='120000'), dict(blob='b' * 40), dict(text=MIT.decode() + 'Extra.')):
+            self.hold('license_conflict', **dict(params, extra_files=[dict(root, **changes)]))
+        self.hold('no_training_clause', **dict(params, text=params['text'] + 'No AI training.\n'))
+        self.hold('prohibited_license', **dict(params, text=DOC + statement.replace('MIT License', 'SSPL-1.0')))
+        self.hold('source_or_license_boundary', **dict(params, rights_pin='b' * 40))
+        self.hold('license_unconfirmed', **dict(params, rights=MIT + b'\nAdditional terms.\n'))
+        self.hold('additional_license_review', **dict(params,
+                  extra_licenses=[dict(path='LICENSE.other', text='Other component terms')],
+                  proof_updates={'license_paths': ['LICENSE', 'LICENSE.other']}))
+
+    @unittest.skipUnless(
+        (Path(__file__).resolve().parents[1] / 'request/pr_pack/pipeline/gate.py').is_file()
+        and (Path(__file__).resolve().parents[1] / 'work/models/qwen2.5.json').is_file(),
+        'local customer checks')
+    def test_github_root_grant_evidence_survives_reference_license_omission(self):
+        base = Path(__file__).resolve().parents[1]
+        root = dict(path='LICENSE', text=MIT.decode(), mode='100644', blob=sha1(
+            f'blob {len(MIT)}\0'.encode() + MIT).hexdigest())
+        source = ''.join(f'def calculate_{i}(values):\n'
+                         f'    return sum(value * {i + 1} for value in values)\n' for i in range(1200))
+        text = DOC + 'Released under the [MIT License](https://github.com/demo/cache/blob/master/LICENSE)\n'
+
+        def verify_omission(body, note):
+            self.assertNotIn('LICENSE', [part.get('path') for part in note['assembly']['parts']])
+            self.assertIn('LICENSE', note['assembly']['omitted_parts'])
+            return body
+
+        with patch.dict(os.environ, DATACOLLECT_REFERENCE_PACK=str(base / 'request/pr_pack'),
+                        QWEN_TOKENIZER=str(base / 'work/models/qwen2.5.json')):
+            result = evaluate(key='README.md', text=text, extra_files=[root, dict(path='src/main.py', text=source)],
+                              mutate=verify_omission)
+        self.assertTrue(result['passed'], result)
+
     def test_apache_boilerplate_and_illustrative_brackets_only(self):
         self.hold('license_conflict', text=APACHE_HEADER + CODE)
         # Use an isolated grant to test full-text matching without storing a copy of a live project.
@@ -477,6 +536,36 @@ class MachineChecks(unittest.TestCase):
                         site + link + 'Contact: site at docs.demo.org\n'):
             self.hold('privacy_signal', key='manual.md', text=DOC + suspect)
 
+    def test_technical_host_status_requires_fetch_evidence_per_contact_hit(self):
+        status = '          echo "Triggering Go module reindex at proxy.golang.org"\n'
+        fetch = '          curl -sSf "https://proxy.golang.org/github.com/project/module/@v/v1.info"\n'
+        valid = status + fetch
+        self.assertFalse(_text_contact(valid, 'demo/cache'))
+        self.assertFalse(_text_contact(valid.replace('Go module reindex', 'package publish'), 'demo/cache'))
+        self.assertTrue(evaluate(text=CODE + valid)['passed'])
+        for suspect in (status, valid.replace('https://proxy.golang.org/', 'https://other.example.org/'),
+                        valid.replace('curl -sSf', 'echo'),
+                        status + '          curl https://other.example.org/ # https://proxy.golang.org/\n',
+                        status + '          curl https://other.example.org/; echo https://proxy.golang.org/\n',
+                        valid.replace('reindex at', 'sample_contact at'),
+                        valid.replace('reindex at', 'reindex [at]'),
+                        valid.replace('reindex at', 'reindex (at)'),
+                        valid.replace('golang.org"\n', 'golang dot org"\n', 1),
+                        valid.replace('Triggering Go module', 'Contact Go module'),
+                        valid.replace('Triggering Go module', 'Author Go module'),
+                        valid.replace('Triggering Go module', 'Email Go module'),
+                        valid.replace('Triggering Go module', 'Mail Go module'),
+                        valid.replace('Triggering Go module', '联系 Go module'),
+                        valid.replace('Triggering Go module', '署名 Go module'),
+                        valid + '# sample_contact at example.com\n',
+                        status.rstrip() + '; echo "sample_contact at example.com"\n' + fetch,
+                        valid + '# Author: https://someone.example.org\n'):
+            with self.subTest(suspect=suspect):
+                self.assertTrue(_text_contact(suspect, 'demo/cache'))
+        self.hold('privacy_signal', text=CODE + valid,
+                  mutate=lambda cleaned, note: cleaned + '# sample_contact at example.com\n')
+        self.hold('privacy_signal', text=CODE + valid, author=status.strip())
+
     def test_retain_tests_and_check_third_party_or_prohibited_content(self):
         self.assertTrue(evaluate(key='tests/core.py')['passed'])
         self.hold('unconfirmed_origin_or_third_party', key='lib/pkg-1.2.3/core.py')
@@ -522,7 +611,7 @@ class MachineChecks(unittest.TestCase):
     def test_document_residual_mentions_and_code_examples(self):
         safe = DOC + 'See organization @demo and @demo/team. Example `@example`.\n```java\n@Override\n```\n'
         self.assertTrue(evaluate(key='manual.md', text=safe)['passed'])
-        self.hold('privacy_signal', key='manual.md', text=DOC + 'Discuss this with @demo.\n')
+        self.assertTrue(evaluate(key='manual.md', text=DOC + 'Discuss this with @demo.\n')['passed'])
         source = DOC + 'For design coordination see @examplemaintainer in the review thread.\n'
 
         def leak(cleaned, note):

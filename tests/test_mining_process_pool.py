@@ -354,9 +354,99 @@ class SearchProcessSchedulerTests(unittest.TestCase):
             self.assertEqual((stats['requests'], stats['points'], stats['unknown_requests']), (3, 2, 2))
             self.assertIn('search_page_halve', (root / 'log').read_text())
 
+    def test_parallel_slices_dispatches_distinct_star_ranges_but_keeps_modern_ahead_of_legacy(self):
+        barrier = threading.Barrier(2)
+        with TemporaryDirectory() as temp, ThreadPoolExecutor(max_workers=2) as executor:
+            root = Path(temp)
+            high = dict(leaf(), tier=4, stars='stars:939..946', start='2008-01-01', end='2026-12-26')
+            mid = dict(leaf(), tier=4, stars='stars:878..938', start='2008-01-01', end='2026-12-26')
+            old = dict(leaf(), tier=0, stars='stars:>=20', legacy=True, start='2026-01-01', end='2026-01-14')
+            state = search_state([old, mid, high])
+            state['tier_idx'] = 4
+            modern_done = 0
+            def worker(sl, _size):
+                nonlocal modern_done
+                if not sl.get('legacy'):
+                    def run_modern():
+                        nonlocal modern_done
+                        barrier.wait(timeout=3)
+                        modern_done += 1
+                        return complete(sl, sl['stars'])
+                    return executor.submit(run_modern)
+                self.assertEqual(modern_done, 2)
+                return complete(sl, 'legacy')
+            pool = FakePool(worker, workers=3)
+            _, _, _, stats = run_batch(root, state, pool, budget=3, parallel_slices=True)
+            self.assertEqual(stats['peak_inflight'], 2)
+            self.assertEqual([sl['stars'] for sl in pool.calls[:2]], ['stars:939..946', 'stars:878..938'])
+            self.assertEqual(pool.calls[2]['stars'], 'stars:>=20')
+
+    def test_graphql_slot_busy_switches_to_idle_token_without_waiting(self):
+        from urllib.request import Request
+        from datacollect import github_auth, http_client
+
+        class FakeRaw:
+            status = 200
+            headers = {'X-RateLimit-Resource': 'graphql', 'X-RateLimit-Remaining': '4999',
+                       'X-RateLimit-Reset': str(int(daemon.time.time()) + 3600)}
+            def read(self, _n=-1):
+                return b'{"data":{}}'
+            def close(self):
+                pass
+            def release_conn(self):
+                pass
+
+        class FakeUrllibPool:
+            def __init__(self):
+                self.auth_headers = []
+            def request(self, _method, _url, headers=None, **_kw):
+                self.auth_headers.append((headers or {}).get('Authorization'))
+                return FakeRaw()
+
+        with TemporaryDirectory() as temp:
+            tokens_path = Path(temp) / 'tokens.json'
+            tokens_path.write_text(json.dumps([
+                {'id': 'acct-1', 'type': 'token', 'token': 'tok-1'},
+                {'id': 'acct-2', 'type': 'token', 'token': 'tok-2'},
+            ]), encoding='utf-8')
+            fake_pool = FakeUrllibPool()
+            env = {
+                'DATACOLLECT_GITHUB_TOKENS_FILE': str(tokens_path),
+                'DATACOLLECT_HTTP_PACE_DIR': str(Path(temp) / 'pace'),
+                'DATACOLLECT_GRAPHQL_MAX_INFLIGHT': '1',
+                'DATACOLLECT_GRAPHQL_INTERVAL': '0',
+            }
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(http_client, '_pool', return_value=fake_pool), \
+                    patch.object(http_client, '_wait', side_effect=AssertionError('should not sleep when acct-2 is idle')):
+                github_auth.reset_pool_cache()
+                try:
+                    # Occupy acct-1's single inflight slot, then force first select_token call
+                    # to simulate two workers racing onto acct-1 simultaneously.
+                    ok, _ = github_auth.try_acquire_graphql_slot('acct-1', 'held-slot', interval=0.0, max_inflight=1)
+                    self.assertTrue(ok)
+                    real_select = github_auth.select_token
+                    first_call = {'used': False}
+                    def racing_select(**kwargs):
+                        if not first_call['used'] and 'acct-1' not in set(kwargs.get('exclude') or ()):
+                            first_call['used'] = True
+                            return 'acct-1', 'tok-1', 0.0
+                        return real_select(**kwargs)
+                    with patch.object(github_auth, 'select_token', side_effect=racing_select), \
+                            http_client.mining_graphql_limits(300):
+                        req = Request('https://api.github.com/graphql', data=b'{"query":"{viewer{login}}"}')
+                        with http_client.Opener(None).open(req, timeout=10) as resp:
+                            self.assertEqual(resp.status, 200)
+                    self.assertEqual(fake_pool.auth_headers, ['Bearer tok-2'])
+                finally:
+                    github_auth.release_graphql_slot('acct-1', 'held-slot', record_sample=False)
+                    github_auth.reset_pool_cache()
+
     def test_invalid_process_options_are_rejected_before_any_database_access(self):
         for options in (['--search-processes', '-1'], ['--search-processes', '17'],
-                        ['--search-processes', '1', '--repo-source', 'gharchive'], ['--quota-floor', '-1']):
+                        ['--search-processes', '1', '--repo-source', 'gharchive'],
+                        ['--search-parallel-slices', '--repo-source', 'gharchive'],
+                        ['--quota-floor', '-1']):
             with self.subTest(options=options), TemporaryDirectory() as temp, \
                     patch.object(daemon, 'Store', side_effect=AssertionError('database access')):
                 with self.assertRaises(SystemExit) as exc, redirect_stderr(io.StringIO()):

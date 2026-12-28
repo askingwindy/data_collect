@@ -58,19 +58,21 @@ class QueueFixture(Store):
             for source in sources:
                 fact=self.repo_facts.get(source,{})
                 band=star_band(fact.get('stars'))
+                merged=fact.get('merged_prs')
                 result.append(dict(source_id=source,repo_star_sort=fact.get('stars',-1),
                     repo_star_band='SABCD'.index(band) if band else 5,
-                    repo_pr_band=merged_band(fact.get('merged_prs')),pr_priority=fact.get('priority',0),
+                    repo_pr_band=merged_band(merged),
+                    repo_pr_sort=merged if type(merged) is int and merged>=0 else -1,
+                    pr_priority=fact.get('priority',0),
                     pr_rotation=self.rotations.get(source,0),schedule_at=source))
             def key(row):
                 ties=() if kind=='repo' else (row['pr_rotation'],row['pr_priority'])
-                return (row['repo_star_band'],row['repo_pr_band'],-row['repo_star_sort'],*ties,row['schedule_at'],row['source_id'])
+                return (row['repo_star_band'],-row['repo_pr_sort'],-row['repo_star_sort'],*ties,row['schedule_at'],row['source_id'])
             result.sort(key=key)
             if 'source_id>%s' in sql:
                 length=7 if kind!='repo' else 5
                 cursor=args[-length:]
-                descending=2
-                bound=tuple(-v if i==descending else v for i,v in enumerate(cursor))
+                bound=tuple(-v if i in (1,2) else v for i,v in enumerate(cursor))
                 result=[row for row in result if key(row)>bound]
             result=result[:32]
             if result:self.pages.append(result)
@@ -260,20 +262,37 @@ class CandidateSchedulingTests(unittest.TestCase):
             db.rotations={1:2,2:0,3:0,4:0}
             self.assertEqual(list(db._ready_sources()),[4,2,1,3])
 
-    def test_keyset_keeps_exact_star_order_after_more_than_one_page(self):
-        with patch.dict(os.environ,DATACOLLECT_COLLECT_KIND='pr'):
-            db=QueueFixture([queued(i,i) for i in range(1,71)])
-            db.repo_facts={i:{'stars':1000000-i%7,'priority':i%3}
-                           for i in range(1,71)}
-            db.rotations={i:i%5 for i in range(1,71)}
-            expected=sorted(range(1,71),key=lambda i:(-(1000000-i%7),i%5,i%3,i))
-            self.assertEqual(list(db._ready_sources()),expected)
-            self.assertEqual([len(page) for page in db.pages],[32,32,6])
-            followups=[(sql,args) for sql,args in db.statements if 'source_id>%s' in sql]
-            self.assertEqual(len(followups),2)
-            self.assertTrue(all('repo_star_sort<%s' in sql and
-                                'repo_star_sort=%s AND pr_rotation>%s' in sql
-                                for sql,_ in followups))
+    def test_exact_merged_count_precedes_conflicting_stars_in_both_lanes(self):
+        for kind in ('pr','repo'):
+            with self.subTest(kind=kind), patch.dict(os.environ,DATACOLLECT_COLLECT_KIND=kind):
+                rows=[dict(queued(i,i),kind=kind) for i in range(1,7)]
+                db=QueueFixture(rows)
+                db.repo_facts={1:dict(stars=90000,merged_prs=1001),
+                               2:dict(stars=50000,merged_prs=4999),
+                               3:dict(stars=70000,merged_prs=4999),
+                               4:dict(stars=100000,merged_prs=1),
+                               5:dict(stars=90000),
+                               6:dict(stars=50000,merged_prs=0)}
+                self.assertEqual(list(db._ready_sources()),[4,3,2,1,6,5])
+
+    def test_keyset_keeps_exact_merged_and_star_order_after_more_than_one_page(self):
+        for kind in ('pr','repo'):
+            with self.subTest(kind=kind), patch.dict(os.environ,DATACOLLECT_COLLECT_KIND=kind):
+                db=QueueFixture([dict(queued(i,i),kind=kind) for i in range(1,71)])
+                db.repo_facts={i:{'stars':1000000-i%7,'merged_prs':5001+i%11,'priority':i%3}
+                               for i in range(1,71)}
+                db.rotations={i:i%5 for i in range(1,71)}
+                expected=sorted(range(1,71),key=lambda i:(-(5001+i%11),-(1000000-i%7),
+                                *((i%5,i%3) if kind=='pr' else ()),i))
+                self.assertEqual(list(db._ready_sources()),expected)
+                self.assertEqual([len(page) for page in db.pages],[32,32,6])
+                followups=[(sql,args) for sql,args in db.statements if 'source_id>%s' in sql]
+                self.assertEqual(len(followups),2)
+                self.assertTrue(all('repo_pr_sort<%s' in sql and 'repo_star_sort<%s' in sql
+                                    for sql,_ in followups))
+                if kind=='pr':
+                    self.assertTrue(all('repo_star_sort=%s AND pr_rotation>%s' in sql
+                                        for sql,_ in followups))
 
     def test_custom_single_claim_and_single_source_skip_output_probes(self):
         with patch.dict(os.environ, DATACOLLECT_PR_PRIORITY='1', DATACOLLECT_COLLECT_KIND='pr'):
@@ -295,7 +314,7 @@ class CandidateSchedulingTests(unittest.TestCase):
             self.assertEqual(sorted(ordered), list(range(1, 36)))
             self.assertEqual([len(p) for p in db.pages], [32, 3])
             scheduling = [(sql, args) for sql, args in db.statements if 'FORCE INDEX (pr_star_queue)' in sql]
-            self.assertTrue(all('ORDER BY repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority,pr_queue_at,source_id LIMIT 32' in sql for sql, _ in scheduling))
+            self.assertTrue(all('ORDER BY repo_star_band,repo_pr_sort DESC,repo_star_sort DESC,pr_rotation,pr_priority,pr_queue_at,source_id LIMIT 32' in sql for sql, _ in scheduling))
             # Output verification stays bounded, but happens when updating a
             # materialized hint rather than for every queue page at claim time.
             self.assertEqual(db._productive_sources([31, 35]), {31, 35})
@@ -587,12 +606,32 @@ class MixedQueueStreamTests(unittest.TestCase):
             if kwargs.get('reprobe'):
                 return iter(())
             ids = [1, 3] if lane == 'repo_queue' else [2, 4]
-            return iter(dict(source_id=sid, repo_star_band=2, repo_pr_band=1,
+            return iter(dict(source_id=sid, repo_star_band=2, repo_pr_band=1, repo_pr_sort=10001,
                              repo_star_sort=10000, pr_rotation=100 if lane == 'repo_queue' else 0,
                              pr_priority=5 if lane == 'repo_queue' else 0,
                              schedule_at=sid, lane=lane) for sid in ids)
         db._schedule_stream = stream
         self.assertEqual(list(db._ranked_sources(None)), [1, 2, 3, 4])
+
+    def test_both_merges_repo_queue_refill_and_reprobe_by_exact_merged_count(self):
+        db = object.__new__(Store)
+        db.worker_index = 0
+        # All PR counts share their former volume band. Star order conflicts
+        # across streams, so an unchanged heap merge would return the wrong ID.
+        streams = {
+            ('repo_queue',False): [(1,1001,90000),(6,1001,80000)],
+            ('pr_queue',False): [(2,4999,50000),(7,1001,70000)],
+            ('pr_queue',True): [(3,4500,60000)],
+            ('pr_refill',False): [(4,4000,65000)],
+            ('pr_refill',True): [(5,4000,55000)],
+        }
+        def stream(lane, **kwargs):
+            return iter(dict(source_id=sid,repo_star_band=1,repo_pr_sort=merged,
+                             repo_pr_band=3,repo_star_sort=stars,pr_rotation=0,
+                             pr_priority=0,schedule_at=sid,lane=lane)
+                        for sid,merged,stars in streams[(lane,kwargs['reprobe'])])
+        db._schedule_stream = stream
+        self.assertEqual(list(db._ranked_sources(None,include_empty=True)),[2,3,4,5,1,6,7])
 
 
 if __name__ == '__main__':

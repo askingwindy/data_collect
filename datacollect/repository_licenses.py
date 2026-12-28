@@ -496,12 +496,8 @@ sys.exit(scancode())'''
     return None
 
 
-def _run_scancode_socket(sock_path, binary, args, timeout, *, digest=None, output=None):
-    """Send one independent single-file scan request to a shared local Unix socket server."""
-    request = dict(args=args, timeout=timeout)
-    if digest and output is not None:
-        request['digest'] = digest
-        request['output'] = str(output)
+def _scancode_socket_request(sock_path, request, timeout):
+    """Exchange one small response; scanner output remains in its own file."""
     payload = (json.dumps(request) + '\n').encode()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout + 5)
@@ -509,28 +505,49 @@ def _run_scancode_socket(sock_path, binary, args, timeout, *, digest=None, outpu
         client.sendall(payload)
         chunks = []
         while True:
-            try:
-                data = client.recv(64)
-            except (socket.timeout, TimeoutError) as exc:
-                raise subprocess.TimeoutExpired(str(binary), timeout) from exc
+            data = client.recv(4096)
             if not data:
                 break
             chunks.append(data)
             if b'\n' in data:
                 break
         response = b''.join(chunks).splitlines()
-        if not response or response[0] != b'0':
-            raise subprocess.CalledProcessError(1, str(binary))
+        return response[0] if response else b''
 
 
-def _run_scancode(binary, output, target, timeout, *, digest=None):
+def _scancode_socket_identity(sock_path, timeout):
+    scanner = json.loads(_scancode_socket_request(sock_path, {'identity': True}, timeout))
+    if not isinstance(scanner, dict) or scanner.get('engine') != 'scancode':
+        raise ValueError('invalid_scancode_service_identity')
+    if not scanner.get('cli_path') or not scanner.get('python'):
+        raise ValueError('invalid_scancode_service_identity')
+    return scanner
+
+
+def _run_scancode_socket(sock_path, binary, args, timeout, *, digest=None, output=None, scanner=None):
+    """Send one independent single-file scan request to a shared local Unix socket server."""
+    request = dict(args=args, timeout=timeout)
+    if digest and output is not None:
+        request['digest'] = digest
+        request['output'] = str(output)
+    if scanner is not None:
+        request['scanner'] = scanner
+    try:
+        response = _scancode_socket_request(sock_path, request, timeout)
+    except (socket.timeout, TimeoutError) as exc:
+        raise subprocess.TimeoutExpired(str(binary), timeout) from exc
+    if response != b'0':
+        raise subprocess.CalledProcessError(1, str(binary))
+
+
+def _run_scancode(binary, output, target, timeout, *, digest=None, scanner=None):
     """Run complete, independent one-file CLI scans, retaining warm initialization."""
     global _SCANCODE_WORKER
     args = ['--license', '--license-text', '--license-references', '--quiet',
             '--json-pp', str(output), str(target)]
     sock_path = os.getenv('DATACOLLECT_SCANCODE_SOCKET')
     if sock_path:
-        _run_scancode_socket(sock_path, binary, args, timeout, digest=digest, output=output)
+        _run_scancode_socket(sock_path, binary, args, timeout, digest=digest, output=output, scanner=scanner)
         return
     python = _scancode_python(binary)
     if python is None:
@@ -566,17 +583,31 @@ def _run_scancode(binary, output, target, timeout, *, digest=None):
 
 def _scancode_worker_main():
     from contextlib import redirect_stderr, redirect_stdout
-    from scancode.cli import scancode
+    from importlib.metadata import PackageNotFoundError, version
+    from scancode import cli
 
+    cli_path = Path(cli.__file__).resolve()
+    stat = cli_path.stat()
+    try:
+        scanner_version = version('scancode-toolkit')
+    except PackageNotFoundError:
+        scanner_version = None
+    scanner = dict(engine='scancode', version=scanner_version, python=sys.executable,
+                   prefix=sys.prefix, cli_path=str(cli_path), cli_size=stat.st_size,
+                   cli_mtime_ns=stat.st_mtime_ns)
     protocol = sys.stdout
     with open(os.devnull, 'w') as silent:
         for line in sys.stdin:
             try:
                 args = json.loads(line)
+                if args == {'identity': True}:
+                    protocol.write(json.dumps(scanner) + '\n')
+                    protocol.flush()
+                    continue
                 with redirect_stdout(silent), redirect_stderr(silent):
                     # Each invocation creates its own Codebase and full JSON. Only
                     # scheduling changes: no per-file pool; thread timeout remains.
-                    code = scancode.main(args=['--processes', '0', *args], standalone_mode=False)
+                    code = cli.scancode.main(args=['--processes', '0', *args], standalone_mode=False)
                 protocol.write('0\n' if code == 0 else '1\n')
             except (Exception, SystemExit):
                 protocol.write('1\n')
@@ -776,23 +807,33 @@ def scan_license(rights_bytes, *, cache_dir=None, runner=None, timeout=60, scan_
             return dict(status='error', expression=None, evaluation=None,
                         reason=error, sha256=digest)
     else:
-        binary = os.getenv('DATACOLLECT_SCANCODE_BIN') or shutil.which('scancode')
-        if not binary:
-            return dict(status='unavailable', expression=None, evaluation=None,
-                        reason='scancode_not_installed', sha256=digest)
-        binary_path = Path(shutil.which(binary) or binary).resolve()
-        try:
-            stat = binary_path.stat()
-            scanner = dict(path=str(binary_path), size=stat.st_size, mtime_ns=stat.st_mtime_ns)
-        except OSError as exc:
-            return dict(status='error', expression=None, evaluation=None,
-                        reason=type(exc).__name__, sha256=digest)
+        socket_path = os.getenv('DATACOLLECT_SCANCODE_SOCKET')
+        if socket_path:
+            # Ask the live service which scanner its worker actually imported.
+            # Socket inodes change on restart; client executables may be unrelated.
+            binary_path = None
+            try:
+                scanner = _scancode_socket_identity(socket_path, timeout)
+            except (OSError, ValueError):
+                return dict(status='unavailable', expression=None, evaluation=None,
+                            reason='scancode_socket_unavailable', sha256=digest)
+        else:
+            binary = os.getenv('DATACOLLECT_SCANCODE_BIN') or shutil.which('scancode')
+            if not binary:
+                return dict(status='unavailable', expression=None, evaluation=None,
+                            reason='scancode_not_installed', sha256=digest)
+            binary_path = Path(shutil.which(binary) or binary).resolve()
+            try:
+                stat = binary_path.stat()
+                scanner = dict(path=str(binary_path), size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+            except OSError as exc:
+                return dict(status='error', expression=None, evaluation=None,
+                            reason=type(exc).__name__, sha256=digest)
         if cache_dir is None:
             cache_dir = os.getenv('DATACOLLECT_SCANCODE_CACHE')
         if cache_dir is not None:
             cache_path = Path(cache_dir) / (digest + '.json')
-        cache_key = (digest, str(binary_path), scanner['size'], scanner['mtime_ns'],
-                     str(cache_dir) if cache_dir else '')
+        cache_key = (digest, tuple(sorted(scanner.items())), str(cache_dir) if cache_dir else '')
         cached = _mem_cache_get(cache_key)
         from_disk = False
         if cached is None and cache_path is not None:
@@ -809,25 +850,21 @@ def scan_license(rights_bytes, *, cache_dir=None, runner=None, timeout=60, scan_
             if from_disk:
                 _mem_cache_put(cache_key, cached)
             return _scancode_result(cached['payload'], digest, rights_bytes)
-        socket_path = os.getenv('DATACOLLECT_SCANCODE_SOCKET')
-        socket_identity = None
-        if socket_path:
-            try:
-                stat = Path(socket_path).stat()
-                socket_identity = (socket_path, stat.st_dev, stat.st_ino, stat.st_mtime_ns)
-            except OSError:
-                socket_identity = (socket_path, None)
-
         def scan():
             with TemporaryDirectory() as tmp:
                 target = Path(tmp) / 'LICENSE'
                 output = Path(tmp) / 'scancode.json'
                 target.write_bytes(rights_bytes)
-                _run_scancode(binary_path, output, target, timeout, digest=digest)
+                _run_scancode(binary_path, output, target, timeout, digest=digest,
+                              scanner=scanner if socket_path else None)
                 return json.loads(output.read_text(encoding='utf-8'))
 
-        payload, error = _capture_scan(window, (*window_key, cache_key, socket_identity), scan)
+        payload, error = _capture_scan(window, (*window_key, cache_key), scan)
         if error:
+            if socket_path and error in ('ConnectionRefusedError', 'ConnectionResetError',
+                                         'BrokenPipeError', 'FileNotFoundError', 'PermissionError'):
+                return dict(status='unavailable', expression=None, evaluation=None,
+                            reason='scancode_socket_unavailable', sha256=digest)
             return dict(status='error', expression=None, evaluation=None,
                         reason=error, sha256=digest)
     result = _scancode_result(payload, digest, rights_bytes)
@@ -880,13 +917,28 @@ def _scancode_server_main(socket_path, workers=1, python_bin=None):
     inflight_lock = threading.Lock()
     stop_event = threading.Event()
 
+    scanner = None
+
     def spawn_worker():
         proc = subprocess.Popen(
             [exe, '-u', script, '--scancode-worker'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         with live_lock:
             live.add(proc)
-        return proc
+        try:
+            proc.stdin.write(b'{"identity": true}\n')
+            proc.stdin.flush()
+            if not select.select([proc.stdout], [], [], 60)[0]:
+                raise RuntimeError('ScanCode worker identity timed out')
+            identity = json.loads(proc.stdout.readline())
+            if not isinstance(identity, dict) or identity.get('engine') != 'scancode':
+                raise RuntimeError('ScanCode worker identity unavailable')
+            if scanner is not None and identity != scanner:
+                raise RuntimeError('ScanCode installation changed; restart the service')
+        except (OSError, ValueError, RuntimeError):
+            kill_worker(proc)
+            raise
+        return proc, identity
 
     def kill_worker(proc):
         if proc is None:
@@ -906,11 +958,19 @@ def _scancode_server_main(socket_path, workers=1, python_bin=None):
                 except OSError:
                     pass
 
-    for _ in range(workers):
-        pool.put(spawn_worker())
+    try:
+        first, scanner = spawn_worker()
+        pool.put(first)
+        for _ in range(workers - 1):
+            pool.put(spawn_worker()[0])
+    except (OSError, ValueError, RuntimeError):
+        for proc in list(live):
+            kill_worker(proc)
+        raise
 
     def handle_client(conn):
         ok = False
+        identity_response = None
         try:
             conn.settimeout(30)
             buf = bytearray()
@@ -922,6 +982,13 @@ def _scancode_server_main(socket_path, workers=1, python_bin=None):
             if not buf:
                 return
             req = json.loads(buf.splitlines()[0].decode('utf-8'))
+            if req == {'identity': True}:
+                identity_response = (json.dumps(scanner) + '\n').encode()
+                return
+            # A restart between identity lookup and scan must never save a new
+            # scanner's evidence under the previous scanner's cache identity.
+            if req.get('scanner', scanner) != scanner:
+                return
             args = req['args']
             timeout = float(req.get('timeout', 60))
             if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
@@ -958,7 +1025,7 @@ def _scancode_server_main(socket_path, workers=1, python_bin=None):
                     try:
                         if proc is None or proc.poll() is not None:
                             kill_worker(proc)
-                            proc = spawn_worker()
+                            proc = spawn_worker()[0]
                         proc.stdin.write((json.dumps(args) + '\n').encode())
                         proc.stdin.flush()
                         if select.select([proc.stdout], [], [], timeout)[0]:
@@ -970,7 +1037,7 @@ def _scancode_server_main(socket_path, workers=1, python_bin=None):
                         else:
                             kill_worker(proc)
                             proc = None
-                    except (OSError, subprocess.SubprocessError, ValueError):
+                    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
                         kill_worker(proc)
                         proc = None
                     finally:
@@ -992,7 +1059,7 @@ def _scancode_server_main(socket_path, workers=1, python_bin=None):
             ok = False
         finally:
             try:
-                conn.sendall(b'0\n' if ok else b'1\n')
+                conn.sendall(identity_response if identity_response is not None else (b'0\n' if ok else b'1\n'))
             except OSError:
                 pass
             conn.close()

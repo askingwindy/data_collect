@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from datacollect.source_filter import Mentions, anonymous_share, share_links
+from datacollect.source_filter import Mentions, anonymous_share, share_links, social_url_safe
 from datacollect.machine_checks import _residual_mentions, _text_contact
 from datacollect.text import find_pii_candidates, residual_home_path
 from tests.assembly_fixtures import material
@@ -238,27 +238,32 @@ class StructuredAnonymization(unittest.TestCase):
         link, = share_links(line)
         url = line[link.start('url'):link.end('url')]
         self.assertTrue(anonymous_share(url))
-        self.assertIn('?related=ANON_USER_1&text=Try%20%28test%29%20%40ANON_USER_1%20and%20%40ANON_USER_2', url)
+        self.assertIn('?related=ANON_USER_1&text=Try%20(test)%20%40ANON_USER_1%20and%20%40ANON_USER_2', url)
         self.assertTrue(url.endswith('&url=' + target))
         self.assertFalse(anonymous_share(share))
         self.assertEqual(render(data), (text, note))
 
     def test_ambiguous_share_links_stay_under_review(self):
         base = 'https://twitter.com/intent/tweet?text=%40author&url=https%3A%2F%2Fdemo.example'
-        for url in (base.replace('author', 'unknown'), base + '&related=someone', base + '&via=someone',
-                    base + '&text=%40another', base.replace('%40', '%2540'), base.replace('%40', 'mail%40'),
-                    base.replace('%40', '%zz%40'), base.replace('%40', 'a%40example.org%20%40'),
-                    base + '%2Fperson', base + '%3Fvia%3Duser', base + '%23author'):
+        # Literal accounts in share text, via and related are now washed even
+        # when the author was not a PR participant; aliases remain sample-wide.
+        for url in (base.replace('author', 'unknown'), base + '&related=someone', base + '&via=someone'):
             mentions = Mentions('demo/cache')
             mentions.participants = {'author'}
-            original = '[X](' + url + ')'
-            self.assertEqual(mentions.document(original, participants=mentions.participants), original)
+            cleaned = mentions.document('[X](' + url + ')', participants=mentions.participants)
+            link, = share_links(cleaned)
+            self.assertTrue(social_url_safe(link['url']))
+            self.assertFalse(mentions.review_required)
+        for url in (base + '&text=%40another', base.replace('%40', '%2540'), base.replace('%40', 'mail%40'),
+                    base.replace('%40', '%zz%40'), base.replace('%40', 'a%40example.org%20%40')):
+            mentions = Mentions('demo/cache')
+            mentions.participants = {'author'}
+            cleaned = mentions.document('[X](' + url + ')', participants=mentions.participants)
             self.assertTrue(mentions.review_required)
-            self.assertFalse(anonymous_share(url.replace('author', 'ANON_USER_1')))
+            link, = share_links(cleaned)
+            self.assertFalse(social_url_safe(link['url']))
         for original in (base, '[Contact](' + base + ')', '[X](' + base.replace('twitter.com', 'fake.test') + ')'):
             self.assertFalse(list(share_links(original)))
-        original = '[X](' + base + ')'
-        self.assertEqual(Mentions('demo/cache').document(original, language='Markdown'), original)
 
     def test_patch_language_markers_require_matching_syntax_and_do_not_hide_contacts(self):
         for path, body in (

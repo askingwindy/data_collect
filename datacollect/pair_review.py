@@ -341,7 +341,13 @@ def verify_one(store, worker, lease_seconds=600):
             review = _with_deadlock_retry(_hold)
             return dict(result, status='done', decision='hold', task=review)
         except Exception as exc:
-            retry(store, task, exc)
+            from .worker import raise_schema_error
+            try:
+                # Keep the original same-task release/error record whenever
+                # the affected schema still permits that short transaction.
+                retry(store, task, exc)
+            finally:
+                raise_schema_error(exc)
             return dict(result, status='queued_cpu', error=type(exc).__name__)
     except TaskOwnershipError:
         return dict(result, status='superseded')

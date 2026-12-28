@@ -253,6 +253,21 @@ class TestVerifyPackage(unittest.TestCase):
             _make_pr_record(project="org/p2", number=2, lang="TypeScript"),
         ]
 
+    def test_repo_exceeds_pr_byte_limit_without_exempting_pr_or_bad_assembly(self):
+        for maker, is_repo in ((_make_repo_record, True), (_make_pr_record, False)):
+            with self.subTest(repo=is_repo), tempfile.TemporaryDirectory() as tmp:
+                rec = maker()
+                pkg = _write_customer_package(tmp, [rec])
+                gate, _ = verify_directory(pkg, recount_sample=0, max_lang_share=1.0, max_bytes=1)
+                byte_failures = [failure for failure in gate.failed if 'PR 单条正文' in failure[1]]
+                self.assertEqual(bool(byte_failures), not is_repo)
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = _make_repo_record()
+            rec['meta']['assembly']['files_included'] = 2
+            pkg = _write_customer_package(tmp, [rec])
+            gate, _ = verify_directory(pkg, recount_sample=0, max_lang_share=1.0, max_bytes=1)
+            self.assertTrue(any('assembly' in failure[1] for failure in gate.failed))
+
     def test_customer_format_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
             pkg = _write_customer_package(tmp, self._balanced_records())

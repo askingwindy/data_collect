@@ -26,7 +26,7 @@ class GroupedFastDefaultsTests(unittest.TestCase):
         self.assertNotIn('DATACOLLECT_LOCAL_GIT_PRESCREEN', os.environ)
         self.assertEqual(gh.pr_batch_size(), 20)
         self.assertEqual(gh.pr_batch_size(self.rows()), 20)
-        self.assertEqual(gh.pr_batch_size(self.rows() + [{}]), 5)
+        self.assertEqual(gh.pr_batch_size(self.rows() + [{}]), 20)
         rows = self.rows()
         with patch.object(gh, '_repository', return_value=repo(**{
                 f'p{n}': dict(number=n) for n in range(1, 21)})) as query:

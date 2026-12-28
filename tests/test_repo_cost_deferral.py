@@ -192,38 +192,74 @@ class RepoCostSqlTests(unittest.TestCase):
         self.assertEqual(self.db.failed_download_counts([claimed]), {item: 2})
         self.assertEqual(json.loads(claimed['processing_note'])['existing'], 'keep')
 
-    def test_actual_deferral_needs_its_effective_budget_to_increase(self):
+    def test_actual_deferral_uses_explicit_budget_without_hidden_archive_ceiling(self):
         item, source = self.repo(disk=10)
         row = self.db.claim_batch([item], 'worker')[0]
         self.db.defer_repo_cost(row, 'codeload ceiling', budget_kind='codeload_bytes', budget_limit=134217728)
         self.db.set_repo_facts(source, disk_kb=1)
         with patch.dict(os.environ, DATACOLLECT_REPO_MAX_DISK_KB='0', DATACOLLECT_REPO_FETCH_MAX_BYTES='268435456'):
-            self.assertEqual(self.db.claim_batch([item], 'worker'), [])
-        self.assertEqual(self.db.items([item])[0]['attempts'], 1)
+            self.assertEqual(self.db.claim_batch([item], 'worker')[0]['item_id'], item)
+        self.assertEqual(self.db.items([item])[0]['attempts'], 2)
 
-    def test_extracted_codeload_deferral_uses_processing_budget_for_recovery(self):
+    def test_historical_extracted_deferrals_require_explicit_original_id(self):
         item, _ = self.repo(disk=10)
         row = self.db.claim_batch([item], 'worker')[0]
         self.db.defer_repo_cost(row, 'extracted bytes', budget_kind='extracted_bytes', budget_limit=100)
+        with patch.dict(os.environ, DATACOLLECT_PROCESS_MAX_BYTES='200', DATACOLLECT_REPO_FETCH_MAX_BYTES='200'):
+            self.assertEqual(self.db.claim_batch(None, 'worker'), [])
+            self.db.restore_repo_cost(ids=[item])
+        self.assertEqual(self.db.items([item])[0]['status'], 'queued')
+
+    def test_processing_deferral_ignores_retained_raw_and_fetch_budget_changes(self):
+        item, source = self.repo(disk=10)
+        row = self.db.claim_batch([item], 'worker')[0]
+        self.db.defer_repo_cost(row, 'insufficient SSD', budget_kind='process_resources', budget_limit=100)
+        self.db.execute("UPDATE data_candidate SET raw_location='raw/retained',rights_location='rights/retained',"
+                        "last_error='keep prior failure' WHERE item_id=%s", (item,))
         with patch.dict(os.environ, DATACOLLECT_PROCESS_MAX_BYTES='100', DATACOLLECT_REPO_FETCH_MAX_BYTES='200'):
-            self.assertEqual(self.db.claim_batch([item], 'worker'), [])
+            self.db.set_repo_facts(source, disk_kb=1)
+            self.db.restore_repo_cost()
+            self.assertEqual(self.db.items([item])[0]['status'], 'cost_deferred')
         with patch.dict(os.environ, DATACOLLECT_PROCESS_MAX_BYTES='200'):
-            self.assertEqual(self.db.claim_batch([item], 'worker')[0]['item_id'], item)
+            self.db.restore_repo_cost()
+        saved = self.db.items([item])[0]
+        self.assertEqual((saved['status'], saved['attempts'], saved['last_error']),
+                         ('queued', 1, 'keep prior failure'))
+        self.assertEqual(json.loads(saved['processing_note'])['repo_cost']['kind'], 'process_resources')
+
+    def test_default_unbounded_policy_does_not_resume_historical_fetch_ids(self):
+        item, _ = self.repo(disk=10)
+        row = self.db.claim_batch([item], 'worker')[0]
+        self.db.defer_repo_cost(row, 'old transfer budget', budget_limit=100)
+        env = dict(os.environ)
+        for key in ('DATACOLLECT_REPO_MAX_DISK_KB', 'DATACOLLECT_REPO_FETCH_MAX_BYTES', 'DATACOLLECT_PROCESS_MAX_BYTES'):
+            env.pop(key, None)
+        env['DATACOLLECT_GROUPED'] = '1'
+        with patch.dict(os.environ, env, clear=True):
+            self.db.restore_repo_cost()
+            self.assertEqual(self.db.items([item])[0]['status'], 'cost_deferred')
+            self.db.restore_repo_cost(ids=[item])
+        self.assertEqual(self.db.items([item])[0]['status'], 'queued')
 
     def test_reports_separate_estimate_and_actual_cost_deferrals_from_finished(self):
         estimate, _ = self.repo('fixture/estimated')
         actual, _ = self.repo('fixture/actual', disk=10)
+        process, _ = self.repo('fixture/process', disk=10)
         row = self.db.claim_batch([actual], 'worker')[0]
         self.db.defer_repo_cost(row, 'actual budget reached', budget_limit=100)
+        row = self.db.claim_batch([process], 'worker')[0]
+        self.db.defer_repo_cost(row, 'SSD unavailable', budget_kind='process_resources', budget_limit=100)
         self.assertEqual(self.db.claim_batch([estimate], 'worker'), [])
         reports = {r['project']: r for r in project_yield(self.db, 'repo')}
         self.assertEqual(reports['fixture/estimated']['estimate_deferred'], 1)
         self.assertEqual(reports['fixture/estimated']['finished'], 0)
         self.assertEqual(reports['fixture/actual']['fetch_deferred'], 1)
         self.assertEqual(reports['fixture/actual']['finished'], 0)
+        self.assertEqual(reports['fixture/process']['process_deferred'], 1)
+        self.assertEqual(reports['fixture/process']['finished'], 0)
         coverage = next(r for r in star_coverage(self.db, 'simulation')
                         if r['kind']=='repo' and r['star_band']=='unknown')
         self.assertEqual((coverage['attempted_candidates'], coverage['estimate_deferred_candidates'],
-                          coverage['fetch_deferred_candidates']), (1, 1, 1))
+                          coverage['fetch_deferred_candidates'], coverage['process_deferred_candidates']), (2, 1, 1, 1))
         supply = supply_report(self.db)['total']
-        self.assertEqual((supply['finished'], supply['cost_deferred']), (0, 2))
+        self.assertEqual((supply['finished'], supply['cost_deferred']), (0, 3))

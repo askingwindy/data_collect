@@ -47,7 +47,10 @@ class MetadataTests(unittest.TestCase):
             field = f'DATACOLLECT_{kind.upper()}_MAX_BYTES'
             n = len(obj['text'].encode())
             with patch.dict(os.environ, {field: str(n - 1)}):
-                with self.assertRaises(ValueError):
+                if kind == 'pr':
+                    with self.assertRaises(ValueError):
+                        validate_sample(obj)
+                else:
                     validate_sample(obj)
             with patch.dict(os.environ, {field: str(n)}):
                 validate_sample(obj)

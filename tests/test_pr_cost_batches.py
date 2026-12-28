@@ -17,6 +17,8 @@ from datacollect.assembly import build
 from datacollect.git_material import (GitObjects, RepoCostDeferred, fetch_codeload_repo,
                                       prescreen_repo_cost, repo_disk_kb_limit)
 from tests.test_github_native import page, repo
+from tests.test_repo_stream import fixed_git, archive_bytes
+from datacollect.resources import ResourceLimitError
 
 
 class CostBatchTests(unittest.TestCase):
@@ -119,30 +121,22 @@ class CostBatchTests(unittest.TestCase):
         store.finish.assert_not_called()
 
     def test_codeload_stops_at_actual_compressed_budget_as_cost_not_quality(self):
-        response = Mock()
-        response.__enter__ = Mock(return_value=io.BytesIO(b'x' * 40))
-        response.__exit__ = Mock(return_value=False)
+        entries = [('LICENSE', 'MIT License\n', '100644')]
         opener = Mock()
-        opener.open.return_value = response
+        opener.open.return_value = io.BytesIO(archive_bytes(entries))
         with patch.dict(os.environ, DATACOLLECT_REPO_FETCH_MAX_BYTES='32'):
-            with self.assertRaisesRegex(RepoCostDeferred, 'actual compressed'):
-                fetch_codeload_repo(self.work, 'org/fixture', 'a'*40, opener=opener)
+            with self.assertRaisesRegex(RepoCostDeferred, 'compressed'):
+                fetch_codeload_repo(self.work, 'org/fixture', 'a'*40, opener=opener,
+                                    git=fixed_git(self.work, entries))
 
-    def test_codeload_extracted_limit_records_its_processing_budget(self):
-        archive = io.BytesIO()
-        with tarfile.open(fileobj=archive, mode='w:gz') as tar:
-            member = tarfile.TarInfo('fixture/LICENSE')
-            member.size = 64
-            tar.addfile(member, io.BytesIO(b'x' * member.size))
-        response = Mock()
-        response.__enter__ = Mock(return_value=io.BytesIO(archive.getvalue()))
-        response.__exit__ = Mock(return_value=False)
+    def test_codeload_single_file_resource_limit_is_not_an_aggregate_repo_cap(self):
+        entries = [('LICENSE', 'x' * 64, '100644')]
         opener = Mock()
-        opener.open.return_value = response
+        opener.open.return_value = io.BytesIO(archive_bytes(entries))
         with patch.dict(os.environ, DATACOLLECT_PROCESS_MAX_BYTES='32', DATACOLLECT_REPO_FETCH_MAX_BYTES='100000'):
-            with self.assertRaisesRegex(RepoCostDeferred, 'extracted') as caught:
-                fetch_codeload_repo(self.work, 'org/fixture', 'a'*40, opener=opener)
-        self.assertEqual((caught.exception.budget_kind, caught.exception.budget_limit), ('extracted_bytes', 32))
+            with self.assertRaises(ResourceLimitError):
+                fetch_codeload_repo(self.work, 'org/fixture', 'a'*40, opener=opener,
+                                    git=fixed_git(self.work, entries))
 
     def local_source(self):
         source = self.work / 'source'

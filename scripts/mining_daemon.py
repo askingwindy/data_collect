@@ -1750,7 +1750,7 @@ def search_repos_batch(state, state_path, screen_path, target_kept, page_size, s
                        known_seen, stop_flag, log_path, *, max_pages_per_turn=3, max_pages_per_batch=200,
                        deferred_out=None, registered_projects=None, registered_ids=None, excluded_seen=None,
                        process_pool=None, quota_floor=0, min_stars=0, registered_names=None,
-                       excluded_sources=None):
+                       excluded_sources=None, parallel_slices=False):
     """Dispatch bounded single pages; the parent alone commits cursors and screening.
 
     A working copy keeps the last durable checkpoint intact on merge/write failure.
@@ -1804,9 +1804,14 @@ def search_repos_batch(state, state_path, screen_path, target_kept, page_size, s
                 return None
             # Stable ties retain historical work before new-day supplementation.
             band, key, index, sl = min(choices, key=lambda item: item[0])
-            if pending_futs and any(_search_star_priority(other) != band
-                                    for other in pending_futs.values()):
-                return None
+            if pending_futs:
+                if parallel_slices:
+                    if any(bool(other.get('legacy')) != bool(sl.get('legacy'))
+                           for other in pending_futs.values()):
+                        return None
+                elif any(_search_star_priority(other) != band
+                         for other in pending_futs.values()):
+                    return None
             state[key].pop(index)
             if _identity(sl) in reserved or _identity(sl) in settled:
                 # Its existing owner will commit or requeue it exactly once.
@@ -2621,6 +2626,8 @@ def main(argv=None):
     parser.add_argument('--screen-workers', type=int, default=2, help='Concurrent GraphQL worker threads for Track 2a repo screening (default 2)')
     parser.add_argument('--search-processes', type=int, default=0,
                         help='Search-page child processes (1..16); 0 retains --screen-workers threads')
+    parser.add_argument('--search-parallel-slices', action='store_true',
+                        help='Allow concurrent dispatch across non-overlapping star ranges within modern or legacy queues')
     parser.add_argument('--interval', type=float, default=0.2, help='Serial GraphQL interval seconds')
     parser.add_argument('--quota-floor', type=int, default=300, help='Pause GraphQL when remaining points drop below this')
     parser.add_argument('--target-repos', type=int, default=0,
@@ -2659,6 +2666,8 @@ def main(argv=None):
         parser.error('--search-processes must be between 0 and 16')
     if args.search_processes and args.repo_source != 'search':
         parser.error('--search-processes requires --repo-source search')
+    if args.search_parallel_slices and args.repo_source != 'search':
+        parser.error('--search-parallel-slices requires --repo-source search')
     if args.quota_floor < 0:
         parser.error('--quota-floor must be >= 0')
     if args.min_stars < 0:
@@ -2864,6 +2873,7 @@ def main(argv=None):
                         search_batch_kept=args.search_batch_kept,
                         screen_workers=args.screen_workers,
                         search_processes=args.search_processes,
+                        search_parallel_slices=args.search_parallel_slices,
                         db_repos=src_n, verified_with_gid=verified_count,
                         graphql_remaining=rl['remaining'] if rl else None,
                     ))
@@ -2877,7 +2887,7 @@ def main(argv=None):
                         registered_projects=all_reg, registered_ids=registered_ids, registered_names=registered_names,
                         excluded_sources=excluded_sources,
                         excluded_seen=search_screened, process_pool=search_pool, quota_floor=args.quota_floor,
-                        min_stars=args.min_stars,
+                        min_stars=args.min_stars, parallel_slices=args.search_parallel_slices,
                     )
                     screened.update(search_screened)
                     totals['screened'] += screened_n
@@ -2926,6 +2936,7 @@ def main(argv=None):
                         search_points=search_stats.get('points', 0),
                         search_unknown_requests=search_stats.get('unknown_requests', 0),
                         search_processes=args.search_processes,
+                        search_parallel_slices=args.search_parallel_slices,
                         search_peak_inflight=search_stats.get('peak_inflight', 0),
                         search_skipped_known=search_stats['skipped_known'],
                         search_tier=search_stats['tier'],

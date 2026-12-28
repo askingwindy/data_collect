@@ -1,4 +1,5 @@
 import csv
+import errno
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -13,7 +14,7 @@ from pymysql import err
 from pymysql.constants import ER
 
 from . import reference, repo_policy
-from .git_material import RepoCostDeferred, RepoOverLimit, git_selective_enabled
+from .git_material import RepoCostDeferred, git_selective_enabled
 from .engineering import SourceRejected
 from .github_native import (FIELDS, PullLimit, LocalGitRejected, collect, normalize, license_url,
                             prefetch_details, prescreen_metadata, prescreen_details, pr_batch_size)
@@ -23,7 +24,8 @@ from .objects import text_key
 from .resources import ResourceLimitError, check_bytes
 from .signatures import signature
 from .store import Store, TaskOwnershipError, SourceUnavailable, collection_kind
-from .text import length_status, same_text
+from .text import length_status, same_text, utf8_digest
+from .worker import raise_schema_error
 
 
 def _manifest_error(line, row, stage, error):
@@ -163,21 +165,38 @@ def write_once(path, data):
             temporary.unlink(missing_ok=True)
 
 
+def _raw_digest(raw):
+    from .repo_stream import StagedRepoRaw
+    return raw.sha256 if isinstance(raw, StagedRepoRaw) else sha256(raw).hexdigest()
+
+
 def fetch(store, row):
     validate_origin(row)
     if not row.get('raw_location') and not row.get('rights_location'):
         return collect(store, row)
     from .selection import check_evidence
-    check_bytes(row['expected_bytes'])
     if row['kind'] == 'pr':
+        check_bytes(row['expected_bytes'])
         # Both objects must belong to one published attempt of this exact item.
         pair = re.fullmatch(rf"raw/{row['item_id']}/([1-9][0-9]*)\.bin", row.get('raw_location') or '')
         if not pair or row.get('rights_location') != f"rights/{row['item_id']}/{pair[1]}.txt":
             raise ValueError('Retained PR object pair changed')
-    raw = store.objects.read(row['raw_location'])
-    rights = store.objects.read(row['rights_location'])
-    note = check_evidence(row, rights, None)
-    if note['raw_sha256'] != sha256(raw).hexdigest() or row['expected_bytes'] != len(raw):
+    from .objects import supports_file_io
+    if (row['kind'] == 'repo' and row.get('_stream_repo_raw')
+            and supports_file_io(store.objects, 'materialize_file')):
+        rights = store.objects.read(row['rights_location'])
+        note = check_evidence(row, rights, None)
+        from .repo_stream import stage_source_json
+        with store.objects.materialize_file(row['raw_location']) as path:
+            raw = stage_source_json(path, store.work)
+    else:
+        raw = store.objects.read(row['raw_location'])
+        rights = store.objects.read(row['rights_location'])
+        note = check_evidence(row, rights, None)
+    if note['raw_sha256'] != _raw_digest(raw) or row['expected_bytes'] != len(raw):
+        from .repo_stream import StagedRepoRaw
+        if isinstance(raw, StagedRepoRaw):
+            raw.close()
         raise ValueError('Retained source or rights evidence changed')
     note.update(retrieval='reuse saved full original; no network request',
                 graphql_cost=0, graphql_requests=0, graphql_unknown=0, git_fetches=0)
@@ -207,6 +226,8 @@ def limit_reason(kind, text_bytes, token_count=None):
     """Compare complete final bodies only. An unset ceiling makes no procurement assumption."""
     if kind not in ('repo', 'pr'):
         raise ValueError('Expected repo or pr for whole-sample limits')
+    if kind == 'repo':
+        return None
     for metric, actual in (('BYTES', text_bytes), ('TOKENS', token_count)):
         name = f'DATACOLLECT_{kind.upper()}_MAX_{metric}'
         value = os.getenv(name)
@@ -224,12 +245,7 @@ def prepare(store, row, text, rights, counter, *, compute_signature=True, recoun
         compute_signature = False
     start = time.perf_counter()
     # Stream the encoding into one digest, avoiding a second full body during tokenization.
-    hasher, size = sha256(), 0
-    for offset in range(0, len(text), 1 << 20):
-        block = text[offset:offset + (1 << 20)].encode('utf-8')
-        size += len(block)
-        hasher.update(block)
-    digest = hasher.digest()
+    digest, size = utf8_digest(text)
     hashed = time.perf_counter()
     ceiling = limit_reason(row['kind'], size)
     match = None if ceiling else store.find_text(digest)
@@ -249,14 +265,15 @@ def prepare(store, row, text, rights, counter, *, compute_signature=True, recoun
     if status == 'pending_review':
         reject = screen(row, text, rights, check_generated=False)
         if not reject and (gate := reference.checks()):
-            meta = dict(primary_language=row['primary_language'], token_count=count)
+            meta = dict(primary_language=row['primary_language'], token_count=count,
+                        assembly=dict(method='repo-level' if row['kind'] == 'repo' else 'pull-request'))
             issue = reference.post_issue(gate, dict(meta=meta, text=text), min_tok=32000)
             if issue:
                 reject = 'Reference quality: ' + issue
         if reject:
             status, reason = 'rejected', reject
     note = dict(stage_metrics=timing, count_s=timing['tokenize_s'])
-    if signal := reference.density_signal(text, count):
+    if signal := reference.density_signal(text, count, size=size):
         note['observed_token_density'] = signal
     plan = None
     if ceiling:
@@ -283,7 +300,7 @@ def build_boundary(row, raw, rights, boundary, *, raw_key=None, rights_key=None)
     url = license_url(row['project'], boundary['sha'], boundary['license_path'])
     boundary.update(project=row['project'], kind=row['kind'], native_key=row['native_key'], url=row['url'],
                     expected_bytes=len(raw), received_bytes=len(raw), rights_location=rights_key,
-                    rights_url=url, rights_bytes=len(rights), raw_sha256=sha256(raw).hexdigest(),
+                    rights_url=url, rights_bytes=len(rights), raw_sha256=_raw_digest(raw),
                     rights_sha256=sha256(rights).hexdigest(), rights_status='candidate_unreviewed')
     return dict(raw_location=raw_key, rights_location=rights_key, expected_bytes=len(raw),
                 rights_url=url, boundary_note=json.dumps(boundary, ensure_ascii=False))
@@ -291,7 +308,14 @@ def build_boundary(row, raw, rights, boundary, *, raw_key=None, rights_key=None)
 
 def retain(store, row, raw, rights, boundary):
     item, attempt = row['item_id'], row['attempt_id']
-    raw_key = store.objects.put(f'raw/{item}/{attempt}.bin', raw)
+    from .objects import supports_file_io
+    from .repo_stream import StagedRepoRaw
+    if isinstance(raw, StagedRepoRaw):
+        raw_key = (store.objects.put_file(f'raw/{item}/{attempt}.bin', raw.path)
+                   if supports_file_io(store.objects, 'put_file')
+                   else store.objects.put(f'raw/{item}/{attempt}.bin', raw.path.read_bytes()))
+    else:
+        raw_key = store.objects.put(f'raw/{item}/{attempt}.bin', raw)
     rights_key = store.objects.put(f'rights/{item}/{attempt}.txt', rights)
     row['_retained'] = build_boundary(row, raw, rights, boundary, raw_key=raw_key, rights_key=rights_key)
 
@@ -302,13 +326,17 @@ def process(store, row, counter, fetcher=None, *, pending=(), prime=False, reche
                     fetch_source=fetch_source, on_built=on_built)
 
 
-def prefetch_single_commit_git(store, rows):
-    """Batch leased PR endpoints and complete selective-mode commit inventories."""
+def prefetch_single_commit_git(store, rows, *, blobs_only=False):
+    """Batch leased PR endpoints, then optionally warm grouped PR body unions."""
     from .github_native import SHA, changed_paths, pr_slim_mode, public_project
     from .git_material import GitObjects
 
     if os.getenv('DATACOLLECT_GIT_BATCH', '0') != '1' or not pr_slim_mode():
         return
+    if blobs_only:
+        from .repo_policy import grouped
+        if not grouped():
+            return
     eligible, commits, project, repository_id = [], [], None, None
     for row in rows:
         if row.get('kind') != 'pr' or row.get('raw_location') or row.get('rights_location'):
@@ -361,6 +389,15 @@ def prefetch_single_commit_git(store, rows):
                     project is not None and (row['project'], repo['id']) != (project, repository_id)):
                 continue
             store.check_fetch_owner(row)
+            if blobs_only:
+                if (row.get('_registry_github_repo_id')
+                        and row['_registry_github_repo_id'] != repo['id']):
+                    continue
+                if type(pr.get('changedFiles')) is not int or not 0 <= pr['changedFiles'] <= 3000:
+                    continue
+                from .repository_licenses import license_hint
+                if license_hint((repo.get('licenseInfo') or {}).get('spdxId')) == 'block':
+                    continue
         except (ValueError, TypeError, KeyError, AttributeError):
             continue
         project, repository_id = row['project'], repo['id']
@@ -370,20 +407,28 @@ def prefetch_single_commit_git(store, rows):
         return
     started = time.perf_counter()
     git = GitObjects(store.work, project)
+    before_fetches = git.fetches
     git.select_pr_cache()
     try:
         # Depth five retains the single-commit reconstruction warm path and
         # supplies immediate merge parents for every complete commit inventory.
         # ensure() caps each request at 100 objects; each PR still verifies Git.
-        git.ensure(commits, depth=5)
+        if blobs_only:
+            git.prefetch_pr_bodies(
+                [row['_detail'][1] for row in eligible],
+                check_owner=lambda index: store.check_fetch_owner(eligible[index]),
+            )
+        else:
+            git.ensure(commits, depth=5)
     except (ConnectionError, TimeoutError, ValueError, OSError):
         pass  # An unavailable peer SHA must not prevent individual fixed-SHA recovery.
     finally:
-        if git.fetches:
+        fetches = git.fetches - before_fetches
+        if fetches:
             store.record_traffic(
-                eligible[0], git.fetches, 0,
+                eligible[0], fetches, 0,
                 usage=dict(graphql_cost=0, graphql_requests=0, graphql_unknown=0,
-                           git_batch_fetches=git.fetches, bytes_complete=False,
+                           git_batch_fetches=fetches, bytes_complete=False,
                            elapsed_s=time.perf_counter() - started),
             )
 
@@ -399,6 +444,51 @@ def _load_repo_label(store, row):
 
 def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview=False,
              fetch_source=None, on_built=None):
+    if row['kind'] != 'repo':
+        return _process_item(store, row, counter, fetcher, batch_tail, recheck=recheck,
+                             preview=preview, fetch_source=fetch_source, on_built=on_built)
+    from .repo_stream import StagedRepoRaw
+    staged = []
+    previous = row.get('_stream_repo_raw')
+    had_flag = '_stream_repo_raw' in row
+    row['_stream_repo_raw'] = True
+
+    def source(store, row):
+        result = (fetch_source or fetcher or fetch)(store, row)
+        if isinstance(result[0], StagedRepoRaw):
+            staged.append(result[0])
+        return result
+
+    try:
+        if fetch_source is None:
+            _load_repo_label(store, row)
+        return _process_item(store, row, counter, fetcher, batch_tail, recheck=recheck,
+                             preview=preview, fetch_source=source, on_built=on_built)
+    except (ResourceLimitError, MemoryError, OSError) as exc:
+        if isinstance(exc, OSError) and exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        from .resources import byte_budget
+        mode = 'recheck' if recheck else 'collection'
+        reason = f'Repo {mode} resources unavailable ({type(exc).__name__}); retry original ID: {exc}'
+        if preview:
+            return dict(status='cost_deferred', reasons=[reason], reason_code='repo_process_deferred')
+        if recheck:
+            # The explicit recheck caller restores needs_review with its original
+            # evidence on tool failures; do not replace that state with collection deferral.
+            raise
+        store.defer_repo_cost(row, reason, budget_kind='process_resources', budget_limit=byte_budget())
+        return
+    finally:
+        for material in staged:
+            material.close()
+        if had_flag:
+            row['_stream_repo_raw'] = previous
+        else:
+            row.pop('_stream_repo_raw', None)
+
+
+def _process_item(store, row, counter, fetcher, batch_tail, *, recheck=False, preview=False,
+                  fetch_source=None, on_built=None):
     from .assembly import AssemblyRejected, MissingPRFile, build, build_parsed
     start = time.perf_counter()
     if fetch_source is None:
@@ -414,6 +504,7 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
             prescreen_metadata(store, (row, *batch_tail))
             prefetch_single_commit_git(store, (row, *batch_tail))
             prescreen_details(store, (row, *batch_tail))
+            prefetch_single_commit_git(store, (row, *batch_tail), blobs_only=True)
         raw, rights, boundary = (fetch_source or fetcher or fetch)(store, row)
     except SourceUnavailable as exc:
         store.cancel_unavailable_source(row, reason=exc.reason)
@@ -437,14 +528,10 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
                      processing_note=json.dumps({exc.reason: True, 'limit_kind': limit_kind}))
         return
     except RepoCostDeferred as exc:
+        if preview:
+            code = 'repo_estimate_deferred' if exc.budget_kind == 'estimate' else 'repo_cost_deferred'
+            return dict(status='cost_deferred', reasons=[str(exc)], reason_code=code)
         store.defer_repo_cost(row, str(exc), budget_kind=exc.budget_kind, budget_limit=exc.budget_limit)
-        return
-    except RepoOverLimit:
-        store.finish(
-            row, 'rejected', 'Reference quality: record_too_big',
-            reason_code='reference_quality',
-            processing_note=json.dumps({'over_limit': True, 'limit_kind': 'record_too_big', 'early_skip': True}),
-        )
         return
     if row.get('_repo_label'):
         boundary['repo_label'] = row['_repo_label']
@@ -469,11 +556,16 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
         if row['kind'] == 'pr':
             store.retain_pr(row, **row['_retained'])
     row.update(row['_retained'])
-    check_bytes(len(raw))
+    from .repo_stream import StagedRepoRaw
+    if row['kind'] == 'pr':
+        check_bytes(len(raw))
     parsed_raw = None
     try:
         try:
-            if pre_screen_enabled and getattr(build, '__module__', None) == 'datacollect.assembly':
+            if isinstance(raw, StagedRepoRaw):
+                parsed_raw = raw.source
+                text, note = build_parsed(row, parsed_raw)
+            elif pre_screen_enabled and getattr(build, '__module__', None) == 'datacollect.assembly':
                 parsed_raw = json.loads(raw.decode('utf-8'))
                 text, note = build_parsed(row, parsed_raw)
             else:
@@ -494,12 +586,17 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
         del raw, parsed_raw
         message = str(exc)
         extra_fields = dict(row['_retained'])
+        if exc.reason_code:
+            extra_fields['reason_code'] = exc.reason_code
+        rejection_note = dict(assembly_rejection=True, diagnostics=exc.diagnostics) if exc.diagnostics else {}
         if 'record_too_big' in message:
-            extra_fields['processing_note'] = json.dumps({'over_limit': True, 'limit_kind': 'record_too_big'})
+            rejection_note.update(over_limit=True, limit_kind='record_too_big')
         elif message.startswith(('Trivial PR change', 'Translation-only PR')):
-            extra_fields['processing_note'] = json.dumps({'trivial_pr_change': True})
+            rejection_note['trivial_pr_change'] = True
+        if rejection_note:
+            extra_fields['processing_note'] = json.dumps(rejection_note)
         if preview:
-            return dict(status='rejected', reasons=[message])
+            return dict(status='rejected', reasons=[message], **rejection_note)
         store.finish(row, 'rejected', message, **extra_fields)
         return
     if not pre_screen_enabled:
@@ -510,8 +607,10 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
     cleaned = time.perf_counter()
     metadata = {key: note[key] for key in ('domain', 'primary_language', 'type', 'author', 'public_date')}
     row.update(metadata)
+    compatibility = (reference.collection_issues(dict(text=text, meta=note))
+                     if not pre_screen_enabled and row['kind'] in ('repo', 'pr') else [])
     status, reason, plan, stats = prepare(store, row, text, rights, counter,
-                                        compute_signature=not pre_screen_enabled, recount=recheck)
+                                        compute_signature=not pre_screen_enabled and not compatibility, recount=recheck)
     pre_review = None
     retain_objects = not pre_screen_enabled or had_retained
     if status == 'pending_review' and pre_screen_enabled:
@@ -535,7 +634,8 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
         proof['token_count'] = plan['token_count']
         if plan.get('text_sha256'):
             proof['text_sha256'] = plan['text_sha256'].hex()
-        if proof['passed'] is not True:
+        reference_hold = bool(proof.get('reference_delivery_issues'))
+        if proof['passed'] is not True or reference_hold:
             summary = {
                 'disposition': proof.get('disposition'),
                 'reasons': proof.get('reasons'),
@@ -548,8 +648,16 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
                 summary['scancode'] = scancode_summary
             if proof.get('diagnostics'):
                 summary['diagnostics'] = proof['diagnostics']
+            if reference_hold:
+                summary['reference_delivery_issues'] = proof['reference_delivery_issues']
+                summary['quality_passed'] = proof['passed'] is True
             stats['machine_screen_summary'] = summary
-        if proof['passed'] is True:
+        if proof['passed'] is True and reference_hold:
+            status, reason = 'pending_review', 'reference_delivery_incompatible: quality passed; reference export deferred'
+            pre_review = ('machine_screen', 'needs_review', proof)
+            retain_objects = True
+            plan.pop('sig_blob', None)
+        elif proof['passed'] is True:
             retain_objects = True
             pre_review = ('machine_screen', 'passed', proof)
             if not (repo_policy.grouped() and row['kind'] == 'pr') and not plan.get('sig_blob') and (recheck or not plan.get('text_id') or plan.get('dedup_state', 'pending') == 'pending'):
@@ -572,17 +680,31 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
             plan.pop('sig_blob', None)
     elif pre_screen_enabled:
         del parsed_raw
+    elif status == 'pending_review' and compatibility:
+        # The unscreened/manual lane has no quality pass to claim. Defer it
+        # before publishing a signature; an explicit same-ID recheck can resume.
+        status, reason = 'needs_review', 'reference_delivery_incompatible: reference export deferred; quality pending'
+        stats['machine_screen_summary'] = dict(quality_passed=None, reference_delivery_issues=compatibility)
+        plan.pop('sig_blob', None)
     if preview:
         disposition = pre_review[1] if pre_review else status
+        evidence = pre_review[2] if pre_review else {}
+        reasons = list(evidence.get('reasons') or [])
+        if evidence.get('passed') is True and evidence.get('reference_delivery_issues'):
+            reasons.extend(issue['reason_code'] for issue in evidence['reference_delivery_issues'])
         return dict(status={'passed': 'would_recheck_pass', 'needs_review': 'needs_review'}.get(
-            disposition, disposition), reasons=list((pre_review[2].get('reasons') or []) if pre_review else [reason]))
+            disposition, disposition), reasons=reasons if pre_review else [reason])
     before = time.perf_counter()
     if pre_screen_enabled:
         if retain_objects and not had_retained:
             retain(store, row, raw, rights, boundary)
         del raw
     if retain_objects and plan and not plan.get('text_id'):
-        store.objects.put(plan['text_location'], text.encode())
+        from .objects import supports_file_io
+        if row['kind'] == 'repo' and supports_file_io(store.objects, 'put_text'):
+            store.objects.put_text(plan['text_location'], text)
+        else:
+            store.objects.put(plan['text_location'], text.encode())
     stats['stage_metrics'].update(fetch_s=fetched-start, clean_s=cleaned-fetched, text_publish_s=time.perf_counter()-before)
     note.update(stats)
     store.finish(row, status, reason, plan=plan, pre_review=pre_review,
@@ -713,7 +835,8 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, ref
                     if once:
                         raise
                     return results
-                except Exception:
+                except Exception as exc:
+                    raise_schema_error(exc)
                     verdicts = {}
                 if git is not None:
                     store.record_traffic(
@@ -793,6 +916,7 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, ref
                         raise
                     return results
                 except Exception as exc:
+                    raise_schema_error(exc)
                     try:
                         if not (row.get('_retained') or {}).get('raw_location') and retry_delay(exc, 1) is not None:
                             superseded = row['item_id'] in download_failed(store, [row], exc)
@@ -812,7 +936,8 @@ def run(store, ids, worker, counter, fetcher=None, *, once=False, stop=None, ref
                 if overlap is not None and overlap.pending is not None and overlap.pending[0] == row['item_id']:
                     try:
                         overlap.pending[1].result()
-                    except Exception:
+                    except Exception as exc:
+                        raise_schema_error(exc)
                         pass
                     overlap.pending = None
                 result = store.items([row['item_id']])[0]

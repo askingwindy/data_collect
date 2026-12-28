@@ -6,7 +6,7 @@ engineering project remains eligible; a documentation-only PR does not.
 from pathlib import PurePosixPath
 import re
 
-from .source_filter import language_for, language_category, path_reason
+from .source_filter import language_for, language_category, language_needs_text, path_reason
 
 class SourceRejected(ValueError):
     """Confirmed source-unit rejection, not a retrieval failure to retry."""
@@ -32,23 +32,60 @@ def documentation_path(path):
     return bool(language and language_category(language) == 'document')
 
 
-def repository_evidence(files):
+def learning_collection_evidence(introductions, product):
+    """Require stated teaching/collection purpose plus independent example roots.
+
+    A real product with tutorials and examples is still engineering. Neither a
+    repository name, an examples directory nor file size establishes this rule.
+    """
+    purpose = re.compile(
+        r'(?i)\b(?:collection|compilation)\s+of\s+(?:(?:[a-z]+|and|&)\s+){0,6}'
+        r'(?:algorithms?|design patterns?|(?:type|coding|programming) (?:challenges|exercises)|examples?)\b|'
+        r'\b(?:algorithms?|design patterns?)\s+(?:and\s+data structures?\s+)?'
+        r'(?:implemented|implementations?|examples?|for (?:learning|educational))\b|'
+        r'\bsample codes? for\s+(?:\w+\s+){0,4}design patterns?\b|'
+        r'\blearn(?:ing)?\s+[a-z+#.]+\s+(?:by|with)\s+(?:writing\s+)?tests\b|'
+        r'\b(?:type|coding|programming)\s+challenges\s+(?:to|for)\s+(?:learn|practice|help)\b')
+    teaching = re.compile(r'(?i)\beducat\w*|\blearn\w*|\bteach\w*|\bsample codes?\b|'
+                          r'\b(?:type|coding|programming) challenges\b|\bpractice\b|\bstudy\b')
+    matched = [path for path, intro in introductions if purpose.search(intro) and teaching.search(intro)]
+    if not matched:
+        return None
+    roots = {PurePosixPath(path).parts[0].lower() for path in product if '/' in path}
+    # Product source roots and a root executable contradict the interpretation
+    # of a tree as independent lessons. Keep their ordinary engineering review.
+    if roots & {'src', 'lib', 'app', 'apps', 'pkg', 'cmd', 'internal', 'server', 'client'}:
+        return None
+    standalone = [path for path in product if '/' not in path and PurePosixPath(path).stem.lower()
+                  in {'main', 'index', 'app', 'server', 'client'} and not path.lower().endswith('.d.ts')]
+    if standalone:
+        return None
+    if len(roots) < 2 and not roots & {'questions', 'challenges', 'exercises', 'lessons', 'chapters'}:
+        return None
+    return dict(readme_paths=matched, independent_source_roots=sorted(roots))
+
+
+def repository_evidence(files, *, body_for=None):
     """Assess complete retained file inventory; never infer eligibility from name/stars."""
     code, product, study, manifests, tests = [], [], [], [], []
-    paths = []
+    paths, introductions = [], []
     notebooks = []
     for entry in files:
         path = entry['path']
         if entry.get('why') or path_reason(path) or entry.get('mode') in ('120000', '160000'):
             continue
         paths.append(path)
+        def body():
+            return (body_for(path) if body_for is not None else entry.get('text')) or ''
+        if '/' not in path and PurePosixPath(path).stem.lower() == 'readme':
+            introductions.append((path, body()[:8192]))
         if path.lower().endswith('.ipynb'):
             notebooks.append(path)
         parts = PurePosixPath(path).parts
         lower = tuple(p.lower() for p in parts)
         if parts[-1].lower() in _MANIFESTS or parts[-1].lower().endswith(('.csproj', '.sln', '.gemspec')):
             manifests.append(path)
-        language = language_for(path, entry.get('text'))
+        language = language_for(path, body() if language_needs_text(path) else None)
         if not language or language_category(language) != 'programming':
             continue
         code.append(path)
@@ -68,6 +105,9 @@ def repository_evidence(files):
     if not product:
         reason = 'non_engineering_learning_or_experiments' if study else 'non_engineering_examples_only'
         return dict(passed=False, reason=reason, **evidence)
+    if collection := learning_collection_evidence(introductions, product):
+        return dict(passed=False, reason='non_engineering_learning_collection',
+                    learning_collection=collection, **evidence)
     # Packaging conventions are corroborating evidence, never requirements.
     # Real software may be a standalone JS library or a Go main plus an
     # arbitrarily named package directory. Only positive collection-role

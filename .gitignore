@@ -14,6 +14,7 @@ dist/
 !.env.example
 *.local.toml
 *.local.cnf
+/server.yaml
 *.log
 /work/
 /data/

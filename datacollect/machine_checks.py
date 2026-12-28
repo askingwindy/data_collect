@@ -1,5 +1,7 @@
 """Read-only, per-source quality evidence for native code. No release or customer sign-off."""
 from collections import Counter
+from collections.abc import Mapping
+from itertools import chain
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha1, sha256
 import json
@@ -7,6 +9,7 @@ import os
 import posixpath
 from pathlib import PurePosixPath
 import re
+import shlex
 import tomllib
 from urllib.parse import urlsplit
 
@@ -16,7 +19,8 @@ from .repository_licenses import (GRANTS, LICENSE_SOURCE, PROHIBITED_LICENSE_NAM
                                   evaluate_spdx, license_hint, scan_component, scan_license)
 from .selection import checked_boundary
 from .source_filter import (DOCUMENTS, Mentions, _is_person_name, clean_prose,
-                            find_residual_author_names, language_for, normalize, path_reason)
+                            find_residual_author_names, language_for, language_needs_text,
+                            normalize, path_reason, social_url_safe, _URL_TOKEN)
 from .pipeline import screen
 from .text import EMAIL, anonymize, context_scan, find_pii_candidates, length_status, unexplained_replacement
 
@@ -28,13 +32,22 @@ def _blob(body):
 _GRANT_NAME = re.compile(r'(?:licen[cs]es?|copying)(?:[._-][^/]*)?', re.I)
 
 
-def _scope(row, rights, data, paths, proof, grant, approved, additional=None):
+def _scope(row, rights, data, paths, proof, grant, approved, additional=None, diagnostics=None):
+    def issue(code, path=None, result='multiple'):
+        if diagnostics is not None:
+            entry = dict(reason=code)
+            if path is not None:
+                entry['path'] = _diagnostic_path(path)
+            if entry not in diagnostics:
+                diagnostics.append(entry)
+        return result
+
     witness = proof['license_path']
     if (row['expected_bytes'] <= 0 or proof.get('received_bytes') != row['expected_bytes']
             or not _GRANT_NAME.fullmatch(witness)
             or not re.fullmatch('[0-9a-f]{40}', proof['sha']) or data['sha'] != proof['sha']
             or data['project'].lower() != row['project'].lower()):
-        return None
+        return issue('root_boundary_mismatch', result=None)
     entries = data.get('licenses', [])
     inventory = {}
     for entry in entries:
@@ -49,16 +62,16 @@ def _scope(row, rights, data, paths, proof, grant, approved, additional=None):
                     or resolved.get('path') == '..' or resolved.get('path', '').startswith('../')
                     or not resolved.get('text')
                     or _blob(resolved['text'].encode()) != resolved.get('blob')):
-                return 'multiple'
+                return issue('symlink_target_invalid', entry.get('path'))
             body = resolved['text']
         inventory[entry['path']] = body
     if len(inventory) != len(entries) or list(inventory) != proof.get('license_paths', []):
-        return 'multiple'
+        return issue('license_paths_mismatch')
     if any(f.get('mode') != '120000' and f.get('blob') and f.get('text')
            and _blob(f['text'].encode()) != f['blob'] for f in entries):
-        return 'multiple'
+        return issue('license_blob_mismatch')
     if (entries or grant) and (not inventory.get(witness) or inventory[witness].encode() != rights):
-        return None
+        return issue('root_license_body_mismatch', witness, result=None)
     # Even filtered and deleted patches remain evidence of a change to the terms.
     for commit in data.get('commits', []):
         for patch in commit['patches']:
@@ -66,19 +79,19 @@ def _scope(row, rights, data, paths, proof, grant, approved, additional=None):
             if LICENSE.fullmatch(PurePosixPath(path).name):
                 expected = grant and grant.blobs.get(path)
                 if (not expected or patch.get('after') != expected or patch.get('before') != expected):
-                    return 'multiple'
+                    return issue('patch_touched_license', path)
     folders = {str(parent) for path in paths for parent in PurePosixPath(path).parents}
     if grant:
         if witness != grant.root:
-            return 'multiple'
+            return issue('grant_root_mismatch', witness)
         for path, oid in grant.blobs.items():
             if path in inventory or str(PurePosixPath(path).parent) in folders:
                 body = inventory.get(path)
                 if not body or _blob(body.encode()) != oid:
-                    return 'multiple'
+                    return issue('unresolved_license_body', path)
                 approved[path] = body
         if grant.family == 'Apache-2.0 OR MIT' and not _dual_license(data, inventory, grant.cargo_manifests):
-            return 'multiple'
+            return issue('dual_license_unconfirmed')
     root = rights.decode('utf-8-sig').strip()
     dual = (not grant and witness in ('LICENSE-MIT', 'LICENSE-APACHE') and _dual_license(data, inventory))
     if dual:
@@ -91,6 +104,7 @@ def _scope(row, rights, data, paths, proof, grant, approved, additional=None):
             continue
         if not body:
             unresolved = True
+            issue('unresolved_license_body', path)
             continue
         if path in LICENSE_SOURCE and _blob(body.encode()) == LICENSE_SOURCE[path]:
             continue
@@ -116,6 +130,7 @@ def _scope(row, rights, data, paths, proof, grant, approved, additional=None):
                 and _copyright(body.strip().lower()) and not _RESTRICTION.search(body)):
             continue
         unresolved = True
+        issue('additional_license_body', path)
         if additional is not None:
             additional[path] = body
     return 'multiple' if unresolved else 'root'
@@ -531,7 +546,17 @@ _RESTRICTION_HINTS = (
 )
 
 
-def _license_findings(path, text, family, *, prose=False, root_license=None):
+def _github_root_license_reference(target, root_license, root_link):
+    """A web link may describe a separately verified fixed-commit root grant."""
+    if not root_license or not root_link:
+        return False
+    project, sha = root_link
+    match = re.fullmatch(r'https://github\.com/([\w.-]+/[\w.-]+)/blob/([^/]+)/([^/?#]+)', target)
+    return bool(match and match[1].lower() == project.lower() and match[3] == root_license
+                and match[2] in ('master', 'main', sha))
+
+
+def _license_findings(path, text, family, *, prose=False, root_license=None, root_link=None):
     lowered = text.lower()
     if not (any(h in lowered for h in _LICENSE_FINDING_HINTS)
             or ('under' in lowered and ('released' in lowered or 'distributed' in lowered))):
@@ -609,6 +634,10 @@ def _license_findings(path, text, family, *, prose=False, root_license=None):
             link = re.fullmatch(r'\[([^\[\]]+)\]\((?:\./)?([^()/\s]+)\)', label)
             if link and link[2] == root_license:
                 label = link[1]
+            else:
+                linked = re.fullmatch(r'\[([^\[\]]+)\]\(([^()\s]+)\)', label)
+                if linked and _github_root_license_reference(linked[2], root_license, root_link):
+                    label = linked[1]
             # A bare empty section heading is not a license identifier. Every
             # nonempty explicit declaration, including unknown IDs, needs review.
             is_ordinary_colon = bool(_ORDINARY_COLON_DECL.match(line))
@@ -658,8 +687,8 @@ _PROHIBITED = re.compile(
 _CONTACT = re.compile(
     r'(?i)\b[\w.+-]+[ \t]+(?:\[at\]|\(at\)|at)[ \t]+[\w.-]+(?:[ \t]+dot[ \t]+|\.)'
     r'(?:com|org|net|edu|io|cn)\b|https?://(?:www\.)?(?:twitter\.com|x\.com|t\.me|linkedin\.com/in)/[\w-]+|'
-    r'(?:\b(?:contact|author|maintainer|written by|created by|authored by|personal website)\b|个人主页|联系方式|作者)'
-    r'[^\n]{0,80}?https?://(?!(?:www\.)?(?:github|gitlab)\.com/[\w.-]+/[\w.-]+)[\w.-]+\.[a-z]{2,}')
+    r'(?:\b(?:contact|author|maintainer|written by|created by|authored by|personal website)\b(?![=])|个人主页|联系方式|作者)'
+    r'(?:[^\n<>]|<(?:ANON_EMAIL_[1-9]\d*|x{6,}|[^<>\s]+@[^<>\s]+)>){0,80}?(?:<a\b[^>\n]*href=[\"\']|<)?https?://(?!(?:www\.)?(?:github|gitlab)\.com/[\w.-]+/[\w.-]+)[\w.-]+\.[a-z]{2,}')
 _ATTRIBUTED = re.compile(r'(?i)\b(?:author|contact|thanks|credit|maintainer|written by|copyright)\b'
                          r'[^\n]{0,100}(?<!\w)@(?!ANON_USER_[1-9]\d*\b)[\w-]+')
 _COMMENT_ACCOUNT = re.compile(r'(?m)^[+ -]?[ \t]*(?:#|//|/\*|\* |-- |<!--)[ \t]*@[\w-]+[^\n]*')
@@ -827,13 +856,119 @@ def _organization_support_link(line, offset, project, owner_type):
                 and re.fullmatch(r'/(?:support|help)(?:/s)?/?', url.path))
 
 
+def _technical_host_contact(text, hit, prefix, line):
+    """Recognize one shell status hit, corroborated by the next fetch command."""
+    status = re.fullmatch(
+        r'(?P<action>reindex|index|publish|download|upload|fetch|install|resolve|deploy) at '
+        r'(?P<host>[a-z0-9-]+(?:\.[a-z0-9-]+)+)', hit[0], re.I)
+    if (not status or _CREDIT.search(line) or re.search(
+            r'(?i)\b(?:contact|personal|e[- ]?mail|mail)\b|联系|署名|作者|邮箱|邮件', line)
+            or not re.fullmatch(
+                r'[+ -]?[ \t]*(?:echo|printf)[ \t]+["\'](?:[A-Za-z][A-Za-z -]*[ \t]+)?'
+                r'(?:modules?|packages?|artifacts?|registry|cache|index)[ \t]+', prefix)
+            or text[hit.end():hit.end() + 1] not in ('"', "'")):
+        return False
+    end = text.find('\n', hit.end())
+    if end == -1:
+        return False
+    next_end = text.find('\n', end + 1)
+    command = text[end + 1:next_end if next_end != -1 else len(text)]
+    if not re.match(r'[+ -]?[ \t]*(?:curl|wget)\b', command):
+        return False
+    try:
+        words = shlex.shlex(re.sub(r'^[+ -]?[ \t]*', '', command), posix=True, punctuation_chars=';&|')
+        words.whitespace_split = True
+        for word in words:
+            if word in (';', '&&', '||', '|', '&'):
+                break
+            if word.startswith('https://' + status['host'].lower() + '/'):
+                return True
+    except ValueError:
+        pass
+    return False
+
+
+def _organization_attribution_link(text, start, project, owner_type):
+    """Bounded organization roles with a matching root site and fixed evidence."""
+    end = text.find('\n', start)
+    line = text[text.rfind('\n', 0, start) + 1:end if end >= 0 else len(text)]
+    prefix = line[:start - (text.rfind('\n', 0, start) + 1)]
+    hit = next((m for m in _URL_TOKEN.finditer(line) if m.end() > len(prefix)), None)
+    if not hit:
+        return False
+    try:
+        url = urlsplit(hit[0].rstrip(')>.,'))
+    except ValueError:
+        return False
+    host = (url.hostname or '').lower()
+    if (url.path not in ('', '/', '/contact', '/contact/', '/support', '/support/')
+            or url.query or url.fragment or url.username or url.password):
+        return False
+    root = _norm_slug(_registrable_label(host))
+    owner = _norm_slug(project.split('/')[0])
+    if (owner_type == 'Organization' and root == owner and url.path.rstrip('/') in {'/contact', '/support'}
+            and re.search(r'(?i)\bcontact(?: details)?\b', line[:hit.start()])
+            and not re.search(r'(?i)\b(?:personal|employee|staff|my|me)\b', line)):
+        return True
+    role = re.search(r'(?i)\b(?:maintainer|author)["\']?\s*[:：]\s*["\']?'
+                     r'(?P<holder>[A-Za-z][A-Za-z .-]{1,70}?)[ \t]+<?$', line[:hit.start()])
+    if role and owner_type == 'Organization' and _ORG_HOLDER_RE.search(role['holder']):
+        words = role['holder'].strip().split()
+        base = _norm_slug(' '.join(w for w in words if not _ORG_HOLDER_RE.fullmatch(w)
+                                   and w.lower() not in {'working', 'group'}))
+        identity_evidence = (base == owner or root == owner
+                             or re.search(r'(?im)^[^\n]*\bcopyright\b[^\n]*\b'
+                                          + re.escape(role['holder'].strip()) + r'\b', text))
+        return bool(identity_evidence and base and root in {base, base + words[-1][0].lower()})
+    branded = re.search(r'(?i)\b(?:created|written|authored) by[ \t]+\[(?P<brand>[A-Za-z][A-Za-z0-9-]+)\]\($', line[:hit.start()])
+    if branded and owner_type == 'Organization' and _norm_slug(branded['brand']) == root:
+        return bool(re.search(r'(?im)^[^\n]*\bcopyright\b[^\n]*\b' + re.escape(branded['brand']) + r'\b', text))
+    return False
+
+
 def _text_contact(text, project, *, owner_type=None):
     """Require supporting syntax in the final body. Metadata stays on the stricter check."""
+    # Inspect full social destinations independently from role-word regexes.
+    # This includes regional profile hosts, mixed query targets and bare URLs.
+    for link in _URL_TOKEN.finditer(text):
+        try:
+            host = (urlsplit(link[0]).hostname or '').lower().removeprefix('www.')
+        except ValueError:
+            continue
+        if (host in {'twitter.com', 'mobile.twitter.com', 'x.com', 't.me', 'telegram.me', 'linkedin.com'}
+                or re.fullmatch(r'[a-z]{2}\.linkedin\.com', host)) and not social_url_safe(link[0]):
+            return True
     for hit in _CONTACT.finditer(text):
         start = hit.start()
         prefix = text[text.rfind('\n', 0, start) + 1:start]
         end = text.find('\n', hit.end())
         line = prefix + text[start:end if end != -1 else len(text)]
+        # Match the complete URL at this hit, never a nearby URL from another
+        # HTML attribute or link. Profiles and follow targets remain blocking
+        # until the actual account segment has an explicit anonymous alias.
+        link = next((m for m in _URL_TOKEN.finditer(text, start, end if end != -1 else len(text))
+                     if m.start() <= hit.end()), None)
+        if link and social_url_safe(link[0]):
+            continue
+        if link:
+            destination = link[0].rstrip(').,;]')
+            # A raw file locator is technical provenance, including a template
+            # generator's Created-by footer. A single-segment profile is not.
+            if (re.fullmatch(r'https?://raw\.githubusercontent\.com/[\w.-]+/[\w.-]+/[^/\s]+/.+', destination)
+                    and re.search(r'(?i)\bcreated by[ \t]+$', prefix + text[start:link.start()])):
+                continue
+            # Uncomputed object fields are code expressions rather than contact
+            # values; another concrete URL on the same line still gets its turn.
+            if (re.fullmatch(r'https?://github\.com/\$\{author\.github\}', destination)
+                    and re.search(r'\$\{author\.name\}', line)
+                    and re.search(r'author\.github[ \t]*\?', line)):
+                continue
+        if _organization_attribution_link(text, start, project, owner_type):
+            continue
+        if re.fullmatch(r'author\.(?:name|github)\b[^<>]*<a href=[\"\']https?://github\.com/\$\{author\.github\}', hit[0]):
+            continue
+        if _technical_host_contact(text, hit, prefix, line):
+            continue
         if _organization_support_link(line, len(prefix), project, owner_type):
             continue
         if hit[0].endswith('/intent'):
@@ -917,10 +1052,11 @@ def _same_module(path, comment, sources):
     names = {part.stem, *match.groups()}
     if len(names) != 3 or not any(str(part.with_name(name + '.cpp')) in sources for name in match.groups()):
         return False
-    for filename, header in sources.items():
+    for filename in sources:
         file = PurePosixPath(filename)
         if file.parent != part.parent or file.suffix not in ('.h', '.hpp'):
             continue
+        header = sources[filename]
         decls = re.findall(r'(?m)^\s*(?:struct|class) +(\w+) *: *public +(\w+) *\{', header)
         for symbol, base in decls:
             if symbol.endswith('_' + part.stem):
@@ -982,12 +1118,51 @@ def _padding(body):
 def _residual_mentions(text, note, project, documents, data=None):
     # Check the actual final prose, not the unredacted original or the surrounding code fence.
     spans = note.get('document_spans', [])
-    if note.get('mention_review_required') or len(spans) != len(documents):
+    if len(spans) != len(documents):
+        return True
+    if note.get('unresolved_identity_reviews'):
         return True
     mentions, cursor = Mentions(project), 0
     if data is not None:
         mentions.learn_sources(data)
+    # Review hunks and full patches are actual final-body material too. A
+    # historical unresolved marker cannot substitute for scanning these spans.
+    patch_spans = note.get('patch_spans', [])
+    patch_paths = note.get('patch_source_paths', [None] * len(patch_spans))
+    if len(patch_paths) != len(patch_spans):
+        return True
+    for (begin, end), source_path in zip(patch_spans, patch_paths):
+        if not 0 <= begin < end <= len(text):
+            return True
+        body = text[begin:end]
+        if not re.search(r'@[A-Za-z0-9]', body):
+            continue
+        headers = list(re.finditer(r'(?m)^diff --git a/(.+) b/(.+)$', body))
+        if headers:
+            pieces = [(header[2], body[header.start():headers[i+1].start() if i+1 < len(headers) else len(body)])
+                      for i, header in enumerate(headers)]
+        else:
+            path = source_path or ''
+            if not path and data is not None:
+                paths = {p['path'] for c in data.get('commits', []) for p in c['patches']}
+                if len(paths) == 1:
+                    path = next(iter(paths))
+            pieces = [(path, body)]
+        for path, fragment in pieces:
+            # A prior anonymizer can consume a diff prefix as part of a contact.
+            # Keep hunk headers; classify every other surviving line independently.
+            probe = '\n'.join(line if line[:1] in '+- ' or line.startswith(('@@', 'diff '))
+                              else '+' + line for line in fragment.splitlines())
+            if mentions.patch(path, probe) != probe or mentions.review_required:
+                return True
+    code_spans = note.get('code_spans', [])
+    code_paths = note.get('code_source_paths', [None] * len(code_spans))
+    if len(code_paths) != len(code_spans):
+        return True
     for match in _COMMENT_ACCOUNT.finditer(text):
+        if (any(begin <= match.start() < end for begin, end, _ in code_spans)
+                or any(begin <= match.start() < end for begin, end in chain(spans, patch_spans))):
+            continue
         # A commented Python example must include its function on the same diff side.
         if _TEMPLATE_DECORATOR.match(text, match.start()):
             continue
@@ -1007,9 +1182,12 @@ def _residual_mentions(text, note, project, documents, data=None):
     for part in (note.get('assembly') or {}).get('parts') or []:
         if part.get('desc') and find_residual_author_names(part['desc']):
             return True
-    for begin, end, language in note.get('code_spans', []):
-        if not 0 <= begin < end <= len(text) or find_residual_author_names(
-                text[begin:end], code_language=language):
+    for (begin, end, language), path in zip(code_spans, code_paths):
+        if not 0 <= begin < end <= len(text):
+            return True
+        body = text[begin:end]
+        if (mentions.code(body, language, path=path) != body or mentions.review_required
+                or find_residual_author_names(body, code_language=language)):
             return True
     return False
 
@@ -1119,6 +1297,51 @@ def _short_str(value, limit=120):
     return text if len(text) <= limit else text[:limit - 3] + '...'
 
 
+def _diagnostic_path(path):
+    """A diagnostic never needs a private path to identify its failure class."""
+    return '[private_path]' if find_pii_candidates(path) else _short_str(path)
+
+
+class _RepoSources(Mapping):
+    """Preserve source insertion order while reading only the requested file."""
+    def __init__(self, files):
+        self.entries = {f['path']: (False, f) for f in files}
+
+    def __len__(self):
+        return len(self.entries)
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def __contains__(self, path):
+        return path in self.entries
+
+    def __getitem__(self, path):
+        literal, value = self.entries[path]
+        return value if literal else value['text']
+
+    def __setitem__(self, path, value):
+        self.entries[path] = True, value
+
+
+class _RepoPayloads:
+    """Reiterable original payloads; approval membership is frozen at construction."""
+    def __init__(self, files, approved, extras):
+        self.files = [f for f in files if f['path'] not in approved or approved[f['path']] != f['text']]
+        self.extras = extras
+
+    def __iter__(self):
+        for f in self.files:
+            yield f['path'], f['text']
+        yield from self.extras
+
+    def __getitem__(self, index):
+        if index < len(self.files):
+            f = self.files[index]
+            return f['path'], f['text']
+        return self.extras[index - len(self.files)]
+
+
 def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, scancode_cache=None,
            scan_window=None):
     """Assess one cleaned original. The caller verifies body identity and global duplication."""
@@ -1128,18 +1351,20 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     diag_generated_items = []
     apache_attribution = None
     data = parsed if parsed is not None else json.loads(raw)
+    stream_repo = row.get('kind') == 'repo'
     included = {part['path'] for part in note['assembly']['parts'] if part['role'] in ('file', 'post-file')}
     files = [f for f in data['files'] if f['path'] in included]
     from .repo_policy import grouped
     from .engineering import documentation_only_pr, repository_evidence
     engineering = None
-    if grouped():
-        if data.get('kind') == 'repo':
-            engineering = repository_evidence(files)
+    if data.get('kind') == 'repo':
+        observed = repository_evidence(files)
+        if grouped() or observed['reason'] == 'non_engineering_learning_collection':
+            engineering = observed
             if not engineering['passed']:
                 reasons.append(engineering['reason'])
-        elif documentation_only_pr(data):
-            reasons.append('documentation_only_pr')
+    elif grouped() and documentation_only_pr(data):
+        reasons.append('documentation_only_pr')
     rounds = {p['path']: p['n'] for p in note['assembly']['parts'] if p['role'] == 'patch'}
     retained = set(map(tuple, note.get('retained_patches', [])))
     # HEAD has no record of temporary or reverted paths. Context lines are delivered too.
@@ -1150,12 +1375,13 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     hunks = list(_review_hunks(data, retained, included))
     paths = included | {path for path, _ in patches} | {path for _, path, _ in hunks}
     grant = GRANTS.get(row['project'].lower())
-    approved, additional = {}, {}
+    approved, additional, scope_diagnostics = {}, {}, []
     try:
         proof = checked_boundary(row, rights)
-        scope = _scope(row, rights, data, paths, proof, grant, approved, additional)
+        scope = _scope(row, rights, data, paths, proof, grant, approved, additional, scope_diagnostics)
     except (TypeError, ValueError, KeyError, AttributeError):
         scope = None
+        scope_diagnostics.append(dict(reason='malformed_license_evidence'))
     if not scope:
         reasons.append('source_or_license_boundary')
     root_template_family = None if grant and scope == 'root' else _family(rights)
@@ -1179,18 +1405,23 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         reasons.append('prohibited_license')
     elif _NO_LICENSE.search(rights_text):
         reasons.append('no_license_grant')
-    payloads = [(f['path'], f['text']) for f in files if approved.get(f['path']) != f['text']]
-    payloads.extend((path, _patch_body(diff, context=True)) for path, diff in patches)
-    payloads.extend((path, body) for _, path, body in hunks)
+    if stream_repo:
+        extras = [(path, _patch_body(diff, context=True)) for path, diff in patches]
+        extras.extend((path, body) for _, path, body in hunks)
+        payloads = _RepoPayloads(files, approved, extras)
+    else:
+        payloads = [(f['path'], f['text']) for f in files if approved.get(f['path']) != f['text']]
+        payloads.extend((path, _patch_body(diff, context=True)) for path, diff in patches)
+        payloads.extend((path, body) for _, path, body in hunks)
     review_hunk_lic_paths = sorted({
-        _short_str(path) for _, path, _ in hunks if LICENSE.fullmatch(PurePosixPath(path).name)
+        _diagnostic_path(path) for _, path, _ in hunks if LICENSE.fullmatch(PurePosixPath(path).name)
     })[:5]
     if review_hunk_lic_paths:
         reasons.append('additional_license_review')
     private_key_hit = _private_key_block(text)
     if private_key_hit:
         reasons.append('private_key_block')
-    sources = {f['path']: f['text'] for f in files}
+    sources = _RepoSources(files) if stream_repo else {f['path']: f['text'] for f in files}
     try:
         for manifest in _manifest_evidence(data):
             if manifest['path'] in sources and sources[manifest['path']] != manifest['text']:
@@ -1205,7 +1436,7 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             if 'unconfirmed_origin_or_third_party' not in reasons:
                 reasons.append('unconfirmed_origin_or_third_party')
             if len(diag_origin_items) < 5:
-                diag_origin_items.append({'path': _short_str(path), 'tag': 'external_comment'})
+                diag_origin_items.append({'path': _diagnostic_path(path), 'tag': 'external_comment'})
             else:
                 break
     if any(_no_train_hit(path, body) for path, body in payloads):
@@ -1250,13 +1481,14 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     component_results = {}
 
     def component_result(raw_bytes):
-        if raw_bytes not in component_results:
-            component_results[raw_bytes] = scan_component(raw_bytes, **scan_options)
-        return component_results[raw_bytes]
+        key = sha256(raw_bytes).digest() if stream_repo else raw_bytes
+        if key not in component_results:
+            component_results[key] = scan_component(raw_bytes, **scan_options)
+        return component_results[key]
 
     def scan_extra(path, body):
         info = component_result(body.encode())
-        supplemental.append(dict(path=path, **{k: info[k] for k in (
+        supplemental.append(dict(path=_diagnostic_path(path), **{k: info[k] for k in (
             'status', 'expression', 'reason', 'sha256', 'matched_grants') if info.get(k) is not None}))
         if info['status'] == 'block':
             reasons.append('prohibited_license')
@@ -1276,12 +1508,22 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             additional_to_scan.append(body.encode())
     payload_plan = []
     payload_to_scan = []
-    for path, body in payloads:
+    # A moving web ref is not authorization evidence. Require the complete
+    # standard root grant independently in this item's fixed Git file first.
+    # With licenses present, _scope already matched its root entry to rights.
+    root_link = None
+    if scope == 'root' and data.get('licenses') and root_template_family and '/' not in witness:
+        if any(f['path'] == witness and f.get('mode') in ('100644', '100755')
+               and isinstance(f.get('text'), str) and f['text'].encode() == rights
+               and f.get('blob') == _blob(rights) for f in data['files']):
+            root_link = (data['project'], data['sha'])
+    for payload_index, (path, body) in enumerate(payloads):
         if body.strip() == rights_text.strip() or approved.get(path) == body:
             continue
         language = language_for(path)
         options = dict(prose=language in DOCUMENTS,
-                       root_license=witness if '/' not in path and language == 'Markdown' else None)
+                       root_license=witness if '/' not in path and language == 'Markdown' else None,
+                       root_link=root_link if '/' not in path and language == 'Markdown' else None)
         no_lic = bool(_NO_LICENSE.search(body) and any(
             _NO_LICENSE.search(line) for line in _active_lines(body, prose=options['prose'], path=path)))
         findings = _license_findings(path, body, family, **options)
@@ -1294,9 +1536,11 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             if block or not _known_reference_without_grant(path, body, family):
                 needs_scan = True
                 scan_target = block or body
-                payload_to_scan.append(scan_target.encode())
-        payload_plan.append((path, body, options, no_lic, findings, block, needs_scan, scan_target))
-    if scancode_runner is None and os.getenv('DATACOLLECT_SCANCODE_SOCKET'):
+                if not stream_repo:
+                    payload_to_scan.append(scan_target.encode())
+        payload_plan.append((path, payload_index if stream_repo else body, options, no_lic, findings, block,
+                             needs_scan, block if stream_repo else scan_target))
+    if not stream_repo and scancode_runner is None and os.getenv('DATACOLLECT_SCANCODE_SOCKET'):
         try:
             max_workers = max(1, min(8, int(os.getenv('DATACOLLECT_SCANCODE_CONCURRENCY', '2'))))
         except ValueError:
@@ -1321,22 +1565,26 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         # Recognizing a complete standard grant does not establish matching
         # attribution or independent subtree applicability.
         if known := additional_templates[body]:
-            identified[path] = dict(expression=known, sha256=sha256(body.encode()).hexdigest())
+            identified[_diagnostic_path(path)] = dict(expression=known, sha256=sha256(body.encode()).hexdigest())
             if known == root_template_family == 'Apache-2.0':
                 apache_attribution_reviews[_apache_attribution_relation(rights_text, body)] += 1
         else:
             scan_extra(path, body)
-    for path, body in sources.items():
+    for path in sources:
         if PurePosixPath(path).name == 'Cargo.toml':
+            body = sources[path]
             cargo_issue = _cargo_conflict(body, family, selected_options)
             if cargo_issue == 'prohibited':
                 reasons.append('prohibited_license')
             if cargo_issue:
                 reasons.append('license_conflict')
-                short_path = _short_str(path)
+                short_path = _diagnostic_path(path)
                 if len(diag_conflict_paths) < 5 and short_path not in diag_conflict_paths:
                     diag_conflict_paths.append(short_path)
     for path, body, options, no_lic, findings, block, needs_scan, scan_target in payload_plan:
+        if stream_repo:
+            body = payloads[body][1]
+            scan_target = block or body
         if no_lic:
             reasons.append('no_license_grant')
         if needs_scan:
@@ -1348,7 +1596,7 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             reasons.append('prohibited_license')
         if findings['conflict']:
             reasons.append('license_conflict')
-            short_path = _short_str(path)
+            short_path = _diagnostic_path(path)
             if len(diag_conflict_paths) < 5 and short_path not in diag_conflict_paths:
                 diag_conflict_paths.append(short_path)
         selected_options.extend(findings['selected'])
@@ -1366,14 +1614,20 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             # and NOTICE evidence remain subject to scope, retention and privacy checks.
             apache_attribution = dict(notice_count=len(notices), independent_copyright=any(
                 body.strip() != root_grant and re.search(attribution, body)
-                for body in notices + [body for _, body in payloads]))
+                for body in chain(notices, (body for _, body in payloads))))
     if (_restricted_content(text) or _PROHIBITED.search(text)
             or screen(row, text, rights, check_generated=False)):
         reasons.append('restricted_or_prohibited')
     if note.get('context_review_required'):
         reasons.append('missing_key_context_review')
+    if any(note.get(key) for key in ('numeric_fixture_review_required',
+                                    'anonymization_mapping_review_required',
+                                    'identity_semantic_review_required',
+                                    'reference_mask_semantic_review_required')):
+        reasons.append('redaction_semantic_risk')
     fields = ('project', 'channel', 'native_key', 'url', 'domain', 'type', 'primary_language', 'author')
-    documents = [lang for path in sorted(included) if (lang := language_for(path)) in DOCUMENTS]
+    documents = [lang for path in sorted(included)
+                 if (lang := language_for(path, sources.get(path) if language_needs_text(path) else None)) in DOCUMENTS]
     text_pii_cats = find_pii_candidates(text)
     contact_text_hit = bool(_text_contact(text, row['project'], owner_type=data.get('owner_type')))
     residual_mentions_hit = bool(_residual_mentions(text, note, row['project'], documents, data))
@@ -1393,13 +1647,13 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         if _BUNDLED.search(path.lower()) or reason == 'dependency':
             reasons.append('unconfirmed_origin_or_third_party')
             if len(diag_origin_items) < 5:
-                diag_origin_items.append({'path': _short_str(path), 'tag': 'bundled_or_dependency'})
+                diag_origin_items.append({'path': _diagnostic_path(path), 'tag': 'bundled_or_dependency'})
         gen_hit = bool(reason) or _generated_file(path, content)
         if gen_hit:
             reasons.append('generated_or_bundled')
             if len(diag_generated_items) < 5:
                 diag_generated_items.append({
-                    'path': _short_str(path),
+                    'path': _diagnostic_path(path),
                     'reason': _short_str(reason or 'generated_header'),
                 })
     if privacy:
@@ -1410,8 +1664,19 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             or (files and not re.fullmatch(r'`{3,}', text.rsplit('\n', 2)[-2]))
             or unexplained_replacement(text, row['primary_language'])):
         reasons.append('invalid_or_truncated_text')
-    material = [f['text'] for f in files] or [_patch_body(diff, context=False) for _, diff in patches]
-    if not material or sum(map(_padding, material)) > .8 * sum(map(len, material)):
+    if stream_repo:
+        material = ((f['text'] for f in files) if files else
+                    (_patch_body(diff, context=False) for _, diff in patches))
+        material_count, material_padding, material_chars = 0, 0, 0
+        for body in material:
+            material_count += 1
+            material_padding += _padding(body)
+            material_chars += len(body)
+        repeated_padding = not material_count or material_padding > .8 * material_chars
+    else:
+        material = [f['text'] for f in files] or [_patch_body(diff, context=False) for _, diff in patches]
+        repeated_padding = not material or sum(map(_padding, material)) > .8 * sum(map(len, material))
+    if repeated_padding:
         reasons.append('repeated_padding')
     metrics = dict(retained_files=len(files), review_hunks=len(hunks),
                    discussion_hunks=sum((sha, path) not in retained for sha, path, _ in hunks))
@@ -1453,7 +1718,8 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     unique_reasons = list(dict.fromkeys(reasons))
     reject_triggers = {'no_training_clause', 'prohibited_license', 'no_license_grant', 'restricted_or_prohibited',
                        'documentation_only_pr', 'non_engineering_documentation_only',
-                       'non_engineering_learning_or_experiments', 'non_engineering_examples_only'}
+                       'non_engineering_learning_or_experiments', 'non_engineering_examples_only',
+                       'non_engineering_learning_collection'}
     disposition = 'pass' if not unique_reasons else ('reject' if reject_triggers.intersection(unique_reasons) else 'review')
     result = dict(passed=not unique_reasons, disposition=disposition, reasons=unique_reasons, license_family=family,
                   license_scope=scope, metrics=metrics,
@@ -1463,8 +1729,10 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         diagnostics = {}
         if 'additional_license_review' in unique_reasons:
             entry = {}
+            if scope_diagnostics:
+                entry['scope_issues'] = scope_diagnostics[:20]
             if additional:
-                entry['additional_paths'] = [_short_str(p) for p in sorted(additional)[:5]]
+                entry['additional_paths'] = [_diagnostic_path(p) for p in sorted(additional)[:5]]
             if review_hunk_lic_paths:
                 entry['review_hunk_paths'] = review_hunk_lic_paths[:5]
             if grant_blocks > 1:
@@ -1473,6 +1741,16 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
                 entry['standard_apache_attribution'] = dict(apache_attribution_reviews)
             if entry:
                 diagnostics['additional_license_review'] = entry
+        if 'source_or_license_boundary' in unique_reasons and scope_diagnostics:
+            diagnostics['source_or_license_boundary'] = scope_diagnostics[:20]
+        unavailable = ([dict(scope='root', **{key: scancode_info[key]
+                        for key in ('status', 'reason') if key in scancode_info})]
+                       if scancode_info and scancode_info.get('status') == 'unavailable' else [])
+        unavailable.extend(dict(scope='component', path=_diagnostic_path(entry['path']),
+                                **{key: entry[key] for key in ('status', 'reason') if key in entry})
+                           for entry in supplemental if entry.get('status') == 'unavailable')
+        if unavailable:
+            diagnostics['scancode_unavailable'] = dict(count=len(unavailable), items=unavailable[:20])
         if 'license_conflict' in unique_reasons and diag_conflict_paths:
             diagnostics['license_conflict'] = diag_conflict_paths[:5]
         if 'license_unconfirmed' in unique_reasons and scancode_info is not None:
@@ -1495,6 +1773,8 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
                 pii_fields=bool(pii_field_names),
                 author_at=author_at_hit,
             )
+            if note.get('unresolved_identity_reviews'):
+                p_diag['identity_reviews'] = note['unresolved_identity_reviews']
             if text_pii_cats:
                 p_diag['pii_categories'] = sorted(_short_str(c) for c in text_pii_cats)[:5]
             if pii_field_names:
@@ -1502,8 +1782,19 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             if field_pii_cats:
                 p_diag['field_categories'] = sorted(_short_str(c) for c in field_pii_cats)[:5]
             diagnostics['privacy_signal'] = p_diag
+        if 'redaction_semantic_risk' in unique_reasons:
+            diagnostics['redaction_semantic_risk'] = [key for key in (
+                'numeric_fixture_review_required', 'anonymization_mapping_review_required',
+                'identity_semantic_review_required', 'reference_mask_semantic_review_required') if note.get(key)]
         if 'private_key_block' in unique_reasons and private_key_hit:
             diagnostics['private_key_block'] = True
         if diagnostics:
             result['diagnostics'] = diagnostics
+    if row['kind'] in ('repo', 'pr'):
+        from .reference import collection_issues
+        compatibility = collection_issues(dict(text=text, meta=dict(note, primary_language=row['primary_language'])))
+        if compatibility:
+            # Keep passed/reasons as the quality result; this is a separate
+            # export target limitation, never a new procurement rejection.
+            result['reference_delivery_issues'] = compatibility
     return result

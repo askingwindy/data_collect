@@ -194,6 +194,36 @@ class RepoPriorityTests(unittest.TestCase):
             self.assertEqual(self.db.claim_batch(None, 'repo', refill=callback)[0]['source_id'], high)
             callback.assert_not_called()
 
+    def test_repo_and_both_lanes_prioritize_actual_merged_counts_within_star_band(self):
+        small = self.source(volume=1001, stars=90000)
+        large = self.source(volume=4999, stars=50000)
+        tied = self.source(volume=4999, stars=70000)
+        top = self.source(volume=1, stars=100000)
+        for source in (small, large, tied, top):
+            project = self.db.query('SELECT project FROM data_source_registry WHERE source_id=%s',
+                                    (source,))[0]['project']
+            self.db.register(candidate(project, sha=independent_commit(project)))
+            self.pr(source)
+        expected = [top, tied, large, small]
+        self.assertEqual(list(self.db._ranked_sources('repo')), expected)
+        self.assertEqual(list(self.db._ranked_sources(None, include_empty=True)), expected)
+        with patch.dict(os.environ, DATACOLLECT_COLLECT_KIND='both', DATACOLLECT_GROUPED='1',
+                        DATACOLLECT_MERGED_BEFORE='2026-01-01T00:00:00Z'):
+            self.assertEqual(self.db.claim_batch(None, 'both')[0]['source_id'], top)
+
+    def test_repo_keyset_keeps_actual_merged_counts_and_stars_over_two_pages(self):
+        sources = []
+        for i in range(70):
+            merged, stars = 1001+i%11, 90000-i%7
+            source = self.source(volume=merged, stars=stars)
+            project = self.db.query('SELECT project FROM data_source_registry WHERE source_id=%s',
+                                    (source,))[0]['project']
+            self.db.register(candidate(project, sha=independent_commit(project)))
+            sources.append((-merged, -stars, source))
+        expected = [source for _, _, source in sorted(sources)]
+        self.assertEqual(list(self.db._ranked_sources('repo')), expected)
+        self.assertEqual(list(self.db._ranked_sources(None)), expected)
+
     def test_first_failure_deferral_preserves_other_metadata_and_releases_owner(self):
         source = self.source()
         self.db._alias_add(source, 'fixture/renamed')
@@ -530,10 +560,10 @@ class RepoPriorityTests(unittest.TestCase):
 
     def test_lane_query_uses_star_index_order_without_filesort(self):
         self.pr(self.source(volume=500, stars=100000))
-        plan = self.db.query('EXPLAIN SELECT source_id,repo_star_sort,repo_pr_band,pr_priority,pr_queue_at '
+        plan = self.db.query('EXPLAIN SELECT source_id,repo_star_sort,repo_pr_sort,pr_priority,pr_queue_at '
             'FROM data_source_registry FORCE INDEX(pr_star_queue) WHERE shard_id=1 '
             'AND pr_scheduled=1 AND pr_reprobe_at=0 AND pr_queue_at<=NOW(6) '
-            'ORDER BY repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority,pr_queue_at,source_id LIMIT 32')
+            'ORDER BY repo_star_band,repo_pr_sort DESC,repo_star_sort DESC,pr_rotation,pr_priority,pr_queue_at,source_id LIMIT 32')
         self.assertTrue(all(row['key'] == 'pr_star_queue' and 'filesort' not in row['Extra'].lower() for row in plan))
 
     def test_queue_and_refill_streams_share_global_order_and_rotation_state(self):

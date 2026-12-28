@@ -283,10 +283,19 @@ class TestGraphQLAndFastDelivery(unittest.TestCase):
                   patch.object(reference_delivery.delivery, 'batch_row', return_value={'status': 'internal_verified', 'batch_id': 1}),
                   patch.object(reference_delivery.delivery, 'mappings', return_value=[]),
                   patch.object(reference_delivery.delivery, 'qualified_sources', return_value=iter([])),
+                  patch.object(reference_delivery, 'audit_finished', return_value=dict(
+                      records=100, blocked_records=0, observation_records=0,
+                      exact_recount_records=100)) as audit,
+                  patch('datacollect.verify_package.verify_directory', return_value=(
+                      Mock(rows=[], failed=[]), dict(records=100, failed_count=0))) as independent,
                   patch.object(reference_delivery.subprocess, 'run', return_value=Mock(returncode=0, stdout='', stderr='')) as run):
                 out_dir = self.work / ('fast' if fast else 'strict')
                 reference_delivery.export(None, 'fixture', out_dir, fast=fast, qc_jobs=3 if fast else None)
             self.assertEqual(vd.call_args.kwargs['fast'], fast)
+            self.assertEqual(run.call_count, 3)
+            audit.assert_called_once()
+            independent.assert_called_once()
+            self.assertEqual(independent.call_args.kwargs['recount_sample'], 0.05 if fast else 1.0)
             qc_cmd = list(run.call_args_list[0].args[0])
             verify_cmd = list(run.call_args_list[2].args[0])
             self.assertEqual(qc_cmd[qc_cmd.index('--exact-n') + 1], expected_exact)

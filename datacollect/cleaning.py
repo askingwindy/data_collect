@@ -75,13 +75,26 @@ def profile_for_meta(meta):
     return 'code'
 
 
-def residual_noise(text, profile='code'):
+def image_placeholder_heavy(text, meta=None, profile=None, *, count=None):
+    """Measure repo image density; other producers retain their existing checks."""
+    profile = profile or profile_for_meta(meta)
+    assembly = (meta or {}).get('assembly')
+    repo = isinstance(assembly, dict) and assembly.get('method') == 'repo-level'
+    if not repo or profile not in ('code', 'prose'):
+        return 0
+    count = len(_IMG.findall(text)) if count is None else count
+    return count if count > max(1, len(text) // 4000) else 0
+
+
+def residual_noise(text, profile='code', *, meta=None):
     hits = {
         'control_char': len(CTRL.findall(text)),
         'exotic_separator': len(EXOTIC.findall(text)),
         'crlf': text.count('\r'),
         'trailing_space': len(re.findall(r'(?m)[ \t]+$', text)),
     }
+    if count := image_placeholder_heavy(text, meta, profile):
+        hits['image_placeholder_heavy'] = count
     if profile == 'platform':
         hits.update({
             'html_entity': len(_HTML_ENTITY.findall(text)),
@@ -171,5 +184,5 @@ def neutralize_all(obj):
 
 def measure_cleaning_status(meta, text, *, deduplicated):
     profile = profile_for_meta(meta)
-    return dict(deduplicated=bool(deduplicated), denoised=not residual_noise(text, profile),
+    return dict(deduplicated=bool(deduplicated), denoised=not residual_noise(text, profile, meta=meta),
                 format_normalized=not format_issues(text, profile))

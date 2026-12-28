@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS data_source_registry (
   origin_root_sha CHAR(40) CHARACTER SET ascii COLLATE ascii_bin GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.source_identity.root_commit_sha'))='STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.source_identity.root_commit_sha')) ELSE NULL END) STORED,
   repo_star_sort  BIGINT GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.stars')) IN ('INTEGER','UNSIGNED INTEGER') THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.stars')) AS SIGNED) ELSE -1 END) STORED,
   repo_star_band  TINYINT GENERATED ALWAYS AS (CASE WHEN repo_star_sort>=100000 THEN 0 WHEN repo_star_sort>=50000 THEN 1 WHEN repo_star_sort>=10000 THEN 2 WHEN repo_star_sort>=1000 THEN 3 WHEN repo_star_sort>=0 THEN 4 ELSE 5 END) STORED,
+  repo_pr_sort    BIGINT GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.merged_prs')) IN ('INTEGER','UNSIGNED INTEGER') AND JSON_EXTRACT(repo_meta,'$.merged_prs')>=0 AND JSON_EXTRACT(repo_meta,'$.merged_prs')<=9223372036854775807 THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS SIGNED) ELSE -1 END) STORED,
   repo_pr_band    TINYINT GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.merged_prs')) NOT IN ('INTEGER','UNSIGNED INTEGER') OR JSON_EXTRACT(repo_meta,'$.merged_prs') IS NULL THEN 5 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>20000 THEN 0 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>10000 THEN 1 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>5000 THEN 2 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>1000 THEN 3 WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.merged_prs')) AS UNSIGNED)>0 THEN 4 ELSE 6 END) STORED,
   pr_reprobe_at   DECIMAL(20,6) GENERATED ALWAYS AS (CASE WHEN JSON_TYPE(JSON_EXTRACT(repo_meta,'$.pr_schedule.retry_at')) IN ('INTEGER','UNSIGNED INTEGER','DOUBLE','DECIMAL') AND JSON_EXTRACT(repo_meta,'$.pr_schedule.retry_at')>0 AND JSON_EXTRACT(repo_meta,'$.pr_schedule.retry_at')<253402300800 THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(repo_meta,'$.pr_schedule.retry_at')) AS DECIMAL(20,6)) ELSE 0 END) STORED,
   pr_scheduled    TINYINT GENERATED ALWAYS AS (pr_queue_at IS NOT NULL) STORED,
@@ -35,9 +36,9 @@ CREATE TABLE IF NOT EXISTS data_source_registry (
   KEY pr_queue (shard_id, pr_priority, pr_queue_at, source_id),
   KEY repo_queue (shard_id, pr_priority, repo_queue_at, source_id),
   KEY pr_refill (shard_id, pr_priority, pr_refill_at, source_id),
-  KEY pr_star_queue (shard_id, pr_scheduled, pr_reprobe_at, repo_star_band, repo_pr_band, repo_star_sort DESC, pr_rotation, pr_priority, pr_queue_at, source_id),
-  KEY repo_star_queue (shard_id, repo_scheduled, repo_star_band, repo_pr_band, repo_star_sort DESC, repo_queue_at, source_id),
-  KEY pr_star_refill (shard_id, refill_scheduled, pr_reprobe_at, repo_star_band, repo_pr_band, repo_star_sort DESC, pr_rotation, pr_priority, pr_refill_at, source_id)
+  KEY pr_star_queue (shard_id, pr_scheduled, pr_reprobe_at, repo_star_band, repo_pr_sort DESC, repo_star_sort DESC, pr_rotation, pr_priority, pr_queue_at, source_id),
+  KEY repo_star_queue (shard_id, repo_scheduled, repo_star_band, repo_pr_sort DESC, repo_star_sort DESC, repo_queue_at, source_id),
+  KEY pr_star_refill (shard_id, refill_scheduled, pr_reprobe_at, repo_star_band, repo_pr_sort DESC, repo_star_sort DESC, pr_rotation, pr_priority, pr_refill_at, source_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS data_candidate (

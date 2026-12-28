@@ -22,7 +22,9 @@ class ScreenContext(unittest.TestCase):
         url = 'https://twitter.com/intent/tweet?text=%40ANON_USER_1&url=https%3A%2F%2Fdemo.example'
         link = '[X](' + url + ')'
         self.assertFalse(_text_contact('Hello ' + link + '!', 'demo/app'))
-        for text in (url, link.replace('ANON_USER_1', 'alice'), link.replace('[X]', '[Contact]'),
+        self.assertFalse(_text_contact(url, 'demo/app'))
+        self.assertFalse(_text_contact(link.replace('[X]', '[Contact]'), 'demo/app'))
+        for text in (link.replace('ANON_USER_1', 'alice'),
                      link + ' https://twitter.com/alice', link.replace('tweet?', 'tweet?via=alice&')):
             self.assertTrue(_text_contact(text, 'demo/app'))
 

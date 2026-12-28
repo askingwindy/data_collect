@@ -14,6 +14,8 @@ if not __package__:
 
 from datacollect import github_native as gh, http_client as http
 
+COUNT_FIELDS = (*gh.FIRST, 'comments', 'reviews', 'files', 'changed_files', 'changedFiles')
+
 
 def inputs(args):
     if args.manifest:
@@ -28,7 +30,7 @@ def inputs(args):
                 if row['kind'] == 'pr':
                     counts = row.get('_pull_counts') or {}
                     yield dict(project=row['project'], number=int(row['native_key'][5:]),
-                               **{key: counts[key] for key in gh.FIRST if key in counts})
+                               **{key: counts[key] for key in COUNT_FIELDS if key in counts})
     else:
         with args.inventory.open(encoding='utf-8') as stream:
             for line in stream:
@@ -44,8 +46,14 @@ def cohort(args):
         number, head = item['number'], item.get('headRefOid')
         if type(number) is not int or number < 1 or (head is not None and not gh.SHA.fullmatch(head)):
             raise ValueError('Invalid PR number or pinned head')
-        counts = {k: item[k] for k in (*gh.FIRST, 'comments', 'reviews', 'changedFiles')
+        counts = {k: item[k] for k in COUNT_FIELDS
                   if type(item.get(k)) is int and item[k] >= 0}
+        file_counts = {counts[k] for k in ('files', 'changed_files', 'changedFiles') if k in counts}
+        if len(file_counts) > 1:
+            raise ValueError('Conflicting changed file counts')
+        for key in ('changed_files', 'changedFiles'):
+            if key in counts:
+                counts['files'] = counts.pop(key)
         unique += number not in selected[project]
         if selected[project].setdefault(number, (head, counts)) != (head, counts):
             raise ValueError(f'Conflicting inventory for {project}#{number}')
@@ -65,7 +73,9 @@ def batches(selected, size, fixed):
         rows = []
         for number, (head, counts) in items.items():
             row = gh.candidate(project, number=number)
-            hints = {k: counts[k] for k in gh.FIRST if k in counts}
+            hints = dict(counts)
+            if 'files' in hints:
+                hints['changed_files'] = hints.pop('files')
             if hints and not fixed:
                 row['boundary_note'] = json.dumps(dict(pull_counts=hints))
             rows.append((number, head, row))
@@ -76,30 +86,40 @@ def batches(selected, size, fixed):
             yield project, rows
 
 
+def detail_groups(group, size):
+    """Mirror prefetch's initial capacity groups; reactive retries need live data."""
+    offset = 0
+    while offset < len(group):
+        count = (gh._slim_prefix_size([row for _, _, row in group[offset:]], size)
+                 if gh.pr_slim_mode() else size)
+        yield group[offset:offset + count]
+        offset += count
+
+
 def plan(selected, size, fixed):
-    # Inventory can describe top-level totals only. Approximate files by changedFiles.
+    # Inventory describes top-level totals only; changedFiles is the files total.
     # Nested declarations below describe query shape, never the API's actual cost.
-    first = hinted = nested = saved = 0
+    first = hinted = nested = saved = connections = 0
     known, overflow = Counter(), Counter()
-    for project, group in batches(selected, size, fixed):
-        first += 1
-        pages = gh.first_pages(row for _, _, row in group)
-        if gh.pr_slim_mode():
-            pages = [dict(sizes, commits=32, files=32, comments=gh.SLIM_FIRST['comments'],
-                          reviews=gh.SLIM_FIRST['reviews'],
-                          reviewThreads=min(sizes['reviewThreads'], gh.SLIM_FIRST['reviewThreads']))
-                     for sizes in pages]
-        for (number, _, row), sizes in zip(group, pages, strict=True):
-            counts = selected[project][number][1]
-            hinted += 'boundary_note' in row
-            nested += gh.nested_connections(sizes)
-            known.update(counts.keys())
-            for key, count in counts.items():
-                extra = (max(0, count - sizes.get(key, 100)) + 99) // 100
-                saved += (max(0, count - gh.FIRST.get(key, 100)) + 99) // 100 - extra
-                if extra:
-                    overflow[key] += extra
+    for project, batch in batches(selected, size, fixed):
+        for group in detail_groups(batch, size):
+            first += 1
+            rows = [row for _, _, row in group]
+            pages = gh.first_pages(rows, slim=gh.pr_slim_mode())
+            connections += (gh.slim_detail_connections(rows) if gh.pr_slim_mode()
+                            else 1 + 6 * len(rows) + sum(map(gh.nested_connections, pages)))
+            for (number, _, row), sizes in zip(group, pages, strict=True):
+                counts = selected[project][number][1]
+                hinted += 'boundary_note' in row
+                nested += gh.nested_connections(sizes)
+                known.update(counts.keys())
+                for key, count in counts.items():
+                    extra = (max(0, count - sizes.get(key, 100)) + 99) // 100
+                    saved += (max(0, count - gh.FIRST.get(key, 100)) + 99) // 100 - extra
+                    if extra:
+                        overflow[key] += extra
     return dict(first_requests_planned=first, hinted=hinted, first_nested_connections=nested,
+                first_connections_planned=connections,
                 known_top_level_counts=sum(known.values()), known_counts_by_field=known,
                 extra_top_level_pages_estimate=sum(overflow.values()) if known else None,
                 avoided_top_level_pages_estimate=saved if known else None,
@@ -185,8 +205,8 @@ def main(argv=None):
         parser.error('Expected positive limit and batch sizes from 1 to 20')
     if args.live and any(n > gh.max_pr_batch() for n in args.batches):
         parser.error('15/20 live detail batches require DATACOLLECT_PR_SLIM=1')
-    if args.live and not os.getenv('DATACOLLECT_GITHUB_TOKEN'):
-        parser.error('--live requires DATACOLLECT_GITHUB_TOKEN')
+    if args.live and not gh.github_auth.has_credentials():
+        parser.error('--live requires DATACOLLECT_GITHUB_TOKEN or DATACOLLECT_GITHUB_TOKENS_FILE')
     selected = cohort(args)
     ids = [(p, n, head) for p, items in selected.items() for n, (head, _) in items.items()]
     plans = [(5, True)] if args.fixed_baseline else []

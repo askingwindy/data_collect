@@ -504,7 +504,7 @@ def build_parser():
     parser.add_argument('--prioritize', action='store_true')
     parser.add_argument('--fill-sizes', action='store_true')
     parser.add_argument('--pr-slim', action='store_true', help='Enable DATACOLLECT_PR_SLIM=1')
-    parser.add_argument('--repo-transport', choices=['git', 'codeload'])
+    parser.add_argument('--repo-transport', choices=['git', 'selective', 'codeload'])
     parser.add_argument('--max-batches', type=int, help='Max collection claims per round')
     parser.add_argument('--merge-limit', type=int, default=100000)
     parser.add_argument('--merge-workers', type=int, default=2)

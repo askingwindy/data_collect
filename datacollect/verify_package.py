@@ -19,6 +19,7 @@ from .assembly import DOMAINS, TYPES
 from .text import residual_home_path
 from .sample import META_FIELDS as META_ORDER, validate_assembly
 from .source_filter import CONFIG_FORMATS, DOCUMENTS, LANGUAGES
+from .cleaning import image_placeholder_heavy
 
 # The supplied reference format also names types and languages outside our two producers.
 ALLOWED_TYPES = TYPES | {"官方标准协议文档+配套工程实现", "社区深度技术长文"}
@@ -112,6 +113,14 @@ _NO_TRAINING_RE = re.compile(
     r"(?im)^[ \t]*(?:#|//|\*)?[ \t]*(?:(?:AI|LLM|ML|model)\s+training\s+(?:is\s+)?prohibited|do\s+not\s+use\s+(?:for|to\s+train)\s+(?:AI|LLM|models)|禁止用于模型训练|禁止模型训练)"
 )
 _COPYRIGHT_RE = re.compile(r"(?im)^[ \t]*(?:#|//|\*|--)?[ \t]*Copyright\s+(?:\(c\)|©|\d{4})")
+
+
+def content_shape(text):
+    """Recompute statistical observations from the finished text, never a verdict."""
+    nonblank = [line.strip() for line in text.splitlines() if line.strip()]
+    unique = len(set(nonblank))
+    return dict(nonblank_lines=len(nonblank), unique_nonblank_lines=unique,
+                unique_line_share=unique / len(nonblank) if nonblank else 0.0)
 
 
 def _is_blank(val) -> bool:
@@ -286,7 +295,8 @@ def _load_qwen_tokenizer(tok_path: str):
     data["truncation"] = None
     data["padding"] = None
     tok = Tokenizer.from_str(json.dumps(data, ensure_ascii=False))
-    return tok, added
+    from .text import qwen_chunk_safe
+    return tok, added, qwen_chunk_safe(data)
 
 
 def _sha256_file(path: str) -> tuple[int, str]:
@@ -517,13 +527,13 @@ def verify_directory(
         return g, {"format": detected_fmt, "failed_count": len(g.failed)}
 
     # 2. Tokenizer Setup
-    tok_obj = None
+    tok_obj, tok_chunk_safe = None, False
     added_ctrl_tokens: list[str] = []
     tok_path = _resolve_tokenizer_path(qwen_tokenizer)
     if tok_path:
         if recount_sample > 0:
             try:
-                tok_obj, added_ctrl_tokens = _load_qwen_tokenizer(tok_path)
+                tok_obj, added_ctrl_tokens, tok_chunk_safe = _load_qwen_tokenizer(tok_path)
             except Exception as exc:
                 g.hard("加载 Qwen2.5 分词器", False, str(exc))
                 try:
@@ -568,6 +578,7 @@ def verify_directory(
     date_bad = []
     vuln_bad = []
     cs_bad = []
+    image_noise_bad = []
     claim_bad = []
     asm_bad = []
     under_tok = []
@@ -597,6 +608,9 @@ def verify_directory(
     group_counts = {}
     prior_projects = set()
     trunc_counts = Counter()
+    shape_observations = []
+
+    from .text import count_encoded_tokens, utf8_digest
 
     def _scan_record(rec, where, is_primary: bool):
         nonlocal n, bad_json, also_bad_json, exact_dup
@@ -622,21 +636,21 @@ def verify_directory(
 
         rec_id = rec.get("id")
         try:
-            text_utf8 = text.encode("utf-8")
+            body_hash, body_size = utf8_digest(text)
         except UnicodeEncodeError:
             if is_primary:
                 bad_json += 1
             else:
                 also_bad_json += 1
             return
-        actual_sha = hashlib.sha256(text_utf8).hexdigest()
+        actual_sha = body_hash.hex()
         if rec_id != actual_sha:
             errors = id_bad if is_primary else also_schema_bad
             if len(errors) < 8:
                 errors.append(f"{os.path.basename(where[0])}:{where[1]}:bad_id")
         if is_primary:
             n += 1
-            text_bytes += len(text_utf8)
+            text_bytes += body_size
         # Never trust a declared ID for counting duplicate bodies.
         if actual_sha in ids:
             exact_dup += 1
@@ -714,9 +728,17 @@ def verify_directory(
         ):
             if len(cs_bad) < 8:
                 cs_bad.append(str(rec_id)[:8])
+        # Statistical shape is a disclosure, distinct from actual image noise.
+        shape = content_shape(text)
+        if (shape['nonblank_lines'] < 40 or shape['unique_line_share'] < .35) and len(shape_observations) < 8:
+            shape_observations.append(dict(id=str(rec_id)[:8], **shape))
+        # Re-read actual image noise; declared denoised=true is not sufficient.
+        if (images := image_placeholder_heavy(text, meta)) and len(image_noise_bad) < 8:
+            image_noise_bad.append((str(rec_id)[:8], images, len(text)))
 
         # Same assembly rules as export. Recompute counters from each actual row.
         trunc_counts[str(meta["is_truncated"])] += 1
+        valid_repo_assembly = False
         try:
             validate_assembly(meta, text)
         except ValueError as exc:
@@ -724,6 +746,7 @@ def verify_directory(
                 asm_bad.append(f"{str(rec_id)[:8]} {exc}")
         else:
             asm = meta["assembly"]
+            valid_repo_assembly = asm["method"] == "repo-level"
             asm_counts[asm["method"]] += 1
             if meta["is_truncated"] and _TRUNC_CLAIM_RE.search(asm["description"]) and len(claim_bad) < 8:
                 claim_bad.append(str(rec_id)[:8])
@@ -742,18 +765,18 @@ def verify_directory(
         tok_min = tc_int if tok_min is None else min(tok_min, tc_int)
         tok_max = tc_int if tok_max is None else max(tok_max, tc_int)
 
-        if max_bytes > 0 and len(text_utf8) > max_bytes and len(over_bytes) < 8:
-            over_bytes.append((str(rec_id)[:8], len(text_utf8)))
+        if not valid_repo_assembly and max_bytes > 0 and body_size > max_bytes and len(over_bytes) < 8:
+            over_bytes.append((str(rec_id)[:8], body_size))
 
-        if tc_int > 0 and (len(text_utf8) / tc_int) < min_bpt:
+        if tc_int > 0 and (body_size / tc_int) < min_bpt:
             if len(low_bpt) < 8:
-                low_bpt.append((str(rec_id)[:8], round(len(text_utf8) / tc_int, 3)))
+                low_bpt.append((str(rec_id)[:8], round(body_size / tc_int, 3)))
 
         if tok_obj is not None and recount_sample > 0:
             if recount_sample >= 1.0 or rnd.random() < recount_sample:
                 recounted += 1
                 last_unrecounted = None
-                real_tok = len(tok_obj.encode(text, add_special_tokens=False).ids)
+                real_tok = count_encoded_tokens(tok_obj, text, chunk_safe=tok_chunk_safe)
                 if real_tok != tc_int or real_tok < min_tok:
                     if len(tc_bad) < 8:
                         tc_bad.append((str(rec_id)[:8], tc_int, real_tok))
@@ -839,7 +862,7 @@ def verify_directory(
     if tok_obj is not None and recount_sample > 0 and recounted == 0 and last_unrecounted is not None:
         rid_short, fallback_text, fallback_tc = last_unrecounted
         recounted += 1
-        real_tok = len(tok_obj.encode(fallback_text, add_special_tokens=False).ids)
+        real_tok = count_encoded_tokens(tok_obj, fallback_text, chunk_safe=tok_chunk_safe)
         if real_tok != fallback_tc or real_tok < min_tok:
             if len(tc_bad) < 8:
                 tc_bad.append((rid_short, fallback_tc, real_tok))
@@ -894,13 +917,15 @@ def verify_directory(
     g.hard("§7 public_date 为 YYYY-MM-DD 或 null", not date_bad, str(date_bad))
     g.hard("§7 vuln_related 为 bool 或 null", not vuln_bad, str(vuln_bad))
     g.hard("cleaning_status 三项均为 true", not cs_bad, str(cs_bad))
+    g.hard("Repo 图片占位密度", not image_noise_bad, str(image_noise_bad))
     g.hard("截断记录不得在 description 中声称完整", not claim_bad, str(claim_bad))
     g.hard("两线 assembly 结构与 is_truncated 省略标记", not asm_bad, str(asm_bad))
 
     g.hard(f"§9 每条 ≥{min_tok} token", not under_tok, str(under_tok))
     if max_bytes > 0:
-        g.hard(f"单条正文 UTF-8 字节 ≤{max_bytes}", not over_bytes, str(over_bytes))
+        g.hard(f"PR 单条正文 UTF-8 字节 ≤{max_bytes}", not over_bytes, str(over_bytes))
     g.report(f"字节/Token 密度观察（低于 {min_bpt}）", str(low_bpt))
+    g.report("正文行数/唯一行比例观察（不据数字判退）", str(shape_observations))
 
     if recount_sample > 0 and tok_obj is not None:
         g.hard(f"Qwen2.5 token 实算一致（抽 {recounted} 条）", not tc_bad, str(tc_bad))
@@ -1159,6 +1184,7 @@ def verify_directory(
         "min_tokens": tok_min,
         "max_tokens": tok_max,
         "recounted": recounted,
+        "shape_observations": shape_observations,
         "primary_exact_duplicates": primary_exact_dup,
         "exact_duplicates": exact_dup,
         "failed_count": len(g.failed),
@@ -1181,7 +1207,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--format", choices=("auto", "customer", "internal"), default="auto")
     ap.add_argument("--dataset-dir", default="03_native_code_longtext", help="客户格式交付目录期望末级名")
     ap.add_argument("--min-tok", type=int, default=32000)
-    ap.add_argument("--max-bytes", type=int, default=16 * 1024 * 1024)
+    ap.add_argument("--max-bytes", type=int, default=16 * 1024 * 1024, help="PR 正文上限；Repo 无正文上限")
     ap.add_argument("--min-bpt", type=float, default=2.5)
     ap.add_argument("--max-dup-rate", type=float, default=0.02)
     ap.add_argument("--max-lang-share", type=float, default=0.80)

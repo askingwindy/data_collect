@@ -287,9 +287,9 @@ class StarPageStoreTests(unittest.TestCase):
         self.db._meta_set(sid,'pr_inventory',dict(cursor='saved',exhausted=False))
         self.db.set_repo_facts_batch([dict(source_id=sid,stars=100000,merged_prs=5001,disk_kb=7),
                                       dict(source_id=sid,merged_prs=1000)])
-        row=self.db.query('SELECT repo_star_sort,repo_pr_band FROM data_source_registry WHERE source_id=%s',
+        row=self.db.query('SELECT repo_star_sort,repo_pr_sort,repo_pr_band FROM data_source_registry WHERE source_id=%s',
                           (sid,))[0]
-        self.assertEqual((row['repo_star_sort'],row['repo_pr_band']),(100000,2))
+        self.assertEqual((row['repo_star_sort'],row['repo_pr_sort'],row['repo_pr_band']),(100000,5001,2))
         before=self.meta(sid);self.db.set_repo_facts(sid,stars=None,merged_prs=1)
         self.assertEqual(self.meta(sid),before)
         self.assertEqual(self.meta(sid)['pr_inventory']['cursor'],'saved')
@@ -297,6 +297,23 @@ class StarPageStoreTests(unittest.TestCase):
             self.assertIs(type(before[key]),int)
         unknown=self.source()
         self.assertNotIn('stars',self.meta(unknown))
+
+    def test_generated_merged_sort_accepts_only_nonnegative_integer_facts(self):
+        sid=self.source(1000)
+        for value,expected in ((None,-1),(-1,-1),('5001',-1),(True,-1),
+                               (1.5,-1),({},-1),(0,0),(5001,5001),
+                               (5_000_000_000,5_000_000_000),
+                               (9223372036854775807,9223372036854775807),
+                               (9223372036854775808,-1)):
+            with self.subTest(value=value):
+                self.db._meta_set(sid,'merged_prs',value)
+                row=self.db.query('SELECT repo_pr_sort FROM data_source_registry WHERE source_id=%s',
+                                  (sid,))[0]
+                self.assertEqual(row['repo_pr_sort'],expected)
+        self.db.execute("UPDATE data_source_registry SET repo_meta=JSON_REMOVE(repo_meta,'$.merged_prs') "
+                        'WHERE source_id=%s',(sid,))
+        self.assertEqual(self.db.query('SELECT repo_pr_sort FROM data_source_registry WHERE source_id=%s',
+                                       (sid,))[0]['repo_pr_sort'],-1)
 
     def test_facts_update_participates_in_existing_transaction(self):
         sid=self.source(100)
@@ -337,7 +354,8 @@ class StarPageStoreTests(unittest.TestCase):
     def test_equal_star_merged_order_and_unknown_not_zero(self):
         sources=[self.source(1000,n) for n in (0,None,1,1001,5001,10001,20001)]
         for sid in sources:self.pr(sid)
-        self.assertEqual(list(self.db._ranked_sources('pr')),sources[::-1])
+        self.assertEqual(list(self.db._ranked_sources('pr')),
+                         [sources[i] for i in (6,5,4,3,2,0,1)])
 
     def test_repo_lane_is_independent_of_pr_output_cooldown(self):
         low=self.source(1000,20001);high=self.source(50000,1)
@@ -437,11 +455,20 @@ class StarPageStoreTests(unittest.TestCase):
 
     def test_claim_index_order_has_no_filesort_and_no_completed_source_scan(self):
         sid=self.source(1000);self.pr(sid)
-        rows=self.db.query('EXPLAIN SELECT source_id FROM data_source_registry FORCE INDEX (pr_star_queue) '
-            'WHERE shard_id=1 AND pr_scheduled=1 AND pr_reprobe_at=0 AND pr_queue_at<=NOW(6) '
-            'ORDER BY repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority,pr_queue_at,source_id LIMIT 32')
-        self.assertEqual(rows[0]['key'],'pr_star_queue')
-        self.assertNotIn('filesort',rows[0]['Extra'])
+        project=self.db.query('SELECT project FROM data_source_registry WHERE source_id=%s',(sid,))[0]['project']
+        self.db.register(candidate(project,sha=independent_commit(project)))
+        self.source(1000)
+        for index,ready,due in (('pr_star_queue','pr_scheduled','pr_queue_at'),
+                                ('repo_star_queue','repo_scheduled','repo_queue_at'),
+                                ('pr_star_refill','refill_scheduled','pr_refill_at')):
+            with self.subTest(index=index):
+                pr=index!='repo_star_queue'
+                rows=self.db.query('EXPLAIN SELECT source_id FROM data_source_registry FORCE INDEX ('+index+') '
+                    'WHERE shard_id=1 AND '+ready+'=1 '+('AND pr_reprobe_at=0 ' if pr else '')+
+                    'AND '+due+'<=NOW(6) ORDER BY repo_star_band,repo_pr_sort DESC,repo_star_sort DESC,'+
+                    ('pr_rotation,pr_priority,' if pr else '')+due+',source_id LIMIT 32')
+                self.assertEqual(rows[0]['key'],index)
+                self.assertNotIn('filesort',rows[0]['Extra'])
 
     def prepare_history(self, source, accepted):
         project=self.db.query('SELECT project FROM data_source_registry WHERE source_id=%s',(source,))[0]['project']
@@ -555,6 +582,7 @@ class StarPageStoreTests(unittest.TestCase):
         self.db._refresh_source(sid,refresh_priority=False)
         before=self.meta(sid)
         self.db.execute('ALTER TABLE data_source_registry DROP INDEX pr_star_queue,DROP INDEX pr_star_refill, '
+                        'DROP INDEX repo_star_queue,DROP COLUMN repo_pr_sort, '
                         'DROP COLUMN repo_star_band,DROP COLUMN pr_reprobe_at, '
                         'MODIFY COLUMN pr_rotation TINYINT UNSIGNED NOT NULL DEFAULT 0')
         self.db.execute('ALTER TABLE data_source_registry ADD INDEX pr_star_queue '
@@ -564,8 +592,10 @@ class StarPageStoreTests(unittest.TestCase):
         self.assertEqual(len(changes),1)
         self.assertIn('MODIFY COLUMN pr_rotation BIGINT UNSIGNED',changes[0])
         self.assertIn('ADD COLUMN repo_star_band ',changes[0])
+        self.assertIn('ADD COLUMN repo_pr_sort BIGINT GENERATED ALWAYS AS',changes[0])
         self.assertIn('ADD COLUMN pr_reprobe_at ',changes[0])
-        self.assertEqual(changes[0].count('DROP INDEX'),3)
+        self.assertEqual(changes[0].count('DROP INDEX'),2)
+        self.assertEqual(changes[0].count('repo_star_band,repo_pr_sort DESC,repo_star_sort DESC'),3)
         with patch.object(self.db,'execute',wraps=self.db.execute) as executed:
             self.db.init();self.db.init()
         alterations=[call.args[0] for call in executed.call_args_list if call.args[0].startswith('ALTER TABLE')]
@@ -582,18 +612,20 @@ class StarPageStoreTests(unittest.TestCase):
         self.assertTrue(any('DROP INDEX pr_star_queue' in ddl for ddl in self.db._queue_ddl()))
         self.db.init();self.assertEqual(self.db._queue_ddl(),[])
 
-    def test_band_first_indexes_upgrade_once_without_writing_business_rows(self):
-        sid=self.source(100000);self.pr(sid)
+    def test_merged_band_indexes_upgrade_once_without_writing_business_rows(self):
+        sid=self.source(100000,5001);self.pr(sid)
         self.db.execute('UPDATE data_source_registry SET pr_rotation=7,pr_priority=2 WHERE source_id=%s',(sid,))
         before=[self.db.query('SELECT * FROM '+table) for table in ('data_source_registry','data_candidate')]
         self.db.execute('ALTER TABLE data_source_registry '
-            'DROP INDEX pr_star_queue,DROP INDEX pr_star_refill, '
-            'ADD INDEX pr_star_queue (shard_id,pr_scheduled,pr_reprobe_at,repo_star_band,pr_rotation,pr_priority,repo_star_sort DESC,repo_pr_band,pr_queue_at,source_id), '
-            'ADD INDEX pr_star_refill (shard_id,refill_scheduled,pr_reprobe_at,repo_star_band,pr_rotation,pr_priority,repo_star_sort DESC,repo_pr_band,pr_refill_at,source_id)')
+            'DROP INDEX pr_star_queue,DROP INDEX pr_star_refill,DROP INDEX repo_star_queue,DROP COLUMN repo_pr_sort, '
+            'ADD INDEX pr_star_queue (shard_id,pr_scheduled,pr_reprobe_at,repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority,pr_queue_at,source_id), '
+            'ADD INDEX pr_star_refill (shard_id,refill_scheduled,pr_reprobe_at,repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority,pr_refill_at,source_id), '
+            'ADD INDEX repo_star_queue (shard_id,repo_scheduled,repo_star_band,repo_pr_band,repo_star_sort DESC,repo_queue_at,source_id)')
         changes=self.db._queue_ddl()
         self.assertEqual(len(changes),1)
-        self.assertEqual(changes[0].count('DROP INDEX'),2)
-        self.assertEqual(changes[0].count('repo_star_band,repo_pr_band,repo_star_sort DESC,pr_rotation,pr_priority'),2)
+        self.assertEqual(changes[0].count('DROP INDEX'),3)
+        self.assertIn('ADD COLUMN repo_pr_sort BIGINT GENERATED ALWAYS AS',changes[0])
+        self.assertEqual(changes[0].count('repo_star_band,repo_pr_sort DESC,repo_star_sort DESC'),3)
         with patch.object(self.db,'execute',wraps=self.db.execute) as executed:
             self.db.init()
         statements=[call.args[0] for call in executed.call_args_list]
@@ -633,8 +665,8 @@ class StarPageStoreTests(unittest.TestCase):
             self.db.promote_batch_sources(batch)
             self.assertEqual(self.meta(sid)['pr_schedule']['state'],'deep')
 
-    def test_exact_stars_precede_feedback_and_rotation_within_same_band(self):
-        low=self.source(55000,1);high=self.source(90000,20001);top=self.source(1000000,1)
+    def test_exact_merged_then_stars_precede_feedback_and_rotation_within_star_band(self):
+        low=self.source(90000,1001);high=self.source(55000,4999);top=self.source(1000000,1)
         for sid in (low,high,top):self.pr(sid)
         self.db.execute('UPDATE data_source_registry SET pr_priority=2 WHERE source_id=%s',(high,))
         self.db.execute('UPDATE data_source_registry SET pr_priority=5 WHERE source_id=%s',(top,))
@@ -642,11 +674,11 @@ class StarPageStoreTests(unittest.TestCase):
         self.db.execute('UPDATE data_source_registry SET pr_rotation=2 WHERE source_id=%s',(top,))
         self.assertEqual(list(self.db._ranked_sources('pr')),[top,high,low])
 
-    def test_all_queue_refill_and_expired_streams_rank_exact_stars_before_rotation(self):
+    def test_all_queue_refill_and_expired_streams_rank_exact_merged_before_stars(self):
         high_sources=[];low_sources=[]
         for inventory in (False,True):
             for reprobe in (False,True):
-                high=self.source(1000000);low=self.source(900000)
+                high=self.source(900000,4999);low=self.source(1000000,1001)
                 high_sources.append(high);low_sources.append(low)
                 for sid in (high,low):
                     if inventory:self.pr(sid)
@@ -666,7 +698,8 @@ class StarPageStoreTests(unittest.TestCase):
         expected=[]
         for i in range(160):
             stars=(None,0,800,1000,15000,60000,110000)[i%7]
-            sid=self.source(stars,(0,1,5001,20001)[i%4])
+            merged=(None,0,1,1001,4999,5001,9999,20001)[i%8]
+            sid=self.source(stars,merged)
             if i%2:self.pr(sid)
             if i%4>=2:
                 self.db._meta_set(sid,'pr_schedule',dict(retry_at=time.time()-10))
@@ -675,7 +708,7 @@ class StarPageStoreTests(unittest.TestCase):
             self.db.execute('UPDATE data_source_registry SET pr_rotation=%s,pr_priority=%s WHERE source_id=%s',
                             (rotation,priority,sid))
             expected.append(((('SABCD'.index(star_band(stars)) if star_band(stars) else 5),
-                              merged_band((0,1,5001,20001)[i%4]),
+                              -(merged if merged is not None else -1),
                               -(stars if stars is not None else -1),rotation,priority,sid),sid))
         actual=list(self.db._ranked_sources('pr',include_empty=True))
         self.assertEqual(actual,[sid for _,sid in sorted(expected)])

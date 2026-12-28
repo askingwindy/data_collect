@@ -14,7 +14,7 @@ if not __package__:
 
 from datacollect.pair_review import recover, verify_one
 from datacollect.store import Store
-from datacollect.worker import stop_on_signal
+from datacollect.worker import raise_schema_error, stop_on_signal
 
 
 from datacollect.repo_policy import grouped_command
@@ -58,6 +58,7 @@ def main():
             try:
                 result = verify_one(store, args.worker, args.lease_seconds)
             except Exception as exc:
+                raise_schema_error(exc)
                 if not args.continuous:
                     raise
                 print(json.dumps(dict(error=type(exc).__name__, message=str(exc)[:200])), flush=True)

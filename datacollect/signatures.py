@@ -1,6 +1,9 @@
 """Whole-text logic and locally rare contiguous fingerprints."""
 from hashlib import blake2b
+from itertools import islice
+from pathlib import Path
 import re
+import tempfile
 
 import numpy as np
 
@@ -10,6 +13,9 @@ from .text import context_scan
 PAIR_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_$][\w$]*|(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)|==|!=|<=|>=|->|::|[^\s]')
 # Fixed layout: whole-word logic bands followed by lexical fragments.
 SIGNATURE_TAG = b'word5-lf'
+STREAM_SIGNATURE_CHARS = 2 * 1024 * 1024
+GRAM_BLOCK_VALUES = 16384
+WORD_TOKEN = re.compile(r'\w+')
 
 
 def _grams(tokens, width):
@@ -44,6 +50,119 @@ def _bands(grams, count):
     return b''.join(blake2b(band.tobytes(), digest_size=8).digest() for band in minima.reshape(-1, 4))
 
 
+def _token_digest(text, start, end):
+    digest = blake2b(digest_size=8)
+    # Long quoted strings and identifiers stay single tokens; only their UTF-8
+    # hashing is chunked. Updates are byte-equivalent to one full encode().
+    for offset in range(start, end, GRAM_BLOCK_VALUES):
+        digest.update(text[offset:min(offset + GRAM_BLOCK_VALUES, end)].encode())
+    return int.from_bytes(digest.digest(), 'big')
+
+
+def _token_fingerprints(text, pattern, *, fallback=None):
+    cache, found = {}, False
+    for match in pattern.finditer(text):
+        found = True
+        start, end = match.span()
+        if end - start > 1024:
+            yield _token_digest(text, start, end)
+            continue
+        token = match[0]
+        value = cache.get(token)
+        if value is None:
+            value = _token_digest(text, start, end)
+            if len(cache) >= GRAM_BLOCK_VALUES:
+                cache.clear()
+            cache[token] = value
+        yield value
+    if not found:
+        original = text if fallback is None else fallback
+        yield _token_digest(original, 0, len(original))
+
+
+def _gram_blocks(values, width):
+    """Keep every rolling window across blocks, including the short-text gram."""
+    iterator = iter(values)
+    tail, emitted = np.empty(0, dtype=np.uint64), False
+    while True:
+        chunk = np.fromiter(islice(iterator, GRAM_BLOCK_VALUES), dtype=np.uint64)
+        if not len(chunk):
+            break
+        values = np.concatenate((tail, chunk)) if len(tail) else chunk
+        if len(values) >= width:
+            n = len(values) - width + 1
+            out = np.zeros(n, dtype=np.uint64)
+            for offset in range(width):
+                out *= 1099511628211
+                out ^= values[offset:offset + n]
+            yield out
+            emitted = True
+        tail = values[-(width - 1):].copy() if width > 1 else np.empty(0, dtype=np.uint64)
+    if not emitted:
+        out = np.zeros(1, dtype=np.uint64)
+        for value in tail:
+            out *= 1099511628211
+            out ^= value
+        yield out
+
+
+def _stream_bands(blocks, count):
+    # Repeated windows cannot change a minimum, so no global unique array is
+    # needed for the established modular uint64 band permutations.
+    params = _band_params(count)
+    minima = np.full(len(params), np.iinfo(np.uint64).max, dtype=np.uint64)
+    with np.errstate(over='ignore'):
+        for grams in blocks:
+            for index, (a, b) in enumerate(params):
+                minima[index] = min(minima[index], (grams * np.uint64(a) + np.uint64(b)).min())
+    packed = minima.astype('>u8').reshape(-1, 4)
+    return b''.join(blake2b(band.tobytes(), digest_size=8).digest() for band in packed)
+
+
+def _rare_sorted(values):
+    """The first 32 globally unique uint64s, preserving runs across read blocks."""
+    rare, pending, occurrences = [], None, 0
+    for offset in range(0, len(values), GRAM_BLOCK_VALUES):
+        distinct, counts = np.unique(values[offset:offset + GRAM_BLOCK_VALUES], return_counts=True)
+        if pending is not None:
+            if int(distinct[0]) == pending:
+                counts[0] += occurrences
+            elif occurrences == 1:
+                rare.append(pending)
+        remaining = 32 - len(rare)
+        if remaining > 0:
+            rare.extend(distinct[:-1][counts[:-1] == 1][:remaining].tolist())
+        if len(rare) >= 32:
+            return np.asarray(rare[:32], dtype='>u8').tobytes()
+        pending, occurrences = int(distinct[-1]), int(counts[-1])
+    if pending is not None and occurrences == 1 and len(rare) < 32:
+        rare.append(pending)
+    return np.asarray(rare, dtype='>u8').tobytes()
+
+
+def _stream_fragments(blocks):
+    # Sorting fixed-width values on disk avoids full token/vocabulary/window
+    # arrays. Small samples continue to use the original in-memory path.
+    from .store import runtime_work
+    staging = runtime_work() / 'signature-staging'
+    staging.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=staging, prefix='fragments-') as folder:
+        path = Path(folder) / 'fragments.bin'
+        count = 0
+        with path.open('wb') as stream:
+            for values in blocks:
+                stream.write(values.tobytes())
+                count += len(values)
+        if not count:
+            return b''
+        values = np.memmap(path, mode='r+', dtype=np.uint64, shape=(count,))
+        try:
+            values.sort(kind='quicksort')
+            return _rare_sorted(values)
+        finally:
+            values._mmap.close()
+
+
 IMPORT = re.compile(r'(?m)^[ \t]*(?:(?:import|from|using|package)\b|#\s*include\b).*$')
 
 
@@ -57,7 +176,16 @@ def signature(text, language):
             pieces.extend((text[start:a], ' ' + '\n' * text.count('\n', a, b)))
             start = b
     pieces.append(text[start:])
-    tokens = PAIR_TOKEN.findall(IMPORT.sub('', ''.join(pieces))) or [text]
+    cleaned = ''.join(pieces)
+    # Release file slices and scanner regions before IMPORT may allocate the
+    # next full string, and before the token/window work starts.
+    del pieces, regions
+    cleaned = IMPORT.sub('', cleaned)
+    if len(text) >= STREAM_SIGNATURE_CHARS:
+        return (SIGNATURE_TAG
+                + _stream_bands(_gram_blocks(_token_fingerprints(text, WORD_TOKEN), 5), 14)
+                + _stream_fragments(_gram_blocks(_token_fingerprints(cleaned, PAIR_TOKEN, fallback=text), 20)))
+    tokens = PAIR_TOKEN.findall(cleaned) or [text]
     fragments, counts = np.unique(_grams(tokens, 20), return_counts=True)
     rare = fragments[counts == 1][:32]
     return (SIGNATURE_TAG + _bands(np.unique(_grams(words(text) or [text], 5)), 14)

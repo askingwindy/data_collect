@@ -290,3 +290,7 @@ class CustomerExamples(unittest.TestCase):
             self.assertTrue(gate.file_reject(path))
         self.assertIn('placeholder', gate.file_reject('a.md', '{{ var }}\n' * 100))
         self.assertEqual(reference.record_issue(gate, '', {}, [], 16 * 1024**2 + 1), 'record_too_big')
+        repo = dict(primary_language='Python', assembly=dict(method='repo-level'))
+        body = '\n'.join(f'answer_{i} = calculate({i*i})' for i in range(3000))
+        self.assertIsNone(reference.record_issue(gate, body, repo, [len(body)], 16 * 1024**2 + 1))
+        self.assertEqual(reference.record_issue(gate, '', repo, [], 1), 'bytes<token_min')

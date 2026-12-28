@@ -18,10 +18,11 @@ from datacollect.assembly import build
 
 class ProdProbeTests(unittest.TestCase):
     def setUp(self):
+        work = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, dict(
             DATACOLLECT_MODE='prod', DATACOLLECT_DB_HOST='rds.example.invalid',
             DATACOLLECT_DB_USER='private-user', DATACOLLECT_DB_NAME='private-db',
-            DATACOLLECT_DB_PASSWORD='private-password', DATACOLLECT_WORK_ROOT='/unused',
+            DATACOLLECT_DB_PASSWORD='private-password', DATACOLLECT_WORK_ROOT=work,
             DATACOLLECT_OSS_ENDPOINT='https://oss.example.invalid', DATACOLLECT_OSS_BUCKET='private-bucket',
             DATACOLLECT_OSS_PREFIX='corpus', OSS_ACCESS_KEY_ID='private-id', OSS_ACCESS_KEY_SECRET='private-secret',
         ), clear=True))

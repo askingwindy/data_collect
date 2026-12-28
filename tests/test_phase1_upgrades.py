@@ -209,81 +209,39 @@ class MachineDiagnosticsTests(unittest.TestCase):
 
 
 class RepoEarlySkipAndTimeoutTests(unittest.TestCase):
-    def test_repo_early_byte_limit_env_margin(self):
-        with mock.patch.dict(os.environ, {'DATACOLLECT_REPO_MAX_BYTES': str(16 * 1024 * 1024)}, clear=False):
-            self.assertEqual(git_material.repo_early_byte_limit(), 16 * 1024 * 1024 + 512 * 1024)
-        env = dict(os.environ)
-        env.pop('DATACOLLECT_REPO_MAX_BYTES', None)
-        with mock.patch.dict(os.environ, env, clear=True):
-            with mock.patch('datacollect.git_material.reference.checks', return_value=None):
-                self.assertIsNone(git_material.repo_early_byte_limit())
-
-    def test_blobs_borderline_allowed_and_over_limit_raises(self):
+    def test_repo_body_cap_environment_does_not_limit_blob_decoding(self):
         with tempfile.TemporaryDirectory() as tmp:
             git = git_material.GitObjects(Path(tmp), 'org/demo')
-            limit = 100
-            borderline = b'a' * 100
-            over = b'b' * 101
-            entries_ok = [
-                {'path': 'LICENSE', 'blob': '1' * 40, 'size': 20},
-                {'path': 'src/ok.py', 'blob': '2' * 40, 'size': len(borderline)},
-            ]
-            with mock.patch.object(git, '_contents', return_value=iter([b'MIT License Text!!!!', borderline])):
-                git.blobs(entries_ok, max_text_bytes=limit)
-            self.assertEqual(entries_ok[1]['text'], borderline.decode())
+            body = b'x' * 600_000
+            entries = [{'path': 'src/big.py', 'blob': '3' * 40, 'size': len(body)}]
+            with mock.patch.dict(os.environ, DATACOLLECT_REPO_MAX_BYTES='1024'), \
+                    mock.patch.object(git, '_contents', return_value=iter([body])):
+                git.blobs(entries)
+            self.assertEqual(entries[0]['text'], body.decode())
 
-            entries_over = [
-                {'path': 'LICENSE', 'blob': '1' * 40, 'size': 20},
-                {'path': 'src/big.py', 'blob': '3' * 40, 'size': len(over)},
-            ]
-            with mock.patch.object(git, '_contents', return_value=iter([b'MIT License Text!!!!', over])):
-                with self.assertRaises(git_material.RepoOverLimit):
-                    git.blobs(entries_over, max_text_bytes=limit)
+    def test_repo_fetch_default_is_unbounded_but_explicit_budget_remains(self):
+        env = dict(os.environ)
+        env.pop('DATACOLLECT_REPO_FETCH_MAX_BYTES', None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(git_material.repo_fetch_byte_limit(), 0)
+        with mock.patch.dict(os.environ, DATACOLLECT_REPO_FETCH_MAX_BYTES='123'):
+            self.assertEqual(git_material.repo_fetch_byte_limit(), 123)
 
-    def test_codeload_early_skip(self):
-        buf = io.BytesIO()
-        with gzip.GzipFile(fileobj=buf, mode='wb') as gz, tarfile.open(fileobj=gz, mode='w') as tar:
-            for name, payload in [('demo-sha/LICENSE', MIT_LICENSE.encode()), ('demo-sha/big.py', b'x' * 600_000)]:
-                info = tarfile.TarInfo(name)
-                info.size = len(payload)
-                tar.addfile(info, io.BytesIO(payload))
-        archive = buf.getvalue()
-
-        class FakeResp(io.BytesIO):
-            def __enter__(self):
-                return self
-            def __exit__(self, *a):
-                return False
-
-        class FakeOpener:
-            def open(self, req, timeout=120):
-                return FakeResp(archive)
-
-        with mock.patch.dict(os.environ, {'DATACOLLECT_REPO_MAX_BYTES': '1024'}):
-            with self.assertRaises(git_material.RepoOverLimit):
-                git_material.fetch_codeload_repo(Path('.'), 'org/demo', 'a' * 40, opener=FakeOpener())
-
-    def test_pipeline_catches_repo_over_limit_without_retry(self):
-        class FakeStore:
-            def __init__(self):
-                self.finished = None
-            def finish(self, row, status, reason, **fields):
-                self.finished = (status, reason, fields)
-
-        store = FakeStore()
+    def test_repo_resource_failure_is_deferred_under_original_id(self):
+        from datacollect.resources import ResourceLimitError, byte_budget
+        store = mock.Mock()
         row = {'item_id': 9, 'source_id': 1, 'kind': 'repo', 'native_key': 'repo', 'project': 'org/big'}
 
-        def fail_over_limit(s, r):
-            raise git_material.RepoOverLimit('Reference quality: record_too_big (early_repo_text_bytes=999)')
+        def fail_resources(s, r):
+            raise ResourceLimitError('Repo SSD staging has insufficient space')
 
-        pipeline.process(store, row, None, fetcher=fail_over_limit)
-        status, reason, fields = store.finished
-        self.assertEqual(status, 'rejected')
-        self.assertEqual(reason, 'Reference quality: record_too_big')
-        self.assertEqual(fields['reason_code'], 'reference_quality')
-        note = json.loads(fields['processing_note'])
-        self.assertTrue(note['early_skip'])
-        self.assertTrue(note['over_limit'])
+        pipeline.process(store, row, None, fetcher=fail_resources)
+        store.defer_repo_cost.assert_called_once()
+        self.assertEqual(store.defer_repo_cost.call_args.args[0], row)
+        self.assertIn('Repo SSD staging has insufficient space', store.defer_repo_cost.call_args.args[1])
+        self.assertEqual(store.defer_repo_cost.call_args.kwargs,
+                         dict(budget_kind='process_resources', budget_limit=byte_budget()))
+        store.finish.assert_not_called()
 
     def test_prescreen_timeout_fail_open(self):
         with tempfile.TemporaryDirectory() as tmp:

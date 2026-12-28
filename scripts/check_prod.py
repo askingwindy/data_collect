@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from datacollect.objects import text_key
+from datacollect.objects import production_storage, text_key
 from datacollect.selection import checked_rights, rebuild
 from datacollect.store import Store, TABLES
 from datacollect.text import CounterTokens
@@ -48,9 +48,17 @@ def check_scancode():
 
 def configuration_issues():
     required = ('DATACOLLECT_DB_HOST', 'DATACOLLECT_DB_NAME', 'DATACOLLECT_DB_USER',
-                'DATACOLLECT_WORK_ROOT', 'DATACOLLECT_OSS_ENDPOINT', 'DATACOLLECT_OSS_BUCKET',
-                'DATACOLLECT_OSS_PREFIX', 'OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET')
+                'DATACOLLECT_WORK_ROOT')
     issues = [name for name in required if not os.getenv(name)]
+    try:
+        storage = production_storage()
+    except ValueError:
+        issues.append('DATACOLLECT_OBJECT_STORAGE')
+    else:
+        if storage == 'oss':
+            issues.extend(name for name in (
+                'DATACOLLECT_OSS_ENDPOINT', 'DATACOLLECT_OSS_BUCKET', 'DATACOLLECT_OSS_PREFIX',
+                'OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET') if not os.getenv(name))
     if os.getenv('DATACOLLECT_MODE') != 'prod':
         issues.append('DATACOLLECT_MODE')
     if os.getenv('DATACOLLECT_DB_SOCKET'):
@@ -65,8 +73,10 @@ def configuration_issues():
 
 def read_sample(store, item=None):
     """Read the same immutable object keys even when a source has open review tasks."""
-    if store.mode != 'prod' or store.objects.bucket is None:
+    if store.mode != 'prod':
         return dict(status='prod_required')
+    if store.objects.bucket is None:
+        return local_storage_report('local_storage_only')
     store.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
     store.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
     try:
@@ -107,6 +117,12 @@ def read_sample(store, item=None):
     return dict(report, status='sample_read', table_count=len(tables), comparison_sha256=comparison)
 
 
+def local_storage_report(status):
+    return dict(status=status, connected=False, object_storage='local',
+                oss_sample_read=False, cross_node_oss_verified=False,
+                note='Local object retention only; this does not verify cross-node OSS access')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--read-only', action='store_true', help='Connect to shared MySQL and read existing OSS objects')
@@ -123,6 +139,8 @@ def main(argv=None):
     issues = configuration_issues()
     if issues:
         report = dict(status='configuration_required', missing_or_invalid=issues)
+    elif production_storage() == 'local':
+        report = local_storage_report('local_storage_only' if args.read_only else 'configuration_present')
     elif not args.read_only:
         report = dict(status='configuration_present', connected=False)
     else:

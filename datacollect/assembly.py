@@ -1,19 +1,24 @@
 """Rebuild one GitHub repository or merged pull request from its retained material."""
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import ast
 import json
-from pathlib import PurePosixPath
+import io
+import posixpath
+from pathlib import Path, PurePosixPath
+import tempfile
 import re
 from urllib.parse import quote
 
 from . import reference
-from .cleaning import clean_text, measure_cleaning_status, neutralize_all, neutralize_ctrl
+from .cleaning import (clean_text, format_issues, measure_cleaning_status, neutralize_all,
+                       neutralize_ctrl, profile_for_meta, residual_noise)
 from .source_filter import (DOCUMENTS, PR_FILE_LIMIT, Mentions, clean_prose, content_reason,
                             language_for, normalize, path_reason, translation)
-from .text import anonymize, find_pii_candidates, unexplained_replacement
+from .text import _utf8_size, anonymize, context_scan, find_pii_candidates, unexplained_replacement
 
 
 _DOMAIN_RULES = {
@@ -46,6 +51,19 @@ _OID = re.compile(r'[a-f0-9]{40}')
 class AssemblyRejected(ValueError):
     """Complete materials are ineligible under the content and filtering rules."""
 
+    def __init__(self, message, *, reason_code=None, diagnostics=None):
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.diagnostics = diagnostics or {}
+
+
+class BodyBelowTokenMinimum(AssemblyRejected):
+    """The fully rendered UTF-8 body cannot reach the token minimum."""
+
+    def __init__(self, body_bytes):
+        super().__init__('Reference quality: bytes<token_min')
+        self.body_bytes = body_bytes
+
 
 class MissingPRFile(ValueError):
     """A non-deleted patch is absent from the platform's net change list."""
@@ -56,8 +74,10 @@ def _manifest_hints(data):
     hints = []
     for f in data.get('files') or ():
         path = f.get('path') or ''
+        if '/' in path or path not in {'Cargo.toml', 'pyproject.toml', 'package.json'}:
+            continue
         body = (f.get('text') or '')[:8192]
-        if '/' in path or not body:
+        if not body:
             continue
         if path == 'Cargo.toml' or path == 'pyproject.toml':
             for m in re.finditer(r'(?m)^\s*(?:description|keywords)\s*=\s*(.+)$', body):
@@ -90,8 +110,9 @@ def _domain(data, row):
         readme = (data.get('repository_readme') or {}).get('excerpt', '')
         manifests = ''
     else:
-        readme = next((f['text'][:4096] for f in data['files'] if f.get('text')
-                       and '/' not in f['path'] and PurePosixPath(f['path']).stem.lower() == 'readme'), '')
+        readme = next((body[:4096] for f in data['files']
+                       if '/' not in f['path'] and PurePosixPath(f['path']).stem.lower() == 'readme'
+                       and (body := f.get('text'))), '')
         manifests = _manifest_hints(data)
     metadata = ((data.get('description') or '') + ' ' + ' '.join(data.get('topics') or [])).lower().replace('-', ' ').replace('_', ' ')
     for hints in (data['project'], metadata, manifests):
@@ -146,8 +167,11 @@ def _path(path):
     check_path = path
     if 'patches' in path.split('/') and path.endswith('.patch'):
         check_path = re.sub(r'@[A-Za-z0-9_.-]+@\d[A-Za-z0-9_.+-]*', '', path)
-    if find_pii_candidates(check_path):
-        raise ValueError('Private file path cannot be represented by a public source URL')
+    if categories := find_pii_candidates(check_path):
+        raise AssemblyRejected('Private file path cannot be represented by a public source URL',
+                               reason_code='private_file_path',
+                               diagnostics={'privacy_signal': {'stage': 'file_path',
+                                                              'pii_categories': sorted(categories)}})
     return path
 
 
@@ -163,6 +187,7 @@ class _AnonymizationPart:
     fence: str | None = None
     prose: bool = False
     workflow_paths: tuple = ()
+    source_path: str | None = None
 
 
 def _prose_part(text, original=None):
@@ -172,10 +197,29 @@ def _prose_part(text, original=None):
     return _AnonymizationPart(text, 'Markdown', prose=plain)
 
 
+def _assembly_staging():
+    from .store import runtime_work
+    staging = runtime_work() / 'assembly-staging'
+    staging.mkdir(parents=True, exist_ok=True)
+    return staging
+
+
 def _anonymize_parts(lines, aliases):
     gate = reference.checks()
-    chunks, events, document_spans, code_spans, workflow_spans = [], [], [], [], []
+    events, document_spans, code_spans, workflow_spans = [], [], [], []
+    # Only the current file is rendered in memory. Full-body checks below still
+    # need one string, materialized once after all parts have been written.
+    if isinstance(lines, list):
+        output = io.StringIO(newline="")
+    else:
+        output = tempfile.TemporaryFile(mode="w+", encoding="utf-8", newline="", dir=_assembly_staging())
+    with output:
+        return _anonymize_to(output, lines, aliases, gate, events, document_spans, code_spans, workflow_spans)
+
+
+def _anonymize_to(output, lines, aliases, gate, events, document_spans, code_spans, workflow_spans):
     offset, position, note = 0, 0, None
+    patch_spans, patch_source_paths, code_source_paths = [], [], []
     for line in lines:
         part = line if isinstance(line, _AnonymizationPart) else _AnonymizationPart(line)
         if not part.text:
@@ -189,16 +233,35 @@ def _anonymize_parts(lines, aliases):
         value, note = anonymize(original, language, aliases=aliases, plain_prose=part.prose,
                                 equal_length=bool(gate))
         if gate:
-            masked = reference.mask(value, gate)
+            masked = reference.mask(value, gate, language=language)
             if masked != value:
-                # Additional matches (e.g. a key in a fixture) require context review.
-                events.append(dict(line=offset + 1, end_line=offset + 1 + value.count('\n'),
-                                   category='reference_mask', context='uncertain', percent_encoded=False))
+                _, regions, error = context_scan(value, language) if language else ('', [], None)
+                fence_prefix = _fence(value, part.fence).index('\n') + 1 if part.fence is not None else 0
+                # Preserve exact changed offsets without retaining any PII excerpt.
+                for change in re.finditer(r'[^\x00]+', ''.join('\x00' if a == b else 'x'
+                                                              for a, b in zip(value, masked))):
+                    begin, end = change.span()
+                    region = next((r for r in regions if r['start_offset'] <= begin
+                                   and r['end_offset'] >= end), None)
+                    context = (region['kind'] if region else 'uncertain' if error or language == 'Diff'
+                               else 'code' if language and language not in DOCUMENTS else 'prose')
+                    first = offset + 1 + (part.fence is not None)
+                    events.append(dict(line=first + value.count('\n', 0, begin),
+                                       end_line=first + value.count('\n', 0, end),
+                                       start_offset=position + fence_prefix + begin,
+                                       end_offset=position + fence_prefix + end,
+                                       category='reference_mask', context=context, source_language=language,
+                                       numeric_redaction=value[begin:end].isdigit(), percent_encoded=False))
                 value = masked
         start = offset + (part.fence is not None)
         for event in note['anonymization_events']:
-            events.append(dict(event, line=event['line'] + start, end_line=event['end_line'] + start))
+            events.append(dict(event, line=event['line'] + start, end_line=event['end_line'] + start,
+                               source_language=language))
         rendered = value if part.fence is None else _fence(value, part.fence)
+        if part.fence == 'diff':
+            begin = position + rendered.index('\n') + 1
+            patch_spans.append([begin, begin + len(value)])
+            patch_source_paths.append(part.source_path)
         if part.workflow_paths and part.fence is not None:
             begin = position + rendered.index('\n') + 1
             if part.fence == 'diff':
@@ -215,14 +278,47 @@ def _anonymize_parts(lines, aliases):
         elif part.fence is not None and part.fence != 'diff' and part.language:
             begin = position + rendered.index('\n') + 1
             code_spans.append([begin, begin + len(value), part.language])
-        chunks.append(rendered)
+            code_source_paths.append(part.source_path)
+        if position:
+            output.write("\n\n")
+        output.write(rendered)
         position += len(rendered) + 2
         offset += rendered.count('\n') + 2
-    rendered = '\n\n'.join(chunks) + '\n'
+    output.write('\n')
+    output.seek(0)
+    rendered = output.read()
     if '\x00' in rendered:
         raise ValueError('Invalid character in prose')
-    note.update(document_spans=document_spans, code_spans=code_spans, _workflow_spans=workflow_spans, anonymization_events=events, semantic_change_review_required=any(
-        event['context'] == 'string' for event in events))
+    note.update(document_spans=document_spans, code_spans=code_spans, patch_spans=patch_spans,
+                code_source_paths=code_source_paths, patch_source_paths=patch_source_paths,
+                _workflow_spans=workflow_spans, anonymization_events=events, semantic_change_review_required=any(
+        event['context'] == 'string' or (event['category'] == 'reference_mask'
+                                       and event['context'] in {'code', 'uncertain'}) for event in events))
+    numeric_categories = {'phone', 'bank_card', 'cn_id', 'labelled_identifier'}
+    # Redacting an executable number can invalidate a validity assertion or an
+    # encoded expected payload. Do not infer safety from the masked end text.
+    note['numeric_fixture_review_required'] = any(
+        (event['category'] in numeric_categories or event.get('numeric_redaction'))
+        and event['context'] in {'string', 'code', 'uncertain'}
+        and event.get('source_language') and event.get('source_language') not in DOCUMENTS
+        for event in events)
+    note['reference_mask_semantic_review_required'] = any(
+        event['category'] == 'reference_mask' and event['context'] in {'code', 'string', 'uncertain'}
+        and event.get('source_language') and event.get('source_language') not in DOCUMENTS
+        for event in events)
+    unchanged_values = []
+    for (category, identity) in aliases:
+        if category not in numeric_categories:
+            continue
+        digits = re.sub(r'\D', '', identity)
+        if len(digits) < 7:
+            continue
+        occurrences = len(re.findall(r'(?<!\d)' + re.escape(digits) + r'(?!\d)', rendered))
+        if occurrences:
+            unchanged_values.append(dict(category=category, unchanged_occurrences=occurrences))
+    note['anonymization_mapping_review_required'] = bool(unchanged_values)
+    if unchanged_values:
+        note['anonymization_mapping_diagnostics'] = unchanged_values
     return rendered, note
 
 
@@ -251,13 +347,42 @@ def _source(data, row):
     return url, proof.get('upstream_restore')
 
 
-def _files(data):
+class _SpoolFiles(Mapping):
+    """Keep cleaned repository bodies on disk, retaining only their inventory."""
+    def __init__(self, directory):
+        self.directory, self.records = Path(directory), {}
+        self.byte_sizes = []
+
+    def __iter__(self):
+        return iter(self.records)
+
+    def __len__(self):
+        return len(self.records)
+
+    def __getitem__(self, path):
+        target, record = self.records[path]
+        with target.open(encoding='utf-8', newline='') as stream:
+            return stream.read(), record
+
+    def add(self, path, body, record):
+        target = self.directory / str(len(self.records))
+        with target.open('w', encoding='utf-8', newline='') as stream:
+            stream.write(body)
+        self.records[path] = target, record
+        self.byte_sizes.append(_utf8_size(body))
+
+    def metadata(self):
+        return (record for _, record in self.records.values())
+
+
+def _files(data, spool=None):
     """Filter before rendering, keeping the source byte denominator independent of cleanup."""
     gate = reference.checks()
     pr = data['kind'] == 'pr'
-    included, skipped, sizes, languages, stats, digests = {}, {}, {}, Counter(), Counter(), set()
+    included = _SpoolFiles(spool) if spool is not None else {}
+    skipped, sizes, languages, stats, digests = {}, {}, Counter(), Counter(), set()
     for f in sorted(data['files'], key=lambda item: item['path'].encode()):
-        path = _path(f['path'])
+        path = _relative_path(f['path'])
         if path in sizes or f.get('sha', data['sha']) != data['sha']:
             raise ValueError('Duplicate path or different source commit')
         if pr and f.get('status') == 'removed':
@@ -269,7 +394,7 @@ def _files(data):
         if (type(size) is not int or size < 0 or (n is not None and size != n)
                 or (n is None and not f.get('why'))):
             raise ValueError('Missing file or inconsistent original length')
-        language = language_for(path)
+        language = language_for(path, raw)
         reason = path_reason(path, pr=pr) or f.get('why')
         if gate and not reason:
             reason = reference.file_issue(gate, path) or reference.file_issue(gate, path, gate.C.clean(raw))
@@ -294,9 +419,13 @@ def _files(data):
                 raise ValueError('Missing key file context')
             skipped[path] = reason
             continue
+        _path(path)
         if pr and not _OID.fullmatch(f['blob']):
             raise ValueError('Missing post-file blob')
-        included[path] = (body, f)
+        if spool is None:
+            included[path] = (body, f)
+        else:
+            included.add(path, body, f)
         if language:
             languages[language] += size
         if language == 'SQL' and re.search(r'(?im)^\s*(?:create|alter|drop)\s+(?:table|schema|view|index)\b', body):
@@ -312,26 +441,31 @@ def _files(data):
 
 
 def _write_files(lines, files, parts, mentions, *, base=None):
+    lines.extend(_file_lines(files, parts, mentions, base=base))
+
+
+def _file_lines(files, parts, mentions, *, base=None):
     for path, (body, f) in files.items():
         if base:
             parts.append(dict(role='file', path=path, url=base + quote(path)))
-            lines.append('## 文件: ' + path)
+            yield '## 文件: ' + path
         else:
             parts.append(dict(role='post-file', path=path, blob=f['blob']))
-            lines.append('### ' + path)
+            yield '### ' + path
         ext = PurePosixPath(path).suffix[1:]
-        language = language_for(path)
+        language = language_for(path, body)
         if (mentions.participants and PurePosixPath(path).stem.lower() in ('authors', 'contributors')
                 and any(line.strip().lower() in mentions.participants for line in body.splitlines())):
             # A bare credit can be both a real name and a login. Preserve attribution for review.
             mentions.review_required = True
+            mentions.unresolved_identity_reviews.add('bare_participant_attribution')
         if language in DOCUMENTS:
             body = mentions.document(body, language=language)
         else:
-            body = mentions.code(body, language)
+            body = mentions.code(body, language, path=path)
         plain = language in {'Markdown', 'Text'} and _prose_part(body, f['text']).prose
-        lines.append(_AnonymizationPart(body, language, ext if re.fullmatch(r'[\w+-]+', ext) else '', plain,
-                                       (path,) if reference.workflow_source(path) else ()))
+        yield _AnonymizationPart(body, language, ext if re.fullmatch(r'[\w+-]+', ext) else '', plain,
+                                 (path,) if reference.workflow_source(path) else (), path)
 
 
 def _repo(data, url, files, skipped, sizes, mentions):
@@ -343,10 +477,14 @@ def _repo(data, url, files, skipped, sizes, mentions):
     kept = sum(sizes[p] for p in files)
     assets = sum(sizes[p] for p, why in skipped.items() if why == 'asset')
     directory = repo + '/\n' + '\n'.join('    ' + p for p in files)
-    lines = ['# 仓库: ' + project, '## 目录结构（深度优先遍历顺序，即下文各文件的顺序）', _fence(directory)]
-    _write_files(lines, files, parts, mentions, base=f'https://github.com/{project}/blob/{sha}/')
+    def lines():
+        yield '# 仓库: ' + project
+        yield '## 目录结构（深度优先遍历顺序，即下文各文件的顺序）'
+        yield _fence(directory)
+        yield from _file_lines(files, parts, mentions, base=f'https://github.com/{project}/blob/{sha}/')
+        fields['author'] = (owner if data.get('owner_type') == 'Organization' else mentions.author(owner)) + ' Contributors'
     assembly = dict(method='repo-level', description='按完整相对路径的 UTF-8 字节升序列出目录和文件全文。',
-                    order='depth-first', files_included=len(parts), parts=parts,
+                    order='depth-first', files_included=len(files), parts=parts,
                     coverage=kept/total, coverage_text=kept/(total-assets), asset_bytes=assets,
                     omitted_total=len(skipped), omitted_counts=dict(Counter(skipped.values())))
     unknown_sizes = sum(f.get('size_known') is False for f in data['files'])
@@ -357,13 +495,13 @@ def _repo(data, url, files, skipped, sizes, mentions):
         assembly['description'] += f'按文件筛选规则省略 {len(skipped)} 项。'
         if len(skipped) > 2000:
             assembly['omitted_listed'] = 2000
-    dates = [_day(f.get('first_date')) for _, f in files.values()]
+    records = files.metadata() if isinstance(files, _SpoolFiles) else (f for _, f in files.values())
+    dates = [_day(f.get('first_date')) for f in records]
     earliest = min(dates) if all(dates) else None
     public_date = earliest if data.get('public_date_verified') is True else None
-    owner_type = data.get('owner_type')
-    author = (owner if owner_type == 'Organization' else mentions.author(owner)) + ' Contributors'
-    return lines, dict(source=f'GitHub: {project} ({sha[:12]}) 仓库级序列', url=url, assembly=assembly,
-                       public_date=public_date, author=author)
+    fields = dict(source=f'GitHub: {project} ({sha[:12]}) 仓库级序列', url=url, assembly=assembly,
+                  public_date=public_date, author=None)
+    return lines(), fields
 
 
 def change_kind(status, diff):
@@ -782,6 +920,60 @@ _BENIGN_OMISSION = frozenset({
 })
 
 
+def _repo_key_omissions(data, files, skipped, sizes):
+    """Flag omitted native implementation referenced by retained repository text.
+
+    External dependencies, reproducible generated output and non-text assets
+    remain valid omissions. A local import is evidence for review, not proof
+    that every omitted file must be restored.
+    """
+    candidates = {}
+    for entry in data['files']:
+        path = entry['path']
+        why = skipped.get(path)
+        if not why or why in _BENIGN_OMISSION or path_reason(path):
+            continue
+        if why.startswith(('boilerplate:', 'data_table:', 'generated_', 'bundled_', 'credential_')):
+            continue
+        language = language_for(path)
+        if language or reference.workflow_source(path):
+            candidates[path] = dict(path=path, why=why, size=sizes.get(path, 0))
+    if not candidates:
+        return []
+    evidence = {}
+    extensions = ('', '.js', '.ts', '.tsx', '.jsx', '.mjs', '.cjs', '.lua', '.py', '.go',
+                  '.json', '.sh', '/index.js', '/index.ts', '/__init__.py')
+    for source, (body, _) in files.items():
+        if language_for(source, body) in DOCUMENTS - {'HTML'}:
+            continue
+        read_targets = {m[1] for m in re.finditer(
+            r'''(?:\b(?:open|readFile(?:Sync)?|read_text|read_to_string|require)\s*\(\s*|\bfrom\s+|\binclude\s+)[rbu]?["']([\w@./-]+)["']''',
+            body)}
+        # Literal local paths and imports only. Never infer an external package
+        # missing merely from the presence of an import statement.
+        tokens = {(m[0], False) for m in re.finditer(r'''[^\s"'`<>{}()\[\],;:=]+''', body)
+                  if '/' in m[0] and re.fullmatch(r'[\w@./-]+', m[0])}
+        tokens.update((m[1], True) for m in re.finditer(
+            r'''\brequire\s*\(\s*["']([\w.-]+)["']''', body))
+        for token, module_import in tokens:
+            roots = {token, posixpath.normpath(posixpath.join(posixpath.dirname(source), token))}
+            if module_import:
+                module = token.replace('.', '/')
+                roots.update((module, 'lua/' + module))
+            for root in roots:
+                for suffix in extensions:
+                    target = root + suffix
+                    if target in candidates and target != source:
+                        if language_for(target) in DOCUMENTS and token not in read_targets:
+                            continue
+                        evidence.setdefault(target, set()).add(source)
+    for path in candidates:
+        if '.template.config' in PurePosixPath(path).parts:
+            evidence.setdefault(path, set()).add('native_template_configuration')
+    return [dict(candidates[path], referenced_by=sorted(sources))
+            for path, sources in sorted(evidence.items())]
+
+
 def _check_omitted_context(data, files, skipped, sizes, omitted, rounds):
     """Distinguish benign asset/deletion omissions from omitted core source/patch context."""
     title_lower = (data.get('title') or '').lower()
@@ -836,6 +1028,11 @@ def _pr(data, url, files, skipped, sizes, mentions, restore):
     if any(o.get('critical') or o['role'] in ('commits', 'files') for o in omitted):
         raise ValueError('Missing critical PR context')
     omitted.extend(dict(role='post-file', path=p, why=why) for p, why in skipped.items())
+    # Public PR omission records retain real paths, including pre-existing
+    # source omissions and post-files that never enter a retained patch.
+    for entry in omitted:
+        if 'path' in entry:
+            _path(entry['path'])
     rounds, changes, filtered = _rounds(data, files, skipped, omitted, restore)
     key_omissions = _check_omitted_context(data, files, skipped, sizes, omitted, rounds)
     # A reviewer may appear in a bot's summary before their own review. Do not
@@ -869,7 +1066,8 @@ def _pr(data, url, files, skipped, sizes, mentions, restore):
                 lines.append(f'（针对 {path}）')
                 if c.get('diff_hunk') and review_hunk_allowed(
                         path, skipped, filtered, matched=path in rounds.get(c['oid'], ())):
-                    lines.append(_AnonymizationPart(mentions.patch(path, normalize(c['diff_hunk'])), fence='diff'))
+                    lines.append(_AnonymizationPart(mentions.patch(path, normalize(c['diff_hunk'])),
+                                                    fence='diff', source_path=path))
             lines.append(_prose_part(body, c['body']))
 
     pr_author = mentions.author(data.get('author'))
@@ -947,23 +1145,32 @@ def _pr(data, url, files, skipped, sizes, mentions, restore):
 
 
 def _build(row, data):
+    if data['kind'] == 'repo':
+        with tempfile.TemporaryDirectory(prefix='datacollect-repo-clean-', dir=_assembly_staging()) as spool:
+            return _build_material(row, data, spool=spool)
+    return _build_material(row, data)
+
+
+def _build_material(row, data, *, spool=None):
     url, restore = _source(data, row)
-    files, skipped, sizes, language, stats = _files(data)
+    files, skipped, sizes, language, stats = _files(data, spool=spool)
     from .repo_policy import grouped
     from .engineering import documentation_only_pr, repository_evidence
-    if grouped():
-        if data['kind'] == 'repo':
-            engineering = repository_evidence([dict(f, text=body) for body, f in files.values()])
-            if not engineering['passed']:
-                raise AssemblyRejected('Repository engineering boundary: ' + engineering['reason'])
-        elif documentation_only_pr(data):
-            raise AssemblyRejected('Documentation-only PR')
+    if data['kind'] == 'repo':
+        engineering = repository_evidence(files.metadata() if isinstance(files, _SpoolFiles)
+                                          else (f for _, f in files.values()),
+                                          body_for=lambda path: files[path][0])
+        if (not engineering['passed'] and
+                (grouped() or engineering['reason'] == 'non_engineering_learning_collection')):
+            raise AssemblyRejected('Repository engineering boundary: ' + engineering['reason'])
+    elif grouped() and documentation_only_pr(data):
+        raise AssemblyRejected('Documentation-only PR')
     mentions, aliases = Mentions(data['project']), {}
     mentions.learn_sources(data)
     if data['kind'] == 'repo':
         lines, fields = _repo(data, url, files, skipped, sizes, mentions)
         fields['retained_patches'] = []
-        key_omissions = []
+        key_omissions = _repo_key_omissions(data, files, skipped, sizes)
     else:
         lines, fields = _pr(data, url, files, skipped, sizes, mentions, restore)
         key_omissions = fields.pop('_key_omissions', [])
@@ -972,6 +1179,36 @@ def _build(row, data):
                   is_truncated=bool(fields['assembly'].get('omitted_parts')), file_stats=stats)
 
     text, note = _anonymize_parts(lines, aliases)
+    # Public omission metadata must not reveal a path that was never included
+    # in the body. The ordinal refers to the fixed original's UTF-8 path order;
+    # filtering, licensing and key-context checks above still use real paths.
+    if data['kind'] == 'repo':
+        all_paths = sorted((f['path'] for f in data['files']), key=lambda path: path.encode())
+        reserved = set(all_paths)
+        rights_paths = {entry.get('path') for entry in (*data.get('licenses', ()),
+                                                      *data.get('license_manifests', ()))}
+        rights_paths.update((entry.get('resolved') or {}).get('path')
+                            for entry in data.get('licenses', ()))
+        replacements, omissions = {}, []
+        for index, path in enumerate(all_paths, 1):
+            if path not in skipped:
+                continue
+            try:
+                _path(path)
+            except AssemblyRejected as exc:
+                if path in rights_paths or any(item['path'] == path for item in key_omissions):
+                    raise
+                alias = f'ANON_OMITTED_PATH_{index}'
+                while alias in reserved:
+                    alias = '_' + alias
+                reserved.add(alias)
+                replacements[path] = alias
+                omissions.append(dict(source_file_index=index, public_path=alias,
+                                      pii_categories=exc.diagnostics['privacy_signal']['pii_categories']))
+        if replacements:
+            fields['assembly']['omitted_parts'] = [replacements.get(path, path)
+                                                    for path in fields['assembly']['omitted_parts']]
+            note['anonymized_omitted_paths'] = omissions
     workflow_spans = note.pop('_workflow_spans', ())
     gate = reference.checks()
     for part in fields['assembly']['parts']:
@@ -984,26 +1221,49 @@ def _build(row, data):
             note['context_review_required'] = True
             note['template_include_context'] = include_context
         fields = gate.C._map_str(gate.C.neutralize_all(fields), lambda value: reference.mask(value, gate))
-        part_sizes = [len(body.encode()) for body, _ in files.values()]
-        issue = reference.record_issue(gate, text, fields, part_sizes, len(text.encode()),
+        part_sizes = (files.byte_sizes if isinstance(files, _SpoolFiles)
+                      else [_utf8_size(body) for body, _ in files.values()])
+        text_bytes = _utf8_size(text)
+        issue = reference.record_issue(gate, text, fields, part_sizes, text_bytes,
                                        workflow_spans=workflow_spans)
         if issue:
+            if issue == 'bytes<token_min':
+                raise BodyBelowTokenMinimum(text_bytes)
             raise AssemblyRejected('Reference quality: ' + issue)
         if signals := reference.review_signals(gate, text, fields, part_sizes):
             note['observed_reference_signals'] = signals
         note['cleaning_status'] = reference.measured(fields, text, deduplicated=False)
         if not note['cleaning_status']['format_normalized'] or not note['cleaning_status']['denoised']:
-            raise AssemblyRejected('Reference noise or format')
+            profile = gate.NZ.profile_for_meta(fields)
+            raise AssemblyRejected('Reference noise or format', reason_code='reference_noise_or_format',
+                                   diagnostics={'residual_noise': reference.noise_issues(gate, text, fields),
+                                                'format_issues': gate.NZ.format_issues(text, profile)})
     else:
         fields = neutralize_all(fields)
         note['cleaning_status'] = measure_cleaning_status(fields, text, deduplicated=False)
         if not note['cleaning_status']['format_normalized'] or not note['cleaning_status']['denoised']:
-            raise AssemblyRejected('Cleaning status after normalization is not clean')
-    if find_pii_candidates(text) or find_pii_candidates(json.dumps(fields, ensure_ascii=False)):
-        raise ValueError('Residual personal information in text or metadata')
+            profile = profile_for_meta(fields)
+            raise AssemblyRejected('Cleaning status after normalization is not clean',
+                                   reason_code='reference_noise_or_format',
+                                   diagnostics={'residual_noise': residual_noise(text, profile, meta=fields),
+                                                'format_issues': format_issues(text, profile)})
+    text_pii = find_pii_candidates(text)
+    field_pii = find_pii_candidates(json.dumps(fields, ensure_ascii=False))
+    if text_pii or field_pii:
+        raise AssemblyRejected('Residual personal information in text or metadata', reason_code='privacy_signal',
+                               diagnostics={'privacy_signal': {'stage': 'assembled_body',
+                                                              'pii_categories': sorted(text_pii | field_pii),
+                                                              'pii_text': bool(text_pii),
+                                                              'pii_fields': bool(field_pii)}})
+    # This flag records that any reference mask ran, including prose/comments.
+    # Executable code/string/uncertain changes are separately gated by
+    # reference_mask_semantic_review_required; do not turn all masks into holds.
     note.update(fields, denoising='Per-file filtering and mail/web cleanup outside source blocks',
-                anonymized_users=len(set(mentions.users.values())), mention_review_required=mentions.review_required or any(
-                    event['category'] == 'reference_mask' for event in note['anonymization_events']))
+                anonymized_users=len(set(mentions.users.values())), mention_review_required=mentions.review_required,
+                identity_semantic_review_required=getattr(mentions, 'semantic_review_required', False),
+                unresolved_identity_reviews=sorted(mentions.unresolved_identity_reviews),
+                reference_mask_review_required=any(event['category'] == 'reference_mask'
+                                                  for event in note['anonymization_events']))
     if key_omissions:
         note['context_review_required'] = True
         note['omitted_key_candidates'] = key_omissions

@@ -21,6 +21,7 @@ from datacollect.git_material import (
     RepoCostDeferred, GitObjects, MissingRootLicense, ReconstructionMismatch, fetch_codeload_repo, resolve_default_head,
 )
 from scripts import catalog_projects, discover_github
+from tests.test_repo_stream import fixed_git
 
 
 def _tar_gz(entries):
@@ -170,25 +171,28 @@ class Stage2Tests(unittest.TestCase):
             ('demo-aaa/bin/link', '../src/main.py', 'sym'),
         ])
         opener = Mock()
-        opener.open.return_value = _fake_response(valid_tgz)
-        loaded = fetch_codeload_repo(self.work, 'org/demo', sha, opener=opener)
+        opener.open.return_value = io.BytesIO(valid_tgz)
+        fixed = fixed_git(self.work, [('LICENSE', 'MIT License\nPermission is hereby granted...', '100644'),
+                                      ('src/main.py', 'def main():\n    return 1\n', '100644'),
+                                      ('bin/link', '../src/main.py', '120000')])
+        loaded = fetch_codeload_repo(self.work, 'org/demo', sha, opener=opener, git=fixed)
         self.assertEqual(len(loaded['licenses']), 1)
         by_path = {f['path']: f for f in loaded['files']}
         self.assertEqual(by_path['src/main.py']['text'], 'def main():\n    return 1\n')
         self.assertEqual(by_path['bin/link']['why'], 'symlink')
 
-        no_lic_tgz = _tar_gz([('demo-aaa/src/main.py', 'x = 1\n', 'file')])
-        opener.open.return_value = _fake_response(no_lic_tgz)
-        with self.assertRaises(MissingRootLicense):
-            fetch_codeload_repo(self.work, 'org/demo', sha, opener=opener)
+        no_lic_tgz = _tar_gz([('demo-aaa/src/main.py', 'def main():\n    return 1\n', 'file')])
+        opener.open.return_value = io.BytesIO(no_lic_tgz)
+        with self.assertRaisesRegex(ValueError, 'omits files'):
+            fetch_codeload_repo(self.work, 'org/demo', sha, opener=opener, git=fixed)
 
-        opener.open.return_value = _fake_response(valid_tgz)
-        with self.assertRaisesRegex(RepoCostDeferred, 'actual compressed'):
-            fetch_codeload_repo(self.work, 'org/demo', sha, max_compressed_bytes=10, opener=opener)
+        opener.open.return_value = io.BytesIO(valid_tgz)
+        with self.assertRaisesRegex(RepoCostDeferred, 'compressed'):
+            fetch_codeload_repo(self.work, 'org/demo', sha, max_compressed_bytes=10, opener=opener, git=fixed)
 
-        opener.open.return_value = _fake_response(valid_tgz[:len(valid_tgz) // 2])
+        opener.open.return_value = io.BytesIO(valid_tgz[:len(valid_tgz) // 2])
         with self.assertRaisesRegex(ValueError, 'Incomplete'):
-            fetch_codeload_repo(self.work, 'org/demo', sha, opener=opener)
+            fetch_codeload_repo(self.work, 'org/demo', sha, opener=opener, git=fixed)
 
     def test_reconstruct_pr_real_local_git_match_and_mismatch(self):
         repo_dir = self.work / 'src-repo'
@@ -322,10 +326,8 @@ class Stage2Tests(unittest.TestCase):
         # bounded flat PR evidence for complete short PRs without a fallback.
         for call in api.call_args_list:
             query = call.args[0]
-            self.assertIn('commits(first:32){' + gh.PAGE + ' nodes{commit{oid message}}}', query)
-            self.assertIn('files(first:32){' + gh.PAGE + ' nodes{path changeType}}', query)
-            self.assertNotIn('commits(first:100)', query)
-            self.assertNotIn('files(first:100)', query)
+            self.assertIn('commits(first:100){' + gh.PAGE + ' nodes{commit{oid message}}}', query)
+            self.assertIn('files(first:100){' + gh.PAGE + ' nodes{path changeType}}', query)
             self.assertIn('baseRefOid', query)
         self.assertEqual(merged['description'], 'Cached desc')
 
@@ -347,9 +349,11 @@ class Stage2Tests(unittest.TestCase):
         )
         store = Mock(work=self.work)
         fake_git = Mock(root=self.work, fetches=1)
-        fake_git.read.side_effect = lambda src, *_: src.update(
-            licenses=[{'path': 'LICENSE', 'text': 'MIT'}], files=[], first_date_basis='unverified')
+        def read_repo(git, src):
+            src.update(licenses=[{'path': 'LICENSE', 'text': 'MIT'}], files=[], first_date_basis='unverified')
+            return Mock()
         with (patch('datacollect.git_material.GitObjects', return_value=fake_git),
+              patch('datacollect.repo_stream.read_git_repo', side_effect=read_repo),
               patch.object(gh, 'graphql', side_effect=AssertionError('No GraphQL expected'))):
             raw, rights, proof = gh.collect(store, repo_row)
         self.assertFalse(json.loads(raw)['github_api_metadata'])

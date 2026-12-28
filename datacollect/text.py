@@ -1,10 +1,12 @@
 """Conservative raw-code processing. Pending semantic reviews are never marked passed."""
+import ast
 import re
 import bisect
 import io
 import json
 import os
 from pathlib import Path
+from hashlib import sha256
 import tokenize
 from collections import Counter
 
@@ -35,36 +37,71 @@ class CounterTokens:
         self._chunk_safe = False
         try:
             spec = json.loads(Path(path).read_text(encoding='utf-8'))
-            pre = spec.get('pre_tokenizer') or {}
-            parts = pre.get('pretokenizers') if pre.get('type') == 'Sequence' else None
-            if (isinstance(parts, list) and len(parts) == 2
-                    and parts[0].get('type') == 'Split'
-                    and parts[0].get('behavior') == 'Isolated'
-                    and not parts[0].get('invert')
-                    and (parts[0].get('pattern') or {}).get('Regex') == _QWEN_CHUNK_REGEX
-                    and parts[1].get('type') == 'ByteLevel'
-                    and not any('\n' in (t.get('content') or '') for t in spec.get('added_tokens') or ())):
-                self._chunk_safe = True
+            self._chunk_safe = qwen_chunk_safe(spec)
         except (OSError, ValueError, AttributeError, TypeError):
             self._chunk_safe = False
 
     def count(self, text):
-        if not self._chunk_safe or len(text) <= self._chunk_bytes:
-            return len(self.tokenizer.encode(text, add_special_tokens=False))
-        pos, step, nlen, total = 0, self._chunk_bytes, len(text), 0
-        while pos < nlen:
-            if pos + step >= nlen:
-                total += len(self.tokenizer.encode(text[pos:], add_special_tokens=False))
-                break
-            cut = text.find('\n', pos + step)
-            while cut != -1 and cut + 1 < nlen and text[cut + 1].isspace():
-                cut = text.find('\n', cut + 1)
-            if cut == -1 or cut + 1 >= nlen:
-                total += len(self.tokenizer.encode(text[pos:], add_special_tokens=False))
-                break
-            total += len(self.tokenizer.encode(text[pos:cut + 1], add_special_tokens=False))
-            pos = cut + 1
-        return total
+        return count_encoded_tokens(self.tokenizer, text, chunk_safe=self._chunk_safe,
+                                    chunk_chars=self._chunk_bytes)
+
+
+def utf8_digest(text):
+    """Return the complete UTF-8 SHA-256 and byte count using bounded encoding blocks."""
+    digest, size = sha256(), 0
+    for start in range(0, len(text), 1 << 20):
+        block = text[start:start + (1 << 20)].encode('utf-8')
+        digest.update(block)
+        size += len(block)
+    return digest.digest(), size
+
+
+def _utf8_size(text, *, errors='strict'):
+    """Measure the encoded body without allocating its complete byte copy."""
+    return sum(len(text[start:start + (1 << 20)].encode('utf-8', errors))
+               for start in range(0, len(text), 1 << 20))
+
+
+def qwen_chunk_safe(spec):
+    """Only this exact pre-tokenizer establishes the existing safe newline cuts."""
+    pre = spec.get('pre_tokenizer') or {}
+    parts = pre.get('pretokenizers') if pre.get('type') == 'Sequence' else None
+    return (isinstance(parts, list) and len(parts) == 2
+            and parts[0].get('type') == 'Split'
+            and parts[0].get('behavior') == 'Isolated'
+            and not parts[0].get('invert')
+            and (parts[0].get('pattern') or {}).get('Regex') == _QWEN_CHUNK_REGEX
+            and parts[1].get('type') == 'ByteLevel'
+            and not any('\n' in (t.get('content') or '') for t in spec.get('added_tokens') or ()))
+
+
+def _encoded_token_count(tokenizer, text):
+    encoded = tokenizer.encode(text, add_special_tokens=False)
+    try:
+        return len(encoded)
+    except TypeError:
+        # Lightweight tokenizer stand-ins may expose only the public ids field.
+        return len(encoded.ids)
+
+
+def count_encoded_tokens(tokenizer, text, *, chunk_safe=False, chunk_chars=262144):
+    """Count exact encoding lengths, sharing Qwen-safe cuts with independent verification."""
+    if not chunk_safe or len(text) <= chunk_chars:
+        return _encoded_token_count(tokenizer, text)
+    pos, step, nlen, total = 0, chunk_chars, len(text), 0
+    while pos < nlen:
+        if pos + step >= nlen:
+            total += _encoded_token_count(tokenizer, text[pos:])
+            break
+        cut = text.find('\n', pos + step)
+        while cut != -1 and cut + 1 < nlen and text[cut + 1].isspace():
+            cut = text.find('\n', cut + 1)
+        if cut == -1 or cut + 1 >= nlen:
+            total += _encoded_token_count(tokenizer, text[pos:])
+            break
+        total += _encoded_token_count(tokenizer, text[pos:cut + 1])
+        pos = cut + 1
+    return total
 
 
 def length_status(count):
@@ -147,6 +184,51 @@ def _scrub_documentation(lines, i):
     return bool(match and match[1].isascii() and re.sub(r'\\x..', '\ufffd', match[1]) == match[2])
 
 
+def _go_utf8_expectation(lines, i):
+    """Recognize a literal invalid-byte test, or a comment beside its rune fix."""
+    line = lines[i]
+    if line.lstrip().startswith('//'):
+        nearby = '\n'.join(lines[max(0, i-3):i+3])
+        return bool(re.search(r'(?i)utf-?8|runes?|invalid', line)
+                    and 'utf8.ValidString(' in nearby and '[]rune(' in nearby)
+    expected = re.search(r'\bexpected:\s*("(?:[^"\\]|\\.)*")', line)
+    if not expected:
+        return False
+    try:
+        want = json.loads(expected[1])
+    except ValueError:
+        return False
+    if re.search(r'\bstr:\s*string\(utf8\.RuneError\)', line):
+        return want == '\ufffd'
+    source = re.search(r'\bstr:\s*("(?:[^"\\]|\\.)*")\s*\[([^\]]*):([^\]]*)\]', line)
+    offset = re.search(r'\boffset:\s*(-?\d+)\b', line)
+    length = re.search(r'\blength:\s*(\d+|math\.MaxUint)\b', line)
+    if not source or not offset or not length:
+        return False
+    def integer(expr, default):
+        if not expr.strip():
+            return default
+        node = ast.parse(expr, mode='eval').body
+        def read(term):
+            if isinstance(term, ast.Constant) and type(term.value) is int and 0 <= term.value < 1000000:
+                return term.value
+            if isinstance(term, ast.BinOp) and isinstance(term.op, (ast.Add, ast.Mult)):
+                a, b = read(term.left), read(term.right)
+                return a + b if isinstance(term.op, ast.Add) else a * b
+            raise ValueError('not a literal byte offset')
+        return read(node)
+    try:
+        encoded = json.loads(source[1]).encode('utf-8')
+        start, end = integer(source[2], 0), integer(source[3], len(encoded))
+        decoded = encoded[start:end].decode('utf-8', errors='replace')
+        start = int(offset[1])
+        start = max(0, len(decoded) + start) if start < 0 else start
+        end = len(decoded) if length[1] == 'math.MaxUint' else start + int(length[1])
+        return '\ufffd' in decoded and decoded[start:end] == want
+    except (ValueError, SyntaxError, TypeError, OverflowError, RecursionError):
+        return False
+
+
 def unexplained_replacement(text, language=None):
     # Count only unexplained characters. The source and its byte offsets stay intact.
     if '\ufffd' not in text:
@@ -158,6 +240,8 @@ def unexplained_replacement(text, language=None):
         if language == 'Rust' and _rust_utf8_expectation(lines, i):
             continue
         if language == 'C' and _scrub_documentation(lines, i):
+            continue
+        if language == 'Go' and _go_utf8_expectation(lines, i):
             continue
         line = UNICODE_EXAMPLE.sub('', line)
         if '\ufffd' not in line:
@@ -283,6 +367,16 @@ _PACKAGE_PATCH = re.compile(r'[\w.-]+@\d+\.\d+\.\d+\.patch')
 _SNAPSHOT_ID = re.compile(r'\w+__\w+@[\w-]+(?:\.yaml)?\.snap')
 _TASK_TITLE = re.compile(r'Replace-@[a-z0-9]+(?:-[a-z0-9]+){2,}-with-[a-zA-Z0-9-]+\.md')
 _ICON_SCALE = re.compile(r'[\w.-]+@[23]x\.png')
+
+
+def technical_annotation_email(value, match):
+    """A diff + followed by qualified Java annotations is not an email local part."""
+    begin = value.rfind('\n', 0, match.start()) + 1
+    end = value.find('\n', match.end())
+    line = value[begin:end if end >= 0 else len(value)]
+    return bool(re.fullmatch(
+        r'[+ -]?[ \t]*@[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*\.[A-Z][A-Za-z0-9_]*'
+        r'(?:[ \t]+@[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*\.[A-Z][A-Za-z0-9_]*)+[ \t]*', line))
 
 
 def _artifact_path(value, match):
@@ -488,9 +582,20 @@ def _iter_secret_matches(index, rx, decoded, use_lines):
                 yield full
 
 
+_ROFF_EMAIL = re.compile(
+    r'\\f[IB](?P<address>[A-Za-z0-9._%+\\-]+@[A-Za-z0-9\\.-]+\\\.[A-Za-z]{2,})\\f[RP]')
+
+
 def _pii_spans(value):
     decoded, original = _decoded_view(value)
     found = []
+    # Roff font runs escape punctuation inside addresses. Decode only this
+    # explicit formatting context; backslashes in source expressions stay code.
+    for match in _ROFF_EMAIL.finditer(value):
+        identity = re.sub(r'\\([.\-])', r'\1', match['address'])
+        if EMAIL.fullmatch(identity):
+            left, right = match.span('address')
+            found.append((left, right, 'email', identity, False))
     lowered = decoded.lower()
     use_dec_lines = len(decoded) > _PII_LINE_THRESHOLD and len(lowered) == len(decoded)
     use_val_lines = len(value) > _PII_LINE_THRESHOLD
@@ -501,7 +606,7 @@ def _pii_spans(value):
             # Recognizable original addresses take precedence over decoded suffixes.
             # Consume connected @ components so one pass cannot leave another address.
             for raw_match in _iter_email_matches(value, use_val_lines):
-                if _artifact_path(value, raw_match) or _MASKED_EMAIL.fullmatch(raw_match.group()):
+                if _artifact_path(value, raw_match) or technical_annotation_email(value, raw_match) or _MASKED_EMAIL.fullmatch(raw_match.group()):
                     continue
                 left, right = raw_match.span()
                 while right < len(value) and value[right] == '@':
@@ -549,7 +654,7 @@ def _pii_spans(value):
                        and ('at' in lowered[ls:le] or ('@' in line and 'dot' in lowered[ls:le]))
                        for m in active.finditer(decoded, ls, le))
         for match in matches:
-            if pattern is EMAIL and (_artifact_path(decoded, match) or _MASKED_EMAIL.fullmatch(match.group())):
+            if pattern is EMAIL and (_artifact_path(decoded, match) or technical_annotation_email(decoded, match) or _MASKED_EMAIL.fullmatch(match.group())):
                 continue
             if 'value' in match.groupdict():
                 a, b = match.span('value')
@@ -833,7 +938,20 @@ C_STYLE_APOSTROPHES = {
         r'(?P<raw>\b(?:u8|u|U|L)?R"(?P<delimiter>[^\s()\\]{0,16})\([\s\S]*?\)(?P=delimiter)")'
         r"|(?P<code>\b(?:0[xX][0-9a-fA-F]+(?:'[0-9a-fA-F]+)+|[0-9]+(?:'[0-9]+)+))" + C_STYLE_COMMON
     ),
+    'Lua': re.compile(
+        r'(?P<comment>--\[(?P<comment_eq>=*)\[[\s\S]*?\](?P=comment_eq)\]|--[^\n]*)'
+        r'|(?P<raw>\[(?P<string_eq>=*)\[[\s\S]*?\](?P=string_eq)\])'
+        r'|(?P<string>"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\])*\')'
+    ),
+
 }
+
+_HASH_STYLE = re.compile(
+    r'(?P<string>"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\])*\'|`[^`]*`)'
+    r'|(?P<comment>(?<!\S)\#[^\n]*)')
+for _hash_language in ('Shell', 'Ruby', 'Perl', 'YAML', 'TOML'):
+    C_STYLE_APOSTROPHES[_hash_language] = _HASH_STYLE
+
 
 def offsets(text):
     return [0] + [m.end() for m in re.finditer("\n", text)]

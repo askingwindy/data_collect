@@ -13,19 +13,20 @@ from datacollect.store import Store, TaskOwnershipError
 
 
 class WholeSampleLimits(unittest.TestCase):
-    def test_exact_ceiling_and_distinct_line_rules(self):
+    def test_repo_has_no_body_ceiling_and_pr_limits_remain(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(limit_reason('repo', 10**12, 10**11))
-            for kind in ('repo', 'pr'):
-                prefix = f'DATACOLLECT_{kind.upper()}_MAX_'
-                with patch.dict(os.environ, {prefix + 'BYTES': '6', prefix + 'TOKENS': '32000'}):
-                    self.assertIsNone(limit_reason(kind, 6, 32000))
-                    self.assertIn(prefix + 'BYTES', limit_reason(kind, 7, 32000))
-                    self.assertIn(prefix + 'TOKENS', limit_reason(kind, 6, 32001))
-                    self.assertIsNone(limit_reason('pr' if kind == 'repo' else 'repo', 7, 32001))
-                    os.environ[prefix + 'TOKENS'] = '0'
-                    with self.assertRaisesRegex(ValueError, prefix + 'TOKENS'):
-                        limit_reason(kind, 6, 32000)
+            with patch.dict(os.environ, DATACOLLECT_REPO_MAX_BYTES='1', DATACOLLECT_REPO_MAX_TOKENS='invalid'):
+                self.assertIsNone(limit_reason('repo', 10**12, 10**11))
+            prefix = 'DATACOLLECT_PR_MAX_'
+            with patch.dict(os.environ, {prefix + 'BYTES': '6', prefix + 'TOKENS': '32000'}):
+                self.assertIsNone(limit_reason('pr', 6, 32000))
+                self.assertIn(prefix + 'BYTES', limit_reason('pr', 7, 32000))
+                self.assertIn(prefix + 'TOKENS', limit_reason('pr', 6, 32001))
+                self.assertIsNone(limit_reason('repo', 7, 32001))
+                os.environ[prefix + 'TOKENS'] = '0'
+                with self.assertRaisesRegex(ValueError, prefix + 'TOKENS'):
+                    limit_reason('pr', 6, 32000)
 
     def test_exact_digest_hit_rechecks_identities_and_current_token_ceiling(self):
         store, counter = Mock(), Mock()
@@ -149,7 +150,7 @@ class AttemptPublicationTests(unittest.TestCase):
         for item in ids[1:]:
             self.db.finish(self.db.claim([item], 'fixture'), 'rejected', 'fixture only')
 
-    def test_whole_body_limit_retains_original_and_avoids_tokenizing_byte_overflow(self):
+    def test_repo_body_ceiling_removed_while_pr_token_ceiling_retains_original(self):
         pr = self.db.register(candidate(self.project, number=42))
 
         def download(db, row):
@@ -160,13 +161,15 @@ class AttemptPublicationTests(unittest.TestCase):
         with patch.dict(os.environ, DATACOLLECT_REPO_MAX_BYTES='1', DATACOLLECT_PR_MAX_TOKENS='32000'):
             run(self.db, [self.item, pr], 'ceiling', self.counter, download)
         repo, pull = self.db.items([self.item, pr])
-        self.counter.count.assert_called_once()
-        self.assertIsNone(repo['token_count'])
+        self.assertEqual(self.counter.count.call_count, 2)
+        self.assertEqual(repo['token_count'], 32001)
+        self.assertNotEqual(repo['status'], 'rejected')
+        self.assertIsNotNone(repo['text_id'])
         self.assertEqual(pull['token_count'], 32001)
-        for row, field in ((repo, 'REPO_MAX_BYTES'), (pull, 'PR_MAX_TOKENS')):
-            self.assertEqual((row['status'], row['text_id']), ('rejected', None))
-            self.assertIn(field, row['reason'])
-            self.assertIs(json.loads(row['processing_note'])['over_limit'], True)
+        self.assertEqual((pull['status'], pull['text_id']), ('rejected', None))
+        self.assertIn('PR_MAX_TOKENS', pull['reason'])
+        self.assertIs(json.loads(pull['processing_note'])['over_limit'], True)
+        for row in (repo, pull):
             self.assertEqual(self.db.objects.read(row['rights_location']), b'Fixture license')
             self.assertEqual(len(self.db.objects.read(row['raw_location'])), row['expected_bytes'])
 

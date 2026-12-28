@@ -35,6 +35,8 @@ def callback(store, worker, *, stop=None):
                 page = github_native.merged_pr_page(
                     state['project'], state.get('cursor'), repository_id=state.get('github_repo_id'),
                     direction=state.get('direction', 'DESC'), request_info=info,
+                    **({'cached_screen': lambda pairs: github_native.cached_pr_rejections(store.work, pairs)}
+                       if grouped() else {}),
                     **({'merged_before': state['merged_before']} if state.get('merged_before') else {}))
                 if stop is not None and stop.is_set():
                     status = 'interrupted'
@@ -107,6 +109,8 @@ def callback(store, worker, *, stop=None):
                                  listed_prs=len((page or {}).get('rows', ())),
                                  over_limit_prs=sum((row.get('_refill_rejection') or {}).get('reason_code') == 'over_limit'
                                                     for row in (page or {}).get('rows', ())),
+                                 cached_short_prs=sum((row.get('_refill_rejection') or {}).get('reason_code') == 'token_short'
+                                                      for row in (page or {}).get('rows', ())),
                                  bot_prs=sum((row.get('_refill_rejection') or {}).get('reason_code') == 'trivial_pr_change'
                                              for row in (page or {}).get('rows', ())))
                     if page is not None:

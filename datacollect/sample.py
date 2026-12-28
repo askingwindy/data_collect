@@ -1,13 +1,12 @@
 """Customer record construction and decoded JSON checks independent of the ledger."""
 from datetime import date
-from hashlib import sha256
 import json
 import re
 from urllib.parse import quote
 
 from . import assembly, reference
 from .source_filter import LANGUAGES
-from .text import find_pii_candidates
+from .text import find_pii_candidates, utf8_digest
 
 
 META_FIELDS = ('source', 'domain', 'primary_language', 'token_count', 'type', 'public_date',
@@ -195,10 +194,8 @@ def _privacy(value):
 def validate_sample(obj, formal=False, *, check_privacy=True, check_limits=True):
     _require(isinstance(obj, dict) and set(obj) == {'id', 'text', 'meta'}
              and isinstance(obj['text'], str) and obj['text'].strip(), 'top-level fields or text')
-    body = obj['text'].encode()
-    _require(obj['id'] == sha256(body).hexdigest(), 'text hash')
-    size = len(body)
-    del body
+    digest, size = utf8_digest(obj['text'])
+    _require(obj['id'] == digest.hex(), 'text hash')
     meta = obj['meta']
     _require(isinstance(meta, dict) and tuple(meta) == META_FIELDS, 'metadata keys or order')
     for field, allowed in (('domain', assembly.DOMAINS), ('primary_language', LANGUAGES),
@@ -237,5 +234,5 @@ def sample(row, text):
     values = dict(note, token_count=row['token_count'], vuln_related=vuln,
                   cleaning_status=dict(deduplicated=False, denoised=False, format_normalized=True))
     _require(all(k in values for k in META_FIELDS), 'missing assembled metadata')
-    return {'id': sha256(text.encode()).hexdigest(), 'text': text,
+    return {'id': utf8_digest(text)[0].hex(), 'text': text,
             'meta': {k: values[k] for k in META_FIELDS}}

@@ -66,16 +66,16 @@ class LicenseHintTests(unittest.TestCase):
                 row = gh.candidate('org/repo', sha='a' * 40)
                 row['_registry_github_repo_id'] = node['id']
                 git = Mock(fetches=0)
-                git.read.side_effect = FixedReadReached
                 with patch.dict(os.environ, DATACOLLECT_GROUPED='1', DATACOLLECT_REPO_TRANSPORT='git'), \
                      patch.object(gh, '_repo_source', return_value=(node, None)), \
                      patch('datacollect.git_material.GitObjects', return_value=git), \
                      patch('datacollect.git_material.prescreen_repo_cost'), \
+                     patch('datacollect.repo_stream.read_git_repo', side_effect=FixedReadReached) as read_repo, \
                      patch.object(gh, 'graphql', side_effect=AssertionError('network forbidden')):
                     error = SourceRejected if license_hint(hint) == 'block' else FixedReadReached
                     with self.assertRaises(error):
                         gh.collect(store, row)
-                    self.assertEqual(git.read.called, error is FixedReadReached)
+                    self.assertEqual(read_repo.called, error is FixedReadReached)
 
     def test_fixed_grant_still_controls_machine_review_for_unknown_or_allowed_hint(self):
         for hint in (None, '', 'NOASSERTION', 'LicenseRef-custom', 'MIT-0',

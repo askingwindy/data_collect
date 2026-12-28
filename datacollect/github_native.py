@@ -560,8 +560,9 @@ class RefillUnavailable(ValueError):
     """The verified repository is unavailable for automatic PR replenishment."""
 
 
-def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC', request_info=None, merged_before=None):
-    """Read one light merged-PR inventory page, without prescreening or detail fetches."""
+def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC', request_info=None, merged_before=None,
+                   cached_screen=None):
+    """Read a merged-PR page, optionally checking only existing local material."""
     if direction != 'DESC':
         raise ValueError('PR replenishment requires a DESC cursor')
     from .scheduling import settings as schedule_settings
@@ -613,7 +614,7 @@ def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC'
     end_cursor = page['pageInfo'].get('endCursor')
     if end_cursor is not None and (not isinstance(end_cursor, str) or not end_cursor):
         raise ValueError('Invalid merged PR inventory cursor')
-    rows, seen, after_cutoff = [], {}, 0
+    rows, seen, after_cutoff, cached_pairs = [], {}, 0, []
     for pr in page['nodes']:
         if (not isinstance(pr, dict) or type(pr.get('number')) is not int or pr['number'] < 1
                 or not isinstance(pr.get('mergedAt'), str) or not pr['mergedAt']
@@ -654,11 +655,83 @@ def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC'
                     reason=f'Trivial PR change ({reason})', stage='inventory',
                     evidence='bot_author_and_bump_title')
         rows.append(row)
+        if cached_screen is not None and '_refill_rejection' not in row:
+            cached_pairs.append((row, pr))
+    if cached_pairs:
+        try:
+            rejections = cached_screen(cached_pairs)
+        except Exception:
+            rejections = {}  # An optional local optimization cannot lose a page.
+        for row, pr in cached_pairs:
+            if isinstance(rejections, dict) and isinstance(rejections.get(pr['number']), dict):
+                row['_refill_rejection'] = rejections[pr['number']]
     if cursor is None and following is None and len(seen) != page['totalCount']:
         raise ValueError('Incomplete merged PR inventory first page')
     return dict(rows=rows, project=canonical, repo_id=found_id, total=page['totalCount'], after_cutoff=after_cutoff,
                 next_cursor=end_cursor if following is None else following,
                 exhausted=following is None)
+
+
+def cached_pr_eligible(pr):
+    """Only complete, current, tiny single-commit inventory boundaries qualify."""
+    if not isinstance(pr, dict):
+        return False
+    return (type(pr.get('number')) is int and pr['number'] > 0
+            and isinstance(pr.get('headRefOid'), str) and bool(SHA.fullmatch(pr['headRefOid']))
+            and type(pr.get('changedFiles')) is int and 1 <= pr['changedFiles'] <= 4
+            and isinstance(pr.get('title'), str) and bool(pr['title'].strip())
+            and isinstance(pr.get('body'), str) and isinstance(pr.get('mergedAt'), str) and bool(pr['mergedAt'])
+            and 'author' in pr and (pr['author'] is None or isinstance(pr['author'], dict)
+                and isinstance(pr['author'].get('login'), str) and bool(pr['author']['login']))
+            and isinstance(pr.get('commits'), dict) and type(pr['commits'].get('totalCount')) is int
+            and pr['commits']['totalCount'] == 1
+            and all(isinstance(pr.get(k), dict) and type(pr[k].get('totalCount')) is int
+                    and pr[k]['totalCount'] == 0 for k in
+                    ('comments', 'reviews', 'reviewThreads', 'closingIssuesReferences')))
+
+
+def cached_pr_rejections(work, pairs):
+    """Use one current list response and a warm grouped cache, without fetching."""
+    from .assembly import BodyBelowTokenMinimum, build_parsed
+    from .git_material import GitObjects
+    from .repo_policy import grouped
+
+    if not grouped() or not pairs:
+        return {}
+    project = pairs[0][0]['project']
+    git = GitObjects(work, project)
+    git.select_pr_cache()
+    if not (git.root / 'HEAD').exists():
+        return {}
+    eligible = [(row, pr) for row, pr in pairs
+                if row.get('project') == project and cached_pr_eligible(pr)]
+    # A single SSD probe handles the cold majority; no per-missing-PR subprocess.
+    local = git._local_commits([pr.get('headRefOid') for _, pr in eligible])
+    rejections = {}
+    for row, pr in eligible:
+        head = pr.get('headRefOid')
+        if head not in local:
+            continue
+        try:
+            source = git.cached_pr_source(pr)
+            if source is None:
+                continue
+            try:
+                text, _ = build_parsed(row, source)
+                body_bytes = len(text.encode('utf-8'))
+            except BodyBelowTokenMinimum as exc:
+                body_bytes = exc.body_bytes
+            if body_bytes >= 32000:
+                continue
+            rejections[pr['number']] = dict(
+                reason_code='token_short', stage='inventory', evidence='cached_pr_body',
+                reason='Final assembled PR body below 32000 UTF-8 bytes (cached inventory)',
+                body_bytes=body_bytes, head_sha=head, repository_id=row['_repository_id'],
+                commit_count=1, discussion_counts={k: 0 for k in
+                    ('comments', 'reviews', 'reviewThreads', 'closingIssuesReferences')})
+        except (ValueError, OSError, KeyError, TypeError, IndexError, StopIteration):
+            continue
+    return rejections
 
 
 def next_cursor(page, previous):
@@ -722,18 +795,13 @@ def pr_batch_size(rows=None):
     value = os.getenv('DATACOLLECT_PR_BATCH', str(default))
     if not value.isdecimal() or not 1 <= int(value) <= cap:
         raise ValueError(f'DATACOLLECT_PR_BATCH must be 1..{cap}')
+    size = int(value)
     if rows is not None and 'DATACOLLECT_PR_BATCH' not in os.environ:
-        # The measured fast grouped path uses twenty with complete counts.
-        # Missing counts retain the smaller five-PR detail request.
-        for row in rows:
-            try:
-                hints = json.loads(row.get('boundary_note') or '{}').get('pull_counts') or {}
-                complete = all(type(hints.get(key)) is int and hints[key] >= 0 for key in FIRST)
-            except (ValueError, TypeError, AttributeError):
-                complete = False
-            if not complete:
-                return 5
-    return int(value)
+        if pr_slim_mode():
+            return _slim_prefix_size(rows, size, automatic=True)
+        if any(not _complete_pull_counts(_pull_hints(row)) for row in rows[:size]):
+            return 5
+    return size
 
 
 # Commit parents come from verified Git objects. Commit nodes have no child
@@ -749,8 +817,10 @@ def nested_connections(sizes):
     return sum(sizes[key] * weight for key, weight in CHILDREN.items())
 
 
-def first_pages(rows):
+def first_pages(rows, *, slim=False):
     """Spend spare child connections on the cheapest whole page savings first."""
+    if slim:
+        return _slim_first_pages(list(rows))
     pages, expansions = [], []
     for index, row in enumerate(rows):
         hints = json.loads(row.get('boundary_note') or '{}').get('pull_counts') or {}
@@ -789,22 +859,110 @@ SLIM_CONNECTIONS = {
 PULL_HEADER_SLIM = '''{ id number title body author{login} createdAt closedAt
     state merged mergedAt baseRefOid mergeCommit{oid} headRefOid changedFiles '''
 
+# GitHub rounds requested connection work into points. Keep a shared detail
+# query below the 1.5-point rounding boundary, including repository topics.
+SLIM_CONNECTION_BUDGET = 149
+
+
+def _pull_hints(row):
+    try:
+        hints = json.loads(row.get('boundary_note') or '{}').get('pull_counts')
+        return hints if isinstance(hints, dict) else {}
+    except (ValueError, TypeError, AttributeError):
+        return {}
+
+
+def _complete_pull_counts(hints):
+    return all(type(hints.get(key)) is int and hints[key] >= 0 for key in FIRST)
+
+
+def _slim_base_pages(hints):
+    pages = []
+    for counts in hints:
+        sizes = dict(commits=100, files=100)
+        for key, default in SLIM_FIRST.items():
+            count = counts.get(key)
+            known = type(count) is int and count >= 0
+            sizes[key] = min(count, default) if known else default
+            if key in ('comments', 'reviews'):
+                sizes[key] = max(default, min(count, 100)) if known else default
+        pages.append(sizes)
+    return pages
+
+
+def _slim_connections(pages):
+    # Six direct PR connections; zero hints still request a current ID but
+    # omit its child connections. pages() subsequently hydrates any new IDs.
+    return 1 + sum(6 + sizes['reviewThreads'] + 2 * sizes['closingIssuesReferences']
+                   for sizes in pages)
+
+
+def _slim_prefix_size(rows, cap, *, automatic=False):
+    hints = [_pull_hints(row) for row in rows[:cap]]
+    if any(not _complete_pull_counts(counts) for counts in hints):
+        # Unknown inventory retains the measured five-item automatic path.
+        # Explicit/leased batches remain shared: splitting twenty unknowns
+        # into four requests would cost more than one larger request.
+        return min(cap, 5) if automatic else cap
+    pages = _slim_base_pages(hints)
+    total, size = 1, 0
+    for counts, page in zip(hints, pages):
+        preferred = dict(page)
+        for key in ('reviewThreads', 'closingIssuesReferences'):
+            count = counts.get(key)
+            if type(count) is int and count > page[key]:
+                preferred[key] = max(page[key], (count - 1) % 100 + 1)
+        work = _slim_connections([preferred]) - 1
+        if work + 1 > SLIM_CONNECTION_BUDGET:
+            work = _slim_connections([page]) - 1
+        if size and total + work > SLIM_CONNECTION_BUDGET:
+            break
+        total += work
+        size += 1
+    return max(1, size)
+
+
+def _slim_first_pages(rows):
+    hints = [_pull_hints(row) for row in rows]
+    pages = _slim_base_pages(hints)
+    spare = SLIM_CONNECTION_BUDGET - _slim_connections(pages)
+    expansions = []
+    for index, (counts, sizes) in enumerate(zip(hints, pages)):
+        for key in ('reviewThreads', 'closingIssuesReferences'):
+            count = counts.get(key)
+            if type(count) is not int or count <= sizes[key]:
+                continue
+            # The remainder saves exactly one later 100-item page, without
+            # paying for larger first pages that cannot remove a request.
+            target = (count - 1) % 100 + 1
+            cost = (target - sizes[key]) * CHILDREN[key]
+            if cost > 0:
+                expansions.append((cost, index, key, target))
+    for cost, index, key, target in sorted(expansions):
+        if cost > spare:
+            break
+        pages[index][key] = target
+        spare -= cost
+    return pages
+
+
+def slim_detail_connections(rows):
+    """Connection-work estimate for the exact Slim first-screen plan."""
+    return _slim_connections(first_pages(rows, slim=True))
+
 
 def _pull_fields(sizes, *, slim=False):
     if slim:
         fields = []
         for key, body in SLIM_CONNECTIONS.items():
             size = sizes.get(key, SLIM_FIRST[key])
-            if key == 'reviewThreads':
-                # Keep the slim nested first page bounded even when the full
-                # query planner spends spare connections on known counts.
-                size = min(size, SLIM_FIRST[key])
             if key == 'reviewThreads' and size == 0:
                 body = 'id'
             if key == 'closingIssuesReferences' and size == 0:
                 body = CONNECTIONS[key]
             fields.append(connection(key, body, first=max(1, size)))
-        fields.extend(connection(key, CONNECTIONS[key], first=32) for key in ('commits', 'files'))
+        fields.extend(connection(key, CONNECTIONS[key], first=max(1, sizes.get(key, 100)))
+                      for key in ('commits', 'files'))
         return PULL_HEADER_SLIM + ' '.join(fields) + '}'
     fields = []
     for key, body in CONNECTIONS.items():
@@ -830,7 +988,7 @@ def _repository(project, numbers, rows=(), *, cache_dir=None, slim=False):
     cached = _read_repo_meta(project, next(iter(expected_ids)), cache_dir) if (numbers and len(expected_ids) == 1) else None
     repo_fields = REPO_LIGHT if cached else REPO
     fields = [repo_fields]
-    for i, (number, sizes) in enumerate(zip(numbers, first_pages(rows), strict=True)):
+    for i, (number, sizes) in enumerate(zip(numbers, first_pages(rows, slim=slim), strict=True)):
         prefix = aliases[i] + ':' if aliases else ''
         fields.append(f'{prefix}pullRequest(number:{number})' + _pull_fields(sizes, slim=slim))
     query = 'query($o:String!, $n:String!){repository(owner:$o,name:$n){' + ' '.join(fields) + '}}'
@@ -902,13 +1060,15 @@ def prefetch_details(rows):
     offset = 0
     try:
         while offset < len(rows):
-            group = rows[offset:offset + size]
-            group_numbers = numbers[offset:offset + size]
+            remaining = rows[offset:offset + size]
+            planned = _slim_prefix_size(remaining, size) if pr_slim_mode() else size
+            group = rows[offset:offset + planned]
+            group_numbers = numbers[offset:offset + planned]
             try:
                 repo = _repository(project, group_numbers, group, cache_dir=cache_dir, slim=pr_slim_mode())
             except Exception as exc:
-                if size > 5 and _smaller_detail_batch(exc):
-                    size = 10 if size > 10 else 5
+                if len(group) > 5 and _smaller_detail_batch(exc):
+                    size = 10 if len(group) > 10 else 5
                     continue
                 for row in group:
                     row['_detail_error'] = exc
@@ -982,28 +1142,50 @@ def detail_rejection(row, repo, pr):
         expected = json.loads(row.get('boundary_note') or '{}').get('repository_id')
         if expected is not None and expected != repo['id']:
             return None
+        if normalize(row)['project'] != row['project']:
+            return None
+        registered = row.get('_registry_github_repo_id')
+        if registered is not None and registered != repo['id']:
+            return None
         if detail := _over_limit(pr):
             return dict(reject=True, stage='details_metadata', reason_code='over_limit',
                         reason='over_limit: ' + detail)
-        paths = []
-        page = pr.get('files') or {}
-        nodes = page.get('nodes')
-        if (type(pr.get('changedFiles')) is int and pr['changedFiles'] > 0
-                and type((pr.get('commits') or {}).get('totalCount')) is int
-                and pr['commits']['totalCount'] == 1
-                and type(page.get('totalCount')) is int and page['totalCount'] == pr['changedFiles']
-                and isinstance(nodes, list) and len(nodes) == pr['changedFiles']
-                and (page.get('pageInfo') or {}).get('hasNextPage') is False
-                and all(isinstance(f, dict) and isinstance(f.get('path'), str) and f['path']
-                        and f.get('changeType') in
-                        ('ADDED', 'CHANGED', 'COPIED', 'DELETED', 'MODIFIED', 'RENAMED', 'UNCHANGED')
-                        for f in nodes)):
-            verified, _ = changed_paths(nodes, pr['changedFiles'])
-            paths = [f['path'] for f in verified]
+        commits, page = pr.get('commits') or {}, pr.get('files') or {}
+        commit_nodes, nodes = commits.get('nodes'), page.get('nodes')
+        if (type(commits.get('totalCount')) is not int or commits['totalCount'] != 1
+                or not isinstance(commit_nodes, list) or len(commit_nodes) != 1
+                or (commits.get('pageInfo') or {}).get('hasNextPage') is not False
+                or not all(isinstance(pr.get(key), str) and SHA.fullmatch(pr[key])
+                           for key in ('baseRefOid', 'headRefOid'))
+                or (commit_nodes[0].get('commit') or {}).get('oid') != pr['headRefOid']
+                or type(pr.get('changedFiles')) is not int or pr['changedFiles'] <= 0
+                or type(page.get('totalCount')) is not int or page['totalCount'] != pr['changedFiles']
+                or not isinstance(nodes, list) or len(nodes) != pr['changedFiles']
+                or (page.get('pageInfo') or {}).get('hasNextPage') is not False
+                or any(not isinstance(f, dict) or not isinstance(f.get('path'), str)
+                       or not f['path'] or '\\' in f['path']
+                       or any(ord(c) < 32 or ord(c) == 127 for c in f['path'])
+                       or any(part in ('', '.', '..') for part in f['path'].split('/'))
+                       # GitHub omits the previous path on renamed/copied entries.
+                       # Git must inspect both sides before classifying those.
+                       or f.get('changeType') not in ('ADDED', 'CHANGED', 'DELETED', 'MODIFIED')
+                       for f in nodes)):
+            return None
+        verified, _ = changed_paths(nodes, pr['changedFiles'])
+        paths = [f['path'] for f in verified]
+        from .engineering import documentation_path
+        from .repo_policy import grouped
+        relevant = [p for p in paths if not path_reason(p, pr=True)]
+        if grouped() and relevant and all(documentation_path(p) for p in relevant):
+            return dict(reject=True, stage='details_metadata', reason_code='documentation_only_pr',
+                        reason='Documentation-only PR', evidence='complete_single_commit_paths')
+        if not relevant:
+            return dict(reject=True, stage='details_metadata', reason_code='no_eligible_pr_file_diffs',
+                        reason='No eligible PR file diffs', evidence='complete_single_commit_paths')
         author = pr.get('author')
         author = author.get('login') if isinstance(author, dict) else None
         title = pr.get('title') if isinstance(pr.get('title'), str) else ''
-        reason = bot_pr_reason(title, author if isinstance(author, str) else None, paths)
+        reason = bot_pr_reason('', author if isinstance(author, str) else None, paths)
         if not reason and paths and all(_is_housekeeping_file(p) for p in paths):
             reason = 'ci_or_housekeeping_only'
         if not reason and paths and _RELEASE_TITLE.match(title) and all(_is_release_or_dep_file(p) for p in paths):
@@ -1011,7 +1193,7 @@ def detail_rejection(row, repo, pr):
         if reason:
             return dict(reject=True, stage='details_metadata', reason_code='trivial_pr_change',
                         reason=f'Trivial PR change ({reason})',
-                        evidence='complete_paths' if paths else 'bot_author_and_bump_title')
+                        evidence='complete_single_commit_paths')
     except (ValueError, TypeError, KeyError, AttributeError):
         return None
 
@@ -1095,7 +1277,7 @@ def prescreen_details(store, rows, *, git=None):
         )
 
 
-def pages(node, typename, field, body, counts):
+def _page_walk(node, field, counts):
     current = node.get(field)
     cursor, total, result, seen, cursors = None, None, [], set(), set()
     while True:
@@ -1105,12 +1287,7 @@ def pages(node, typename, field, body, counts):
             first = 100
             if total is not None and field in ('commits', 'reviewThreads'):
                 first = min(first, total - len(result))
-            query = ('query($id:ID!, $after:String){node(id:$id){id ... on ' + typename + '{'
-                     + connection(field, body, True, first=first) + '}}}')
-            following = graphql(query, id=node['id'], after=cursor)['node']
-            if not following or following.get('id') != node['id']:
-                raise ValueError(f'Mismatched GitHub {field} page identity')
-            current = following[field]
+            current = yield cursor, first
         counts[field] = counts.get(field, 0) + 1
         observed = current.get('totalCount')
         if type(observed) is not int or observed < 0:
@@ -1139,6 +1316,70 @@ def pages(node, typename, field, body, counts):
             raise ValueError(f'Inconsistent GitHub {field} pagination')
         cursors.add(cursor)
         current = None
+
+
+def pages(node, typename, field, body, counts):
+    walk = _page_walk(node, field, counts)
+    try:
+        request = next(walk)
+        while True:
+            cursor, first = request
+            query = ('query($id:ID!, $after:String){node(id:$id){id ... on ' + typename + '{'
+                     + connection(field, body, True, first=first) + '}}}')
+            following = graphql(query, id=node['id'], after=cursor)['node']
+            if not following or following.get('id') != node['id']:
+                raise ValueError(f'Mismatched GitHub {field} page identity')
+            request = walk.send(following[field])
+    except StopIteration as done:
+        return done.value
+
+
+def _fallback_flat_pages(pr, counts):
+    """Reuse checked first pages; combine only currently missing flat pages."""
+    walks, pending, results = {}, {}, {}
+    for field in ('commits', 'files'):
+        # Older slim responses carried only a commit count. A count is not
+        # a page, so obtain that connection's first page in the fallback.
+        initial = pr.get(field)
+        node = {field: initial} if isinstance(initial, dict) and 'nodes' in initial else {}
+        walks[field] = _page_walk(node, field, counts)
+        try:
+            pending[field] = next(walks[field])
+        except StopIteration as done:
+            results[field] = done.value
+    verify = True
+    while pending:
+        variables, declarations, fields = {'id': pr['id']}, ['$id:ID!'], []
+        for field, (cursor, first) in pending.items():
+            variable = field + 'After'
+            declarations.append('$' + variable + ':String')
+            variables[variable] = cursor
+            fields.append(connection(field, CONNECTIONS[field], True, first=first).replace(
+                'after:$after', 'after:$' + variable))
+        if verify:
+            fields.insert(0, 'headRefOid changedFiles')
+            fields.extend(field + '{totalCount}' for field in ('commits', 'files') if field not in pending)
+        query = ('query(' + ','.join(declarations) + '){node(id:$id){id ... on PullRequest{'
+                 + ' '.join(fields) + '}}}')
+        node = graphql(query, **variables)['node']
+        if not node or node.get('id') != pr['id']:
+            raise ValueError('Mismatched GitHub PR fallback identity')
+        if verify:
+            if (node.get('headRefOid') != pr['headRefOid'] or node.get('changedFiles') != pr['changedFiles']
+                    or (node.get('commits') or {}).get('totalCount') != (pr.get('commits') or {}).get('totalCount')):
+                raise ValueError('GitHub PR changed during fallback collection')
+            previous_files = pr.get('files') or {}
+            if ('nodes' in previous_files
+                    and (node.get('files') or {}).get('totalCount') != previous_files.get('totalCount')):
+                raise ValueError('GitHub files changed during fallback collection')
+            verify = False
+        for field in list(pending):
+            try:
+                pending[field] = walks[field].send(node[field])
+            except StopIteration as done:
+                results[field] = done.value
+                del pending[field]
+    return [item['commit'] for item in results['commits']], results['files']
 
 
 def discussion(item):
@@ -1194,19 +1435,7 @@ def pull_material(pr, counts, *, git=None, slim=False):
         except ReconstructionMismatch as exc:
             counts['_git_reconstruct'] = 'fallback'
             counts['_git_reconstruct_reason'] = str(exc)[:200]
-            # Both flat first pages fit in one request. Keep each connection's
-            # own count/cursor checks and independently fetch its later pages.
-            fields = ' '.join(connection(key, CONNECTIONS[key]) for key in ('commits', 'files'))
-            query = ('query($id:ID!){node(id:$id){id ... on PullRequest{headRefOid changedFiles '
-                     + fields + '}}}')
-            node = graphql(query, id=pr['id'])['node']
-            if not node or node.get('id') != pr['id']:
-                raise ValueError('Mismatched GitHub PR fallback identity')
-            if (node.get('headRefOid') != pr['headRefOid'] or node.get('changedFiles') != pr['changedFiles']
-                    or (node.get('commits') or {}).get('totalCount') != expected_commits):
-                raise ValueError('GitHub PR changed during fallback collection')
-            commits = [item['commit'] for item in pages(node, 'PullRequest', 'commits', CONNECTIONS['commits'], counts)]
-            files_raw = pages(node, 'PullRequest', 'files', CONNECTIONS['files'], counts)
+            commits, files_raw = _fallback_flat_pages(pr, counts)
     else:
         bodies = SLIM_CONNECTIONS if slim else CONNECTIONS
         parts = {k: pages(pr, 'PullRequest', k, v, counts) for k, v in bodies.items()}
@@ -1325,6 +1554,8 @@ def collect(store, row):
     counts = {}
     git = GitObjects(store.work, project)
     repo = None
+    staged_raw = None
+    staging_owners = []
     cache_dir = os.getenv('DATACOLLECT_REPO_META_DIR') or (store.work / 'repo-meta' if store.work else None)
     try:
         if '_detail_error' in row:
@@ -1382,15 +1613,28 @@ def collect(store, row):
         reconstruct_state = counts.pop('_git_reconstruct', None)
         reconstruct_reason = counts.pop('_git_reconstruct_reason', None)
         codeload_bytes = None
+        archive_fallback = None
         root_commit = None
         identity = None
         store.check_fetch_owner(row)
         if kind == 'repo' and os.getenv('DATACOLLECT_REPO_TRANSPORT',
+                                      'codeload' if grouped() else
                                       'selective' if os.getenv('DATACOLLECT_MODE') == 'prod' else 'git') == 'codeload':
-            loaded = fetch_codeload_repo(store.work, project, source['sha'])
-            codeload_bytes = loaded['compressed_bytes']
-            source.update(files=loaded['files'], licenses=loaded['licenses'],
-                          first_date_basis=loaded['first_date_basis'])
+            from .repo_stream import ArchiveTreeMismatch
+            try:
+                loaded = fetch_codeload_repo(store.work, project, source['sha'], git=git, staged=True)
+            except ArchiveTreeMismatch as exc:
+                # export-ignore/export-subst and incomplete archives cannot
+                # replace immutable Git content. Retry the complete same tree.
+                archive_fallback = str(exc)
+                from .repo_stream import read_git_repo
+                staging_owners.append(read_git_repo(git, source))
+            else:
+                if loaded.get('_staging') is not None:
+                    staging_owners.append(loaded['_staging'])
+                codeload_bytes = loaded['compressed_bytes']
+                source.update(files=loaded['files'], licenses=loaded['licenses'],
+                              first_date_basis=loaded['first_date_basis'])
             if grouped():
                 git.select_repo_cache()
                 git.ensure([source['sha']])
@@ -1400,8 +1644,9 @@ def collect(store, row):
                 if root_commit:
                     source['root_commit_sha'] = root_commit
         else:
-            git.read(source, commits, files)
             if kind == 'repo':
+                from .repo_stream import read_git_repo
+                staging_owners.append(read_git_repo(git, source))
                 if grouped():
                     identity = git.source_identity(source['sha'])
                     source['source_identity'] = identity
@@ -1410,6 +1655,8 @@ def collect(store, row):
                         and all(c in '0123456789abcdef' for c in candidate_root.lower())):
                     root_commit = candidate_root.lower()
                     source['root_commit_sha'] = root_commit
+            else:
+                git.read(source, commits, files)
         if grouped() and kind == 'repo':
             from .engineering import repository_evidence
             source['engineering_evidence'] = repository_evidence(source['files'])
@@ -1421,7 +1668,6 @@ def collect(store, row):
                                       root_commit_sha=root_commit, **({'source_identity': identity} if identity else {}))
         witness = source['licenses'][0]
         rights = witness['text'].encode()
-        raw = json.dumps(source, ensure_ascii=False, separators=(',', ':')).encode()
         retrieval = ('git ls-remote and fixed Git objects' if repo.get('_inventory_mode') == 'ls-remote'
                      else 'GitHub GraphQL and fixed Git objects')
         if codeload_bytes is not None:
@@ -1436,6 +1682,8 @@ def collect(store, row):
             proof['license_manifest_blobs'] = {m['path']: m['blob'] for m in source['license_manifests']}
         if codeload_bytes is not None:
             proof['codeload_compressed_bytes'] = codeload_bytes
+        if archive_fallback:
+            proof['codeload_git_fallback'] = archive_fallback
         if reconstruct_state == 'used':
             proof['git_reconstruct'] = True
         elif reconstruct_state == 'fallback':
@@ -1459,11 +1707,35 @@ def collect(store, row):
             proof.update({key: source[key] for key in ('merged_at', 'created_at', 'closed_at', 'merge_sha')})
         else:
             proof['first_date_basis'] = source['first_date_basis']
+        if kind == 'repo':
+            from .repo_stream import stage_source
+            staged_raw = stage_source(source, store.work, owners=staging_owners)
+            if row.get('_stream_repo_raw'):
+                raw = staged_raw
+            else:
+                raw = staged_raw.path.read_bytes()
+                staged_raw.close()
+                staged_raw = None
+        else:
+            raw = json.dumps(source, ensure_ascii=False, separators=(',', ':')).encode()
         return raw, rights, proof
+    except BaseException:
+        if staged_raw is not None:
+            staged_raw.close()
+        for owner in staging_owners:
+            owner.cleanup()
+        raise
     finally:
         after = stats(local=True)
-        store.record_traffic(row, after['requests'] - before['requests'] + git.fetches,
-                             after['bytes_in'] - before['bytes_in'], usage=dict(
-                                 _usage(before, after), elapsed_s=time.perf_counter() - started + shared_elapsed,
-                                 git_fetches=git.fetches, bytes_complete=git.fetches == 0
-                                 and (repo or {}).get('_inventory_mode') != 'ls-remote'))
+        try:
+            store.record_traffic(row, after['requests'] - before['requests'] + git.fetches,
+                                 after['bytes_in'] - before['bytes_in'], usage=dict(
+                                     _usage(before, after), elapsed_s=time.perf_counter() - started + shared_elapsed,
+                                     git_fetches=git.fetches, bytes_complete=git.fetches == 0
+                                     and (repo or {}).get('_inventory_mode') != 'ls-remote'))
+        except BaseException:
+            if staged_raw is not None:
+                staged_raw.close()
+            for owner in staging_owners:
+                owner.cleanup()
+            raise

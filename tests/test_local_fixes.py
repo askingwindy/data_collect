@@ -47,18 +47,23 @@ class LocalFixes(unittest.TestCase):
                 self.assertEqual(mentions.patch('tests/test_console.py', diff), diff)
                 self.assertEqual(mentions.review_required, review)
 
-    def test_asset_path_in_any_directory_and_real_email_stays_blocked(self):
+    def test_asset_path_stays_literal_and_private_omission_is_anonymous(self):
         data = material()
         data['files'].append(dict(path='ui/icons/icon-20@2x.png', size=100, why='asset'))
         body, note = build(row_for(data), json.dumps(data).encode())
         self.assertIn('ui/icons/icon-20@2x.png', note['assembly']['omitted_parts'])
         self.assertIn('email', find_pii_candidates('Contact a@2x.png for help'))
         data['files'][-1]['path'] = 'docs/author@example.org'
+        body, note = build(row_for(data), json.dumps(data).encode())
+        self.assertNotIn('author@example.org', body + json.dumps(note))
+        self.assertIn('ANON_OMITTED_PATH_2', note['assembly']['omitted_parts'])
+        self.assertEqual(note['anonymized_omitted_paths'][0]['source_file_index'], 2)
+        data['files'][-1] = dict(path='src/author@example.org.py', text='print(2)\n')
         with self.assertRaisesRegex(ValueError, 'Private file path'):
             build(row_for(data), json.dumps(data).encode())
 
-    def test_retained_budget_is_checked_before_object_read(self):
-        row = dict(candidate('demo/cache', 'a'*40),
+    def test_pr_retained_budget_is_checked_before_object_read(self):
+        row = dict(candidate('demo/cache', number=1), item_id=1,
                    raw_location='raw/1/1.bin', rights_location='rights/1/1.txt',
                    boundary_note='{}', expected_bytes=100)
         store = Mock()
@@ -67,8 +72,8 @@ class LocalFixes(unittest.TestCase):
                 fetch(store, row)
         store.objects.read.assert_not_called()
 
-    def test_fetched_budget_retains_evidence_and_skips_assembly(self):
-        data = material()
+    def test_pr_fetched_budget_retains_evidence_and_skips_assembly(self):
+        data = material('pr')
         raw = json.dumps(data).encode()
         row = dict(row_for(data), item_id=1, attempt_id=1)
         store = Mock()

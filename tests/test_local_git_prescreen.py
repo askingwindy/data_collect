@@ -115,7 +115,8 @@ class LocalGitPrescreenTest(unittest.TestCase):
     def _detail_row(self, item, number, head, **updates):
         pr = dict(id=f'P{number}', number=number, merged=True, mergedAt='2026-01-01', state='MERGED',
                   baseRefOid=self.base_sha, headRefOid=head, changedFiles=1, body='真实描述',
-                  commits=dict(totalCount=1))
+                  commits=dict(totalCount=1, nodes=[dict(commit=dict(oid=head))],
+                               pageInfo=dict(hasNextPage=False)))
         pr.update({key: dict(totalCount=0, nodes=[], pageInfo=dict(hasNextPage=False, endCursor=None))
                    for key in ('comments', 'reviews', 'reviewThreads', 'closingIssuesReferences')})
         pr.update(updates)
@@ -226,7 +227,9 @@ class LocalGitPrescreenTest(unittest.TestCase):
 
     def test_metadata_only_bot_rule_runs_before_git_even_when_local_screen_disabled(self):
         row = self._detail_row(1, 1, 'a' * 40, title='Bump requests from 1 to 2',
-                               author=dict(login='dependabot[bot]'))
+                               author=dict(login='dependabot[bot]'), files=dict(totalCount=1,
+                                   nodes=[dict(path='Cargo.toml', changeType='MODIFIED')],
+                                   pageInfo=dict(hasNextPage=False)))
         store = mock.Mock(work=self.work)
         with (mock.patch.dict(os.environ, DATACOLLECT_LOCAL_GIT_PRESCREEN='0'),
               mock.patch('datacollect.git_material.GitObjects') as git):

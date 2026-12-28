@@ -11,6 +11,7 @@ from unittest.mock import ANY, Mock, patch
 from datacollect.git_material import GitObjects
 from datacollect.pipeline import prefetch_single_commit_git
 from datacollect.store import TaskOwnershipError
+from datacollect.engineering import SourceRejected
 
 
 class GitBatchPrefetchTests(unittest.TestCase):
@@ -216,6 +217,80 @@ class GitBatchPrefetchTests(unittest.TestCase):
             batched.read(actual, commits, changed)
             self.assertEqual(batched.fetches, 2)
             self.assertEqual(actual, expected)
+
+    def test_grouped_body_union_is_warm_for_every_pr_without_reconstruction_or_mutation(self):
+        self.git('config', 'uploadpack.allowFilter', 'true')
+        self.git('config', 'uploadpack.allowAnySHA1InWant', 'true')
+        rows = deepcopy(self.rows)
+        for row in rows:
+            row['_detail'][1]['changedFiles'] = 1
+        before = deepcopy(rows)
+        with patch.dict(os.environ, DATACOLLECT_GROUPED='1'):
+            baseline, batched = self.cache('group-baseline'), self.cache('group-batch')
+            expected = [self.read(baseline, head) for head in self.heads]
+            with patch('datacollect.git_material.GitObjects', return_value=batched):
+                prefetch_single_commit_git(self.store, rows)
+                with patch.object(batched, 'reconstruct_pr', side_effect=AssertionError('no network reconstruction')):
+                    prefetch_single_commit_git(self.store, rows, blobs_only=True)
+            fetched = batched.fetches
+            actual = [self.read(batched, head) for head in self.heads]
+            self.assertEqual(actual, expected)
+            self.assertEqual(batched.fetches, fetched)
+            self.assertEqual(rows, before)
+            self.assertEqual(sum(call.args[1] for call in self.store.record_traffic.call_args_list), fetched)
+
+    def test_grouped_body_stage_skips_prescreen_rejections_and_changed_identity(self):
+        rows = deepcopy(self.rows)
+        for row in rows:
+            row['_detail'][1]['changedFiles'] = 1
+        rows[1]['_detail_prescreen'] = {'reject': True}
+        rows[2]['_registry_github_repo_id'] = 'R_different'
+        with patch.dict(os.environ, DATACOLLECT_GROUPED='1'), \
+                patch('datacollect.git_material.GitObjects') as cls:
+            prefetch_single_commit_git(self.store, rows, blobs_only=True)
+            cls.assert_not_called()
+
+    def test_grouped_flat_pages_avoid_reconstruction_and_failed_union_does_not_fan_out(self):
+        prs = []
+        for head in self.heads[:2]:
+            prs.append(dict(headRefOid=head, changedFiles=1,
+                commits=dict(totalCount=1, pageInfo=dict(hasNextPage=False),
+                             nodes=[dict(commit=dict(oid=head, message='complete'))]),
+                files=dict(totalCount=1, pageInfo=dict(hasNextPage=False),
+                           nodes=[dict(path='src/a.py', changeType='MODIFIED')])))
+        cache = self.cache('mock-plans')
+        plans = [dict(source=dict(sha=head), roots=[dict(blob=f'root-{i}')],
+                      ids={f'body-{i}'}, licenses=[]) for i, head in enumerate(self.heads[:2])]
+        with patch.dict(os.environ, DATACOLLECT_GROUPED='1'), \
+                patch.object(cache, 'reconstruct_pr', side_effect=AssertionError('flat pages')), \
+                patch.object(cache, '_pr_parents', return_value=[[self.base]]), \
+                patch.object(cache, 'ensure'), patch.object(cache, '_contents', return_value=iter(())), \
+                patch.object(cache, '_plan_pr_blobs', side_effect=plans), \
+                patch.object(cache, '_prescreen_root_training'), \
+                patch.object(cache, '_pr_license_targets', return_value=set()), \
+                patch.object(cache, 'fetch_blobs', side_effect=ConnectionError('offline')) as fetch, \
+                patch.object(cache, 'sizes', side_effect=ValueError('not cached')):
+            cache.prefetch_pr_bodies(prs)
+        fetch.assert_called_once_with({'root-0', 'root-1'})
+
+    def test_grouped_root_training_failure_excludes_only_its_body(self):
+        prs = [dict(headRefOid=head, changedFiles=1, commits=dict(totalCount=1)) for head in self.heads[:2]]
+        cache = self.cache('mock-root-plans')
+        plans = [dict(source=dict(sha=head), roots=[dict(blob=f'root-{i}')],
+                      ids={f'body-{i}'}, licenses=[]) for i, head in enumerate(self.heads[:2])]
+        raw_commit = b'parent ' + self.base.encode() + b'\n\nmessage\n'
+        with patch.dict(os.environ, DATACOLLECT_GROUPED='1'), \
+                patch.object(cache, '_contents', side_effect=lambda *args: iter([raw_commit])), \
+                patch.object(cache, '_pr_net_files', return_value=[dict(path='src/a.py', changeType='MODIFIED')]), \
+                patch.object(cache, '_pr_parents', return_value=[[self.base]]), \
+                patch.object(cache, 'ensure'), patch.object(cache, '_plan_pr_blobs', side_effect=plans), \
+                patch.object(cache, '_prescreen_root_training',
+                             side_effect=[SourceRejected('no_training_clause', 'blocked'), None]), \
+                patch.object(cache, '_pr_license_targets', return_value={'target-1'}), \
+                patch.object(cache, 'fetch_blobs') as fetch:
+            cache.prefetch_pr_bodies(prs)
+        self.assertEqual([call.args[0] for call in fetch.call_args_list],
+                         [{'root-0', 'root-1'}, {'body-1'}, {'target-1'}])
 
 
 if __name__ == '__main__':

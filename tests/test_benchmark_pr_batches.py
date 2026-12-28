@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
@@ -67,6 +68,56 @@ class PrBenchmarkTests(unittest.TestCase):
         self.assertEqual(paired['avoided_top_level_pages_estimate'], 2)
         self.assertEqual(paired['extra_pages_by_field_estimate'], {})
         self.assertEqual(paired['first_nested_connections'], 13)
+
+    def test_slim_plan_uses_actual_budget_groups_and_dynamic_first_screens(self):
+        counts = dict(commits=83, files=151, comments=74, reviews=29,
+                      reviewThreads=9, closingIssuesReferences=2)
+        selected = {'org/sample': {n: (None, counts) for n in range(1, 21)}}
+        with patch.dict(os.environ, DATACOLLECT_PR_SLIM='1'):
+            report = bench.plan(selected, 20, False)
+            groups = list(bench.detail_groups(next(bench.batches(selected, 20, False))[1], 20))
+            self.assertGreater(len(groups), 1)
+            self.assertEqual(report['first_requests_planned'], len(groups))
+            self.assertEqual(report['first_connections_planned'], sum(
+                gh.slim_detail_connections([row for _, _, row in group]) for group in groups))
+            for group in groups:
+                rows = [row for _, _, row in group]
+                self.assertLessEqual(gh.slim_detail_connections(rows), gh.SLIM_CONNECTION_BUDGET)
+                for page in gh.first_pages(rows, slim=True):
+                    self.assertEqual((page['commits'], page['files'], page['comments'], page['reviews']),
+                                     (100, 100, 74, 29))
+            self.assertEqual(report['extra_pages_by_field_estimate']['files'], 20)
+            self.assertNotIn('graphql_cost', report)
+
+    def test_changed_file_hint_is_preserved_once_and_missing_counts_stay_missing(self):
+        data = Path(self.enterContext(TemporaryDirectory())) / 'inventory.jsonl'
+        data.write_text(json.dumps(dict(project='org/sample', number=1, changedFiles=101,
+                                        comments=0, reviews=45)) + '\n')
+        with patch.dict(os.environ, DATACOLLECT_PR_SLIM='1'), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(bench.main(['--inventory', str(data), '--batches', '1']), 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report['known_counts_by_field'], dict(files=1, comments=1, reviews=1))
+        self.assertEqual(report['extra_pages_by_field_estimate'], dict(files=1))
+        self.assertEqual(report['known_top_level_counts'], 3)
+
+    def test_slim_unknown_leased_batch_stays_together_and_points_are_not_predicted(self):
+        selected = {'org/sample': {n: (None, {}) for n in range(1, 21)}}
+        with patch.dict(os.environ, DATACOLLECT_PR_SLIM='1'):
+            report = bench.plan(selected, 20, False)
+        self.assertEqual(report['first_requests_planned'], 1)
+        self.assertEqual(report['extra_top_level_pages_estimate'], None)
+        self.assertEqual(report['known_top_level_counts'], 0)
+        self.assertNotIn('graphql_cost', report)
+
+    def test_live_accepts_existing_token_pool_without_requiring_single_token(self):
+        data = Path(self.enterContext(TemporaryDirectory())) / 'inventory.jsonl'
+        data.write_text(json.dumps(dict(project='org/sample', number=1)) + '\n')
+        def measured(selected, size, fixed, report):
+            report.update(ok=1, graphql_unknown=0)
+            return {'org/sample#1': 'same'}
+        with patch.object(gh.github_auth, 'has_credentials', return_value=True), \
+                patch.object(bench, 'measure', side_effect=measured), redirect_stdout(io.StringIO()):
+            self.assertEqual(bench.main(['--inventory', str(data), '--batches', '1', '--live']), 0)
 
     def test_follow_ups_and_one_missing_alias_get_same_material_and_actual_metering(self):
         repo = dict(id='R', nameWithOwner='Org/Sample', isPrivate=False, isFork=False, isMirror=False,

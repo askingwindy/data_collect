@@ -2,26 +2,21 @@
 from collections import defaultdict
 from contextlib import contextmanager
 import fcntl
-import gzip
-import io
 import json
 import os
 import posixpath
 import re
 import subprocess
-import tarfile
 import tempfile
 import time
 from hashlib import sha1, sha256
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
-from urllib.request import Request
 
 from . import reference
 from .github_native import SHA, project_name
-from .http_client import Opener
 from .source_filter import PR_FILE_LIMIT, path_reason
-from .resources import byte_budget, check_bytes
+from .resources import check_bytes
 from .engineering import SourceRejected
 
 
@@ -43,10 +38,6 @@ class ConfirmedMissingRootLicense(MissingRootLicense, SourceRejected):
 
 class ReconstructionMismatch(ValueError):
     """Local Git history cannot uniquely match platform PR commit/file counts."""
-
-
-class RepoOverLimit(ValueError):
-    """Whole repository text exceeds the early byte limit before full assembly."""
 
 
 class RepoCostDeferred(ValueError):
@@ -80,9 +71,9 @@ def prescreen_repo_cost(row):
 
 def repo_fetch_byte_limit():
     """Actual retrieval budget, distinct from GitHub disk estimate and final UTF-8 cap."""
-    raw = os.getenv('DATACOLLECT_REPO_FETCH_MAX_BYTES', str(byte_budget())).strip()
-    if not raw.isdecimal() or int(raw) < 1:
-        raise ValueError('DATACOLLECT_REPO_FETCH_MAX_BYTES must be a positive integer')
+    raw = os.getenv('DATACOLLECT_REPO_FETCH_MAX_BYTES', '0').strip()
+    if not raw.isdecimal():
+        raise ValueError('DATACOLLECT_REPO_FETCH_MAX_BYTES must be a nonnegative integer (0 disables)')
     return int(raw)
 
 
@@ -92,20 +83,6 @@ def git_selective_enabled():
         return True
     return os.getenv('DATACOLLECT_GIT_SELECTIVE',
                      '1' if os.getenv('DATACOLLECT_MODE') == 'prod' else '0') == '1'
-
-
-def repo_early_byte_limit():
-    """Return early UTF-8 text byte cap for whole repos (with 512 KiB safety margin), or None."""
-    raw = os.getenv('DATACOLLECT_REPO_MAX_BYTES', '').strip()
-    if raw:
-        if not raw.isdecimal() or int(raw) < 1:
-            raise ValueError('DATACOLLECT_REPO_MAX_BYTES must be a positive integer')
-        base = int(raw)
-    elif (gate := reference.checks()) is not None:
-        base = int(gate.MAX_RECORD_BYTES)
-    else:
-        return None
-    return base + 512 * 1024
 
 
 def _prescreen_diff_limit(gate):
@@ -154,106 +131,23 @@ def resolve_default_head(project, *, timeout=30):
     return dict(project=name, default_branch=branch, sha=sha)
 
 
-def fetch_codeload_repo(work, project, sha, *, max_compressed_bytes=128 * 1024 * 1024,
-                        max_extracted_bytes=512 * 1024 * 1024, opener=None):
-    """Zero-GraphQL streaming codeload tar.gz reader with hard size, prefix, and path filtering."""
-    name = project_name(project)
+def fetch_codeload_repo(work, project, sha, *, max_compressed_bytes=None,
+                        max_extracted_bytes=None, opener=None, git=None, staged=False):
+    """Stream a fixed-tree verified archive to SSD; explicit budgets remain reversible."""
     if not SHA.fullmatch(sha or ''):
         raise ValueError('Invalid commit SHA for codeload fetch')
-    url = f'https://codeload.github.com/{name}/tar.gz/{sha}'
-    gate = reference.checks()
-    files, licenses, roots = [], [], set()
-    extracted = 0
-    decoded_text_bytes = 0
-    early_limit = repo_early_byte_limit()
-    max_compressed_bytes = min(max_compressed_bytes, repo_fetch_byte_limit())
-    max_extracted_bytes = min(max_extracted_bytes, byte_budget())
-    buf = bytearray()
-    with (opener or Opener(None)).open(Request(url), timeout=120) as response:
-        while chunk := response.read(65536):
-            if len(buf) + len(chunk) > max_compressed_bytes:
-                raise RepoCostDeferred(f'Repo cost policy: actual compressed codeload bytes exceed {max_compressed_bytes}',
-                                       budget_kind='codeload_bytes', budget_limit=max_compressed_bytes)
-            buf.extend(chunk)
-    compressed = bytes(buf)
-    del buf
+    from .repo_stream import read_codeload
+    loaded = read_codeload(git or GitObjects(work, project), sha, opener=opener,
+                           max_compressed_bytes=max_compressed_bytes,
+                           max_extracted_bytes=max_extracted_bytes)
+    if staged:
+        return loaded
+    owner = loaded.pop('_staging')
     try:
-        with gzip.GzipFile(fileobj=io.BytesIO(compressed), mode='rb') as gz, \
-                tarfile.open(fileobj=gz, mode='r|') as tar:
-            for member in tar:
-                parts = member.name.split('/', 1)
-                if not parts[0] or any(seg in ('..', '') for seg in member.name.split('/')):
-                    raise ValueError('Invalid path inside codeload archive')
-                roots.add(parts[0])
-                if len(roots) > 1:
-                    raise ValueError('Multiple root directories inside codeload archive')
-                if len(parts) < 2 or not parts[1]:
-                    continue
-                path = parts[1]
-                if member.isdir():
-                    continue
-                is_license = member.isreg() and bool(LICENSE.fullmatch(path.rsplit('/', 1)[-1]))
-                if member.issym() or member.islnk():
-                    files.append(dict(path=path, size=member.size, mode='120000', why='symlink',
-                                      blob=sha1(f'blob 0\0'.encode()).hexdigest()))
-                    continue
-                if not member.isreg():
-                    files.append(dict(path=path, size=0, mode='160000', why='submodule',
-                                      blob=sha1(f'blob 0\0'.encode()).hexdigest()))
-                    continue
-                if member.size < 0:
-                    raise ValueError('Negative tar member size')
-                why = None if is_license else (path_reason(path, pr=False) or (gate and reference.file_issue(gate, path)))
-                if why:
-                    # Do not decompress skipped binary/asset blobs into memory.
-                    files.append(dict(path=path, size=member.size, mode='100644', why=why,
-                                      blob=sha1(f'blob {member.size}\0'.encode()).hexdigest()))
-                    continue
-                extracted += member.size
-                if extracted > max_extracted_bytes:
-                    raise RepoCostDeferred(f'Repo cost policy: extracted codeload bytes exceed {max_extracted_bytes}',
-                                           budget_kind='extracted_bytes', budget_limit=max_extracted_bytes)
-                stream = tar.extractfile(member)
-                raw = stream.read() if stream is not None else b''
-                if len(raw) != member.size:
-                    raise ValueError('Truncated tar member inside codeload archive')
-                check_bytes(extracted)
-                oid = sha1(f'blob {len(raw)}\0'.encode() + raw).hexdigest()
-                record = dict(path=path, blob=oid, mode='100755' if member.mode & 0o111 else '100644', size=len(raw))
-                if b'\0' in raw:
-                    record['why'] = 'binary'
-                else:
-                    try:
-                        record['text'] = raw.decode('utf-8')
-                    except UnicodeDecodeError:
-                        record['why'] = 'encoding'
-                    else:
-                        if not is_license and early_limit is not None:
-                            decoded_text_bytes += len(raw)
-                            if decoded_text_bytes > early_limit:
-                                raise RepoOverLimit(
-                                    f'Reference quality: record_too_big '
-                                    f'(early_repo_text_bytes={decoded_text_bytes} > {early_limit})'
-                                )
-                files.append(record)
-                if is_license:
-                    licenses.append(record)
-            # Drain gzip stream to verify CRC/trailer integrity.
-            while gz.read(65536):
-                pass
-    except (gzip.BadGzipFile, EOFError, tarfile.TarError, OSError) as exc:
-        raise ValueError(f'Incomplete or corrupted codeload archive: {type(exc).__name__}') from exc
-    if not roots:
-        raise ValueError('Empty codeload archive')
-    licenses.sort(key=lambda e: ('/' in e['path'], not e['path'].lower().startswith(('license', 'licence', 'copying')),
-                                 e['path'].lower() != 'license', e['path']))
-    if not any('/' not in entry['path'] and entry['path'].lower().startswith(('license', 'licence', 'copying'))
-               for entry in licenses):
-        raise ConfirmedMissingRootLicense(sha=sha, scope='complete_fixed_codeload_archive')
-    if not licenses[0].get('text', '').strip():
-        raise MissingRootLicense('Root license exists but its readable grant is unconfirmed')
-    return dict(files=files, licenses=licenses, first_date_basis='unverified: codeload archive',
-                compressed_bytes=len(compressed), extracted_bytes=extracted)
+        loaded['files'] = [dict(record.items()) for record in loaded['files']]
+        return loaded
+    finally:
+        owner.cleanup()
 
 
 class _MissingPullRef(ConnectionError):
@@ -303,15 +197,22 @@ class GitObjects:
             self.selective = True
             self.root = self.work / 'git-selective' / (self.project + '.git')
 
-    def select_repo_cache(self, *, offline_sha=None):
+    def select_repo_cache(self, *, offline_sha=None, transport=None):
         from .repo_policy import grouped
+        if offline_sha and self.selective:
+            return
+        transport = transport or os.getenv('DATACOLLECT_REPO_TRANSPORT', 'codeload' if grouped() else
+                                           'selective' if os.getenv('DATACOLLECT_MODE') == 'prod' else 'git')
+        if transport == 'git':
+            if self.selective:
+                self.root = self.work / 'git' / (self.project + '.git')
+            self.selective = False
+            return
         if grouped():
             self.selective = True
             self.root = self.work / 'git-grouped' / (self.project + '.git')
             return
-        transport = os.getenv('DATACOLLECT_REPO_TRANSPORT',
-                              'selective' if os.getenv('DATACOLLECT_MODE') == 'prod' else 'git')
-        if transport != 'selective':
+        if transport not in ('selective', 'codeload'):
             return
         if offline_sha and not self.selective and (self.root / 'HEAD').exists():
             known = self.git('cat-file', '--batch-check', data=(offline_sha + '\n').encode())
@@ -319,59 +220,6 @@ class GitObjects:
                 return
         self.selective = True
         self.root = self.work / 'git-repo-selective' / (self.project + '.git')
-
-    def _fetch_repo_bodies(self, files):
-        # Metadata is complete before body I/O. Never fetch filtered paths just
-        # to learn their byte size; omitted records explicitly retain unknown size.
-        needed = [f for f in files if 'why' not in f or LICENSE.fullmatch(f['path'].rsplit('/', 1)[-1])]
-        roots = [f for f in files if '/' not in f['path'] and
-                 f['path'].lower().startswith(('license', 'licence', 'copying')) and
-                 LICENSE.fullmatch(f['path'])]
-        if not roots:
-            raise ConfirmedMissingRootLicense(sha=self._repo_head)
-        self.fetch_blobs([f['blob'] for f in roots])
-        self._prescreen_root_training(roots)
-        total = 0
-        limit = repo_early_byte_limit()
-        for start in range(0, len(needed), 32):
-            group = needed[start:start + 32]
-            self.fetch_blobs([f['blob'] for f in group])
-            sizes = self.sizes(sorted({f['blob'] for f in group}))
-            for file in group:
-                file['size'] = sizes[file['blob']]
-            decoded = [f for f in group if 'why' not in f and not LICENSE.fullmatch(f['path'].rsplit('/', 1)[-1])]
-            for file, raw in zip(decoded, self._contents([f['blob'] for f in decoded], 'blob'), strict=True):
-                if b'\0' in raw:
-                    continue
-                try:
-                    raw.decode('utf-8')
-                except UnicodeDecodeError:
-                    continue
-                total += file['size']
-            if limit is not None and total > limit:
-                raise RepoOverLimit(f'Reference quality: record_too_big (early_repo_text_bytes={total} > {limit})')
-        for file in files:
-            if 'size' not in file:
-                file.update(size=0, size_known=False)
-        # Preserve the existing one-hop tree-local license evidence, even when
-        # its target has a filename that is normally filtered from delivery.
-        destinations = set()
-        for file in needed:
-            if file['mode'] != '120000' or not LICENSE.fullmatch(file['path'].rsplit('/', 1)[-1]):
-                continue
-            raw, = self._contents([file['blob']], 'blob')
-            target = raw.decode()
-            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(file['path']), target))
-            if target.startswith('/') or resolved == '..' or resolved.startswith('../'):
-                continue
-            entry = self.git('ls-tree', '-z', self._repo_head, '--', resolved)
-            if entry:
-                meta, name = entry.rstrip(b'\0').split(b'\t', 1)
-                mode, kind, oid = meta.decode().split()
-                if name.decode() != resolved or kind != 'blob':
-                    raise ValueError('Ambiguous license evidence path')
-                destinations.add(oid)
-        self.fetch_blobs(destinations)
 
     def _prescreen_root_training(self, roots):
         """Reuse the existing root-grant prohibition before source body I/O.
@@ -408,7 +256,7 @@ class GitObjects:
     def _check_repo_fetch_budget(self):
         if self._repo_fetch_baseline is not None:
             received = max(0, self._object_bytes() - self._repo_fetch_baseline)
-            if received > self._repo_fetch_limit:
+            if self._repo_fetch_limit and received > self._repo_fetch_limit:
                 raise RepoCostDeferred(f'Repo cost policy: actual Git object cache growth={received} '
                                        f'> {self._repo_fetch_limit} bytes; retry same ID with a larger budget',
                                        budget_limit=self._repo_fetch_limit)
@@ -599,8 +447,8 @@ class GitObjects:
                          '--stdin', self.remote, data=('\n'.join(missing) + '\n').encode(), timeout=timeout)
             self.sizes(ids)
 
-    def _prefetch_pr_blobs(self, source, commits, parents, changed):
-        """Plan from trees/raw metadata, then fetch required PR bodies together."""
+    def _plan_pr_blobs(self, source, commits, parents, changed):
+        """Describe PR body objects using only verified commit/tree metadata."""
         from .repo_policy import grouped
         ids, paths = set(), {f['path'] for f in changed}
         for commit, parent_ids in zip(commits, parents, strict=True):
@@ -657,27 +505,186 @@ class GitObjects:
             path = name.decode()
             if kind == 'blob' and path.lower().startswith(('license', 'licence', 'copying')) and LICENSE.fullmatch(path):
                 roots.append(dict(path=path, blob=oid, mode=mode))
-        if grouped():
-            if not roots:
-                raise ConfirmedMissingRootLicense(sha=source['sha'])
-            self.fetch_blobs([f['blob'] for f in roots])
-            self._prescreen_root_training(roots)
-        self.fetch_blobs(ids)
+        if grouped() and not roots:
+            raise ConfirmedMissingRootLicense(sha=source['sha'])
+        return dict(source=source, ids=ids, roots=roots, licenses=licenses)
+
+    def _pr_license_targets(self, plan):
+        """Resolve the existing one-hop, tree-local license evidence links."""
         destinations = set()
-        for path, oid in licenses:
+        for path, oid in plan['licenses']:
             raw, = self._contents([oid], 'blob')
             target = raw.decode()
             resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
             if target.startswith('/') or resolved == '..' or resolved.startswith('../'):
                 continue
-            entry = self.git('ls-tree', '-z', source['sha'], '--', resolved)
+            entry = self.git('ls-tree', '-z', plan['source']['sha'], '--', resolved)
             if entry:
                 meta, name = entry.rstrip(b'\0').split(b'\t', 1)
                 mode, kind, target_oid = meta.decode().split()
                 if name.decode() != resolved or kind != 'blob':
                     raise ValueError('Ambiguous license evidence path')
                 destinations.add(target_oid)
+        return destinations
+
+    def _prefetch_pr_blobs(self, source, commits, parents, changed):
+        """Plan from trees/raw metadata, then fetch required PR bodies together."""
+        from .repo_policy import grouped
+        plan = self._plan_pr_blobs(source, commits, parents, changed)
+        if grouped():
+            self.fetch_blobs([f['blob'] for f in plan['roots']])
+            self._prescreen_root_training(plan['roots'])
+        self.fetch_blobs(plan['ids'])
+        destinations = self._pr_license_targets(plan)
         self.fetch_blobs(destinations)
+
+    def _pr_parents(self, commits):
+        """Verify parent evidence against immutable underlying commit headers."""
+        parents = []
+        contents = self._contents([c['oid'] for c in commits], 'commit')
+        for raw, commit in zip(contents, commits, strict=True):
+            header = raw.split(b'\n\n', 1)[0]
+            ids = [line[7:].decode() for line in header.splitlines() if line.startswith(b'parent ')]
+            supplied = commit.get('parents')
+            if supplied is not None and (ids[0] if ids else None) != (
+                    supplied['nodes'][0]['oid'] if supplied['nodes'] else None):
+                raise ValueError('PR commit parent evidence disagrees with Git')
+            parents.append(ids)
+        return parents
+
+    def prefetch_pr_bodies(self, prs, *, check_owner=None):
+        """Warm leased grouped PRs; individual read() remains authoritative.
+
+        Only existing detail pages are inspected. Missing pagination and unseen
+        review paths remain on the normal read path. An invalid peer never
+        supplies a positive decision or prevents another PR from warming.
+        """
+        from .repo_policy import grouped
+        if not grouped():
+            return
+        self.select_pr_cache()
+        failures = (ConnectionError, TimeoutError, ValueError, OSError, KeyError,
+                    TypeError, AttributeError, StopIteration)
+        materials = []
+        for index, pr in enumerate(prs):
+            try:
+                if check_owner is not None:
+                    check_owner(index)
+                count, file_count = pr['commits']['totalCount'], pr['changedFiles']
+                if (type(count) is not int or not 1 <= count <= 250
+                        or type(file_count) is not int or not 0 <= file_count <= 3000):
+                    continue
+                pages = [pr['commits'], pr.get('files') or {}]
+                complete = all(isinstance(page.get('nodes'), list)
+                               and (page.get('pageInfo') or {}).get('hasNextPage') is False
+                               and type(page.get('totalCount')) is int
+                               and page['totalCount'] == len(page['nodes']) for page in pages)
+                if complete:
+                    # Reuse the same flat inventory as pull_material(); do not
+                    # deepen a history whose platform pages are already complete.
+                    commits = [node['commit'] for node in pr['commits']['nodes']]
+                    oids = [commit['oid'] for commit in commits]
+                    if (len(commits) != count or len(set(oids)) != count
+                            or oids[-1] != pr['headRefOid']
+                            or any(not isinstance(oid, str) or not SHA.fullmatch(oid) for oid in oids)
+                            or any(not isinstance(commit.get('message'), str) for commit in commits)):
+                        continue
+                    from .github_native import changed_paths
+                    changed, _ = changed_paths(pr['files']['nodes'], file_count)
+                elif count == 1:
+                    # Local-only slim fast path. Missing or nonlinear ancestry
+                    # keeps normal reconstruction/pagination on the item path.
+                    raw, = self._contents([pr['headRefOid']], 'commit')
+                    header, _, body = raw.partition(b'\n\n')
+                    first = [line[7:].decode() for line in header.splitlines() if line.startswith(b'parent ')]
+                    if len(first) != 1:
+                        continue
+                    next(self._contents([first[0]], 'commit'))
+                    commits = [dict(oid=pr['headRefOid'], message=body.decode('utf-8', errors='replace'))]
+                    changed = self._pr_net_files(first[0], pr['headRefOid'], file_count)
+                else:
+                    continue
+                parents = self._pr_parents(commits)
+                inline = [dict(path=comment['path'], diff_hunk=comment['diffHunk'])
+                          for thread in (pr.get('reviewThreads') or {}).get('nodes', [])
+                          for comment in (thread.get('comments') or {}).get('nodes', [])
+                          if comment.get('path') and comment.get('diffHunk')]
+                source = dict(sha=pr['headRefOid'], review_comments=inline)
+                materials.append((index, source, commits, changed, parents))
+            except failures:
+                continue
+        if not materials:
+            return
+        # Include every actual parent (including merge parents), not just the
+        # current base branch or the platform's first-parent hints.
+        extra = {oid for _, _, _, _, parents in materials for ids in parents for oid in ids}
+        if extra:
+            try:
+                self.ensure(extra)
+            except failures:
+                pass
+        plans = []
+        for index, source, commits, changed, parents in materials:
+            try:
+                if check_owner is not None:
+                    check_owner(index)
+                extra = [oid for ids in parents for oid in ids]
+                if extra:
+                    # The shared parent fetch can fail for one peer. Never fan
+                    # that failure out into per-PR network retries here.
+                    list(self._contents(sorted(set(extra)), 'commit'))
+                plan = self._plan_pr_blobs(source, commits, parents, changed)
+                plan['index'] = index
+                plans.append(plan)
+            except failures:
+                continue
+
+        def warm(plans, field):
+            active = []
+            for plan in plans:
+                try:
+                    if check_owner is not None:
+                        check_owner(plan['index'])
+                    active.append(plan)
+                except failures:
+                    continue
+            if not active:
+                return []
+            try:
+                self.fetch_blobs({oid for plan in active for oid in plan[field]})
+                return active
+            except failures:
+                # Keep peers already transferred by the shared request. Missing
+                # bodies retry only on the normal per-item path, without an
+                # extra batch-wide fan-out during a network failure.
+                ready = []
+                for plan in active:
+                    try:
+                        if check_owner is not None:
+                            check_owner(plan['index'])
+                        self.sizes(sorted(set(plan[field])))
+                        ready.append(plan)
+                    except failures:
+                        continue
+                return ready
+
+        for plan in plans:
+            plan['root_ids'] = [entry['blob'] for entry in plan['roots']]
+        permitted = []
+        for plan in warm(plans, 'root_ids'):
+            try:
+                self._prescreen_root_training(plan['roots'])
+                permitted.append(plan)
+            except failures:
+                continue
+        linked = []
+        for plan in warm(permitted, 'ids'):
+            try:
+                plan['destinations'] = self._pr_license_targets(plan)
+                linked.append(plan)
+            except failures:
+                continue
+        warm(linked, 'destinations')
 
     def sizes(self, ids):
         if not ids:
@@ -710,9 +717,8 @@ class GitObjects:
             if cursor != len(data):
                 raise ValueError('Unexpected Git batch result')
 
-    def blobs(self, files, *, max_text_bytes=None):
+    def blobs(self, files):
         contents = self._contents([f['blob'] for f in files], 'blob')
-        decoded_bytes = 0
         for entry, raw in zip(files, contents, strict=True):
             if len(raw) != entry['size']:
                 raise ValueError('Git file differs from registered blob or size')
@@ -721,13 +727,6 @@ class GitObjects:
                     entry['why'] = 'binary'
                 else:
                     entry['text'] = raw.decode()
-                    if max_text_bytes is not None and not LICENSE.fullmatch(entry['path'].rsplit('/', 1)[-1]):
-                        decoded_bytes += len(raw)
-                        if decoded_bytes > max_text_bytes:
-                            raise RepoOverLimit(
-                                f'Reference quality: record_too_big '
-                                f'(early_repo_text_bytes={decoded_bytes} > {max_text_bytes})'
-                            )
             except UnicodeDecodeError:
                 entry['why'] = 'encoding'
 
@@ -1167,64 +1166,55 @@ class GitObjects:
         return sorted(files.values(), key=lambda item: item['path'].encode('utf-8'))
 
     def read(self, source, commits, changed):
-        if changed is not None:
-            self.select_pr_cache()
-        else:
-            self.select_repo_cache()
-        self._repo_fetch_baseline = self._object_bytes() if changed is None else None
-        self._repo_fetch_limit = repo_fetch_byte_limit() if changed is None else None
+        if changed is None:
+            from .repo_stream import read_git_repo
+            owner = read_git_repo(self, source)
+            try:
+                source['files'] = [dict(record.items()) for record in source['files']]
+            finally:
+                owner.cleanup()
+            return
+        self.select_pr_cache()
+        self._repo_fetch_baseline = self._repo_fetch_limit = None
         head = source['sha']
         self._repo_head = head
         self.ensure([head] + [c['oid'] for c in commits])
-        if changed is not None:
-            targets = {f['path']: f['changeType'].lower() for f in changed}
-            # Read the underlying commit headers: shallow revision walks hide parents.
-            parents = []
-            contents = self._contents([c['oid'] for c in commits], 'commit')
-            for raw, commit in zip(contents, commits, strict=True):
-                header = raw.split(b'\n\n', 1)[0]
-                ids = [line[7:].decode() for line in header.splitlines() if line.startswith(b'parent ')]
-                supplied = commit.get('parents')
-                if supplied is not None and (ids[0] if ids else None) != (
-                        supplied['nodes'][0]['oid'] if supplied['nodes'] else None):
-                    raise ValueError('PR commit parent evidence disagrees with Git')
-                parents.append(ids)
-            first = [ids[0] if ids else None for ids in parents]
-            extra = [oid for ids in parents for oid in ids]
-            if extra:
-                self.ensure(extra)
-            if self.selective:
-                self._prefetch_pr_blobs(source, commits, parents, changed)
-            if not source.get('domain') and first and first[0]:
-                source['repository_readme'] = self.root_readme(first[0])
-            source['commits'] = []
-            patch_bytes = 0
-            for commit, ids in zip(commits, parents, strict=True):
-                sha = commit['oid']
-                parent = ids[0] if ids else None
-                patches = self.patches(sha, parent)
-                patch_bytes += sum(len(p.get('diff', '').encode()) for p in patches)
-                check_bytes(patch_bytes)
-                for other in ids[1:]:
-                    # A non-net path identical to another parent (mode, blob, or
-                    # absence) is a sync, not evidence of independent PR work.
-                    different = set(self.git('diff', '--name-only', '-z', '--no-renames',
-                                             '--ignore-submodules=none', other, sha).split(b'\0'))
-                    for change in patches:
-                        if change['path'] not in targets and change['path'].encode() not in different:
-                            change.update(merge_parent_sync=other, diff='')
-                source['commits'].append(dict(sha=sha, parent=parent, message=commit['message'], patches=patches))
-                if len(ids) == 2:
-                    source['commits'][-1]['second_parent'] = ids[1]
-            # Walk HEAD once, including directories of temporary, deleted and reviewed paths.
-            # A grant changed at any intermediate commit is checked from the patch inventory.
-            paths = set(targets)
-            paths.update(p['path'] for c in source['commits'] for p in c['patches'] if p['diff'])
-            paths.update(c['path'] for c in source.get('review_comments', []) if c.get('diff_hunk'))
-            ancestors = {str(p) for path in paths for p in PurePosixPath(path).parents}
-        else:
-            targets = ancestors = None
-            patch_bytes = 0
+        targets = {f['path']: f['changeType'].lower() for f in changed}
+        # Read the underlying commit headers: shallow revision walks hide parents.
+        parents = self._pr_parents(commits)
+        first = [ids[0] if ids else None for ids in parents]
+        extra = [oid for ids in parents for oid in ids]
+        if extra:
+            self.ensure(extra)
+        if self.selective:
+            self._prefetch_pr_blobs(source, commits, parents, changed)
+        if not source.get('domain') and first and first[0]:
+            source['repository_readme'] = self.root_readme(first[0])
+        source['commits'] = []
+        patch_bytes = 0
+        for commit, ids in zip(commits, parents, strict=True):
+            sha = commit['oid']
+            parent = ids[0] if ids else None
+            patches = self.patches(sha, parent)
+            patch_bytes += sum(len(p.get('diff', '').encode()) for p in patches)
+            check_bytes(patch_bytes)
+            for other in ids[1:]:
+                # A non-net path identical to another parent (mode, blob, or
+                # absence) is a sync, not evidence of independent PR work.
+                different = set(self.git('diff', '--name-only', '-z', '--no-renames',
+                                         '--ignore-submodules=none', other, sha).split(b'\0'))
+                for change in patches:
+                    if change['path'] not in targets and change['path'].encode() not in different:
+                        change.update(merge_parent_sync=other, diff='')
+            source['commits'].append(dict(sha=sha, parent=parent, message=commit['message'], patches=patches))
+            if len(ids) == 2:
+                source['commits'][-1]['second_parent'] = ids[1]
+        # Walk HEAD once, including directories of temporary, deleted and reviewed paths.
+        # A grant changed at any intermediate commit is checked from the patch inventory.
+        paths = set(targets)
+        paths.update(p['path'] for c in source['commits'] for p in c['patches'] if p['diff'])
+        paths.update(c['path'] for c in source.get('review_comments', []) if c.get('diff_hunk'))
+        ancestors = {str(p) for path in paths for p in PurePosixPath(path).parents}
 
         gate = reference.checks()
         files, licenses, load, manifest_entries = {}, [], [], []
@@ -1254,41 +1244,29 @@ class GitObjects:
                 record['why'] = why
             if kind == 'blob':
                 load.append(record)
-        if targets is None:
-            from .repo_policy import grouped
-            if grouped():
-                from .engineering import repository_evidence
-                evidence = repository_evidence(files.values())
-                if not evidence['passed']:
-                    raise SourceRejected(evidence['reason'], 'Repository engineering boundary: ' + evidence['reason'])
-        if targets is None and self.selective:
-            self._fetch_repo_bodies(load)
-        else:
-            from .repo_policy import grouped
-            known = [e for e in load if not (self.selective and grouped()) or 'why' not in e or e in licenses]
-            sizes = self.sizes(sorted({e['blob'] for e in known}))
-            for entry in load:
-                if entry['blob'] not in sizes:
-                    entry.update(size=0, size_known=False)
-                    continue
-                entry['size'] = sizes[entry['blob']]
-                if targets is not None and entry['size'] > PR_FILE_LIMIT and entry not in licenses:
-                    entry['why'] = 'oversize'
+        from .repo_policy import grouped
+        known = [e for e in load if not (self.selective and grouped()) or 'why' not in e or e in licenses]
+        sizes = self.sizes(sorted({e['blob'] for e in known}))
+        for entry in load:
+            if entry['blob'] not in sizes:
+                entry.update(size=0, size_known=False)
+                continue
+            entry['size'] = sizes[entry['blob']]
+            if targets is not None and entry['size'] > PR_FILE_LIMIT and entry not in licenses:
+                entry['why'] = 'oversize'
         retained = [e for e in load if 'why' not in e]
         check_bytes(patch_bytes + sum(e['size'] for e in retained))
-        self.blobs(retained, max_text_bytes=repo_early_byte_limit() if targets is None else None)
-        if targets is not None:
-            for path, status in targets.items():
-                if status == 'deleted':
-                    if path in files:
-                        raise ValueError('Deleted PR path still present at HEAD')
-                    files[path] = dict(path=path, status='removed')
-                else:
-                    if path not in files:
-                        raise ValueError('Missing PR file at HEAD')
-                    files[path]['status'] = status
-        else:
-            self.first_dates(source, files)
+        self.blobs(retained)
+        for path, status in targets.items():
+            if status == 'deleted':
+                if path in files:
+                    raise ValueError('Deleted PR path still present at HEAD')
+                files[path] = dict(path=path, status='removed')
+            else:
+                if path not in files:
+                    raise ValueError('Missing PR file at HEAD')
+                files[path]['status'] = status
+
         licenses.sort(key=lambda e: ('/' in e['path'], not e['path'].lower().startswith(('license', 'licence', 'copying')),
                                      e['path'].lower() != 'license', e['path']))
         if not any('/' not in entry['path'] and entry['path'].lower().startswith(('license', 'licence', 'copying'))
@@ -1314,6 +1292,68 @@ class GitObjects:
             if len(parts) >= 2 and parts[1] == 'commit' and SHA.fullmatch(parts[0]):
                 found[key] = parts[0]
         return found
+
+    def cached_pr_source(self, pr):
+        """Rebuild a tiny current inventory PR from already present objects only.
+
+        This deliberately never calls read(), ensure(), or fetch_blobs(): a
+        filtered cache can contain commits while still missing required blobs.
+        """
+        if not (self.root / 'HEAD').exists():
+            return None
+        from .github_native import cached_pr_eligible
+        if not cached_pr_eligible(pr):
+            return None
+        head = pr['headRefOid']
+        raw = next(self._contents([head], 'commit'))
+        header, separator, message = raw.partition(b'\n\n')
+        parents = [line[7:].decode('ascii') for line in header.splitlines() if line.startswith(b'parent ')]
+        encodings = [line[9:].lower() for line in header.splitlines() if line.startswith(b'encoding ')]
+        if (not separator or len(parents) != 1 or not SHA.fullmatch(parents[0])
+                or encodings not in ([], [b'utf-8'])):
+            return None
+        message = message.decode('utf-8')
+        parent = parents[0]
+        # Verify the parent object itself, independently of shallow rev walks.
+        next(self._contents([parent], 'commit'))
+        changes = self.git('diff', '--name-status', '-z', '--no-renames',
+                           '--ignore-submodules=none', parent, head).split(b'\0')
+        fields = [part.decode('utf-8') for part in changes if part]
+        if len(fields) != 2 * pr['changedFiles'] or any(code not in ('A', 'M') for code in fields[::2]):
+            return None  # Includes rename-as-delete/add, deletions and type changes.
+        paths = fields[1::2]
+        if len(set(paths)) != len(paths):
+            return None
+        entries = self.git('ls-tree', '-z', head, '--', *paths)
+        files = []
+        for entry in entries.split(b'\0'):
+            if not entry:
+                continue
+            meta, name = entry.split(b'\t', 1)
+            mode, kind, oid = meta.decode('ascii').split()
+            if kind != 'blob' or mode not in ('100644', '100755'):
+                return None
+            files.append(dict(path=name.decode('utf-8'), blob=oid, mode=mode))
+        if set(paths) != {entry['path'] for entry in files} or len(files) != len(paths):
+            return None
+        sizes = self.sizes(sorted({entry['blob'] for entry in files}))
+        gate = reference.checks()
+        if (sum(sizes[entry['blob']] for entry in files) > LOCAL_GIT_SHORT_BYTE_LIMIT
+                or any(sizes[entry['blob']] > PR_FILE_LIMIT or path_reason(entry['path'], pr=True)
+                       or (gate and reference.file_issue(gate, entry['path'])) for entry in files)):
+            return None
+        for entry in files:
+            entry.update(size=sizes[entry['blob']], status=dict(zip(paths, fields[::2]))[entry['path']])
+            entry['status'] = {'A': 'added', 'M': 'modified'}[entry['status']]
+        self.blobs(files)
+        patches = self.patches(head, parent)
+        if {patch['path'] for patch in patches} != set(paths):
+            return None
+        return dict(kind='pr', project=self.project, sha=head, number=pr['number'], title=pr['title'],
+                    body=pr['body'], author=(pr.get('author') or {}).get('login'), merged=True,
+                    merged_at=pr['mergedAt'], created_at=None, comments=[], reviews=[],
+                    review_comments=[], issues=[], files=files,
+                    commits=[dict(sha=head, parent=parent, message=message, patches=patches)])
 
     def prescreen_pr_batch(self, rows, *, byte_limit=LOCAL_GIT_SHORT_BYTE_LIMIT, fetch_depth=5,
                            housekeeping_only=False):

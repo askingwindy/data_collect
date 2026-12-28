@@ -206,7 +206,7 @@ def star_coverage(store, scope):
     fields = ('registered_repositories', 'attempted_repositories', 'collected_repositories',
               'internal_verified_repositories', 'registered_candidates', 'attempted_candidates',
               'collected_candidates', 'failed_candidates', 'pending_review_candidates', 'internal_verified',
-              'estimate_deferred_candidates', 'fetch_deferred_candidates')
+              'estimate_deferred_candidates', 'fetch_deferred_candidates', 'process_deferred_candidates')
     # Aggregate on the server: a large registry must not become millions of
     # Python dictionaries merely to produce twelve coverage rows.
     rows = store.query("""
@@ -226,7 +226,8 @@ def star_coverage(store, scope):
                SUM(COALESCE(a.pending_review_candidates,0)) AS pending_review_candidates,
                SUM(COALESCE(a.internal_verified,0)) AS internal_verified,
                SUM(COALESCE(a.estimate_deferred_candidates,0)) AS estimate_deferred_candidates,
-               SUM(COALESCE(a.fetch_deferred_candidates,0)) AS fetch_deferred_candidates
+               SUM(COALESCE(a.fetch_deferred_candidates,0)) AS fetch_deferred_candidates,
+               SUM(COALESCE(a.process_deferred_candidates,0)) AS process_deferred_candidates
         FROM (SELECT r.source_id, """ + STAR_SQL + """ AS stars
               FROM data_source_registry r WHERE r.channel='GitHub') r
         CROSS JOIN (SELECT 'repo' AS kind UNION ALL SELECT 'pr') l
@@ -237,6 +238,7 @@ def star_coverage(store, scope):
                    SUM(c.status='failed') AS failed_candidates,
                    SUM(c.status='cost_deferred' AND c.reason_code='repo_estimate_deferred') AS estimate_deferred_candidates,
                    SUM(c.status='cost_deferred' AND c.reason_code='repo_cost_deferred') AS fetch_deferred_candidates,
+                   SUM(c.status='cost_deferred' AND c.reason_code='repo_process_deferred') AS process_deferred_candidates,
                    SUM(c.status IN ('pending_review','needs_review')) AS pending_review_candidates,
                    SUM(c.status='selected' AND b.status='internal_verified' AND b.scope=%s) AS internal_verified
             FROM data_candidate c
@@ -274,6 +276,7 @@ def project_yield(store, kind, *, traffic_paths=None):
                    SUM(c.status='failed') AS failed,
                    SUM(c.status='cost_deferred' AND c.reason_code='repo_estimate_deferred') AS estimate_deferred,
                    SUM(c.status='cost_deferred' AND c.reason_code='repo_cost_deferred') AS fetch_deferred,
+                   SUM(c.status='cost_deferred' AND c.reason_code='repo_process_deferred') AS process_deferred,
                    SUM(c.status IN ('pending_review','needs_review')) AS pending_review,
                    SUM(c.status NOT IN ('queued','working','cost_deferred') AND (
                        (t.token_count IS NOT NULL AND t.token_count>=32000)
@@ -314,7 +317,7 @@ def project_yield(store, kind, *, traffic_paths=None):
             row['reason_counts'] = {}
             row['machine_reason_counts'] = {}
             row.update(_project_costs({}))
-            for key in ('registered', 'finished', 'failed', 'estimate_deferred', 'fetch_deferred', 'pending_review',
+            for key in ('registered', 'finished', 'failed', 'estimate_deferred', 'fetch_deferred', 'process_deferred', 'pending_review',
                         'reached_min', 'machine_passed', 'machine_selected', 'internal_verified'):
                 row[key] = int(row.get(key) or 0)
             for key in ('reached_min', 'internal_verified'):
@@ -342,7 +345,7 @@ def project_yield(store, kind, *, traffic_paths=None):
                 project = metering['sources'].get(source, '__unattributed__')
                 stars = metering['source_stars'].get(source)
                 row = dict(project=project, kind=traffic_kind, scope=scope, stars=stars, star_band=star_band(stars),
-                           **dict.fromkeys(('registered', 'finished', 'failed', 'estimate_deferred', 'fetch_deferred', 'pending_review',
+                           **dict.fromkeys(('registered', 'finished', 'failed', 'estimate_deferred', 'fetch_deferred', 'process_deferred', 'pending_review',
                                             'reached_min', 'machine_passed', 'machine_selected', 'internal_verified'), 0),
                            reached_min_pct=None, internal_verified_pct=None,
                            machine_selected_languages='{}', status_counts={}, reason_counts={}, machine_reason_counts={})

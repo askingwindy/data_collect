@@ -11,7 +11,7 @@ if not __package__:
 from datacollect.machine_review import History, run_batch
 from datacollect.store import Store, WORK
 from datacollect.text import CounterTokens
-from datacollect.worker import stop_on_signal
+from datacollect.worker import raise_schema_error, stop_on_signal
 
 
 from datacollect.repo_policy import grouped_command
@@ -60,6 +60,7 @@ def main():
                                        shards=args.shards, shard=args.shard or 0,
                                        finalize_only=args.finalize_only, after_text_id=after_text_id)
             except Exception as exc:
+                raise_schema_error(exc)
                 if not args.continuous:
                     raise
                 result = dict(error=type(exc).__name__)

@@ -63,12 +63,19 @@ class _MiningTokenUnavailable(Exception):
     pass
 
 
+class _GraphQLSlotBusy(Exception):
+    def __init__(self, wait):
+        super().__init__('GraphQL slot busy')
+        self.wait = float(wait)
+
+
 def _wait(seconds):
     time.sleep(seconds)
 
 
 def token_pool_active():
-    return bool((os.getenv('DATACOLLECT_GITHUB_TOKENS_FILE') or '').strip())
+    return (os.getenv('DATACOLLECT_MODE', 'dev') == 'prod'
+            or bool((os.getenv('DATACOLLECT_GITHUB_TOKENS_FILE') or '').strip()))
 
 
 def token_stats():
@@ -465,7 +472,7 @@ def github_wait(resource):
     return max(host_wait, _host_delay('api.github.com.' + resource))
 
 
-def _acquire_graphql_slot(url, tid):
+def _acquire_graphql_slot(url, tid, *, switch_if_busy=False):
     """Acquire per-token GraphQL pacing, inflight, and 60s CPU-budget slot without holding locks while sleeping."""
     host = urlsplit(url).hostname
     interval = _graphql_interval()
@@ -479,6 +486,8 @@ def _acquire_graphql_slot(url, tid):
             quota_wait = github_auth.mining_token_wait(tid, limits[0])
             if quota_wait > 0:
                 if quota_wait <= 0.25:
+                    if switch_if_busy:
+                        raise _GraphQLSlotBusy(quota_wait)
                     _wait(quota_wait)
                     continue
                 raise _MiningTokenUnavailable()
@@ -520,6 +529,8 @@ def _acquire_graphql_slot(url, tid):
                             raise _MiningTokenUnavailable()
                         github_auth.release_graphql_slot(tid, slot_id, record_sample=False)
                         owns_slot = False
+                        if switch_if_busy:
+                            raise _GraphQLSlotBusy(quota_wait)
                         _wait(quota_wait)
                         continue
                     reserved, quota_wait = github_auth.reserve_mining_quota(tid, limits[0], reservation_id=slot_id)
@@ -528,6 +539,8 @@ def _acquire_graphql_slot(url, tid):
                             raise _MiningTokenUnavailable()
                         github_auth.release_graphql_slot(tid, slot_id, record_sample=False)
                         owns_slot = False
+                        if switch_if_busy:
+                            raise _GraphQLSlotBusy(quota_wait)
                         _wait(quota_wait)
                         continue
                 return slot_id
@@ -539,6 +552,8 @@ def _acquire_graphql_slot(url, tid):
                 raise
         # Local pacing / CPU-budget self-throttling is bounded by the 60s window
         # and should wait rather than aborting as a server-side HostDeferred.
+        if switch_if_busy:
+            raise _GraphQLSlotBusy(wait)
         _wait(min(wait, 0.25 if limits is not None else MAX_WAIT))
 
 
@@ -629,6 +644,8 @@ class Opener:
             mining = is_graphql and _mining_limits() is not None
             pool_mode = is_api and (token_pool_active() or mining)
             tried = set()
+            busy = set()
+            busy_wait = None
             while True:
                 _check_mining_stop()
                 _thread.token_id = None
@@ -637,12 +654,18 @@ class Opener:
                 _thread.quota_reservation_id = None
                 if pool_mode:
                     selection = {'mining_floor': _mining_limits()[0]} if mining else {}
-                    tid, token, wait = github_auth.select_token(resource=req_resource, exclude=tried, **selection)
+                    tid, token, wait = github_auth.select_token(
+                        resource=req_resource, exclude=tried | busy, **selection)
                     if token is None:
+                        if busy:
+                            sleep_s = busy_wait if busy_wait is not None else 0.25
+                            _wait(min(max(0.05, sleep_s), 0.25 if mining else MAX_WAIT))
+                            busy.clear()
+                            busy_wait = None
+                            continue
                         raise HostDeferred(url, max(wait, 1))
                     _thread.token_id = tid
                     headers['Authorization'] = 'Bearer ' + token
-                    tried.add(tid)
                 elif is_api:
                     token = os.getenv('DATACOLLECT_GITHUB_TOKEN')
                     if token:
@@ -658,13 +681,21 @@ class Opener:
                 record_sample = False
                 if slot_tid:
                     try:
-                        slot_id = _acquire_graphql_slot(url, slot_tid)
+                        slot_id = _acquire_graphql_slot(
+                            url, slot_tid, switch_if_busy=pool_mode and github_auth.pool_size() > 1)
                         if mining:
                             _thread.quota_reservation_id = slot_id
+                    except _GraphQLSlotBusy as exc:
+                        busy.add(slot_tid)
+                        busy_wait = exc.wait if busy_wait is None else min(busy_wait, exc.wait)
+                        continue
                     except _MiningTokenUnavailable:
+                        tried.add(slot_tid)
                         continue
                 else:
                     _pace(url)
+                if pool_mode and _thread.token_id:
+                    tried.add(_thread.token_id)
                 try:
                     _check_mining_stop()
                     started_mono = time.monotonic()
@@ -704,6 +735,8 @@ class Opener:
                             )
                             if next_tid is not None:
                                 github_auth.record_usage(_thread.token_id, switches=1)
+                                busy.clear()
+                                busy_wait = None
                                 continue
                         raise error
                 finally:

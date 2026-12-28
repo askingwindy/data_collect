@@ -348,6 +348,11 @@ from pathlib import Path
 cnt = Path({str(counter_file)!r})
 for line in sys.stdin:
     args = json.loads(line)
+    if args == {{'identity': True}}:
+        sys.stdout.write(json.dumps({{'engine': 'scancode', 'python': sys.executable,
+                                     'cli_path': __file__}}) + '\\n')
+        sys.stdout.flush()
+        continue
     out = Path(args[args.index('--json-pp') + 1])
     n = int(cnt.read_text()) if cnt.exists() else 0
     cnt.write_text(str(n + 1))

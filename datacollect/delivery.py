@@ -16,8 +16,9 @@ from . import sampling, reference, repo_policy, repo_groups
 from .sample import FILE_CATEGORIES, decode, file_counts, sample, validate_sample
 from .source_filter import language_category
 from .pair_review import open_pair
-from .selection import binding, checked_source, rebuild, verify_proof
+from .selection import binding, checked_source, rebuild, verify_original_input, verify_proof
 from .cleaning import measure_cleaning_status
+from .text import utf8_digest
 
 
 def language_share_report(counts):
@@ -249,12 +250,32 @@ def qualified_rows(store, planned, *, verify_original=False):
     for row, source in qualified_sources(store, planned):
         if verify_original:
             # Existence and digest of retained original are checked for supplied rows.
-            from hashlib import sha256
-            original = store.objects.read(row['raw_location'])
-            if len(original) != row['expected_bytes'] or sha256(original).hexdigest() != source.boundary['raw_sha256']:
-                raise ValueError('Retained original differs from reviewed material')
+            verify_original_input(store, row, source.boundary)
         row['_file_counts'] = file_counts(source.note)
         yield row, formal_sample(row, source.text)
+
+
+def _write_sample_line(stream, row, obj):
+    """Keep normal validation and JSON order while bounding large Repo escapes."""
+    obj = validate_sample(obj, formal=True, check_privacy=False)
+    if row.get('kind') != 'repo' or len(obj['text']) <= 1024 * 1024:
+        stream.write(json.dumps(obj, ensure_ascii=False, separators=(',', ':')) + '\n')
+        return
+    stream.write('{')
+    for index, (field, value) in enumerate(obj.items()):
+        if index:
+            stream.write(',')
+        stream.write(json.dumps(field, ensure_ascii=False) + ':')
+        if field == 'text':
+            stream.write('"')
+            for start in range(0, len(value), 256 * 1024):
+                # JSON escaping is local to each Unicode code point; stripping
+                # only the slice's quotes preserves the exact original string.
+                stream.write(json.dumps(value[start:start + 256 * 1024], ensure_ascii=False)[1:-1])
+            stream.write('"')
+        else:
+            stream.write(json.dumps(value, ensure_ascii=False, separators=(',', ':')))
+    stream.write('}\n')
 
 
 def unassigned_failure(store, item_id, stage, error):
@@ -305,11 +326,14 @@ def _auto_mix_batch(store, name, limit, directory_key, rows_per_part, *, enforce
                 if not existing and (gate := reference.checks()) is not None:
                     issues = reference.reservation_issues(gate, obj)
                     if issues:
-                        store.event(row['item_id'], 'reference_reservation', 'skipped', json.dumps(
+                        blocked = any(issue.get('blocking', True) for issue in issues)
+                        store.event(row['item_id'], 'reference_reservation',
+                                    'skipped' if blocked else 'observed', json.dumps(
                             dict(batch=name, target='reference', text_sha256=obj['id'], issues=issues),
                             ensure_ascii=False, sort_keys=True))
-                        invalid.add(row['item_id'])
-                        continue
+                        if blocked:
+                            invalid.add(row['item_id'])
+                            continue
             except (ValueError, OSError) as exc:
                 if existing:
                     raise
@@ -567,7 +591,10 @@ _NEWS_SUSPECT = re.compile(r'(?i)\b(?:breaking\s+news|press\s+release|reuters|as
 class SameRepoPRMonitor:
     """Exact final-body disclosure. Temporary workspace only; no business state."""
     def __init__(self):
-        self.workspace = tempfile.TemporaryDirectory(prefix='datacollect-pr-overlap-')
+        from .store import runtime_work
+        staging = runtime_work() / 'delivery-staging'
+        staging.mkdir(parents=True, exist_ok=True)
+        self.workspace = tempfile.TemporaryDirectory(prefix='datacollect-pr-overlap-', dir=staging)
         self.directory = Path(self.workspace.name)
         self.groups = {}
         self.counts = Counter()
@@ -735,20 +762,30 @@ def monitor_summary(monitor, rows, store=None, batch_id=None, *, decisions=None,
     return summary
 
 
-def monitoring_markdown(stats, *, include_same_repo=True):
+def monitoring_markdown(stats, *, include_same_repo=True, customer=False):
     m = stats.get('monitoring') or {}
     if not m:
-        return '## 批次监测（文档二 §8，观察项）\n\n未生成监测数据。\n'
+        return ('## 批次质量监测（观察项）\n\n未生成监测数据。\n'
+                if customer else '## 批次监测（文档二 §8，观察项）\n\n未生成监测数据。\n')
     overlap = m.get('same_repo_pr_overlap') if include_same_repo else None
     disclosure = ''
     if overlap is not None:
-        disclosure = (
-            f'- 同仓异号 PR 正文重合：本批所有分片的 {overlap["pr_records"]} 条 PR、'
-            f'{overlap["repositories"]} 个仓；应比较 {overlap["expected_pairs"]} 对，'
-            f'已比较 {overlap["compared_pairs"]} 对；高重合 {overlap["high_overlap_pairs"]} 对，'
-            f'涉及 {overlap["involved_records"]} 条。采用区分大小写 Unicode 连续五词集合，'
-            '精确 Jaccard ≥88% 或短侧包含率 ≥70%；同仓异号豁免自动去重，不因本观察项判退。'
-            '本项与全等重复率及其 2% 上限分列。跨批范围本节未测，须用独立成品工具复核。\n')
+        if customer:
+            disclosure = (
+                f'- 同仓异号 PR 正文重合：本批共 {overlap["pr_records"]} 条 PR、'
+                f'{overlap["repositories"]} 个仓库；应比较 {overlap["expected_pairs"]} 对，'
+                f'已比较 {overlap["compared_pairs"]} 对；高重合 {overlap["high_overlap_pairs"]} 对，'
+                f'涉及 {overlap["involved_records"]} 条。采用区分大小写 Unicode 连续五词集合，'
+                '精确 Jaccard ≥88% 或短侧包含率 ≥70%；同仓异号 PR 独立保留并另列统计，'
+                '与全局精确重复率分列。\n')
+        else:
+            disclosure = (
+                f'- 同仓异号 PR 正文重合：本批所有分片的 {overlap["pr_records"]} 条 PR、'
+                f'{overlap["repositories"]} 个仓；应比较 {overlap["expected_pairs"]} 对，'
+                f'已比较 {overlap["compared_pairs"]} 对；高重合 {overlap["high_overlap_pairs"]} 对，'
+                f'涉及 {overlap["involved_records"]} 条。采用区分大小写 Unicode 连续五词集合，'
+                '精确 Jaccard ≥88% 或短侧包含率 ≥70%；同仓异号豁免自动去重，不因本观察项判退。'
+                '本项与全等重复率及其 2% 上限分列。跨批范围本节未测，须用独立成品工具复核。\n')
         for group in overlap['repositories_detail']:
             if group['expected_pairs']:
                 disclosure += (f'  - `{group["project"]}`：{group["records"]} 条，'
@@ -764,6 +801,31 @@ def monitoring_markdown(stats, *, include_same_repo=True):
         if overlap['undisplayed_high_overlap_pairs']:
             disclosure += (f'  - 定位明细最多展示 {overlap["pair_example_limit"]} 对；'
                            f'另 {overlap["undisplayed_high_overlap_pairs"]} 对已计入以上全量统计。\n')
+    if customer:
+        decisions = m.get('pair_decisions') or {}
+        decision_text = ('，'.join(f'{k} {v} 对' for k, v in sorted(decisions.items()))
+                         if decisions else '无近重淘汰')
+        ext_raw = str(m.get('external_public_corpus_overlap') or '')
+        ext_text = ('未提供外部对照语料库，本批在自有语料集内完成全量核查'
+                    if (not ext_raw or ext_raw.startswith('not_measured')) else ext_raw)
+        prompt_raw = str(m.get('finished_prompt_dataset_ingest') or '')
+        prompt_text = ('0（本批不含已发布的成品提示词数据集）'
+                       if (not prompt_raw or prompt_raw.startswith('none')) else prompt_raw)
+        return (
+            '## 批次质量监测（观察项）\n\n'
+            f'- 统计范围：本批全量最终正文自动核查；总字符 {m.get("total_text_chars", 0)}。\n'
+            f'- 疑似生成物/压缩库/发行包残留字符：{m.get("generated_suspect_chars", 0)} / '
+            f'{m.get("total_text_chars", 0)} = {m.get("generated_suspect_ratio", 0):.4%}'
+            f'（参考观察线 2%：{"超过" if m.get("generated_suspect_ratio_exceeds_2pct") else "未超过"}）。\n'
+            f'- 疑似无关新闻/流水日志：按条数 {m.get("news_log_suspect_records", 0)} / {stats.get("rows", 0)} = '
+            f'{m.get("news_log_suspect_ratio_records", 0):.4%}；'
+            f'按字符 {m.get("news_log_suspect_chars", 0)} / {m.get("total_text_chars", 0)} = '
+            f'{m.get("news_log_suspect_ratio_chars", 0):.4%}。\n'
+            f'- 外部公共语料重合：{ext_text}。\n'
+            f'- 成品提示词集：{prompt_text}。\n'
+            f'- 重复与近重摘要：全文精确重复率 {stats.get("exact_duplicate_rate", 0):.4%}；'
+            f'跨仓近重核查：{decision_text}。\n'
+            + disclosure)
     return (
         '## 批次监测（文档二 §8，观察项，不作硬判退）\n\n'
         f'- 范围：全批回读的最终正文机器观察，非人工抽检；总字符 {m.get("total_text_chars", 0)}。\n'
@@ -870,18 +932,24 @@ def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=Non
                     text = obj['text']
                     if is_fast:
                         actual = int(row['token_count'])
-                        if (sha256(text.encode('utf-8')).hexdigest() != obj['id']
+                        if (utf8_digest(text)[0].hex() != obj['id']
                                 or obj['meta']['token_count'] != actual or actual < 32000):
                             raise ValueError('Final exported digest or token count differs or is short')
                     else:
                         actual = counter.count(text)
                         if actual < 32000 or actual != row['token_count']:
                             raise ValueError('Final exported token count differs or is short')
-                    if copy is not None and not is_fast:
-                        rebuild(store, row, text=text)
+                    if copy is not None:
+                        if not is_fast:
+                            rebuild(store, row, text=text)
                         gate = reference.checks()
                         if gate and (issue := reference.post_issue(gate, obj, min_tok=32000)):
                             raise ValueError('Reference quality: ' + issue)
+                        if gate:
+                            blocking = [f for f in reference.reservation_issues(gate, obj)
+                                        if f.get('blocking', True)]
+                            if blocking:
+                                raise ValueError('Reference content: ' + json.dumps(blocking, ensure_ascii=False))
                     stats['file_counts'][row['kind']].update(row['_file_counts'])
                     audit.bind(obj, row['item_id'])
                     if extra is not None:
@@ -1186,9 +1254,8 @@ def export_delivery(store, name, ids, directory, rows_per_part, counter, after_p
                 store.work.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(dir=store.work, mode='w', encoding='utf-8', newline='\n') as stream:
                     planned = mappings(store, batch['batch_id'], part_no)
-                    for _, obj in qualified_rows(store, planned):
-                        stream.write(json.dumps(validate_sample(obj, formal=True, check_privacy=False),
-                                                ensure_ascii=False, separators=(',', ':')) + '\n')
+                    for row, obj in qualified_rows(store, planned):
+                        _write_sample_line(stream, row, obj)
                     stream.flush()
                     os.fsync(stream.fileno())
                     store.objects.publish_file(key, Path(stream.name))

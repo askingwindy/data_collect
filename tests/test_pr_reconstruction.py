@@ -86,8 +86,8 @@ class PrReconstructionTests(unittest.TestCase):
 
     def test_slim_query_requests_bounded_flat_platform_evidence(self):
         query = gh._pull_fields({}, slim=True)
-        self.assertIn('commits(first:32){' + gh.PAGE + ' nodes{commit{oid message}}}', query)
-        self.assertIn('files(first:32){' + gh.PAGE + ' nodes{path changeType}}', query)
+        self.assertIn('commits(first:100){' + gh.PAGE + ' nodes{commit{oid message}}}', query)
+        self.assertIn('files(first:100){' + gh.PAGE + ' nodes{path changeType}}', query)
 
     def platform_pr(self):
         def page(*nodes, total=None, cursor=None):
@@ -151,20 +151,17 @@ class PrReconstructionTests(unittest.TestCase):
         self.assertEqual(actual_files, files)
         self.assertEqual(git.reconstruct_pr.call_args.kwargs['first_commit'], commits[0]['oid'])
 
-    def test_slim_thread_first_page_caps_unknown_known_and_expanded_counts(self):
+    def test_slim_thread_first_page_expands_known_counts_within_budget(self):
         import json
         for count in (None, 0, 1, 4, 6, 8, 10, 108):
             hints = {} if count is None else dict(reviewThreads=count, commits=1, closingIssuesReferences=0)
             row = dict(boundary_note=json.dumps(dict(pull_counts=hints)))
-            # Both unknown counts (full planner defaults to eight) and spare
-            # budget expansions must keep the slim detail query at six.
-            sizes = gh.first_pages([row])[0]
+            sizes = gh.first_pages([row], slim=True)[0]
             query = gh._pull_fields(sizes, slim=True)
-            expected = 6 if count is None else max(1, min(count, 6))
+            expected = 6 if count is None else max(1, (count - 1) % 100 + 1 if count else 0)
             self.assertIn(f'reviewThreads(first:{expected})', query)
-            self.assertNotIn('reviewThreads(first:8)', query)
+            self.assertLessEqual(gh.slim_detail_connections([row]), gh.SLIM_CONNECTION_BUDGET)
         self.assertIn('reviewThreads(first:8)', gh._pull_fields(gh.FIRST, slim=False))
-        self.assertIn('reviewThreads(first:6)', gh._pull_fields(dict(reviewThreads=108), slim=True))
 
     def test_slim_six_thread_page_keeps_all_later_threads_and_comments(self):
         def page(nodes, total=None, cursor=None):

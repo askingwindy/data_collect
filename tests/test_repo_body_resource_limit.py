@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from datacollect import pr_checks, repo_checks
 from datacollect import assembly, pipeline
-from datacollect.resources import repo_body_byte_limit
+from datacollect.resources import DEFAULT_REPO_BODY_MAX_BYTES, repo_body_byte_limit
 from datacollect.repo_stream import stage_source
 from datacollect.store import Store
 from datacollect.github_native import candidate
@@ -23,8 +23,9 @@ class RepoBodyResourceLimitTests(unittest.TestCase):
         self.enterContext(patch('datacollect.reference.checks', return_value=None))
 
     def test_configurable_worker_budget_has_exact_boundary_and_can_be_disabled(self):
-        self.assertEqual(repo_body_byte_limit(), 32 * 1024 * 1024)
-        for limit in (32 * 1024 * 1024, 64 * 1024 * 1024):
+        self.assertEqual(DEFAULT_REPO_BODY_MAX_BYTES, 1024 * 1024 * 1024)
+        self.assertEqual(repo_body_byte_limit(), DEFAULT_REPO_BODY_MAX_BYTES)
+        for limit in (32 * 1024 * 1024, 64 * 1024 * 1024, DEFAULT_REPO_BODY_MAX_BYTES):
             with patch.dict(os.environ, DATACOLLECT_REPO_BODY_MAX_BYTES=str(limit)):
                 self.assertIsNone(repo_checks.limit_reason(limit, 10**12))
                 self.assertIn('Repo body resource limit', repo_checks.limit_reason(limit + 1))

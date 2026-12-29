@@ -6,10 +6,13 @@ class ResourceLimitError(ValueError):
     pass
 
 
+DEFAULT_REPO_BODY_MAX_BYTES = 1024 * 1024 * 1024
+
+
 def repo_body_byte_limit():
     """Worker budget for the complete cleaned, assembled and anonymized Repo body."""
     name = 'DATACOLLECT_REPO_BODY_MAX_BYTES'
-    value = os.getenv(name, str(32 * 1024 * 1024)).strip()
+    value = os.getenv(name, str(DEFAULT_REPO_BODY_MAX_BYTES)).strip()
     if not value.isdecimal():
         raise ValueError(f'{name} must be a nonnegative integer (0 disables)')
     return int(value)

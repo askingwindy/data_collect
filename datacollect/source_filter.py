@@ -217,6 +217,14 @@ _PERSON_ROLE = re.compile(r'(?i)\s*(?:(?:approved|reviewed|commented|reported|re
 _TOOL_PRAGMAS = frozenset(
     'prettier noprettier format noformat nofmt jest-environment vitest-environment '
     'ts-expect-error ts-ignore ts-nocheck jsx jsxfrag jsxruntime'.split())
+_ASM_RELOC_MODIFIERS = frozenset({
+    'TLVPPAGE', 'TLVPPAGEOFF', 'PAGE', 'PAGEOFF', 'GOTPAGE', 'GOTPAGEOFF',
+    'GOT', 'PLT', 'GOTPCREL', 'TPOFF', 'DTPREL', 'LO12', 'HI21',
+    'ABS_G0', 'ABS_G1', 'ABS_G2', 'ABS_G3', 'GOT_LO12', 'TLSGD', 'TLSDESC', 'TLSLD',
+})
+_MD_FENCE_LANGS = frozenset({'md', 'markdown', 'mdx'})
+_WGSL_STAGE_ATTRS = frozenset({'vertex', 'fragment', 'compute'})
+_NPM_KNOWN_SCOPES = frozenset({'types', 'jsr'})
 _TOOL_PRAGMA_NAMES = '|'.join(re.escape(tag) for tag in sorted(_TOOL_PRAGMAS))
 _TOOL_PRAGMA_LINE = re.compile(r'[ \t]*@(' + _TOOL_PRAGMA_NAMES + r')[ \t]*', re.I)
 _PRAGMA_DESCRIPTION = re.compile(
@@ -861,8 +869,10 @@ def _technical_comment_tag(line, handle, participants, *, comment=False, languag
         return bool(re.fullmatch(r'[ \t]*(?:\*/)?[ \t]*', after))
     if name == 'api':
         return bool(re.fullmatch(r'[ \t]+(?:public|private|protected)[ \t]*(?:\*/)?[ \t]*', after))
-    if name in {'file', 'fileoverview', 'description', 'summary', 'default', 'defaultvalue'}:
+    if name in {'file', 'fileoverview', 'description', 'summary', 'default', 'defaultvalue', 'category', 'module'}:
         return bool(re.match(r'[ \t]+\S|[ \t]*(?:\*/)?$', after))
+    if name in _WGSL_STAGE_ATTRS:
+        return bool(re.fullmatch(r'[ \t]*(?:@workgroup_size\([^@\n]*\))?[ \t]*(?:\*/)?[ \t]*', after))
     if name in {'extends', 'augments', 'alias', 'name', 'memberof', 'namespace', 'function', 'method', 'class', 'constructor'}:
         return bool(re.fullmatch(r'[ \t]+(?:\{[^@{}\n]+\}|[A-Za-z_$][\w.$:#<>-]*)[ \t]*(?:\*/)?[ \t]*', after))
     if before.lstrip().startswith('--') and name in {'class', 'field', 'type', 'param', 'return', 'returns', 'alias', 'generic', 'overload', 'vararg', 'see', 'diagnostic', 'module'}:
@@ -1400,7 +1410,7 @@ class Mentions:
                     return True
             return False
 
-        def plain(m):
+        def plain(m, *, full_before=None, full_line=None):
             # Keep only the compiler directive itself, scanning its explanation.
             if m[1].startswith('ts-') and (directive := _TS_DIRECTIVE.match(m.string)) and directive.end() == m.end():
                 return m[0]
@@ -1408,11 +1418,32 @@ class Mentions:
                 return m[0]
             name = m[1].lower()
             before, after = m.string[:m.start()], m.string[m.end():]
+            reloc_before = full_before if full_before is not None else before
+            reloc_line = full_line if full_line is not None else m.string
             if name in _TOOL_PRAGMAS and name not in known_participants and not _ADDRESS.search(before):
                 if any(part.start() <= m.start() and m.end() <= part.end()
                        for part in _PRAGMA_DESCRIPTION.finditer(m.string)):
                     return m[0]
             if (m[1] in self.xml_tokens and name not in self.participants and after.startswith('@')):
+                return m[0]
+            if (m[1] in _ASM_RELOC_MODIFIERS and name not in known_participants
+                    and (comment or re.match(r'[ \t]*(?://|;|#|/\*|\*)', reloc_line))
+                    and reloc_before and reloc_before[-1] in '>abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.'
+                    and not _ADDRESS.search(reloc_before)):
+                return m[0]
+            if (name in {'verbatim', 'endverbatim'} and name not in known_participants
+                    and not _ADDRESS.search(before)
+                    and re.fullmatch(r'[ \t]*(?:///?|/\*\*?|\*|#)?[ \t]*', before)
+                    and re.fullmatch(r'[ \t]*(?:\*/)?[ \t]*', after)):
+                return m[0]
+            if (name in _WGSL_STAGE_ATTRS and name not in known_participants
+                    and not _ADDRESS.search(before)
+                    and re.fullmatch(r'[ \t]*(?:///?|/\*\*?|\*)?[ \t]*', before)
+                    and re.fullmatch(r'[ \t]*(?:@workgroup_size\([^@\n]*\))?[ \t]*(?:\*/)?[ \t]*', after)):
+                return m[0]
+            if (name in _NPM_KNOWN_SCOPES and name not in known_participants
+                    and not _ADDRESS.search(before) and not _PERSON_ROLE.match(after)
+                    and re.match(r'(?i)[ \t]+(?:scope|pkg|package|packages)\b', after)):
                 return m[0]
             if (name in self.package_scopes and name not in self.participants
                     and re.search(r'(?i)\b(?:import|require|scope)\s*$', before)
@@ -1496,9 +1527,15 @@ class Mentions:
                 return segment
             chunks, pos = [], 0
             for tag in _INLINE.finditer(segment):
-                chunks.extend((_HANDLE.sub(plain, segment[pos:tag.start()]), tag[0]))
+                piece = segment[pos:tag.start()]
+                prefix = segment[:pos]
+                chunks.extend((_HANDLE.sub(lambda m, p=prefix: plain(m, full_before=p + m.string[:m.start()], full_line=line), piece), tag[0]))
                 pos = tag.end()
-            return ''.join(chunks) + _HANDLE.sub(plain, segment[pos:])
+            tail_prefix = segment[:pos]
+            return ''.join(chunks) + _HANDLE.sub(
+                lambda m, p=tail_prefix: plain(m, full_before=p + m.string[:m.start()], full_line=line),
+                segment[pos:],
+            )
 
         chunks, pos = [], 0
         if language == 'reStructuredText' and 'github.com/' in line.lower():
@@ -1527,6 +1564,14 @@ class Mentions:
                       and re.fullmatch(_CSS_AT_NAMES, handle[1])
                       and re.search(r'(?i)(?:\bat-rules?\s*\(\s*(?:like|such as|including)\s+$|\(\s*(?:like|such as|including)(?:\s+in)?\s+$|\b(?:adds?|supports?)\s+$)',
                                     line[:part.start()])):
+                    pass
+                elif (handle[1].lower() in _NPM_KNOWN_SCOPES
+                      and handle[1].lower() not in self.participants
+                      and handle[1].lower() != self.owner
+                      and not _ADDRESS.search(line[:part.start()])
+                      and not _PERSON_ROLE.match(line[part.end():])
+                      and re.match(r'(?i)[ \t]+(?:scope|pkg|package|packages)\b', line[part.end():])):
+                    # Explicit npm/JSR scope literal (e.g. `` `@jsr` scope ``, `` `@types` pkg ``).
                     pass
                 elif (handle[1].lower() not in self.participants
                       and handle[1].lower() != self.owner
@@ -1650,12 +1695,32 @@ class Mentions:
             pos = end
         return ''.join(chunks) + addresses(body[pos:])
 
-    def _line(self, line, block, participants=None, language=None, directives=None, comment_gutter=False):
+    def _mask_md_fence_profile(self, line):
+        if 'github.com/' not in line.lower() or '<' not in line:
+            return line
+
+        def profile(m):
+            label, login = m[1] or m[4] or m[5] or '', m[2] or m[3] or m[6] or m[7]
+            if _ORGANIZATION.search(m.string[:m.start()]):
+                return m[0]
+            if label.startswith('@') and label[1:].lower() != login.lower():
+                self.review_required = True
+                self.unresolved_identity_reviews.add('profile_label_target_mismatch')
+            if _ANON_LOGIN.fullmatch(login):
+                return m[0]
+            return ('@' if label.startswith('@') else '') + self.author(login)
+
+        return _LINK.sub(profile, line)
+
+    def _line(self, line, block, participants=None, language=None, directives=None, comment_gutter=False,
+              fence_lang=''):
         probe = _COMMENT_GUTTER.sub('', line, count=1) if comment_gutter else line
         if block:
             if block.startswith(('`', '~')):
                 target = probe.strip() if (comment_gutter and block.startswith('`')) else line.strip()
                 closed = target.startswith(block) and not target.strip(block[0])
+                if not closed and not comment_gutter and fence_lang in _MD_FENCE_LANGS:
+                    line = self._mask_md_fence_profile(line)
             else:
                 end = line.lower().find(block)
                 closed = end >= 0
@@ -1790,7 +1855,7 @@ class Mentions:
                     continue
                 definition = re.match(r'^([ \t]+)(?:(?:async +)?def +\w+\s*\(|class +\w+\s*[:(])', line)
                 indent = definition[1] if definition else None
-        roster = False
+        roster, fence_lang = False, ''
         for i, line in enumerate(lines):
             if not block and i in syntax_lines:
                 continue
@@ -1800,11 +1865,15 @@ class Mentions:
                 line = self._roster_line(line)
             previous_block = block
             lines[i], block = self._line(
-                line, block, participants, language, directives, comment_gutter=_comment_gutter
+                line, block, participants, language, directives,
+                comment_gutter=_comment_gutter, fence_lang=fence_lang,
             )
             if block and not previous_block:
                 block_start = i + 1
+                parts = line[len(block):].strip().split(None, 1) if block.startswith(('`', '~')) else []
+                fence_lang = parts[0].strip('`~').lower() if parts else ''
             elif not block:
+                fence_lang = ''
                 if _comment_gutter and previous_block.startswith(('`', '~')) and block_start < i:
                     body = '\n'.join(lines[block_start:i])
                     lines[block_start:i] = self._fenced_comment(body).split('\n')

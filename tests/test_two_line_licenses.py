@@ -189,3 +189,44 @@ class TwoLineLicenseTests(unittest.TestCase):
             fee_res = rules._license_findings('lib/a/README.md', rust_md + '\nAdditional fees apply.\n',
                                               'Apache-2.0 OR MIT', prose=True)
             self.assertTrue(fee_res['conflict'], fee_res)
+
+    def test_all_rights_reserved_anywhere_and_prose_semicolon_license(self):
+        multi_bsd = (
+            b'BSD 3-Clause License\n\n'
+            b'Copyright (c) 2008-2011, Example Management, LLC.\n'
+            b'All rights reserved.\n\n'
+            b'Copyright (c) 2011-2026, Open source contributors.\n\n'
+        ) + BSD[BSD.index(b'Redistribution and use in source'):]
+        for rules in (repo_checks, pr_checks):
+            self.assertEqual(rules._family(multi_bsd), 'BSD-3-Clause')
+            # Must still reject if no copyright remains after stripping All rights reserved
+            no_holder = (
+                b'BSD 3-Clause License\n\nAll rights reserved.\n\n'
+                + BSD[BSD.index(b'Redistribution and use in source'):]
+            )
+            self.assertIsNone(rules._family(no_holder))
+            # Must still reject restricted prefix
+            restricted = multi_bsd.replace(
+                b'All rights reserved.\n',
+                b'All rights reserved.\nFor non-commercial use only.\n',
+            )
+            self.assertIsNone(rules._family(restricted))
+
+            # Prose semicolon license declaration
+            ok_prose = (
+                "Django and many Django-compatible apps are distributed under the BSD license; "
+                "however, you're free to pick your own license."
+            )
+            ok = rules._license_findings('docs/intro/reusable-apps.txt', ok_prose, 'BSD-3-Clause', prose=True)
+            self.assertFalse(ok['conflict'], ok)
+            self.assertFalse(ok['prohibited'], ok)
+
+            # Negative: prohibited/conflicting clause after semicolon must still block
+            for bad_tail in (
+                'distributed under the BSD license; some parts are GPL-3.0.',
+                'distributed under the BSD license; however, AGPL-3.0 applies.',
+                'distributed under the BSD license; commercial use requires a CC-BY-NC-4.0 license.',
+                'distributed under the BSD license; additional fees apply.',
+            ):
+                res = rules._license_findings('docs/intro/reusable-apps.txt', bad_tail, 'BSD-3-Clause', prose=True)
+                self.assertTrue(res['conflict'], (bad_tail, res))

@@ -2561,8 +2561,7 @@ def _family(rights, *, allow_copyrightless_mit=False):
             declared = lines.pop(0)
         elif lines and re.fullmatch(title, lines[-1]):
             declared = lines.pop()
-        if lines and re.fullmatch(r'(?:all|some) rights reserved\.?', lines[-1]):
-            lines.pop()
+        lines = [ln for ln in lines if not re.fullmatch(r'(?:all|some) rights reserved\.?', ln)]
         if lines:
             lines = [re.sub(r' \(mit license\)$', '', ln) if ln.startswith('copyright') else ln for ln in lines]
             lines = [ln for ln in lines if not _BENIGN_HEADER_PREAMBLE.fullmatch(ln)]
@@ -3030,6 +3029,31 @@ def _license_findings(path, text, family, *, prose=False, root_license=None, roo
                 )
                 if url_suffix and allowed_spdx_options([canonical_spdx(url_suffix[1])]):
                     label = url_suffix[1]
+            if prose and families and ';' in label:
+                head, tail = label.split(';', 1)
+                head_clean, tail_clean = head.strip(), tail.strip()
+                head_is_bsd = bool(re.fullmatch(r'(?i)bsd licen[cs]e', head_clean)
+                                   and (set(families) & {'BSD-2-Clause', 'BSD-3-Clause'}))
+                head_spdx = ('BSD-3-Clause' if re.fullmatch(r'(?i)new bsd licen[cs]e', head_clean)
+                             else canonical_spdx(head_clean))
+                head_choice = (dict(status='allow', selected=sorted(set(families) & {'BSD-2-Clause', 'BSD-3-Clause'}))
+                               if head_is_bsd else evaluate_spdx(head_spdx, repo_families=families))
+                tail_risk = re.search(
+                    r'(?i)\b(?:gpl|lgpl|agpl|mpl|epl|cddl|cc-by|non-?commercial|proprietary|copyleft|sspl|bsl|'
+                    r'apache|mit|isc|exception|additional)\b',
+                    tail_clean,
+                )
+                if (head_clean and not tail_risk
+                        and not PROHIBITED_LICENSE_NAME.search(tail_clean)
+                        and not _RESTRICTION.search(tail_clean)
+                        and not _training_clause(tail_clean)
+                        and not _EXTRA_LICENSE_TERMS.search(tail_clean)
+                        and not _NO_LICENSE.search(tail_clean)
+                        and head_choice['status'] == 'allow'
+                        and set(head_choice['selected']) <= set(families)):
+                    if head_is_bsd:
+                        continue
+                    label = head_clean
             if re.fullmatch(r'(?i)new bsd licen[cs]e', label):
                 label = 'BSD-3-Clause'
             if label or not is_ordinary_colon:
@@ -3123,6 +3147,8 @@ def _has_source_byline(body):
             continue
         if re.search(r'(?i)\blike[ \t]+@(?:name|username|handle)$', body[max(0, end - 20):end]):
             continue
+        if re.search(r'(?i)\b(?:decorated|annotated)[ \t]+by[ \t]+@[A-Za-z_]\w*$', body[max(0, end - 60):end]):
+            continue
         return True
     return False
 _BARE_AT_PROSE_WORDS = frozenset("""
@@ -3130,7 +3156,7 @@ found available hosted located contacted documented records published running se
 deployed listed stored defined maintained built created seen read view shown described
 explained detailed reported discussed tracked filed submitted released downloaded
 installed fetched mirrored archived licensed educator instructor developer engineer
-researcher professor student speaker working works live online here more info docs
+researcher professor student speaker working works live online here loads more info docs
 documentation guide spec source code repo repository website homepage page pages
 portal blog forum wiki issues bugs help support security license licenses terms policy
 copyright packages registry mirror mirrors server endpoint api sdk cli app tool project
@@ -3472,6 +3498,8 @@ def _text_contact(text, project, *, owner_type=None):
             continue
         bare_at = _BARE_AT_CONTACT_RE.fullmatch(hit[0])
         if bare_at and not re.search(r'(?i)\b(?:contact|e-?mail|mail)\s*[:：]', prefix):
+            if re.match(r'\.[A-Za-z0-9_]', text[hit.end():hit.end() + 2]):
+                continue
             word, host = bare_at[1].lower(), bare_at[2].lower()
             # Inline reST labels can wrap before the explicit target.
             # Verify the link and its host, not just the word before "at".
@@ -3757,7 +3785,7 @@ def _residual_mentions(text, note, project, documents, data=None):
                 and re.match(r'\s*(?:query|mutation|subscription)\s+\w+\s*[({]',
                              text[match.end():match.end() + 256])):
             continue
-        if mentions.document(line) != line or mentions.review_required:
+        if mentions.document(line, _comment_gutter=True) != line or mentions.review_required:
             return True
     # Only the gaps are unstructured prose. Scan each typed region below
     # with its own syntax, rejecting overlapping or invalid boundaries.

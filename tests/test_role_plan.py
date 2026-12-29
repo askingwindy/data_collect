@@ -43,7 +43,7 @@ class RolePlanTests(unittest.TestCase):
         self.assertEqual(plan.env['DATACOLLECT_PR_OVERLAP'], '0')
         self.assertEqual(plan.env['DATACOLLECT_PR_BIDIRECTIONAL'], '1')
         self.assertEqual(plan.env['DATACOLLECT_PR_PREFETCH_THRESHOLD'], '300')
-        self.assertEqual(plan.env['DATACOLLECT_REPO_BODY_MAX_BYTES'], '33554432')
+        self.assertEqual(plan.env['DATACOLLECT_REPO_BODY_MAX_BYTES'], '1073741824')
         self.assertEqual(plan.env['DATACOLLECT_LOCAL_GIT_PRESCREEN'], '0')
         self.assertEqual(plan.env['TOKENIZERS_PARALLELISM'], 'false')
         for _, command in plan.jobs[1:]:

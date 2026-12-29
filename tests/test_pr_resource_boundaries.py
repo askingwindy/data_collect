@@ -138,7 +138,7 @@ class RenderedFileBoundaryTests(unittest.TestCase):
     def test_processing_and_repo_body_budgets_are_unchanged(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(resources.byte_budget(), 64 * 1024 * 1024)
-            self.assertEqual(resources.repo_body_byte_limit(), 32 * 1024 * 1024)
+            self.assertEqual(resources.repo_body_byte_limit(), 1024 * 1024 * 1024)
             resources.check_bytes(64 * 1024 * 1024)
             with self.assertRaises(resources.ResourceLimitError):
                 resources.check_bytes(64 * 1024 * 1024 + 1)

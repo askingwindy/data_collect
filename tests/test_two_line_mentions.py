@@ -182,3 +182,87 @@ class TwoLineMentions(unittest.TestCase):
             self.assertTrue(checks._has_source_byline('Thanks, @MattMueller'))
             self.assertTrue(checks._has_source_byline('authors="Login Viktor @batazor"'))
             self.assertTrue(checks._has_source_byline('author:@me thanks @alice'))
+
+    def test_decorator_byline_asm_reloc_jsdoc_wgsl_verbatim_and_scopes(self):
+        # Decorated/annotated by @ident in _has_source_byline (both lines)
+        for checks in (repo_checks, pr_checks):
+            self.assertFalse(checks._has_source_byline(
+                '"copyright": "Copyright (c) 2022, John Doe -- decorated by @wraps."'))
+            self.assertFalse(checks._has_source_byline(
+                'description = "Handler annotated by @lru_cache"'))
+            self.assertTrue(checks._has_source_byline('"copyright": "Copyright (c) 2022, written by @realuser"'))
+            self.assertTrue(checks._has_source_byline('written by @realuser'))
+            self.assertTrue(checks._has_source_byline('Maintainer: @realuser'))
+            self.assertTrue(checks._has_source_byline('Thanks, @realuser'))
+
+        # Comment pragma via _COMMENT_ACCOUNT in _residual_mentions (both lines)
+        for checks in (repo_checks, pr_checks):
+            for pragma in ('# @noformat', '# @noprettier', '# @prettier'):
+                self.assertFalse(checks._residual_mentions(pragma, {}, 'org/repo', []), pragma)
+            self.assertTrue(checks._residual_mentions('# @realuser', {}, 'org/repo', []))
+
+        # Assembly relocation modifiers in comments vs bare handles
+        for line in (
+            '                // adrp x0, <label>@TLVPPAGE',
+            '                // ldr x0, [x0, <label>@TLVPPAGEOFF]',
+            '    // add x1, x1, sym@LO12',
+        ):
+            m = Mentions('org/repo')
+            self.assertEqual(m.code(line, 'Rust', path='emit.rs'), line)
+            self.assertFalse(m.review_required, line)
+        for bad in (
+            '                // @TLVPPAGE',
+            '                // contact @REALUSER',
+            '                // adrp x0, <label>@REALUSER',
+        ):
+            m = Mentions('org/repo')
+            res = m.code(bad, 'Rust', path='emit.rs')
+            self.assertTrue(res != bad or m.review_required, bad)
+
+        # JSDoc/TSDoc @category, @module; WGSL @vertex/@fragment/@compute; @verbatim/@endverbatim
+        for line in (
+            '/**\n * @category Platform\n */',
+            '/**\n * @module mod\n */',
+            '/**\n *     @vertex\n */',
+            '/**\n *     @fragment\n */',
+            '@compute @workgroup_size(64)',
+        ):
+            m = Mentions('org/repo')
+            lang = 'TypeScript' if line.startswith('/**') else 'WGSL'
+            self.assertEqual(m.code(line, lang, path='a.d.ts' if lang == 'TypeScript' else 'a.wgsl'), line)
+            self.assertFalse(m.review_required, line)
+        for bad_tag in ('/**\n * @author @realuser\n */', '/**\n * @maintainer @realuser\n */', '/**\n * @reviewer @realuser\n */'):
+            m = Mentions('org/repo')
+            self.assertNotEqual(m.code(bad_tag, 'TypeScript', path='a.d.ts'), bad_tag)
+        for directive in ('   @verbatim', '   @endverbatim'):
+            m = Mentions('org/repo')
+            self.assertEqual(m.document(directive, language='reStructuredText'), directive)
+            self.assertFalse(m.review_required, directive)
+
+        # npm/JSR scopes (`@jsr` scope, `@types` pkg) vs participant/contact
+        for line in (
+            '- feat(npm): use JSR for `@jsr` scope (#31925)',
+            '- fix(check): attempt to resolve types from pkg before `@types` pkg (#24152)',
+            '- fix(npm): properly handle getting `@types` package for scoped packages',
+        ):
+            m = Mentions('org/repo')
+            self.assertEqual(m.document(line, language='Markdown'), line)
+            self.assertFalse(m.review_required, line)
+        m_bad_scope = Mentions('org/repo')
+        self.assertNotEqual(m_bad_scope.document('Contact `@types` pkg for review', language='Markdown'),
+                            'Contact `@types` pkg for review')
+
+    def test_markdown_fenced_html_profile_link_is_anonymized(self):
+        avatar_line = (
+            '| [<img src="https://avatars1.githubusercontent.com/u/12345?v=4" width="100px;"/>'
+            '<br /><sub><b>Alice</b></sub>](https://github.com/example-alice)<br /> |'
+        )
+        fenced = '```md\n' + avatar_line + '\n```'
+        m = Mentions('prettier/prettier')
+        masked = m.document(fenced, language='Markdown')
+        self.assertNotIn('github.com/example-alice', masked)
+        self.assertIn('ANON_USER_1', masked)
+        self.assertFalse(m.review_required)
+        for checks in (repo_checks, pr_checks):
+            self.assertTrue(checks._credited_profile('## Contributors\n' + avatar_line))
+            self.assertFalse(checks._credited_profile('## Contributors\n' + masked))

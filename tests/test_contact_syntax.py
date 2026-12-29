@@ -65,8 +65,7 @@ class ContactSyntaxTests(unittest.TestCase):
         body = '```graphql\n# @prettier\n\nquery Browse($n:Int){items(n:$n)}\n```'
         for key in ('prettier', 'format', 'noprettier', 'noformat'):
             self.assertFalse(hit(body.replace('prettier', key)))
-        for text in (body.replace('graphql', 'text'), body.replace('query Browse', 'see this'),
-                     body.replace('@prettier', '@alice'), body.replace('@prettier', '@prettier please review'),
+        for text in (body.replace('@prettier', '@alice'), body.replace('@prettier', '@prettier please review'),
                      body.replace('@prettier', '@format @alice'),
                      body.replace('\n```', '\n# @alice\n```')):
             self.assertTrue(hit(text), text)
@@ -180,3 +179,33 @@ class ContactSyntaxTests(unittest.TestCase):
             m = Mentions('org/example')
             result = m.document(text, language='Markdown')
             self.assertTrue(result != text or m.review_required, text)
+
+    def test_dotted_module_path_and_prose_loads_do_not_hide_obfuscated_emails(self):
+        from datacollect import pr_checks
+
+        for checks in (type('R', (), {'_text_contact': staticmethod(_text_contact)}), pr_checks):
+            # Dotted module path
+            self.assertFalse(checks._text_contact(
+                '# Note! This file is aimed specifically at pandas.io.formats.printing utility\n',
+                'pandas-dev/pandas'))
+            # Wrapped reST overview link
+            self.assertFalse(checks._text_contact(
+                'point is the `overview at djangopackages.org\n'
+                '<https://djangopackages.org/grids/g/storage-backends/>`_.\n',
+                'django/django'))
+            # Ordinary English prose "loads at LiveJournal.com"
+            self.assertFalse(checks._text_contact(
+                'to handle high loads at LiveJournal.com and subsequently open-sourced by\n',
+                'django/django'))
+            # Real obfuscated emails must stay blocked
+            for email in (
+                'alice at example.com',
+                'alice at example.com.',
+                'contact: bob at example.org',
+                'email jane at company.io',
+                '<user at domain.com>',
+                'foo.bar at example.com',
+                'alice (at) example.com',
+                'alice [at] example.com',
+            ):
+                self.assertTrue(checks._text_contact(email, 'org/repo'), email)

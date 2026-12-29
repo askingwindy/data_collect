@@ -7,6 +7,7 @@ from .assembly import _BOT_BUMP_TITLE, _is_bot_author
 from .github_native import SHA, candidate, project_name
 from .http_client import get_stream
 from .search_plan import NON_ENGINEERING, PROHIBITED
+from .source_filter import PR_COMMIT_LIMIT, PR_CHANGED_FILE_LIMIT
 
 _DEP_CI_BOTS = frozenset({
     'dependabot[bot]', 'dependabot-preview[bot]', 'renovate[bot]', 'renovate-bot',
@@ -59,7 +60,8 @@ def _lead(event, counts, whitelist=None, filter_invalid=False, pr_meta=None):
     if whitelist is not None and project not in whitelist:
         counts['not_in_whitelist'] += 1
         return
-    if (PROHIBITED.search(project) or NON_ENGINEERING.search(project)
+    repo_name = project.split('/', 1)[-1]
+    if (PROHIBITED.search(repo_name) or NON_ENGINEERING.search(repo_name)
             or repo.get('private') or repo.get('fork') or repo.get('mirror_url')):
         counts['excluded'] += 1
         return
@@ -87,8 +89,8 @@ def _lead(event, counts, whitelist=None, filter_invalid=False, pr_meta=None):
     if filter_invalid and any(k in pr for k in ('commits', 'changed_files', 'user', 'title')):
         # Only filter full historical payloads (2015-2025H1). Never reject slim
         # 2025H2-2026 payloads where pr only has base/head/id/number/url.
-        if ((type(pr.get('commits')) is int and pr['commits'] > 250)
-                or (type(pr.get('changed_files')) is int and pr['changed_files'] > 3000)):
+        if ((type(pr.get('commits')) is int and pr['commits'] > PR_COMMIT_LIMIT)
+                or (type(pr.get('changed_files')) is int and pr['changed_files'] > PR_CHANGED_FILE_LIMIT)):
             counts['over_limit'] += 1
             return
         # Inspect pr.user.login only (NEVER event.actor, because merge-bots merge human PRs).

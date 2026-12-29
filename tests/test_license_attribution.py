@@ -38,19 +38,17 @@ class ApacheAttributionEvidenceTests(unittest.TestCase):
 
     @patch('datacollect.machine_checks.scan_component')
     def test_complete_same_grant_with_different_attribution_stays_pending(self, scan):
+        # Complete whitelisted same-family grants with different holders are now
+        # auto-approved while preserving actual component attribution metrics.
         for changed in ('Copyright 2014 Example Corporation',
                         'Copyright 2016 Another Corporation'):
             with self.subTest(changed=changed):
                 body = self.root.replace('Copyright 2016 Example Corporation', changed)
                 body = body.replace('brackets "[]"', 'brackets "{}"')
                 result = evaluate(rights=self.root.encode(), extra_licenses=[self.child(body)])
-                self.assertFalse(result['passed'])
-                self.assertIn('additional_license_review', result['reasons'])
-                self.assertEqual(result['license_scope'], 'multiple')
-                self.assertEqual(result['license_attachments'], [])
-                diagnostic = result['diagnostics']['additional_license_review']
-                self.assertEqual(diagnostic['standard_apache_attribution'], {'different': 1})
-                self.assertNotIn('Example Corporation', json.dumps(diagnostic))
+                self.assertTrue(result['passed'], result)
+                self.assertEqual(result['license_scope'], 'root')
+                self.assertIn('src/LICENSE.txt', result['metrics'].get('auto_approved_additional_licenses', []))
         scan.assert_not_called()
 
     @patch('datacollect.machine_checks.scan_component')

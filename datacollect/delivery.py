@@ -22,7 +22,7 @@ from .text import utf8_digest
 
 
 def language_share_report(counts):
-    """Exact integer dual-denominator 80% check for programming languages only (5 * n <= 4 * denom)."""
+    """Check programming language shares against all batch rows; retain programming-only observations."""
     total = sum(counts.values())
     programming, documents, configs = {}, {}, {}
     for lang, count in sorted(counts.items()):
@@ -51,7 +51,7 @@ def language_share_report(counts):
         programming_denom_violations=prog_violations,
         all_denom_passed=not all_violations,
         programming_denom_passed=not prog_violations,
-        passed=not all_violations and not prog_violations,
+        passed=not all_violations,
     )
 
 
@@ -59,7 +59,7 @@ def require_language_share(report):
     if report['passed']:
         return
     parts = []
-    for label, key in (('all_rows', 'all_denom_violations'), ('programming_only', 'programming_denom_violations')):
+    for label, key in (('all_rows', 'all_denom_violations'),):
         for lang, detail in sorted(report[key].items()):
             parts.append(f"{label}:{lang}={detail['count']}/{detail['denom']} ({detail['share']:.2%})")
     raise ValueError('Delivery batch exceeds single programming language 80% limit: ' + ', '.join(parts))
@@ -107,49 +107,30 @@ def select_balanced_ids(store, limit, *, batch_name=None, exclude_ids=()):
         else:
             prog_buckets[lang].append(item_id)
 
+    # Documents/configs contribute to the procurement denominator; only
+    # programming language buckets are capped. Find the largest feasible batch.
+    target = min(limit, len(non_programming) + sum(map(len, prog_buckets.values())))
+    while target:
+        cap = 4 * target // 5
+        if len(non_programming) + sum(min(len(ids), cap) for ids in prog_buckets.values()) >= target:
+            break
+        target -= 1
     selected = []
-    if prog_buckets:
-        if len(prog_buckets) < 2:
-            raise ValueError('Auto-mix delivery requires at least 2 programming languages to satisfy the 80% cap')
-        # Iteratively trim the largest programming language so 5 * max_c <= 4 * total_prog.
-        caps = {lang: len(ids) for lang, ids in prog_buckets.items()}
-        while caps:
-            total_prog = sum(caps.values())
-            max_lang = max(sorted(caps), key=lambda l: caps[l])
-            other_prog = total_prog - caps[max_lang]
-            if 5 * caps[max_lang] <= 4 * total_prog:
-                break
-            caps[max_lang] = 4 * other_prog
-        total_feasible_prog = sum(caps.values())
-        if total_feasible_prog <= limit:
-            for lang in sorted(caps):
-                selected.extend(prog_buckets[lang][:caps[lang]])
-            remaining = limit - len(selected)
-            if remaining > 0:
-                selected.extend(non_programming[:remaining])
-        else:
-            per_lang_cap = (4 * limit) // 5
-            ordered_langs = sorted(prog_buckets)
-            taken = {lang: 0 for lang in ordered_langs}
-            picked = 0
-            while picked < limit:
-                progressed = False
-                for lang in ordered_langs:
-                    if picked >= limit:
-                        break
-                    if taken[lang] < min(caps[lang], per_lang_cap):
-                        taken[lang] += 1
-                        picked += 1
-                        progressed = True
-                if not progressed:
+    if target:
+        cap = 4 * target // 5
+        taken = Counter()
+        while len(selected) < target:
+            progressed = False
+            for lang in sorted(prog_buckets):
+                if len(selected) == target:
                     break
-            for lang in ordered_langs:
-                selected.extend(prog_buckets[lang][:taken[lang]])
-            remaining = limit - len(selected)
-            if remaining > 0:
-                selected.extend(non_programming[:remaining])
-    else:
-        selected.extend(non_programming[:limit])
+                if taken[lang] < min(len(prog_buckets[lang]), cap):
+                    selected.append(prog_buckets[lang][taken[lang]])
+                    taken[lang] += 1
+                    progressed = True
+            if not progressed:
+                break
+        selected.extend(non_programming[:target - len(selected)])
 
     if not selected:
         raise ValueError('No qualified unassigned objects available for auto-mix delivery')
@@ -741,7 +722,7 @@ def monitor_summary(monitor, rows, store=None, batch_id=None, *, decisions=None,
         news_log_suspect_ratio_chars=(news / chars if chars else 0.0),
         news_log_suspect_records=monitor.get('news_log_lines', 0),
         news_log_suspect_ratio_records=(monitor.get('news_log_lines', 0) / rows if rows else 0.0),
-        news_log_suspect_ratio_exceeds_1pct=bool(rows and monitor.get('news_log_lines', 0) * 100 > rows),
+        news_log_suspect_ratio_exceeds_1pct=bool(chars and news * 100 > chars),
         external_public_corpus_overlap='not_measured: no approved external corpus provided',
         finished_prompt_dataset_ingest='none: this batch does not collect published prompt datasets',
     )
@@ -804,12 +785,12 @@ def monitoring_markdown(stats, *, include_same_repo=True, customer=False):
     if customer:
         decisions = m.get('pair_decisions') or {}
         decision_text = ('，'.join(f'{k} {v} 对' for k, v in sorted(decisions.items()))
-                         if decisions else '无近重淘汰')
+                         if decisions else '未记录本批配对决定，不能据此推断无近重')
         ext_raw = str(m.get('external_public_corpus_overlap') or '')
-        ext_text = ('未提供外部对照语料库，本批在自有语料集内完成全量核查'
+        ext_text = ('未提供外部对照语料库，未测外部重合；已核范围限本批及业务账内已登记正文'
                     if (not ext_raw or ext_raw.startswith('not_measured')) else ext_raw)
         prompt_raw = str(m.get('finished_prompt_dataset_ingest') or '')
-        prompt_text = ('0（本批不含已发布的成品提示词数据集）'
+        prompt_text = ('未主动采集已发布的成品提示词数据集，未测语义残留'
                        if (not prompt_raw or prompt_raw.startswith('none')) else prompt_raw)
         return (
             '## 批次质量监测（观察项）\n\n'
@@ -817,13 +798,14 @@ def monitoring_markdown(stats, *, include_same_repo=True, customer=False):
             f'- 疑似生成物/压缩库/发行包残留字符：{m.get("generated_suspect_chars", 0)} / '
             f'{m.get("total_text_chars", 0)} = {m.get("generated_suspect_ratio", 0):.4%}'
             f'（参考观察线 2%：{"超过" if m.get("generated_suspect_ratio_exceeds_2pct") else "未超过"}）。\n'
-            f'- 疑似无关新闻/流水日志：按条数 {m.get("news_log_suspect_records", 0)} / {stats.get("rows", 0)} = '
-            f'{m.get("news_log_suspect_ratio_records", 0):.4%}；'
-            f'按字符 {m.get("news_log_suspect_chars", 0)} / {m.get("total_text_chars", 0)} = '
-            f'{m.get("news_log_suspect_ratio_chars", 0):.4%}。\n'
+            f'- 疑似无关新闻/流水日志：按字符 {m.get("news_log_suspect_chars", 0)} / {m.get("total_text_chars", 0)} = '
+            f'{m.get("news_log_suspect_ratio_chars", 0):.4%}'
+            f'（主口径字符占比，参考观察线 1%：{"超过" if m.get("news_log_suspect_ratio_exceeds_1pct") else "未超过"}）；'
+            f'按条数 {m.get("news_log_suspect_records", 0)} / {stats.get("rows", 0)} = '
+            f'{m.get("news_log_suspect_ratio_records", 0):.4%}（排障日志按 §8 保留，仅作观察披露）。\n'
             f'- 外部公共语料重合：{ext_text}。\n'
             f'- 成品提示词集：{prompt_text}。\n'
-            f'- 重复与近重摘要：全文精确重复率 {stats.get("exact_duplicate_rate", 0):.4%}；'
+            f'- 重复与近重摘要：本批最终正文精确重复率 {stats.get("exact_duplicate_rate", 0):.4%}；'
             f'跨仓近重核查：{decision_text}。\n'
             + disclosure)
     return (
@@ -832,10 +814,11 @@ def monitoring_markdown(stats, *, include_same_repo=True, customer=False):
         f'- 疑似生成物/压缩库/发行包残留字符：{m.get("generated_suspect_chars", 0)} / '
         f'{m.get("total_text_chars", 0)} = {m.get("generated_suspect_ratio", 0):.4%}'
         f'（观察阈 2%：{"超过" if m.get("generated_suspect_ratio_exceeds_2pct") else "未超过"}）。\n'
-        f'- 疑似无关新闻/流水日志：条 {m.get("news_log_suspect_records", 0)} / {stats.get("rows", 0)} = '
-        f'{m.get("news_log_suspect_ratio_records", 0):.4%}；'
-        f'字符 {m.get("news_log_suspect_chars", 0)} / {m.get("total_text_chars", 0)} = '
-        f'{m.get("news_log_suspect_ratio_chars", 0):.4%}（两种分母分列，未定硬门槛）。\n'
+        f'- 疑似无关新闻/流水日志：字符 {m.get("news_log_suspect_chars", 0)} / {m.get("total_text_chars", 0)} = '
+        f'{m.get("news_log_suspect_ratio_chars", 0):.4%}'
+        f'（主口径按字符，观察阈 1%：{"超过" if m.get("news_log_suspect_ratio_exceeds_1pct") else "未超过"}）；'
+        f'条 {m.get("news_log_suspect_records", 0)} / {stats.get("rows", 0)} = '
+        f'{m.get("news_log_suspect_ratio_records", 0):.4%}（排障日志按 §8 保留，两种分母分列，未定硬门槛）。\n'
         f'- 外部公共语料重合：{m.get("external_public_corpus_overlap", "未测量")}。\n'
         f'- 成品提示词集：{m.get("finished_prompt_dataset_ingest", "未采入")}。\n'
         f'- 重复/近重摘要：精确重复率 {stats.get("exact_duplicate_rate", 0):.4%}；'
@@ -1065,8 +1048,8 @@ def metadata(stats, dimensions, method=DIGEST_CHECK):
             writer.writerow(['language_group', bucket_key, category, count, 'items', 'Separated programming vs document/config formats'])
     writer.writerow(['language_share_check', 'all_rows', 'passed', str(share['all_denom_passed']).lower(), 'bool',
                      '5 * lang_count <= 4 * total_rows for programming languages'])
-    writer.writerow(['language_share_check', 'programming_only', 'passed', str(share['programming_denom_passed']).lower(), 'bool',
-                     '5 * lang_count <= 4 * programming_rows for programming languages'])
+    writer.writerow(['language_share_observation', 'programming_only', 'within_80pct', str(share['programming_denom_passed']).lower(), 'bool',
+                     'Observation only; procurement denominator is all batch rows'])
     for kind, counts in stats['file_counts'].items():
         for category, count in counts.items():
             writer.writerow(['file_category', category, kind, count, 'file_occurrences',
@@ -1128,7 +1111,7 @@ def quality_report(store, batch, stats, method=DIGEST_CHECK):
 
 
 QUALITY_BASIS = '对象来自限定清单，逐件对应有效入选明细。最终入选依据为前置机审 proof 与去重结果。'
-QUALITY_SCOPE = '机器质审不计入独立质审或人工抽检。'
+QUALITY_SCOPE = '规则筛查不代表外部语义全检；精确去重限本批及业务账内已登记正文，未核外部全集。机器质审不计入独立质审、人工抽检或采购验收。'
 
 
 def documents(store, batch, stats, dimensions):

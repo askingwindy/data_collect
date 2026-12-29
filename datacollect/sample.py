@@ -175,6 +175,8 @@ def validate_assembly(meta, text):
         _repo(meta, a, text, omitted)
     elif a.get('method') == 'pull-request':
         _pr(meta, a, text, omitted)
+        history = assembly.pr_history_evidence(dict(text=text, meta=meta))
+        _require(not history or not history['rejected'], 'history_without_engineering_change')
     else:
         raise ValueError('Invalid assembly method')
 

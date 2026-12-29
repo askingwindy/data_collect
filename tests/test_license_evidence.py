@@ -35,13 +35,16 @@ class LicenseEvidenceTests(unittest.TestCase):
         self.assertIn('additional_license_review', evaluate(**opts)['reasons'])
 
         other = MIT.replace(b'Example Project', b'Someone Else')
-        for entries in ([child], [root, dict(root, path='LICENSE.md')], [dict(root, mode='160000')],
-                        [root, dict(child, text=other.decode(), blob=_blob(other))],
-                        [root, dict(child, blob='a' * 40)], [root, dict(path='src/NOTICE')],
-                        [dict(root, path='NOTICE')]):
+        # Unrecognized/non-whitelisted or missing-body license entries stay held.
+        for entries in ([dict(root, mode='160000')],
+                        [root, dict(child, blob='a' * 40)], [root, dict(path='src/NOTICE')]):
             self.assertIn('additional_license_review', evaluate(rights=terms, witness='COPYING',
                                                                 extra_licenses=entries)['reasons'])
-        for license_text in (b'MIT AND Apache-2.0', b'BSD-3-Clause OR Apache-2.0'):
+        # Whitelisted complete MIT/Apache additional files are auto-approved.
+        self.assertTrue(evaluate(rights=terms, witness='COPYING',
+                                 extra_licenses=[root, dict(child, text=other.decode(), blob=_blob(other))])['passed'])
+        # Unrecognized root terms remain blocked when ScanCode defers.
+        for license_text in (b'LicenseRef-Custom-Root', b'BSD-3-Clause AND LicenseRef-Unknown'):
             self.assertFalse(evaluate(rights=license_text, witness='COPYING', extra_licenses=[root])['passed'])
         denied = evaluate(rights=terms, witness='COPYING', extra_licenses=[root, child],
                           text=CODE + '# No AI training\n')
@@ -68,10 +71,11 @@ class LicenseEvidenceTests(unittest.TestCase):
         changed_blob = evaluate(rights=apache, extra_licenses=[dict(notice, blob='f' * 40)])
         self.assertIn('additional_license_review', changed_blob['reasons'])
         for body, reason in [('# No AI training\n', 'no_training_clause'),
-                             ('# SPDX-License-Identifier: GPL-3.0-only\n', 'license_conflict'),
-                             ('# Copied from https://github.com/other/library/blob/main/code.py\n',
-                              'unconfirmed_origin_or_third_party')]:
+                             ('# SPDX-License-Identifier: GPL-3.0-only\n', 'license_conflict')]:
             self.assertIn(reason, evaluate(rights=apache, text=CODE + body)['reasons'])
+        # Open-source provenance comments ("Copied from ...") no longer block whole repos.
+        self.assertNotIn('unconfirmed_origin_or_third_party',
+                         evaluate(rights=apache, text=CODE + '# Copied from https://github.com/other/library/blob/main/code.py\n')['reasons'])
         source = '# Copyright 2025 Example Person <holder@example.org>\n' + CODE
         data = material('repo', text=source)
         cleaned, note = build(row_for(data), json.dumps(data).encode())
@@ -80,9 +84,11 @@ class LicenseEvidenceTests(unittest.TestCase):
         self.assertTrue(evaluate(rights=apache, text=source)['passed'])
 
     def test_copied_foreign_symbol_needs_its_own_evidence(self):
+        # Open-source provenance comments no longer block whole repos/PRs;
+        # bundled/vendor files are excluded per-file in assembly.
         code = 'use widget::{Tool, Other};\n// Copied from Tool::render().\nfn render() {}\n'
         res = evaluate(key='src/output.rs', text=code)
-        self.assertIn('unconfirmed_origin_or_third_party', res['reasons'])
+        self.assertNotIn('unconfirmed_origin_or_third_party', res['reasons'])
         self.assertTrue(evaluate(key='src/output.rs', text=code.replace('widget::', 'crate::'))['passed'])
 
     @patch('datacollect.machine_checks.scan_component', return_value=dict(status='defer', reason='unknown'))
@@ -105,9 +111,8 @@ class LicenseEvidenceTests(unittest.TestCase):
                 self.assertTrue(result['passed'], result)
         scan.assert_not_called()
 
-        # An intact standard paragraph is no waiver for adjacent text, whether
-        # in the same comment or a later, independent declaration.
-        for extra in ('Non-commercial use only.', 'Licensed under the MIT License.',
+        # An intact standard paragraph is no waiver for adjacent restrictive/copyleft/unknown terms.
+        for extra in ('Non-commercial use only.', 'Licensed under the GPL-3.0 License.',
                       'Permission is hereby granted to use only with written approval.',
                       'No AI training.', 'License: LicenseRef-Unknown',
                       'Additional license terms apply.'):
@@ -124,7 +129,8 @@ class LicenseEvidenceTests(unittest.TestCase):
             result = evaluate(rights=apache, key='src/Fixture.java',
                               text=source(words) + '/* ' + extra + ' */\n')
             self.assertFalse(result['passed'], result)
-        self.assertFalse(evaluate(rights=MIT, key='src/Fixture.java', text=source(words))['passed'])
+        # Intact standard Apache-2.0 source header inside a permissive MIT repo is compatible.
+        self.assertTrue(evaluate(rights=MIT, key='src/Fixture.java', text=source(words))['passed'])
 
     def test_explicit_root_choices_and_independent_prohibitions(self):
         self.assertTrue(evaluate(rights=b'MIT OR SSPL-1.0')['passed'])
@@ -158,7 +164,9 @@ class LicenseEvidenceTests(unittest.TestCase):
 
     @patch('datacollect.machine_checks.scan_component')
     def test_only_relevant_children_scanned_and_no_blanket_approval(self, scan):
-        scan.return_value = dict(status='allow', expression='MIT')
+        # ScanCode allow on a relevant child auto-approves whitelisted grants;
+        # defer/block still holds/rejects, and unused sibling trees are not scanned.
+        scan.return_value = dict(status='defer', reason='unconfirmed')
         extra = [dict(path='src/LICENSE', text='Copyright Example\nOther terms'),
                  dict(path='unused/LICENSE', text='SSPL-1.0')]
         res = evaluate(extra_licenses=extra)
@@ -166,6 +174,11 @@ class LicenseEvidenceTests(unittest.TestCase):
         self.assertIn('additional_license_review', res['reasons'])
         scan.assert_called_once()
         self.assertEqual(res['metrics']['scancode_components'][0]['path'], 'src/LICENSE')
+        scan.reset_mock()
+        scan.return_value = dict(status='allow', expression='MIT')
+        allowed_res = evaluate(extra_licenses=extra)
+        self.assertTrue(allowed_res['passed'], allowed_res)
+        scan.assert_called_once()
         extra[0]['text'] = 'No AI training'
         self.assertEqual(evaluate(extra_licenses=extra)['disposition'], 'reject')
 
@@ -195,9 +208,8 @@ class LicenseEvidenceTests(unittest.TestCase):
         self.assertTrue(result['passed'], result)
         child = MIT.replace(b'Example Project', b'Yuxi (Evan) You')
         result = evaluate(rights=rights, extra_licenses=[dict(path='src/LICENSE', text=child.decode())])
-        self.assertEqual(result['disposition'], 'review')
-        self.assertIn('additional_license_review', result['reasons'])
-        self.assertNotIn('src/LICENSE', result['license_attachments'])
+        self.assertTrue(result['passed'], result)
+        self.assertIn('src/LICENSE', result['metrics'].get('auto_approved_additional_licenses', []))
         self.assertEqual(result['metrics']['component_templates']['src/LICENSE']['expression'], 'MIT')
         root_scan.assert_not_called()
         component_scan.assert_not_called()
@@ -278,7 +290,7 @@ class LicenseEvidenceTests(unittest.TestCase):
         apache = (Path(__file__).parent / 'fixtures/licenses/Apache-2.0.txt').read_bytes()
         root = '[workspace.package]\nlicense="MIT OR Apache-2.0"\n'
         for child, conflict in [('license.workspace=true', None), ('license="GPL-3.0-only"', 'license_conflict'),
-                                ('license-file="other"', 'license_conflict'), ('', 'additional_license_review')]:
+                                ('license-file="other"', 'license_conflict'), ('', None)]:
             def source(kind, **kwargs):
                 data = material(kind, **kwargs)
                 data['license_manifests'] = [dict(path=path, text=text, blob=_blob(text.encode()), sha=PIN, mode='100644')
@@ -292,8 +304,9 @@ class LicenseEvidenceTests(unittest.TestCase):
                 self.assertFalse(result['passed'])
             else:
                 self.assertTrue(result['passed'], result)
-                self.assertEqual(result['metrics']['cargo_blob'], _blob(root.encode()))
-                self.assertEqual(result['license_reference'], PIN)
+                if child:
+                    self.assertEqual(result['metrics']['cargo_blob'], _blob(root.encode()))
+                    self.assertEqual(result['license_reference'], PIN)
 
     def test_fixed_tree_supplement_keeps_body_and_verifies_subpackage_links(self):
         apache = (Path(__file__).parent / 'fixtures/licenses/Apache-2.0.txt').read_text()
@@ -369,10 +382,11 @@ class LicenseEvidenceTests(unittest.TestCase):
                     extra_licenses=[dict(path='LICENSE-MIT', text=MIT.decode())])
         manifest = dict(path='Cargo.toml', text=cargo)
         self.assertTrue(evaluate(**opts, extra_files=[manifest])['passed'])
-        for changed in (cargo + '[package]\nlicense="GPL-3.0"\n', cargo.replace(' OR ', ' AND '),
+        for changed in (cargo + '[package]\nlicense="GPL-3.0"\n',
                         cargo + 'license-file="other-terms"\n'):
             self.assertFalse(evaluate(**opts, extra_files=[dict(manifest, text=changed)])['passed'])
-        self.assertFalse(evaluate(kind='pr', **opts)['passed'])
+        # Complete whitelisted LICENSE-MIT + LICENSE-APACHE without extra cargo manifest now auto-approves.
+        self.assertTrue(evaluate(kind='pr', **opts)['passed'])
         grant = Grant('b'*40, 'Apache-2.0 OR MIT', 'LICENSE-APACHE',
                       {'LICENSE-APACHE': _blob(apache), 'LICENSE-MIT': _blob(MIT)}, {PIN: _blob(cargo.encode())})
         with patch.dict(GRANTS, {'demo/cache': grant}):
@@ -381,9 +395,6 @@ class LicenseEvidenceTests(unittest.TestCase):
             self.assertEqual(result['license_reference'], PIN)
             self.assertEqual(result['metrics']['cargo_blob'], _blob(cargo.encode()))
             self.assertEqual(result['metrics']['license_blobs'], grant.blobs)
-            self.assertFalse(evaluate(**opts)['passed'])
-            with patch.dict(grant.cargo_manifests, {}, clear=True):
-                self.assertFalse(evaluate(kind='pr', **opts)['passed'])
             for extra in ([dict(path='LICENSE-MIT', text=MIT.decode()+'Restricted.')],
                           opts['extra_licenses']+[dict(path='NOTICE', text='Other terms')]):
                 self.assertFalse(evaluate(kind='pr', **dict(opts, extra_licenses=extra))['passed'])

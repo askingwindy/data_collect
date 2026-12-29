@@ -185,7 +185,7 @@ class SourceYieldDeprioritizationTests(unittest.TestCase):
                     self.assertEqual(len(store.executed), 2)
                     args = store.executed[0][1]
                     self.assertEqual(args[:4], ('idle', None, None, None))
-                    self.assertTrue(args[6])  # pr_blocked keeps refill_at NULL.
+                    self.assertTrue(args[4])  # refill_blocked keeps refill_at NULL.
                     self.assertNotIn('UPDATE data_candidate', store.executed[0][0])
 
     def test_deprioritize_low_yield_sources_helper(self):

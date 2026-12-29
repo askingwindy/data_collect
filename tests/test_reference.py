@@ -66,7 +66,7 @@ class ReferenceContract(unittest.TestCase):
             self.assertIn('产线[PR] 条数/占比,1/50.0000%', content)
             self.assertIn('产线[Repo] 条数/占比,1/50.0000%', content)
             self.assertIn('单一编程语言≤80%(全批分母),超限', content)
-            self.assertIn('单一编程语言≤80%(仅编程分母),超限', content)
+            self.assertIn('单一编程语言占比(仅编程分母，观察),>80%', content)
             for name in names:
                 self.assertIn(name, (folder/'README_b000003.md').read_text())
             with self.assertRaises(ValueError):
@@ -95,10 +95,13 @@ class CustomerExamples(unittest.TestCase):
         rest = '\n'.join(f'answer_{i} = calculate({i*i})' for i in range(1200))
         text = native + '\n' + rest
         meta = dict(primary_language='Python')
-        self.assertIn('placeholder', reference.record_issue(gate, text, meta, [], len(text)))
-        self.assertIsNone(reference.record_issue(gate, text, meta, [], len(text), workflow_spans=[(0,len(native))]))
+        self.assertIsNone(reference.record_issue(gate, text, meta, [], len(text)))
+        self.assertTrue(any('placeholder' in s for s in reference.review_signals(gate, text, meta, [])))
+        self.assertFalse(any('placeholder' in s for s in reference.review_signals(
+            gate, text, meta, [], workflow_spans=[(0, len(native))])))
         text = native + '\n' + native + '\n' + rest
-        self.assertIn('placeholder', reference.record_issue(gate, text, meta, [], len(text), workflow_spans=[(0,len(native))]))
+        self.assertTrue(any('placeholder' in s for s in reference.review_signals(
+            gate, text, meta, [], workflow_spans=[(0, len(native))])))
 
     def test_source_syntax_is_not_a_placeholder_wall(self):
         gate = reference.checks()
@@ -132,10 +135,12 @@ class CustomerExamples(unittest.TestCase):
         files['docs/_includes/feature.html'] = ('<section>{{ include.text }}</section>', {})
         self.assertEqual(reference.template_include_context(files), [])
         body = docs + '\n'.join(f'answer_{i} = calculate({i*i})' for i in range(3000))
-        meta = dict(primary_language='Python')
+        meta = dict(primary_language='Python', assembly=dict(method='repo-level'))
         self.assertIsNone(reference.record_issue(gate, body, meta, [], len(body)))
         missing_snippets = ('--8<-- "missing.py"\n' * 5) + body
-        self.assertIn('unresolved_include', reference.record_issue(gate, missing_snippets, meta, [], len(missing_snippets)))
+        self.assertIsNone(reference.record_issue(gate, missing_snippets, meta, [], len(missing_snippets)))
+        self.assertTrue(any(s.startswith('unresolved_include') for s in
+                            reference.review_signals(gate, missing_snippets, meta, [])))
 
     def test_assembly_keeps_missing_template_evidence_pending(self):
         docs = ''.join('{% include feature.html text="Feature ' + str(i) + '" %}\n' for i in range(12))
@@ -158,12 +163,12 @@ class CustomerExamples(unittest.TestCase):
         self.assertFalse(note.get('context_review_required'))
 
     def test_internal_language_exception_never_publishes_customer_copy(self):
-        share = reference_delivery.delivery.language_share_report({'Python': 1, 'Markdown': 4})
-        self.assertTrue(share['all_denom_passed'])
+        share = reference_delivery.delivery.language_share_report({'Python': 5, 'Go': 1})
+        self.assertFalse(share['all_denom_passed'])
         self.assertFalse(share['programming_denom_passed'])
         with TemporaryDirectory() as tmp, patch.object(reference_delivery.delivery, 'verify_delivery',
                 return_value={'language_share': share}), patch.object(reference_delivery.subprocess, 'run') as run:
-            with self.assertRaisesRegex(ValueError, 'programming_only:Python=1/1'):
+            with self.assertRaisesRegex(ValueError, 'all_rows:Python=5/6'):
                 reference_delivery.export(None, 'fixture', tmp)
             run.assert_not_called()
             self.assertFalse((Path(tmp) / reference_delivery.DATASET).exists())

@@ -6,6 +6,15 @@ class ResourceLimitError(ValueError):
     pass
 
 
+def repo_body_byte_limit():
+    """Worker budget for the complete cleaned, assembled and anonymized Repo body."""
+    name = 'DATACOLLECT_REPO_BODY_MAX_BYTES'
+    value = os.getenv(name, str(32 * 1024 * 1024)).strip()
+    if not value.isdecimal():
+        raise ValueError(f'{name} must be a nonnegative integer (0 disables)')
+    return int(value)
+
+
 def byte_budget():
     name = 'DATACOLLECT_PROCESS_MAX_BYTES'
     value = os.getenv(name, str(64 * 1024 * 1024))

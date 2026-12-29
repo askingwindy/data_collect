@@ -153,6 +153,16 @@ def _day(value):
     return _time(value).date().isoformat() if value else None
 
 
+def _created_day(value):
+    """Use the platform creation date only when it is a valid ISO calendar value."""
+    if not isinstance(value, str) or not re.match(r'^\d{4}-\d{2}-\d{2}(?:T|$)', value):
+        return None
+    try:
+        return _day(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def _relative_path(path):
     if not path or any(p in ('', '.', '..') for p in path.split('/')) or re.search(r'[\x00-\x1f]', path):
         raise ValueError('Missing or invalid relative file path')
@@ -375,6 +385,35 @@ class _SpoolFiles(Mapping):
         return (record for _, record in self.records.values())
 
 
+_BUNDLED_PATH = re.compile(r'(^|/)(?:pcre2lib|3rdparty|third_party|speedscope-[^/]+|'
+                            r'(?:lib|libs|libraries)/[\w.-]+-(?:\d+(?:\.\d+)+|[0-9a-f]{7,}))(/|$)')
+_BENIGN_OMISSION_PREFIXES = ('boilerplate:', 'data_table:', 'generated_', 'bundled_', 'credential_', 'dotfile')
+_DATA_URI_BLOB = re.compile(r'data:[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+(?:;[A-Za-z0-9=.+-]+)*;base64,[A-Za-z0-9+/=]{80,}')
+_LONG_BASE64_LINE = re.compile(r'(?m)^[ \t]*[A-Za-z0-9+/]{512,}={0,2}[ \t]*$')
+_FIXTURE_KEY_EXT = ('.pem', '.key', '.p12', '.pfx', '.jks')
+_KEY_BLOCK_RE = re.compile(r'-----BEGIN (?:[A-Z0-9]+ ){0,5}PRIVATE KEY-----')
+
+
+def _strip_encoded_blobs(text):
+    """Replace embedded base64 data-URIs and raw base64 walls in prose/comments."""
+    if not text or (';base64,' not in text and len(text) < 512):
+        return text
+    text = _DATA_URI_BLOB.sub('[encoded data omitted]', text)
+    if len(text) >= 512:
+        text = _LONG_BASE64_LINE.sub('[encoded data omitted]', text)
+    return text
+
+
+def _is_benign_omission(path, why, *, pr=False):
+    if why in _BENIGN_OMISSION or (why and why.startswith(_BENIGN_OMISSION_PREFIXES)):
+        return True
+    if path_reason(path, pr=pr):
+        return True
+    if pr and PurePosixPath(path).name.startswith('.'):
+        return True
+    return False
+
+
 def _files(data, spool=None):
     """Filter before rendering, keeping the source byte denominator independent of cleanup."""
     gate = reference.checks()
@@ -396,6 +435,12 @@ def _files(data, spool=None):
             raise ValueError('Missing file or inconsistent original length')
         language = language_for(path, raw)
         reason = path_reason(path, pr=pr) or f.get('why')
+        if not reason and _BUNDLED_PATH.search(path.lower()):
+            reason = 'dependency'
+        if (not reason and not f.get('required') and raw
+                and path.lower().endswith(_FIXTURE_KEY_EXT)
+                and _KEY_BLOCK_RE.search(raw)):
+            reason = 'credential_fixture'
         if gate and not reason:
             reason = reference.file_issue(gate, path) or reference.file_issue(gate, path, gate.C.clean(raw))
         if pr and size > PR_FILE_LIMIT:
@@ -414,12 +459,18 @@ def _files(data, spool=None):
                     reason = 'duplicate'
                 if not reason:
                     digests.add(digest)
+        if not reason:
+            try:
+                _path(path)
+            except AssemblyRejected as exc:
+                if exc.reason_code != 'private_file_path' or f.get('required'):
+                    raise
+                reason = 'private_file_path'
         if reason:
             if f.get('required') or reason in {'missing', 'incomplete', 'truncated', 'fetch_failed'}:
                 raise ValueError('Missing key file context')
             skipped[path] = reason
             continue
-        _path(path)
         if pr and not _OID.fullmatch(f['blob']):
             raise ValueError('Missing post-file blob')
         if spool is None:
@@ -536,7 +587,7 @@ _HOUSEKEEPING_BASENAMES = frozenset({
     '.gitignore', '.gitattributes', '.dockerignore', '.npmignore', '.eslintignore',
     '.prettierignore', '.editorconfig', '.mailmap', '.all-contributorsrc',
     '.pre-commit-config.yaml', '.pre-commit-config.yml', '.codespellrc',
-    '.typos.toml', '_typos.toml', 'codeowners',
+    'codeowners',
 })
 _HOUSEKEEPING_PREFIXES = ('.github/', '.circleci/')
 _HOUSEKEEPING_EXACT = frozenset({
@@ -561,7 +612,7 @@ _CHANGELOG_STEM = re.compile(r'^(?:changelog|changes|history|releases|news)(?:[.
 _REQUIREMENTS_FILE = re.compile(r'^requirements(?:[._-].*)?\.txt$', re.I)
 _RELEASE_TITLE = re.compile(
     r'^(?:'
-    r'(?:chore|build|ci)?(?:\([^)]+\))?:?\s*(?:release|bump|prepare(?:\s+for)?)\s+(?:version\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.]+)?'
+    r'(?:chore|build|ci)?(?:\([^)]+\))?:?\s*(?:release|bump|prepare(?:\s+for)?)\s*:?\s+(?:version\s+)?v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.]+)?'
     r'|(?:chore|build)\(release\):\s*.*'
     r'|release\s+v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.]+)?'
     r'|bump\s+version(?:\s+(?:to|from)\s+v?\d[\w.+-]*)*'
@@ -604,7 +655,7 @@ _TRIVIAL_TYPO_TITLE = re.compile(
     r'(?:typos?|spelling(?:\s+(?:errors?|mistakes?|issues?))?|misspellings?|'
     r'dead\s+links?|broken\s+links?|comment\s+typos?|doc(?:s|umentation)?\s+typos?|grammars?)'
     r'(?:\s+(?:in|to|across|for|from|of)\s+[\w./ -]+)?'
-    r'|(?:typos?|dead\s+links?|broken\s+links?)(?:\s+(?:fix|fixes|cleanup))?)'
+    r'|(?:typos?|dead\s+links?|broken\s+links?)(?:\s+(?:fix|fixes|cleanup|and\s+grammar))?)'
     r'|(?:修复|修正|更正|修改|清理|删除)(?:部分|一些|若干)?(?:文档|注释|代码)?(?:错别字|拼写错误|笔误|死链|失效链接|无效链接)'
     r')\s*$',
     re.I,
@@ -638,7 +689,7 @@ def _is_bot_author(author_key):
 
 def _is_housekeeping_file(path):
     lower = path.lower()
-    if reference.workflow_source(path):
+    if reference.workflow_source(path) or reference.ci_script_source(path):
         return False
     if lower.startswith(_HOUSEKEEPING_PREFIXES) or lower in _HOUSEKEEPING_EXACT:
         return True
@@ -651,7 +702,7 @@ def _is_release_or_dep_file(path):
         return True
     name = PurePosixPath(path).name.lower()
     return (name in _RELEASE_BASENAMES
-            or bool(_CHANGELOG_STEM.match(name))
+            or _is_history_document(path)
             or bool(_REQUIREMENTS_FILE.match(name))
             or name.endswith(('.gemspec', '.1')))
 
@@ -669,16 +720,132 @@ def _diff_changed_lines(diff):
 
 
 def _is_doc_or_typo_config(path):
-    name = PurePosixPath(path).name.lower()
-    return (language_for(path) in DOCUMENTS
-            or bool(_CHANGELOG_STEM.match(name))
-            or name == '_typos.toml')
+    return (language_for(path) in DOCUMENTS - {'HTML', 'Jupyter Notebook'}
+            or _is_history_document(path))
 
 
-def _is_comment_only_diff(diff):
+def _is_history_document(path):
+    item = PurePosixPath(path)
+    return (bool(_CHANGELOG_STEM.match(item.name))
+            and item.suffix.lower() in {'', '.md', '.markdown', '.rst', '.txt', '.adoc', '.asciidoc'})
+
+
+def _spelling_only(before, after):
+    """One short letter correction, with the rest of the prose unchanged."""
+    left, right = re.findall(r'[A-Za-z]+|[^A-Za-z]+', before), re.findall(r'[A-Za-z]+|[^A-Za-z]+', after)
+    if len(left) != len(right):
+        return False
+    changed = [(a, b) for a, b in zip(left, right) if a != b]
+    if not changed:
+        return True
+    if len(changed) != 1:
+        return False
+    a, b = changed[0]
+    if not a.isalpha() or not b.isalpha() or min(len(a), len(b)) < 4:
+        return False
+    # Single insertion/deletion/substitution or adjacent transposition.
+    if len(a) == len(b):
+        positions = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(positions) == 1 or (len(positions) == 2 and positions[1] == positions[0] + 1
+                                    and a[positions[0]:positions[1]+1] == b[positions[0]:positions[1]+1][::-1])
+    if abs(len(a) - len(b)) == 1:
+        longer, shorter = (a, b) if len(a) > len(b) else (b, a)
+        i = next((i for i in range(len(shorter)) if longer[i] != shorter[i]), len(shorter))
+        return longer[i+1:] == shorter[i:]
+    return False
+
+
+def _is_comment_only_diff(diff, path=''):
     plus, minus = _diff_changed_lines(diff)
-    changed = [line for line in plus + minus if line.strip()]
-    return all(_COMMENT_LINE.match(line) for line in changed)
+    if not plus or len(plus) != len(minus):
+        return False
+    language = language_for(path) or 'JavaScript'
+    # Compiler/type/lint directives and structured annotations have semantics.
+    directive = re.compile(r'(?i)@|\b(?:type:\s*ignore|noqa|nosec|eslint|ts-ignore|ts-expect-error|'
+                           r'go:|nolint|pragma|coding[:=]|sourceMappingURL)')
+    for before, after in zip(minus, plus):
+        if before == after:
+            continue
+        if (re.search(r'(?m)^ [ \t]*/\*', diff)
+                and re.match(r'^\s*\*\s', before) and re.match(r'^\s*\*\s', after)):
+            if directive.search(before + after) or not _minor_prose_edit(before, after):
+                return False
+            continue
+        _, old_regions, error = context_scan(before, language)
+        _, new_regions, new_error = context_scan(after, language)
+        def code(line, regions):
+            for r in reversed(regions):
+                if r['kind'] == 'comment':
+                    line = line[:r['start_offset']] + line[r['end_offset']:]
+            return line.rstrip()
+        old_code, new_code = code(before, old_regions), code(after, new_regions)
+        if error or new_error or old_code.rstrip() != new_code.rstrip():
+            return False
+        old = ''.join(before[r['start_offset']:r['end_offset']] for r in old_regions if r['kind'] == 'comment')
+        new = ''.join(after[r['start_offset']:r['end_offset']] for r in new_regions if r['kind'] == 'comment')
+        if not old or not new or directive.search(old + new) or not _minor_prose_edit(old, new):
+            return False
+    return True
+
+
+def _minor_prose_edit(before, after):
+    # Ordinary grammar/casing corrections preserve technical assertions and
+    # embedded code, numbers, polarity and normative requirements.
+    if ''.join(c for c in before if ord(c) > 127 and c.isalnum()) != ''.join(
+            c for c in after if ord(c) > 127 and c.isalnum()):
+        return False
+    for a, b in ((before, after), (after, before)):
+        if any(value not in b.replace('`', '') for value in re.findall(r'`([^`]+)`', a)):
+            return False
+    protected = r'[-+]?\d+(?:\.\d+)*|[=+<>/*&|!?]|\b(?:not|no|never|always|must|shall|may|should|true|false|only|before|after)\b'
+    if re.findall(protected, before, re.I) != re.findall(protected, after, re.I):
+        return False
+    if _spelling_only(before, after):
+        return True
+    def words(text):
+        text = re.sub(r'\bwork around\b', 'workaround', text.lower())
+        text = re.sub(r'\bset up\b', 'setup', text)
+        text = re.sub(r'\bor if\b', 'or', text)
+        result = []
+        for word in re.findall(r'[a-z]+', text):
+            if word in {'a', 'an', 'the', 'is', 'be', 'been', 'to', 'for', 'that', 'it', 's', 'have', 'and', 'possibly', 'in', 'on', 'when'}:
+                continue
+            word = {'these': 'this', 'showcases': 'show'}.get(word, word)
+            while word.endswith('ing') and len(word) > 6:
+                word = word[:-3]
+            if word.endswith('ly') and len(word) > 6:
+                word = word[:-2]
+            if word.endswith('s') and len(word) > 4:
+                word = word[:-1]
+            result.append(word)
+        return result
+    old, new = words(before), words(after)
+    return len(old) == len(new) and all(x == y or _spelling_only(x, y) for x, y in zip(old, new))
+
+
+def _is_prose_typo_diff(path, diff):
+    if not _is_doc_or_typo_config(path):
+        return False
+    plus, minus = _diff_changed_lines(diff)
+    fence = False
+    for line in diff.splitlines():
+        if line.startswith('@@'):
+            fence = False
+        elif line[:1] in {' ', '+', '-'} and not line.startswith(('+++', '---')):
+            text = line[1:]
+            if re.match(r'\s*(?:```|~~~)', text):
+                fence = not fence
+                if line[:1] in {'+', '-'}:
+                    return False
+            elif line[:1] in {'+', '-'} and (fence or re.match(
+                    r'^(?: {4}|\t)|^\s*(?:assert|return|import|from|const|let|var|def|class|fn|function|if|for|while)\b', text)):
+                return False
+    if plus and minus and all(re.fullmatch(r'\s*\[[^]\n]+\]\(https?://[^)\s]+\)\s*', line)
+                              for line in plus + minus):
+        return True
+    return bool(plus) and len(plus) == len(minus) and all(
+        _minor_prose_edit(a, b) and not re.search(r'```|^\s*(?:[<>]|\$\s)', a + b)
+        for a, b in zip(minus, plus))
 
 
 def _is_format_only_diff(diff, path=None):
@@ -729,12 +896,160 @@ def _is_badge_only_diff(diff):
     return bool(changed) and all(_BADGE_LINE.match(line) for line in changed)
 
 
-def _is_minor_typo_diff(diff):
-    """Spelling similarity cannot distinguish identifier or literal changes."""
-    return _is_comment_only_diff(diff)
+def _is_minor_typo_diff(diff, path=''):
+    if _is_comment_only_diff(diff, path):
+        return True
+    if language_for(path) not in {'JavaScript', 'TypeScript'}:
+        return False
+    if not (set(PurePosixPath(path.lower()).parts[:-1]) & {'test', 'tests', '__tests__'}
+            or re.search(r'\.(?:test|spec)\.[cm]?[jt]sx?$', path, re.I)):
+        return False
+    plus, minus = _diff_changed_lines(diff)
+    if not plus or len(plus) != len(minus):
+        return False
+    description = re.compile(r'''^(\s*(?:it|test|describe)(?:\.(?:only|skip|todo))?\s*\(\s*)(["'])((?:\\.|(?!\2).)*?)(\2)(.*)$''')
+    for before, after in zip(minus, plus):
+        if before == after:
+            continue
+        a, b = description.fullmatch(before), description.fullmatch(after)
+        if (not a or not b or (a[1], a[2], a[4], a[5]) != (b[1], b[2], b[4], b[5])
+                or not _spelling_only(a[3], b[3])):
+            return False
+    return True
 
 
-def trivial_pr_reason(title, author, patches, changes):
+def _mechanical_version_diff(path, diff, body=''):
+    """Require paired version-value edits, not merely a manifest filename."""
+    name = PurePosixPath(path).name.lower()
+    if name not in {'package.json', 'cargo.toml', 'pyproject.toml', 'go.mod', 'setup.cfg'} and not _REQUIREMENTS_FILE.match(name):
+        return False
+    plus, minus = _diff_changed_lines(diff)
+    if not plus or len(plus) != len(minus):
+        return False
+    dependency_keys = set()
+    if name == 'package.json':
+        try:
+            manifest = json.loads(body)
+            for section in ('dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'):
+                values = manifest.get(section)
+                if isinstance(values, dict):
+                    dependency_keys.update(values)
+        except (ValueError, TypeError, AttributeError):
+            pass
+        for line in plus + minus:
+            match = re.match(r'\s*"([^"\n]+)"\s*:', line)
+            if not match or match[1] not in dependency_keys | {'version'}:
+                return False
+    elif _REQUIREMENTS_FILE.match(name):
+        package = re.compile(r'\s*([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\[[A-Za-z0-9_,.-]+\])?'
+                             r'\s*(?:===|==|~=|>=|<=|>|<)\s*\d+(?:\.\d+){1,3}(?:[-+][\w.-]+)?\s*')
+        for line in plus + minus:
+            match = package.fullmatch(line)
+            if not match or match[1].lower().replace('_', '-') in {
+                    'python', 'python-version', 'python-full-version', 'requires-python', 'implementation-version'}:
+                return False
+    elif name in {'cargo.toml', 'pyproject.toml', 'setup.cfg', 'go.mod'}:
+        # A header elsewhere in the patch says nothing about the changed
+        # line. Reset at each hunk and track only its visible table/block.
+        section, require_block = None, False
+        semver = r'[~^]?v?\d+(?:\.\d+){1,3}(?:[-+][\w.-]+)?'
+        for raw in diff.splitlines():
+            if raw.startswith('@@'):
+                start = re.match(r'@@ -([0-9]+)(?:,[0-9]+)? \+([0-9]+)', raw)
+                section = '' if start and start[1] == start[2] == '1' else None
+                require_block = False
+                continue
+            if raw[:1] not in {' ', '+', '-'} or raw.startswith(('+++', '---')):
+                continue
+            line, changed_line = raw[1:], raw[:1] in {'+', '-'}
+            if name == 'go.mod':
+                if re.fullmatch(r'\s*require\s*\(\s*', line):
+                    if changed_line:
+                        return False
+                    require_block = True
+                elif re.fullmatch(r'\s*\)\s*', line):
+                    require_block = False
+                elif changed_line:
+                    prefix = r'\s*(?:require\s+)?' if require_block else r'\s*require\s+'
+                    if not re.fullmatch(prefix + r'[\w./-]+\s+v\d+\.\d+\.\d+(?:[-+][\w.-]+)?(?:\s+// indirect)?\s*', line):
+                        return False
+                continue
+            if header := re.fullmatch(r'\s*\[([^]\n]+)\]\s*(?:#.*)?', line):
+                if changed_line:
+                    return False
+                section = header[1].strip().lower()
+            elif changed_line:
+                if not (match := re.fullmatch(r'''\s*([\w.-]+)\s*=\s*(["'])(''' + semver + r''')\2\s*,?\s*''', line)):
+                    return False
+                key = match[1].lower()
+                project_sections = {'cargo.toml': {'package'}, 'pyproject.toml': {'', 'project', 'tool.poetry'},
+                                    'setup.cfg': {'metadata'}}
+                dependency_sections = ({'dependencies', 'dev-dependencies', 'build-dependencies'}
+                                       if name == 'cargo.toml' else
+                                       {'tool.poetry.dependencies', 'tool.poetry.dev-dependencies'}
+                                       if name == 'pyproject.toml' else set())
+                project_version = key == 'version' and section in project_sections[name]
+                dependency = section in dependency_sections
+                if not (project_version or dependency and key not in {'python', 'requires-python', 'python-version'}):
+                    return False
+    version = re.compile(r'''(?<=["'=<> ])[~^]?v?\d+(?:\.\d+){1,3}(?:[-+][\w.-]+)?(?=["',;\s)]|$)''')
+    changed = False
+    for before, after in zip(minus, plus):
+        if before == after:
+            continue
+        if re.search(r'''(?i)["']?(?:scripts?|description|name|url|command)["']?\s*[:=]''', before + after):
+            return False
+        if not version.search(before) or not version.search(after) or version.sub('VERSION', before) != version.sub('VERSION', after):
+            return False
+        changed = True
+    return changed
+
+
+def _release_note_diff(path, diff, *, project_release=False):
+    if not _is_history_document(path):
+        return False
+    plus, minus = _diff_changed_lines(diff)
+    # Release headings and dependency version listings, with no new rationale.
+    marker = re.compile(r'(?i)^\s*(?:unreleased|released(?:\s+\d{4}-\d{2}-\d{2})?|'
+                        r'v?\d+\.\d+(?:\.\d+)?(?:\s*/\s*\d{4}-\d{2}-\d{2})?|'
+                        r'[*-]\s*(?:deps?:\s*)?[\w@/.-]+\s*[@:=~^ ]\s*[~^]?\d+\.\d+(?:\.\d+)?)?\s*$')
+    if bool(plus or minus) and all(marker.fullmatch(line) for line in plus + minus):
+        return True
+    if not project_release or not plus or len(plus) != len(minus):
+        return False
+    cve_link = re.compile(r'\[(CVE-\d{4}-\d{4,})\]\(https://nvd\.nist\.gov/vuln/detail/\1\)')
+    for before, after in zip(minus, plus):
+        if marker.fullmatch(before) and marker.fullmatch(after):
+            continue
+        # Existing words must be identical after removing only official links
+        # around the very same CVE identifier. New rationale remains substantive.
+        if not cve_link.search(after) or cve_link.sub(r'\1', after) != before:
+            return False
+    return True
+
+
+def _has_discussion_text(text):
+    """Ignore complete standalone comment templates only in this predicate."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    previous = 0
+    while True:
+        start = text.find('<!--', previous)
+        if start < 0:
+            return bool(text[previous:].strip())
+        if text[previous:start].strip():
+            return True
+        end = text.find('-->', start + 4)
+        if end < 0:
+            return True
+        line_start = text.rfind('\n', previous, start) + 1
+        prefix = text[line_start:start] if line_start > previous or previous == 0 else ''
+        if re.fullmatch(r'(?: {4,}|[ \t]*\t[ \t]*)', prefix):
+            return True  # An indented code example is visible source material.
+        previous = end + 3
+
+
+def trivial_pr_reason(title, author, patches, changes, *, discussion=False, file_bodies=None):
     """Return a canonical rejection tag for invalid/trivial PR changes, or None.
 
     `patches` is an iterable of `(path, diff)` pairs for all retained diffs.
@@ -749,9 +1064,6 @@ def trivial_pr_reason(title, author, patches, changes):
     author_key = (author or '').strip().lower()
     paths = [path for path, _ in patch_list]
 
-    if reason := bot_pr_reason(title_text, author_key, paths):
-        return reason
-
     if paths and all(_is_housekeeping_file(p) for p in paths):
         return 'ci_or_housekeeping_only'
 
@@ -759,10 +1071,23 @@ def trivial_pr_reason(title, author, patches, changes):
             reference.workflow_source(p) and _workflow_maintenance_diff(d)) for p, d in patch_list):
         return 'ci_or_housekeeping_only'
 
-    if _RELEASE_TITLE.match(title_text) and paths and all(_is_release_or_dep_file(p) for p in paths):
-        return 'release_or_bump_only'
+    mechanical = {i for i, (p, d) in enumerate(patch_list)
+                  if _mechanical_version_diff(p, d, (file_bodies or {}).get(p, ''))}
+    project_release = bool(_RELEASE_TITLE.match(title_text)) and all(
+        all(re.match(r'''\s*["']?(?:__version__|version)["']?\s*[:=]''', line)
+            for line in sum(_diff_changed_lines(d), []) if line.strip())
+        for i, (p, d) in enumerate(patch_list) if i in mechanical)
+    only_versions = bool(mechanical) and all(
+        i in mechanical or _release_note_diff(p, d, project_release=project_release)
+        for i, (p, d) in enumerate(patch_list))
+    if only_versions and not _TRIVIAL_MIXED_GUARD.search(title_text) and (
+            project_release or not discussion):
+        return 'bot_dependency_or_release' if _is_bot_author(author_key) else 'release_or_bump_only'
 
     if title_text and not _TRIVIAL_MIXED_GUARD.search(title_text):
+        if _is_bot_author(author_key) and _BOT_BUMP_TITLE.match(title_text) and patch_list and all(
+                _is_format_only_diff(d, p) for p, d in patch_list):
+            return 'bot_dependency_or_release'
         if _TRIVIAL_BADGE_TITLE.match(title_text) and patch_list and all(
                 _is_housekeeping_file(p) or _is_badge_only_diff(d) for p, d in patch_list):
             return 'ci_or_housekeeping_only'
@@ -770,21 +1095,167 @@ def trivial_pr_reason(title, author, patches, changes):
                 _is_format_only_diff(d, p) for p, d in patch_list):
             return 'trivial_format_only'
         if _TRIVIAL_COMMENT_TITLE.match(title_text):
-            if patch_list and all(_is_doc_or_typo_config(p) or _is_comment_only_diff(d) for p, d in patch_list):
+            if patch_list and all(_is_prose_typo_diff(p, d) or _is_comment_only_diff(d, p) for p, d in patch_list):
                 return 'trivial_typo_or_comment'
         elif _TRIVIAL_TYPO_TITLE.match(title_text):
-            if patch_list and all(_is_doc_or_typo_config(p) or _is_minor_typo_diff(d) for p, d in patch_list):
+            if patch_list and all(_is_prose_typo_diff(p, d) or _is_minor_typo_diff(d, p) for p, d in patch_list):
                 return 'trivial_typo_or_comment'
 
     return None
 
 
-def bot_pr_reason(title, author, paths=()):
-    """The same author plus title/path rule at inventory, details and assembly."""
-    if _is_bot_author((author or '').strip().lower()) and (
-            (paths and all(_is_release_or_dep_file(p) for p in paths))
-            or _BOT_BUMP_TITLE.match((title or '').strip())):
-        return 'bot_dependency_or_release'
+def _embedded_pr_code(diff, body):
+    """Keep changed commands and inline implementations within static formats."""
+    changed = '\n'.join(sum(_diff_changed_lines(diff), []))
+    executable = re.compile(r'(?i)^(?:scripts?|commands?|run|exec(?:ute)?|entrypoint|inlineScript|code)$')
+    keys = set(re.findall(r'(?m)["\']?([\w.-]+)["\']?\s*[:=]', changed))
+    if any(executable.fullmatch(key) for key in keys):
+        return True
+    scope_indent = None
+    for line in diff.splitlines():
+        if line.startswith('@@'):
+            scope_indent = None
+        if line[:1] not in {' ', '+', '-'} or line.startswith(('+++ ', '--- ')):
+            continue
+        value = line[1:]
+        indent = len(value) - len(value.lstrip())
+        if scope_indent is not None:
+            if value.strip() and indent <= scope_indent:
+                scope_indent = None
+            elif line[:1] in {'+', '-'} and value.strip():
+                return True
+        key = re.match(r'\s*["\']?([\w.-]+)["\']?\s*[:=]', value)
+        if key and executable.fullmatch(key[1]):
+            scope_indent = indent
+    # A patch in the middle of a JSON scripts block need not repeat its parent
+    # key. Read that scope from the actual retained object, not a field allowlist.
+    try:
+        value = json.loads(body)
+    except (ValueError, TypeError):
+        value = None
+    nested = set()
+    def visit(item, active=False):
+        if isinstance(item, dict):
+            for key, child in item.items():
+                scoped = active or bool(executable.fullmatch(key))
+                if scoped:
+                    nested.add(key)
+                visit(child, scoped)
+        elif isinstance(item, list):
+            for child in item:
+                visit(child, active)
+    visit(value)
+    if keys & nested:
+        return True
+    return bool(re.search(
+        r'(?im)(?:```|~~~)\s*(?:python|[cm]?jsx?|[cm]?tsx?|bash|sh|shell|ruby|go|rust|c\+\+|java)\b'
+        r'|\b(?:def|function|class|return|assert|import|export)\s+[\w$({]'
+        r'|\b(?:node|npm|npx|pnpm|yarn|python[0-9.]*|bash|sh|make|cmake|cargo|gradle|mvn|dotnet|ruby|perl)\s+[-\w./]'
+        r'|&&|\$\(|=>|<%|{%|\b\w+\([^\n]*\)', changed))
+
+
+def _pr_source_change(path, diff, body):
+    """Separate changed executable source from static metadata and prose."""
+    from .source_filter import CONFIG_FORMATS
+    language = language_for(path, body)
+    static = {'JSON', 'JSON Lines', 'YAML', 'TOML', 'INI', 'XML', 'CSV', 'TSV', 'Go Module', 'Gettext'}
+    if language in static or language in DOCUMENTS - {'HTML', 'Jupyter Notebook'}:
+        if language == 'JSON':
+            try:
+                json.loads(body)
+            except (ValueError, TypeError):
+                return True  # Unknown syntax is not proof of static metadata.
+        return _embedded_pr_code(diff, body)
+    if language in CONFIG_FORMATS or language:
+        # Make/CMake/Docker/Gradle and real programming languages contain
+        # executable source; one changed test assertion is enough to keep it.
+        return not _is_format_only_diff(diff, path) or bool(re.search(
+            r'(?m)^(?:old mode|new mode|rename from|rename to|copy from|copy to) ', diff))
+    return True  # Unknown formats remain unclassified, never guessed static.
+
+
+def _complete_pr_patch(diff):
+    """Do not prove a mechanical edit from a partial or unsupported diff."""
+    old = new = 0
+    in_hunk = False
+    for line in diff.splitlines():
+        if line.startswith('@@'):
+            match = re.fullmatch(r'@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: .*)?', line)
+            if not match or old or new:
+                return False
+            old, new = (int(value) if value is not None else 1 for value in match.groups())
+            in_hunk = True
+        elif in_hunk:
+            if line == r'\ No newline at end of file' or not line and not old and not new:
+                continue
+            # Text normalization removes the lone context marker on an empty
+            # context line; its old/new line counts still identify it exactly.
+            if line.startswith(' ') or not line and old and new:
+                old, new = old - 1, new - 1
+            elif line.startswith('-'):
+                old -= 1
+            elif line.startswith('+'):
+                new -= 1
+            else:
+                return False
+            if old < 0 or new < 0:
+                return False
+        elif line and not line.startswith(('diff --git ', 'index ', '--- ', '+++ ',
+                'old mode ', 'new mode ', 'new file mode ', 'deleted file mode ',
+                'similarity index ', 'dissimilarity index ', 'rename from ', 'rename to ',
+                'copy from ', 'copy to ')):
+            return False
+    return old == new == 0
+
+
+def pr_history_evidence(record):
+    """Re-read finished PR files and patches; a high history share alone is no verdict."""
+    if (record.get('meta', {}).get('assembly') or {}).get('method') != 'pull-request':
+        return None
+    text = record['text']
+    bodies, patches, unparsed = {}, [], False
+    for path, begin, end, language in reference.finished_source_spans(record):
+        if path:
+            bodies[path] = text[begin:end].rstrip('\n')
+        elif language == 'diff':
+            body = text[begin:end]
+            headers = list(re.finditer(r'(?m)^diff --git a/(.+) b/(.+)$', body))
+            if len(headers) != len(re.findall(r'(?m)^diff --git ', body)):
+                unparsed = True
+            for index, header in enumerate(headers):
+                stop = headers[index + 1].start() if index + 1 < len(headers) else len(body)
+                patches.append((header[2], body[header.start():stop]))
+    expected = sum(p.get('n', 0) for p in record['meta']['assembly'].get('parts', [])
+                   if p.get('role') == 'patch')
+    if expected and len(patches) != expected:
+        unparsed = True
+    history = {p for p in bodies if _is_history_document(p)}
+    # The no-engineering proof depends on complete non-history diffs. History
+    # documents cannot supply that proof and may lose final blank context lines
+    # during the existing text normalization.
+    if any(p not in history and not _complete_pr_patch(diff) for p, diff in patches):
+        unparsed = True
+    history_bytes = sum(_utf8_size(bodies[p]) for p in history)
+    total = _utf8_size(text)
+    share = history_bytes / total if total else 0
+    char_counts = {p: len(bodies[p]) for p in sorted(history)}
+    longest = max(char_counts, key=char_counts.get, default=None)
+    history_max_chars = char_counts[longest] if longest is not None else 0
+    body_chars = len(text)
+    char_share = history_max_chars / body_chars if body_chars else 0
+    dominant = bool(body_chars and history_max_chars * 100 >= body_chars * 85)
+    # Ordinary PRs need no static-format parsing or inline-script scan.
+    substantive = (sorted({p for p, d in patches if p not in history
+                           and _pr_source_change(p, d, bodies.get(p, ''))})
+                   if dominant else [])
+    return dict(history_paths=sorted(history), history_bytes=history_bytes, body_bytes=total,
+                history_byte_share=share, substantive_paths=substantive,
+                history_char_counts=char_counts, history_max_path=longest,
+                history_max_chars=history_max_chars, body_chars=body_chars,
+                history_char_share=char_share,
+                unparsed_patch=unparsed,
+                rejected=bool(not unparsed and patches and any(p in history for p, _ in patches)
+                              and dominant and not substantive))
 
 
 def _workflow_maintenance_diff(diff):
@@ -844,7 +1315,25 @@ def _rounds(data, files, skipped, omissions, restore):
             # Any rendered path, including a review on this import, still uses _path.
             sync = patch.get('merge_parent_sync')
             imported = bool(sync and sync == commit.get('second_parent') and _OID.fullmatch(sync))
-            path = _relative_path(patch['path']) if imported else _path(patch['path'])
+            raw_path = _relative_path(patch['path'])
+            if imported:
+                path = raw_path
+            else:
+                try:
+                    path = _path(raw_path)
+                except AssemblyRejected as exc:
+                    if exc.reason_code != 'private_file_path' or sync:
+                        raise
+                    why_omitted = skipped.get(raw_path) or path_reason(raw_path, pr=True) or patch.get('why')
+                    if not why_omitted:
+                        raise
+                    if raw_path in seen:
+                        raise ValueError('Duplicate file patch within a commit')
+                    seen.add(raw_path)
+                    paths.add(raw_path)
+                    omissions.append(dict(role='patch', path=f'ANON_OMITTED_PATH_{len(omissions) + 1}', why=why_omitted))
+                    filtered.add(raw_path)
+                    continue
             if path in seen:
                 raise ValueError('Duplicate file patch within a commit')
             seen.add(path)
@@ -864,6 +1353,10 @@ def _rounds(data, files, skipped, omissions, restore):
                 payload = '\n'.join(line[1:] for line in diff.split('\n')
                                     if line.startswith(('+', '-', ' ')) and not line.startswith(('+++ ', '--- ')))
                 why = content_reason(path, payload, patch=True)
+                if not why and (gate := reference.checks()):
+                    patch_issue = reference.file_issue(gate, path, gate.C.clean(payload))
+                    if patch_issue and (patch_issue.startswith('encoded_blob') or patch_issue == 'autogen_marker'):
+                        why = patch_issue
             if why:
                 omissions.append(dict(role='patch', path=path, why=why))
                 filtered.add(path)
@@ -900,7 +1393,12 @@ def _rounds(data, files, skipped, omissions, restore):
     if not any(rounds.values()) or not set(final).issubset(paths):
         raise ValueError('Missing key PR change context')
     retained_pairs = [(path, diff) for patches in rounds.values() for path, diff in patches.items()]
-    trivial = trivial_pr_reason(data.get('title'), data.get('author'), retained_pairs, changes)
+    discussion = bool(_has_discussion_text(data.get('body')) or data.get('issues') or any(
+        _has_discussion_text(entry.get('body')) for key in ('comments', 'reviews', 'review_comments')
+        for entry in data.get(key, ())))
+    trivial = trivial_pr_reason(data.get('title'), data.get('author'), retained_pairs, changes,
+                                discussion=discussion,
+                                file_bodies={f['path']: f.get('text') or '' for f in data.get('files', ())})
     if trivial:
         raise AssemblyRejected(f'Trivial PR change ({trivial}): {data.get("title") or ""}')
     return rounds, dict(changes), filtered
@@ -961,8 +1459,11 @@ def _repo_key_omissions(data, files, skipped, sizes):
                 module = token.replace('.', '/')
                 roots.update((module, 'lua/' + module))
             for root in roots:
-                for suffix in extensions:
-                    target = root + suffix
+                targets = [root + suffix for suffix in extensions]
+                for ext, sources in (('.js', ('.ts', '.tsx')), ('.mjs', ('.mts',)), ('.cjs', ('.cts',))):
+                    if root.endswith(ext):
+                        targets.extend(root[:-len(ext)] + source_ext for source_ext in sources)
+                for target in targets:
                     if target in candidates and target != source:
                         if language_for(target) in DOCUMENTS and token not in read_targets:
                             continue
@@ -997,11 +1498,11 @@ def _check_omitted_context(data, files, skipped, sizes, omitted, rounds):
     confirmed = []
     non_benign_total = sum(
         context_sizes.get(path, 0) for path in context_sizes
-        if omissions.get(path) not in _BENIGN_OMISSION and not path_reason(path, pr=True)
+        if not _is_benign_omission(path, omissions.get(path), pr=True)
     )
     retained_patches = any(rounds.values())
     for path, why in omissions.items():
-        if why in _BENIGN_OMISSION or path_reason(path, pr=True):
+        if _is_benign_omission(path, why, pr=True):
             continue
         if path not in omitted_patches:
             continue
@@ -1030,9 +1531,15 @@ def _pr(data, url, files, skipped, sizes, mentions, restore):
     omitted.extend(dict(role='post-file', path=p, why=why) for p, why in skipped.items())
     # Public PR omission records retain real paths, including pre-existing
     # source omissions and post-files that never enter a retained patch.
-    for entry in omitted:
+    # Omitted private_file_path entries are anonymized rather than failing the PR.
+    for index, entry in enumerate(omitted, 1):
         if 'path' in entry:
-            _path(entry['path'])
+            try:
+                _path(entry['path'])
+            except AssemblyRejected as exc:
+                if exc.reason_code != 'private_file_path':
+                    raise
+                entry['path'] = f'ANON_OMITTED_PATH_{index}'
     rounds, changes, filtered = _rounds(data, files, skipped, omitted, restore)
     key_omissions = _check_omitted_context(data, files, skipped, sizes, omitted, rounds)
     # A reviewer may appear in a bot's summary before their own review. Do not
@@ -1042,7 +1549,7 @@ def _pr(data, url, files, skipped, sizes, mentions, restore):
         *(issue['comments'] for issue in data['issues'])) for item in group if item.get('author')}
 
     def prose(body):
-        result = mentions.document(clean_prose(body, discussion=True),
+        result = mentions.document(_strip_encoded_blobs(clean_prose(body, discussion=True)),
                                    participants=participants)
         if unexplained_replacement(result):
             raise ValueError('Invalid encoding in PR text')
@@ -1050,7 +1557,10 @@ def _pr(data, url, files, skipped, sizes, mentions, restore):
 
     def comments(entries, heading=None):
         for c in sorted(entries, key=lambda item: _time(item['created_at'])):
-            body = clean_prose(c['body'], discussion=True)
+            body = _strip_encoded_blobs(clean_prose(c['body'], discussion=True))
+            state = review_states.get(c.get('id'))
+            if not body.strip() and state:
+                body = '（评审结论：' + state + '）'
             if not body.strip():
                 continue
             by = mentions.author(c.get('author'))
@@ -1079,6 +1589,8 @@ def _pr(data, url, files, skipped, sizes, mentions, restore):
     reviews = [c.get('id') for field in ('comments','reviews','review_comments') for c in data[field] if c.get('id')]
     if len(reviews) != len(set(reviews)):
         raise ValueError('Duplicate PR comment or review')
+    review_states = {c['id']: c['state'] for c in data['reviews'] if c.get('id')
+                     and c.get('state') in {'APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED'}}
     if data['issues']:
         lines.append('## 关联 Issue')
     for issue in data['issues']:
@@ -1140,7 +1652,7 @@ def _pr(data, url, files, skipped, sizes, mentions, restore):
         assembly['description'] += f'省略 {len(omitted)} 项，原因逐项列于 omitted_parts。'
     return lines, dict(retained_patches=[[sha, path] for sha, paths in rounds.items() for path in paths],
                        source=f'GitHub PR: {project}#{number}', url=url, author=pr_author, assembly=assembly,
-                       public_date=_day(data.get('created_at')) if data.get('public_date_verified') is True else None,
+                       public_date=_created_day(data.get('created_at')),
                        _key_omissions=key_omissions)
 
 
@@ -1179,6 +1691,12 @@ def _build_material(row, data, *, spool=None):
                   is_truncated=bool(fields['assembly'].get('omitted_parts')), file_stats=stats)
 
     text, note = _anonymize_parts(lines, aliases)
+    if data['kind'] == 'pr':
+        history = pr_history_evidence(dict(text=text, meta=fields))
+        if history and history['rejected']:
+            raise AssemblyRejected('Trivial PR change (history_without_engineering_change)',
+                                   reason_code='history_without_engineering_change',
+                                   diagnostics={'pr_history': history})
     # Public omission metadata must not reveal a path that was never included
     # in the body. The ordinal refers to the fixed original's UTF-8 path order;
     # filtering, licensing and key-context checks above still use real paths.
@@ -1230,7 +1748,8 @@ def _build_material(row, data, *, spool=None):
             if issue == 'bytes<token_min':
                 raise BodyBelowTokenMinimum(text_bytes)
             raise AssemblyRejected('Reference quality: ' + issue)
-        if signals := reference.review_signals(gate, text, fields, part_sizes):
+        if signals := reference.review_signals(gate, text, fields, part_sizes,
+                                                 workflow_spans=workflow_spans):
             note['observed_reference_signals'] = signals
         note['cleaning_status'] = reference.measured(fields, text, deduplicated=False)
         if not note['cleaning_status']['format_normalized'] or not note['cleaning_status']['denoised']:

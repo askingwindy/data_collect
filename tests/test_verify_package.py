@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from datacollect.verify_package import META_ORDER, main, verify_directory
+from datacollect.verify_package import META_ORDER, author_attribution_findings, main, verify_directory
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _QWEN_TOK = os.path.join(_REPO_ROOT, "work", "models", "qwen2.5.json")
@@ -253,6 +253,43 @@ class TestVerifyPackage(unittest.TestCase):
             _make_pr_record(project="org/p2", number=2, lang="TypeScript"),
         ]
 
+    def _attribution_record(self, path, language, body):
+        record = _make_repo_record(body_extra=body)
+        record['text'] = record['text'].replace('src/main.py', path).replace('```python', '```' + language)
+        record['meta']['assembly']['parts'][0]['path'] = path
+        record['meta']['assembly']['parts'][0]['url'] = 'https://github.com/org/demo/blob/' + 'a' * 40 + '/' + path
+        record['id'] = hashlib.sha256(record['text'].encode()).hexdigest()
+        return record
+
+    def test_independent_attribution_scan_finds_manifest_manpage_and_markdown_names(self):
+        for path, language, body in [
+            ('PACKAGE.JSON', 'JsOn', '{"name":"demo", "author":"Jane Doe", "contributors":["John Smith"]}'),
+            ('Cargo.toml', 'tOmL', '[package]\nname="demo"\nauthors=["J. Doe <ANON_EMAIL_1>"]\n'),
+            ('doc/tool.1', 'TEXT', '.SH AUTHOR\nWritten by Jane Doe <ANON_EMAIL_1>\n.SH COPYRIGHT\nCopyright 2026 Jane Doe\n'),
+            ('History.MD', 'MarkDown', 'Written by Jane Doe <ANON_EMAIL_1>\n'),
+        ]:
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                record = self._attribution_record(path, language, body)
+                self.assertTrue(author_attribution_findings(record))
+                package = _write_customer_package(tmp, [record], with_manifest=False)
+                gates, summary = verify_directory(package, recount_sample=0, max_lang_share=1)
+                self.assertEqual(summary['attribution_records'], 1)
+                self.assertIn('非版权署名匿名化（清单及文档署名语境）', [r[1] for r in gates.failed])
+
+    def test_independent_attribution_scan_preserves_copyright_organizations_and_source_literals(self):
+        for path, language, body in [
+            ('package.json', 'JSON', '{"name":"demo", "author":"Example Foundation", "contributors":["Example Team"]}'),
+            ('CARGO.TOML', 'TOML', '[package]\nname="demo"\nauthors=["Example Foundation"]\n'),
+            ('doc/tool.1', 'Text', '.SH COPYRIGHT\nCopyright 2026 Jane Doe\n'),
+            ('README.md', 'Markdown', 'Author: Example Foundation\nCopyright 2026 Jane Doe\n'),
+            ('src/main.py', 'Python', 'value = "Author: Jane Doe"\n'),
+            ('test/fixture.json', 'JSON', '{"name":"fixture", "author":"Jane Doe"}'),
+            ('History.md', 'Markdown', 'Author: ANON_USER_1\n'),
+        ]:
+            with self.subTest(path=path):
+                record = self._attribution_record(path, language, body)
+                self.assertEqual(author_attribution_findings(record), [])
+
     def test_repo_exceeds_pr_byte_limit_without_exempting_pr_or_bad_assembly(self):
         for maker, is_repo in ((_make_repo_record, True), (_make_pr_record, False)):
             with self.subTest(repo=is_repo), tempfile.TemporaryDirectory() as tmp:
@@ -312,7 +349,7 @@ class TestVerifyPackage(unittest.TestCase):
             g2, _ = verify_directory(pkg2, recount_sample=0)
             self.assertTrue(any("单一编程语言占比" in r[1] for r in g2.failed))
 
-            # Documentation cannot dilute the programming-only denominator.
+            # Procurement uses the whole batch denominator; programming-only is observational.
             recs_doc = [
                 _make_repo_record(project="org/d0", lang="Python")
             ] + [
@@ -321,8 +358,8 @@ class TestVerifyPackage(unittest.TestCase):
             ]
             pkg3 = _write_customer_package(os.path.join(tmp, "p3"), recs_doc, with_manifest=False)
             g3, _ = verify_directory(pkg3, recount_sample=0)
-            self.assertEqual(len(g3.failed), 1)
-            self.assertIn("仅编程分母", g3.failed[0][1])
+            self.assertEqual(g3.failed, [], msg=g3.failed)
+            self.assertTrue(any("仅编程分母，观察" in r[1] for r in g3.rows))
 
     def test_cross_batch_also_catches_dup_and_biz_id(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -357,6 +394,46 @@ class TestVerifyPackage(unittest.TestCase):
             pkg_bad = _write_customer_package(os.path.join(tmp, "bad"), [rec_bad], with_manifest=False)
             g_bad, _ = verify_directory(pkg_bad, recount_sample=0, max_lang_share=1.0)
             self.assertTrue(any("反向闸门" in r[1] for r in g_bad.failed))
+
+    def test_mailto_collision_only_explains_masked_contact_not_source_constants(self):
+        for body, blocked in [
+            ('[contact](mailto:' + 'x' * 18 + ')\n', False),
+            ('mailto:0x7FFxxxxxxxxxxxxx;\n', True),
+            ('mailto:0b101xxxxxxxxxxxxx;\n', True),
+            ('[contact](mailto:' + 'x' * 18 + ')\nconst MASK = 0x7FFxxxxxxxxxxxxx;\n', True),
+        ]:
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                record = _make_repo_record(body_extra=body + 'x = 1\n' * 16000)
+                package = _write_customer_package(tmp, [record], with_manifest=False)
+                gates, _ = verify_directory(package, recount_sample=0, max_lang_share=1.0)
+                self.assertEqual(any('反向闸门' in row[1] for row in gates.failed), blocked)
+
+    def test_finished_pr_history_rechecks_real_changes_with_shared_rule(self):
+        from tests.test_pr_history_and_reviews import history_record
+        for path, before, after, blocked in [
+            ('package.json', '"version": "1.0.0",', '"version": "1.1.0",', True),
+            ('src/cache.py', 'return cached', 'return refresh()', False),
+            ('tests/test_cache.py', 'assert old', 'assert fresh', False),
+            ('README.md', 'Previous behavior', 'New behavior', True),
+        ]:
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                native = history_record(path, before, after)
+                record = _make_pr_record(project='org/demo', number=1)
+                record['text'] = native['text'].replace('# PR: org/demo#1\n', '# PR: org/demo#1 — Release\n', 1)
+                record['id'] = hashlib.sha256(record['text'].encode()).hexdigest()
+                assembly = record['meta']['assembly']
+                assembly['parts'] = [p for p in assembly['parts'] if p['role'] != 'post-file']
+                assembly['parts'][-1]['n'] = 2
+                assembly['change_kinds'] = {'substantive': 2}
+                assembly['parts'].extend(dict(p, blob='c' * 40) for p in
+                    sorted(native['meta']['assembly']['parts'], key=lambda p: p['path']))
+                package = _write_customer_package(tmp, [record], with_manifest=False)
+                gates, summary = verify_directory(package, recount_sample=0, max_lang_share=1)
+                self.assertEqual(summary['pr_history_records'], int(blocked))
+                self.assertEqual(any('history_without_engineering_change' in row[3]
+                                     for row in gates.failed), blocked)
+                if not blocked:
+                    self.assertFalse(gates.failed, gates.failed)
 
     def test_local_stack_frames_are_detected_without_original_participant_names(self):
         for location in ("text", "meta", "masked"):

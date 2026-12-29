@@ -34,7 +34,7 @@ class TransportTests(unittest.TestCase):
         abrupt = ssl.SSLError(1, 'handshake aborted')
         abrupt.reason = 'UNEXPECTED_EOF_WHILE_READING'
         for exc in (eof, wrapped(eof), wrapped(abrupt), URLError(eof)):
-            self.assertEqual([http.retry_delay(exc, n) for n in (1, 2, 3)], [1, 2, None])
+            self.assertEqual([http.retry_delay(exc, n) for n in (1, 2, 3, 4, 5)], [1, 2, 4, 8, None])
         for exc in (ssl.SSLCertVerificationError(), ssl.SSLError(1, 'protocol'), wrapped('bad tls')):
             self.assertIsNone(http.retry_delay(wrapped(exc), 1))
 

@@ -21,8 +21,9 @@ from .github_native import (FIELDS, PullLimit, LocalGitRejected, collect, normal
 from .generated import generated_header
 from .http_client import MAX_WAIT, HostDeferred, github_wait, retry_delay
 from .objects import text_key
-from .resources import ResourceLimitError, check_bytes
+from .resources import ResourceLimitError, check_bytes, repo_body_byte_limit
 from .signatures import signature
+from .source_filter import PR_COMMIT_LIMIT, PR_CHANGED_FILE_LIMIT
 from .store import Store, TaskOwnershipError, SourceUnavailable, collection_kind
 from .text import length_status, same_text, utf8_digest
 from .worker import raise_schema_error
@@ -223,10 +224,15 @@ def screen(row, text, rights, *, check_generated=True):
 
 
 def limit_reason(kind, text_bytes, token_count=None):
-    """Compare complete final bodies only. An unset ceiling makes no procurement assumption."""
+    """Compare complete final bodies; the Repo byte budget is a worker resource policy."""
     if kind not in ('repo', 'pr'):
         raise ValueError('Expected repo or pr for whole-sample limits')
     if kind == 'repo':
+        limit = repo_body_byte_limit()
+        if limit and text_bytes > limit:
+            return ('Repo body resource limit: complete final UTF-8 body exceeds '
+                    f'DATACOLLECT_REPO_BODY_MAX_BYTES: {text_bytes} > {limit}; '
+                    'skip the whole original ID without truncation')
         return None
     for metric, actual in (('BYTES', text_bytes), ('TOKENS', token_count)):
         name = f'DATACOLLECT_{kind.upper()}_MAX_{metric}'
@@ -278,7 +284,9 @@ def prepare(store, row, text, rights, counter, *, compute_signature=True, recoun
     plan = None
     if ceiling:
         note['over_limit'] = True
-        note['limit_kind'] = 'record_too_big'
+        note['limit_kind'] = 'local_resource_limit' if row['kind'] == 'repo' else 'record_too_big'
+        if row['kind'] == 'repo':
+            note['resource_skip'] = dict(kind='repo_final_body_bytes', actual=size, limit=repo_body_byte_limit())
     if status != 'pending_review':
         note['screened_out'] = metrics
     elif match:
@@ -354,7 +362,7 @@ def prefetch_single_commit_git(store, rows, *, blobs_only=False):
                     or not pr.get('id') or pr.get('merged') is not True
                     or not pr.get('mergedAt') or pr.get('state') != 'MERGED'
                     or type((pr.get('commits') or {}).get('totalCount')) is not int
-                    or not 1 <= pr['commits']['totalCount'] <= 250
+                    or not 1 <= pr['commits']['totalCount'] <= PR_COMMIT_LIMIT
                     or not all(isinstance(pr.get(key), str) and SHA.fullmatch(pr[key])
                                for key in ('baseRefOid', 'headRefOid'))):
                 continue
@@ -375,7 +383,7 @@ def prefetch_single_commit_git(store, rows, *, blobs_only=False):
                 if (len(set(extra)) != len(extra) or extra[-1] != pr['headRefOid']
                         or any(not isinstance(oid, str) or not SHA.fullmatch(oid) for oid in extra)
                         or any(not isinstance(node.get('message'), str) for node in nodes)
-                        or type(pr.get('changedFiles')) is not int or not 0 <= pr['changedFiles'] <= 3000
+                        or type(pr.get('changedFiles')) is not int or not 0 <= pr['changedFiles'] <= PR_CHANGED_FILE_LIMIT
                         or any(not isinstance(f.get('path'), str) or not f['path']
                                or f.get('changeType') not in
                                ('ADDED', 'CHANGED', 'COPIED', 'DELETED', 'MODIFIED', 'RENAMED', 'UNCHANGED')
@@ -393,7 +401,7 @@ def prefetch_single_commit_git(store, rows, *, blobs_only=False):
                 if (row.get('_registry_github_repo_id')
                         and row['_registry_github_repo_id'] != repo['id']):
                     continue
-                if type(pr.get('changedFiles')) is not int or not 0 <= pr['changedFiles'] <= 3000:
+                if type(pr.get('changedFiles')) is not int or not 0 <= pr['changedFiles'] <= PR_CHANGED_FILE_LIMIT:
                     continue
                 from .repository_licenses import license_hint
                 if license_hint((repo.get('licenseInfo') or {}).get('spdxId')) == 'block':
@@ -523,7 +531,7 @@ def _process_item(store, row, counter, fetcher, batch_tail, *, recheck=False, pr
                      processing_note=json.dumps({'local_git_prescreen': exc.verdict}))
         return
     except PullLimit as exc:
-        limit_kind = 'platform_truncated' if exc.reason == 'platform_truncated' else 'platform_limit'
+        limit_kind = 'platform_truncated' if exc.reason == 'platform_truncated' else 'local_resource_limit'
         store.finish(row, 'rejected', str(exc),
                      processing_note=json.dumps({exc.reason: True, 'limit_kind': limit_kind}))
         return
@@ -612,7 +620,7 @@ def _process_item(store, row, counter, fetcher, batch_tail, *, recheck=False, pr
     status, reason, plan, stats = prepare(store, row, text, rights, counter,
                                         compute_signature=not pre_screen_enabled and not compatibility, recount=recheck)
     pre_review = None
-    retain_objects = not pre_screen_enabled or had_retained
+    retain_objects = not pre_screen_enabled or had_retained or bool(stats.get('resource_skip'))
     if status == 'pending_review' and pre_screen_enabled:
         from .machine_checks import assess
         pre_started = time.perf_counter()
@@ -692,8 +700,11 @@ def _process_item(store, row, counter, fetcher, batch_tail, *, recheck=False, pr
         reasons = list(evidence.get('reasons') or [])
         if evidence.get('passed') is True and evidence.get('reference_delivery_issues'):
             reasons.extend(issue['reason_code'] for issue in evidence['reference_delivery_issues'])
-        return dict(status={'passed': 'would_recheck_pass', 'needs_review': 'needs_review'}.get(
+        outcome = dict(status={'passed': 'would_recheck_pass', 'needs_review': 'needs_review'}.get(
             disposition, disposition), reasons=reasons if pre_review else [reason])
+        if stats.get('resource_skip'):
+            outcome.update(reason_code='repo_body_resource_limit', resource_skip=stats['resource_skip'])
+        return outcome
     before = time.perf_counter()
     if pre_screen_enabled:
         if retain_objects and not had_retained:

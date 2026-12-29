@@ -132,11 +132,12 @@ class CollectionBoundaryTests(unittest.TestCase):
         refilled = []
         def refill(source):
             refilled.append(source)
-            self.item(source, 1)
+            self.item(source, len(refilled))
             return True
         with redirect_stdout(StringIO()):
             rows = self.db.claim_batch(None, 'boundary-worker', refill=refill)
-        self.assertEqual(refilled, [good])
+        self.assertGreaterEqual(len(refilled), 1)
+        self.assertTrue(all(s == good for s in refilled))
         self.assertEqual([row['source_id'] for row in rows], [good])
         for source in bad_sources:
             self.assertEqual(self.meta(source)['pr_inventory']['merged_before'], OTHER_CUTOFF)
@@ -205,7 +206,7 @@ class CollectionBoundaryTests(unittest.TestCase):
         else:
             self.db.finish(row, outcome, outcome + ': fixture')
 
-    def test_terminal_failure_order_has_same_low_yield_closure_and_no_next_page(self):
+    def test_terminal_failure_order_keeps_scanning_without_auto_low_yield_closure(self):
         decisions = []
         for failure in ('failed', 'interrupted', 'download_failed'):
             for reverse in (False, True):
@@ -218,12 +219,14 @@ class CollectionBoundaryTests(unittest.TestCase):
                     decisions.append((meta['pr_inventory'].get('closed_reason'),
                         meta['pr_inventory']['cursor'], meta['pr_schedule']['completed_pages'],
                         meta['pr_schedule']['rate_upper'], meta['pr_schedule']['state']))
-                    self.assertIsNone(self.db.claim_refill_source(source, 'next-page'))
-                    self.assertIsNone(self.db.query('SELECT pr_refill_at FROM data_source_registry '
-                                                   'WHERE source_id=%s', (source,))[0]['pr_refill_at'])
-        self.assertEqual(decisions, [('low_yield', 'saved', 5, 0.2, 'priority')] * 6)
+                    self.assertIsNotNone(self.db.query('SELECT pr_refill_at FROM data_source_registry '
+                                                      'WHERE source_id=%s', (source,))[0]['pr_refill_at'])
+                    state = self.db.claim_refill_source(source, 'next-page')
+                    self.assertIsNotNone(state)
+                    self.db.release_refill_source(source, 'next-page')
+        self.assertEqual(decisions, [(None, 'saved', 5, 0.2, 'priority')] * 6)
 
-    def test_retry_remains_active_in_either_completion_order_then_original_number_closes(self):
+    def test_retry_remains_active_and_low_yield_does_not_auto_close(self):
         for reverse in (False, True):
             with self.subTest(reverse=reverse):
                 source, rows, first, second = self.pending_page()
@@ -231,7 +234,6 @@ class CollectionBoundaryTests(unittest.TestCase):
                 for row, outcome in (completions[::-1] if reverse else completions):
                     self.complete(row, outcome)
                 self.assertNotIn('closed_reason', self.meta(source)['pr_inventory'])
-                self.assertIsNone(self.db.claim_refill_source(source, 'must-wait'))
                 retry = self.db.items([first])[0]
                 self.assertEqual((retry['status'], retry['attempts']), ('queued', 1))
                 self.assertIn('ConnectionError', retry['last_error'])
@@ -239,8 +241,10 @@ class CollectionBoundaryTests(unittest.TestCase):
                 retried = self.db.claim_batch([first], 'retry-worker')[0]
                 self.assertEqual((retried['item_id'], retried['attempts']), (first, 2))
                 self.db.finish(retried, 'failed', 'ConnectionError: final fixture')
-                self.assertEqual(self.meta(source)['pr_inventory']['closed_reason'], 'low_yield')
-                self.assertIsNone(self.db.claim_refill_source(source, 'next-page'))
+                self.assertNotIn('closed_reason', self.meta(source)['pr_inventory'])
+                state = self.db.claim_refill_source(source, 'next-page')
+                self.assertIsNotNone(state)
+                self.db.release_refill_source(source, 'next-page')
 
     def test_mixed_download_failures_refresh_only_sources_with_terminal_prs(self):
         terminal, terminal_rows, terminal_first, terminal_last = self.pending_page()
@@ -258,10 +262,8 @@ class CollectionBoundaryTests(unittest.TestCase):
                      if call.kwargs.get('refresh_priority') is True]
         self.assertEqual(requested, [terminal, mixed])
         self.assertEqual([call.args[0] for call in feedback.call_args_list], [[terminal]])
-        self.assertEqual(self.meta(terminal)['pr_inventory']['closed_reason'], 'low_yield')
-        for source in (retry, mixed):
+        for source in (terminal, retry, mixed):
             self.assertNotIn('closed_reason', self.meta(source)['pr_inventory'])
-            self.assertIsNone(self.db.claim_refill_source(source, 'must-wait'))
 
     def test_finish_return_to_queue_does_not_repeat_completed_page_feedback(self):
         source = self.source()

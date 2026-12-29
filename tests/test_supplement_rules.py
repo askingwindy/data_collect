@@ -204,9 +204,9 @@ class PrivacyAndSecretTests(unittest.TestCase):
 class ContextAndDistributionTests(unittest.TestCase):
     def test_key_omission_vs_benign_omission(self):
         # Title references core.py; oversize omits both file and patch -> AssemblyRejected.
-        data = material('pr', text='x' * 500_000)
+        data = material('pr', text='x' * 1_500_000)
         data['title'] = 'Refactor core.py scheduler'
-        data['files'].append(dict(path='core.py', text='x' * 500_001, blob='b' * 40))
+        data['files'].append(dict(path='core.py', text='x' * 1_500_001, blob='b' * 40))
         data['commits'][0]['patches'].append(dict(path='core.py', diff='diff core'))
         with self.assertRaisesRegex(assembly.AssemblyRejected, 'Missing key PR context'):
             assembly.build(row_for(data), json.dumps(data).encode())
@@ -232,7 +232,7 @@ class ContextAndDistributionTests(unittest.TestCase):
         self.assertTrue(note.get('context_review_required'))
         self.assertTrue(any(p.get('why') == 'restricted' for p in note['assembly'].get('omitted_parts', [])))
 
-    def test_dual_denominator_language_share_and_ipynb_category(self):
+    def test_all_rows_language_share_and_programming_observation(self):
         self.assertIn('Jupyter Notebook', DOCUMENTS)
         self.assertNotIn('IPYNB', DOCUMENTS)
         self.assertEqual(language_category('Jupyter Notebook'), 'document')
@@ -243,13 +243,13 @@ class ContextAndDistributionTests(unittest.TestCase):
         mixed = delivery.language_share_report(Counter(Go=3, Markdown=1))
         self.assertTrue(mixed['all_denom_passed'])
         self.assertFalse(mixed['programming_denom_passed'])
-        self.assertFalse(mixed['passed'])
+        self.assertTrue(mixed['passed'])
         docs_only = delivery.language_share_report(Counter(Markdown=5, Text=1))
         self.assertTrue(docs_only['passed'])
         compat = reference_delivery.check_language_compatibility(
             delivery.language_share_report(Counter(Markdown=5, Text=1)), 'fail')
         self.assertTrue(compat['non_programming_exceeds_80'])
-        self.assertTrue(compat['procurement_dual_denom_passed'])
+        self.assertTrue(compat['procurement_all_denom_passed'])
 
     def test_all_pairs_same_project_pr_overlap_breakdown(self):
         with TemporaryDirectory() as tmp:

@@ -27,6 +27,8 @@ _MANIFESTS = {'pyproject.toml', 'setup.py', 'setup.cfg', 'cargo.toml', 'go.mod',
 
 
 def documentation_path(path):
+    if path.lower().endswith('.ipynb'):
+        return False
     language = language_for(path)
     # Docs directory may contain an actual runtime module; classify that as code.
     return bool(language and language_category(language) == 'document')
@@ -67,7 +69,7 @@ def learning_collection_evidence(introductions, product):
 
 def repository_evidence(files, *, body_for=None):
     """Assess complete retained file inventory; never infer eligibility from name/stars."""
-    code, product, study, manifests, tests = [], [], [], [], []
+    code, product, study, manifests, tests, config_data = [], [], [], [], [], []
     paths, introductions = [], []
     notebooks = []
     for entry in files:
@@ -86,7 +88,13 @@ def repository_evidence(files, *, body_for=None):
         if parts[-1].lower() in _MANIFESTS or parts[-1].lower().endswith(('.csproj', '.sln', '.gemspec')):
             manifests.append(path)
         language = language_for(path, body() if language_needs_text(path) else None)
-        if not language or language_category(language) != 'programming':
+        if not language:
+            continue
+        category = language_category(language)
+        if category == 'config':
+            config_data.append(path)
+            continue
+        if category != 'programming':
             continue
         code.append(path)
         if (any(_STUDY.fullmatch(p) for p in parts[:-1])
@@ -99,12 +107,21 @@ def repository_evidence(files, *, body_for=None):
         elif parts[-1].lower() != 'setup.py':
             product.append(path)
     evidence = dict(programming_files=code, product_files=product, study_files=study,
-                    build_files=manifests, test_files=tests, notebook_files=notebooks)
+                    build_files=manifests, test_files=tests, notebook_files=notebooks,
+                    config_files=config_data)
     if not code:
         return dict(passed=False, reason='non_engineering_documentation_only', **evidence)
     if not product:
         reason = 'non_engineering_learning_or_experiments' if study else 'non_engineering_examples_only'
         return dict(passed=False, reason=reason, **evidence)
+    if ((len(config_data) >= 10 and len(product) <= 3
+            and len(code) * 20 <= len(config_data)
+            and not any(language_for(p) not in {'Shell', 'PowerShell', 'Batchfile', 'AWK'}
+                        and PurePosixPath(p).parent != PurePosixPath('.')
+                        for p in product))
+            or (len(config_data) >= 50 and len(code) * 50 <= len(config_data)
+                and len(product) <= 3 and not manifests and not tests)):
+        return dict(passed=False, reason='non_engineering_data_or_config_only', **evidence)
     if collection := learning_collection_evidence(introductions, product):
         return dict(passed=False, reason='non_engineering_learning_collection',
                     learning_collection=collection, **evidence)

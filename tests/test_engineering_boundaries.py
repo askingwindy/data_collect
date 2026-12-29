@@ -101,16 +101,15 @@ class EngineeringBoundaryTests(unittest.TestCase):
         self.assertIn('non_engineering_documentation_only', result['reasons'])
         self.assertEqual(result['disposition'], 'reject')
 
-    def test_disk_estimate_default_is_disabled_only_for_grouped_collection(self):
+    def test_disk_estimate_default_is_disabled_for_every_collection_entry(self):
         from datacollect.git_material import repo_disk_kb_limit, prescreen_repo_cost, RepoCostDeferred, repo_fetch_byte_limit
         with patch.dict(os.environ):
             os.environ.pop('DATACOLLECT_REPO_MAX_DISK_KB', None)
             os.environ.pop('DATACOLLECT_GROUPED', None)
             os.environ['DATACOLLECT_MODE'] = 'dev'
-            self.assertEqual(repo_disk_kb_limit(), 20480)
+            self.assertEqual(repo_disk_kb_limit(), 0)
             row = dict(kind='repo', repo_disk_kb=1000000)
-            with self.assertRaises(RepoCostDeferred):
-                prescreen_repo_cost(row)
+            prescreen_repo_cost(row)
             os.environ['DATACOLLECT_GROUPED'] = '1'
             self.assertEqual(repo_disk_kb_limit(), 0)
             prescreen_repo_cost(row)

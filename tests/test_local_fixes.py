@@ -58,9 +58,11 @@ class LocalFixes(unittest.TestCase):
         self.assertNotIn('author@example.org', body + json.dumps(note))
         self.assertIn('ANON_OMITTED_PATH_2', note['assembly']['omitted_parts'])
         self.assertEqual(note['anonymized_omitted_paths'][0]['source_file_index'], 2)
+        # Non-required private file paths are omitted per-file and anonymized instead of killing the repo.
         data['files'][-1] = dict(path='src/author@example.org.py', text='print(2)\n')
-        with self.assertRaisesRegex(ValueError, 'Private file path'):
-            build(row_for(data), json.dumps(data).encode())
+        body, note = build(row_for(data), json.dumps(data).encode())
+        self.assertNotIn('author@example.org', body + json.dumps(note))
+        self.assertIn('ANON_OMITTED_PATH_2', note['assembly']['omitted_parts'])
 
     def test_pr_retained_budget_is_checked_before_object_read(self):
         row = dict(candidate('demo/cache', number=1), item_id=1,
@@ -108,7 +110,8 @@ class LocalFixes(unittest.TestCase):
         result = evaluate(**options, extra_files=[dict(path='Cargo.toml', text=cargo, size=len(cargo))])
         self.assertTrue(result['passed'], result)
         self.assertEqual(result['license_family'], 'Apache-2.0 OR MIT')
-        self.assertIn('additional_license_review', evaluate(**options)['reasons'])
+        # Complete whitelisted MIT + Apache-2.0 additional license files auto-approve even without Cargo.toml.
+        self.assertTrue(evaluate(**options)['passed'])
         self.assertIn('license_conflict', evaluate(**options, text=CODE+'# SPDX-License-Identifier: GPL-3.0\n',
                       extra_files=[dict(path='Cargo.toml', text=cargo, size=len(cargo))])['reasons'])
         self.assertFalse(evaluate(rights=b'Unknown root terms',

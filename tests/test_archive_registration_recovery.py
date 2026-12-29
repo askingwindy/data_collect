@@ -196,7 +196,7 @@ class ArchiveRegistrationTests(unittest.TestCase):
         # Current identical exclusions reuse evidence, and changed verdicts still pass.
         cache = daemon.load_screened(self.screen, identities=True)
         blocked = repo_node('org/other', 'R_other')
-        blocked['isArchived'] = True
+        blocked['isDisabled'] = True
         candidates = [dict(project='org/other', archive_prs=1)]
         with patch.object(daemon, '_fetch_screen_chunk', return_value=(
                 candidates, {'r0': 'org/other'}, {'r0': blocked}, 1.0, 0.0)):

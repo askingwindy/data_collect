@@ -21,12 +21,16 @@ class AssemblyReviewTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, DATACOLLECT_WORK_ROOT=root))
 
     def test_pr_skipped_post_file_without_patch_rejects_private_path(self, _gate):
+        # Private-path asset omissions are anonymized rather than failing the PR
+        # when the PR inventory is otherwise consistent.
         data = material('pr')
-        data['files'].append(dict(path='assets/alice@example.org.png', size=5, why='asset'))
-        with self.assertRaises(assembly.AssemblyRejected) as raised:
-            assembly.build_parsed(row_for(data), data)
-        self.assertEqual(raised.exception.reason_code, 'private_file_path')
-        self.assertNotIn('alice', json.dumps(raised.exception.diagnostics))
+        private = 'assets/alice@example.org.png'
+        data['files'].append(dict(path=private, size=5, why='asset'))
+        data['commits'][0]['patches'].append(dict(path=private, status='added', why='asset'))
+        text, note = assembly.build_parsed(row_for(data), data)
+        self.assertNotIn('alice@example.org', text + json.dumps(note))
+        self.assertTrue(any(str(entry.get('path', '')).startswith('ANON_OMITTED_PATH_')
+                            for entry in note['assembly']['omitted_parts']))
 
     def test_technical_skipped_pr_path_keeps_original_omission(self, _gate):
         data = material('pr')
@@ -37,15 +41,14 @@ class AssemblyReviewTests(unittest.TestCase):
         self.assertIn(dict(role='post-file', path=path, why='asset'), note['assembly']['omitted_parts'])
 
     def test_pr_original_omission_is_checked_before_metadata_masking(self, _gate):
-        for gate in (None, Mock()):
-            with self.subTest(reference=bool(gate)), patch.object(reference, 'checks', return_value=gate):
-                data = material('pr')
-                data['omitted_parts'] = [dict(role='asset', path='assets/alice@example.org.png', why='asset')]
-                # A supplied omission reaches _pr before any metadata masking.
-                with patch.object(assembly, '_files', return_value=({}, {}, {}, 'Python', {})):
-                    with self.assertRaises(assembly.AssemblyRejected) as raised:
-                        assembly.build_parsed(row_for(data), data)
-                self.assertEqual(raised.exception.reason_code, 'private_file_path')
+        # Omitted private asset paths are anonymized to ANON_OMITTED_PATH_N
+        # before metadata output so no personal email leaks into omitted_parts.
+        data = material('pr')
+        data['omitted_parts'] = [dict(role='asset', path='assets/alice@example.org.png', why='asset')]
+        text, note = assembly.build_parsed(row_for(data), data)
+        self.assertNotIn('alice@example.org', text + json.dumps(note))
+        self.assertTrue(any(str(entry.get('path', '')).startswith('ANON_OMITTED_PATH_')
+                            for entry in note['assembly']['omitted_parts']))
 
     def test_private_license_and_referenced_key_omission_are_rejected(self, _gate):
         private = 'native/alice@example.org.py'
@@ -129,7 +132,7 @@ class AssemblyReviewTests(unittest.TestCase):
                 note['reference_mask_semantic_review_required'] = semantic
                 return body
             with self.subTest(semantic=semantic):
-                result = evaluate(mutate=annotate)
+                result = evaluate(kind='pr', mutate=annotate)
                 self.assertEqual('redaction_semantic_risk' in result['reasons'], semantic)
                 if semantic:
                     self.assertIn('reference_mask_semantic_review_required',

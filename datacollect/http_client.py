@@ -22,6 +22,7 @@ import urllib3
 from . import github_auth
 
 MAX_ATTEMPTS = 3
+MAX_SSL_EOF_ATTEMPTS = 5
 MAX_WAIT = 60
 SECONDARY_BACKOFF_SCHEDULE = (60, 120, 300)
 MAX_SECONDARY_BACKOFF = 300
@@ -114,6 +115,15 @@ def server_delay(headers):
 
 
 def retry_delay(error, attempt):
+    base = error.reason if isinstance(error, URLError) else error
+    if isinstance(base, urllib3.exceptions.SSLError) and base.args:
+        base = base.args[0]
+    is_ssl_eof = isinstance(base, ssl.SSLError) and (
+        isinstance(base, ssl.SSLEOFError)
+        or getattr(base, 'reason', None) == 'UNEXPECTED_EOF_WHILE_READING'
+    )
+    if is_ssl_eof:
+        return 2 ** (attempt - 1) if attempt < MAX_SSL_EOF_ATTEMPTS else None
     if attempt >= MAX_ATTEMPTS:
         return None
     wait = 0
@@ -126,13 +136,6 @@ def retry_delay(error, attempt):
     else:
         if isinstance(error, URLError):
             error = error.reason
-        # urllib3 wraps an abrupt TLS disconnect during the handshake or read.
-        # Certificate validation and other TLS failures stay terminal.
-        if isinstance(error, urllib3.exceptions.SSLError) and error.args:
-            error = error.args[0]
-        if isinstance(error, ssl.SSLError) and (isinstance(error, ssl.SSLEOFError)
-                or getattr(error, 'reason', None) == 'UNEXPECTED_EOF_WHILE_READING'):
-            return 2 ** (attempt - 1)
         if not isinstance(error, (ConnectionError, TimeoutError, IncompleteRead,
                                   urllib3.exceptions.ProtocolError, urllib3.exceptions.TimeoutError,
                                   urllib3.exceptions.ProxyError)):
@@ -754,7 +757,9 @@ class Opener:
 
 def get_stream(url, consume):
     """Discovery has no candidate yet. Bound retries here and expose traffic via stats()."""
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    last_error = None
+    max_attempts = max(MAX_ATTEMPTS, MAX_SSL_EOF_ATTEMPTS)
+    for attempt in range(1, max_attempts + 1):
         try:
             with Opener(None).open(Request(url), timeout=45) as response:
                 if response.headers.get('Content-Range') or response.headers.get('Content-Encoding', 'identity') != 'identity':
@@ -764,12 +769,14 @@ def get_stream(url, consume):
                     raise IncompleteRead(b'')
                 return result
         except (OSError, IncompleteRead, urllib3.exceptions.HTTPError) as error:
+            last_error = error
             delay = retry_delay(error, attempt)
-            if delay is None or delay > MAX_WAIT:
+            if delay is None or delay > MAX_WAIT or attempt >= max_attempts:
                 if isinstance(error, OSError):
                     raise
                 raise OSError(str(error)) from error
             _wait(delay)
+    raise OSError(str(last_error)) from last_error
 
 
 def get_bytes(url, *, max_bytes=32 * 1024 * 1024):

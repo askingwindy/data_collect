@@ -3,6 +3,8 @@ import ast
 import html
 import json
 import re
+import tomllib
+import unicodedata
 from itertools import chain
 from pathlib import PurePosixPath
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
@@ -13,7 +15,11 @@ from .generated import generated_header
 from .text import EMAIL, context_scan, find_pii_candidates, home_paths, unexplained_replacement, _decoded_view, _original_offset
 
 
-PR_FILE_LIMIT = 500_000
+# Shared PR resource limits. Repo collection keeps its independent limits.
+PR_FILE_LIMIT = 1_500_000
+PR_COMMIT_LIMIT = 1_000
+PR_CHANGED_FILE_LIMIT = 3_000
+PR_FETCH_DEPTH_LIMIT = PR_COMMIT_LIMIT + 10
 DOCUMENTS = {'Markdown', 'reStructuredText', 'AsciiDoc', 'TeX', 'Text', 'HTML', 'Jupyter Notebook', 'Org'}
 CONFIG_FORMATS = {'JSON', 'JSON Lines', 'YAML', 'TOML', 'INI', 'XML', 'XSLT', 'CSV', 'TSV',
                   'Dockerfile', 'CMake', 'Makefile', 'Go Module', 'Autoconf', 'M4', 'Gradle',
@@ -210,7 +216,8 @@ _SIGNATURE = re.compile(r'^(?:-- |Sent from my (?:iPhone|iPad|Android).*|Get Out
 _WEB = re.compile(r'<(?:nav|footer|header)\b[^>]*>.*?</(?:nav|footer|header)>|'
                   r'<(?:div|span)\b[^>]*(?:class|id)=["\'][^"\']*(?:navigation|footer|cookie-banner|'
                   r'breadcrumbs)[^"\']*["\'][^>]*>.*?</(?:div|span)>', re.I | re.S)
-_WEB_TAG = re.compile(r'</?(?:html|head|body|div|span|p|article|main|section|br|nav|footer|header)\b[^>]*>', re.I)
+_WEB_TAG = re.compile(r'</?(?:html|head|body|div|span|p|article|main|section|br|nav|footer|header|'
+                       r'table|thead|tbody|tfoot|tr|td|th|ul|ol|li|details|summary|hr)\b[^>]*>', re.I)
 _HTML_ENTITY_SAFE = re.compile(r'&(?:#\d+|#x[0-9a-fA-F]+|quot|apos|nbsp|mdash|ndash|hellip|'
                                   r'rsquo|lsquo|ldquo|rdquo|middot|bull|copy|reg|times);')
 _OUTLOOK_SEP = re.compile(r'^-{2,}\s*Original Message\s*-{2,}$', re.I)
@@ -317,10 +324,13 @@ _PERSON_ROLE = re.compile(r'(?i)\s*(?:(?:approved|reviewed|commented|reported|re
 _ANNOTATIONS = set('param params return returns throws throw see deprecated override example type author link '
                    'todo license flow interface implements test property classmethod staticmethod dataclass '
                    'abstractmethod nullable notnull suppresswarnings since inheritdoc media import keyframes '
-                   'font-face supports charset'.split())
+                   'font-face supports charset private public protected internal readonly abstract async api '
+                   'typedef callback memberof fileoverview augments satisfies layer tailwind apply mixin '
+                   'include forward container starting-style at-root custom-media'.split())
 _ORGANIZATION = re.compile(r'(?i)\b(?:org|organization|organisation|team|package|scope)\s*[:=]?\s*$|(?:组织|团队)\s*$')
 _ISSUE_CREDIT = re.compile(r'(?<!\w)#\d+[ \t]+\(@[\w-]+(?:(?:, | and )@[\w-]+)*\)\.?[ \t]*$')
-_LITERAL = re.compile(r'(?i)<(pre|script|style|code)\b[^>]*>|^\s*#\+begin_(src|example)\b|^\\begin\{(verbatim|lstlisting)\}')
+_BULLET_ISSUE_CREDIT = re.compile(r'(?<!\w)#\d+[ \t]+\(@[\w-]+(?:(?:, | and )@[\w-]+)*\)(?=[.!?;]?(?:[ \t]+|$))')
+_LITERAL = re.compile(r'(?i)<(pre|script|style|code)(?:[\s/][^>\n]*>|>)|^\s*#\+begin_(src|example)\b|^\\begin\{(verbatim|lstlisting)\}')
 _ASSIGNEE = re.compile(r'(\b(?:TODO|FIXME|NOTE)\()([\w-]+)(?=\))')
 _ATTRIBUTION = re.compile(
     r"""(\b(?:by|author)\s+|(?:\bbranch|分支)\s*[:：]\s*`?)([\w-]+)(?!\s*[:：])(?=[ /·,:'"`]|$)""", re.I)
@@ -372,8 +382,10 @@ def _is_person_name(name):
     parts = name.split()
     if not (2 <= len(parts) <= 4):
         return False
-    # Ordinary English personal names in strong anchors use Title Case words.
-    if not all(re.fullmatch(r"[A-Z](?:[a-z]+(?:['’-][A-Z]?[a-z]+)*|\.)?", p) for p in parts):
+    # Ordinary English personal names in strong anchors use Title Case words
+    # (including standard prefixed surnames like McCord, MacArthur, DeVries).
+    if not all(re.fullmatch(r"(?:(?:Mc|Mac|De|Di|La|Le)[A-Z][a-z]+|[A-Z](?:[a-z]+(?:['’-][A-Z]?[a-z]+)*|\.)?)", p)
+               or (i == 0 and re.fullmatch(r'[A-Z]{2}', p)) for i, p in enumerate(parts)):
         return False
     if any(p.lower() in _EN_NAME_STOPWORDS for p in parts):
         return False
@@ -394,6 +406,21 @@ def find_residual_author_names(value, *, code_language=None):
     if not isinstance(value, str) or not value:
         return []
     hits = []
+    # Terminal checks also read structured values. A JSON/TOML string need not
+    # be a source comment to be explicit project attribution.
+    if code_language in ('JSON', 'TOML'):
+        paths = ('package.json',) if code_language == 'JSON' else ('Cargo.toml', 'pyproject.toml')
+        for path in paths:
+            probe = Mentions('privacy/check')
+            if probe.author_metadata(value, path=path) != value or probe.review_required:
+                hits.append('manifest_attribution')
+                break
+    if not code_language or code_language in DOCUMENTS:
+        probe = Mentions('privacy/check')
+        if (probe._contact_attribution(value) != value or
+                (re.search(r'(?m)^\.SH\s+"?AUTHORS?"?\s*$', value, re.I)
+                 and probe.document(value, language='Text') != value)):
+            hits.append('contact_attribution')
     scan_text = value
     if code_language and code_language not in DOCUMENTS:
         _, regions, _ = context_scan(value, code_language)
@@ -627,6 +654,19 @@ def _code_line_handles_benign(line, language, participants, *, template_context=
                 continue
             if re.match(r'(\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,})' + re.escape(quote_ch), line[end:]):
                 continue
+            # Quoted npm scoped package literal: '@scope/pkg'
+            if re.fullmatch(r'[a-z0-9][a-z0-9._-]*', ident) and re.match(
+                    r'/[a-z0-9][a-z0-9._/-]*' + re.escape(quote_ch), line[end:]):
+                continue
+            # Quoted symmetric multi-@ delimiter marker: "@@foo@@", "@@@py@@@"
+            if start >= 2 and line[start - 2:start] == '@@' and re.match(r'@{2,}' + re.escape(quote_ch), line[end:]):
+                continue
+        # (d) Go / SQL DSN protocol token: :@tcp(host:port) or :@unix(/path)
+        if start >= 1 and line[start - 1] == ':' and ident in {'tcp', 'unix'} and line[end:].startswith('('):
+            continue
+        # (e) Repeated symmetric @ delimiter token: @@@py@@@
+        if start >= 2 and line[start - 2:start] == '@@' and line[end:].startswith('@@'):
+            continue
         return False
     return True
 _INSTA_SNAPSHOT = re.compile(
@@ -782,8 +822,15 @@ def social_url_safe(url):
         return False
     path = parsed.path.strip('/').split('/')[0].lower()
     if host == 'linkedin.com':
-        return bool(targets) or path in {'company', 'school'}
-    if not targets and path not in _SOCIAL_ROUTES:
+        if bool(targets) or path in {'company', 'school'}:
+            return True
+        if path in {'sharing', 'sharearticle'}:
+            from urllib.parse import unquote
+            decoded_query = unquote(parsed.query)
+            return not find_pii_candidates(decoded_query) and '@' not in decoded_query
+        return False
+    template_profile = bool(re.fullmatch(r'/\$\{[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\}/?', parsed.path))
+    if not targets and path not in _SOCIAL_ROUTES and not template_profile:
         return False
     # Every account-bearing field is checked even if the path was anonymous.
     try:
@@ -819,6 +866,10 @@ def _technical_comment_tag(line, handle, participants):
         return bool(re.fullmatch(r'[ \t]*(?:\*/)?[ \t]*', after))
     if name == 'api':
         return bool(re.fullmatch(r'[ \t]+(?:public|private|protected)[ \t]*(?:\*/)?[ \t]*', after))
+    if name in {'file', 'fileoverview', 'description', 'summary', 'default', 'defaultvalue'}:
+        return bool(re.match(r'[ \t]+\S|[ \t]*(?:\*/)?$', after))
+    if name in {'extends', 'augments', 'alias', 'name', 'memberof', 'namespace', 'function', 'method', 'class', 'constructor'}:
+        return bool(re.fullmatch(r'[ \t]+(?:\{[^@{}\n]+\}|[A-Za-z_$][\w.$:#<>-]*)[ \t]*(?:\*/)?[ \t]*', after))
     if before.lstrip().startswith('--') and name in {'class', 'field', 'type', 'param', 'return', 'returns', 'alias', 'generic', 'overload', 'vararg', 'see', 'diagnostic', 'module'}:
         return bool(re.match(r'[ \t]+[A-Za-z_({[\\]', after))
     return False
@@ -828,7 +879,84 @@ _NAME_HINT = re.compile(
     r'(?i)(?<![A-Za-z0-9_])(?:@?author|authored\s+by|written\s+by|created\s+by|maintainer|reviewed\s+by|'
     r'committed\s+by|signed-off-by|co-authored-by|acked-by|reported-by|tested-by|'
     r'suggested-by|helped-by|committer|thanks\s+to|thank\s+you\s+to|\bask\b|\bcontact\b|\bping\b|'
-    r'作者|编写|维护者|评审|提交者|审核|贡献者|撰写|感谢|联系|咨询|请教)(?![A-Za-z0-9_])')
+    r'authors|contributors|作者|编写|维护者|评审|提交者|审核|贡献者|撰写|感谢|联系|咨询|请教)(?![A-Za-z0-9_])')
+
+
+def _manifest_author_spans(text, path):
+    """Locate only attribution values in a complete, parseable project manifest."""
+    name = PurePosixPath(path or '').name
+    if name == 'package.json':
+        try:
+            manifest = json.loads(text)
+        except (ValueError, TypeError):
+            return []
+        if not isinstance(manifest, dict) or not isinstance(manifest.get('name'), str) or not manifest['name'].strip():
+            return []
+        decoder, spans = json.JSONDecoder(), []
+
+        def walk(pos, keys):
+            while text[pos].isspace():
+                pos += 1
+            if text[pos] in '{[':
+                opening, pos = text[pos], pos + 1
+                index = 0
+                while True:
+                    while text[pos].isspace() or text[pos] == ',':
+                        pos += 1
+                    if text[pos] == ('}' if opening == '{' else ']'):
+                        return pos + 1
+                    if opening == '{':
+                        key, pos = decoder.raw_decode(text, pos)
+                        while text[pos].isspace() or text[pos] == ':':
+                            pos += 1
+                    else:
+                        key, index = index, index + 1
+                    pos = walk(pos, (*keys, key))
+            value, end = decoder.raw_decode(text, pos)
+            if (isinstance(value, str) and keys and keys[0] in ('author', 'contributors')
+                    and ((len(keys) == 1 and keys[0] == 'author')
+                         or (len(keys) == 2 and isinstance(keys[1], int))
+                         or (keys[-1] in ('name', 'url') and len(keys) <= 3))):
+                spans.append((pos, end, value))
+            return end
+        walk(0, ())
+        return spans
+    if name not in ('Cargo.toml', 'pyproject.toml'):
+        return []
+    try:
+        manifest = tomllib.loads(text)
+    except (ValueError, TypeError):
+        return []
+    section = 'package' if name == 'Cargo.toml' else 'project'
+    if not isinstance(manifest.get(section), dict) or not manifest[section].get('name'):
+        return []
+    spans, active = [], False
+    # String tokens are consumed as units, so brackets in an author's URL cannot
+    # end an array or move the scan into another manifest field.
+    token = re.compile(r'''"(?:\\.|[^"\\])*"|'[^']*'|\[|\]|\{|\}''')
+    for line in re.finditer(r'(?m)^.*$', text):
+        if re.match(r'^\s*\[', line[0]):
+            active = bool(re.fullmatch(r'\s*\[' + section + r'\]\s*(?:#.*)?', line[0]))
+        if not active:
+            continue
+        field = re.match(r'\s*(authors|maintainers)\s*=\s*\[', line[0])
+        if not field:
+            continue
+        start, depth = line.start() + field.end() - 1, 0
+        for item in token.finditer(text, start):
+            if item[0] in ('[', '{'):
+                depth += 1
+            elif item[0] in (']', '}'):
+                depth -= 1
+                if depth == 0:
+                    break
+            elif (name == 'Cargo.toml' or re.search(r'\bname\s*=\s*$', text[start:item.start()])):
+                try:
+                    value = tomllib.loads('value = ' + item[0])['value']
+                except ValueError:
+                    continue
+                spans.append((item.start(), item.end(), value))
+    return spans
 
 
 class Mentions:
@@ -850,8 +978,10 @@ class Mentions:
         self.input_fixtures = set()
         self.template_names = set()
         self.schema_attributes = set()
+        self.code_at_tokens = set()
         self.social_users = set()
         self.author_manifests = {}
+        self.mailboxes = {}
 
     def learn_sources(self, data):
         """Use actual same-sample imports/declarations as annotation syntax evidence."""
@@ -859,18 +989,17 @@ class Mentions:
         # complete, fixed manifest files establish an attribution-only source.
         for file in data.get('files', []):
             path = file['path']
-            if (PurePosixPath(path).name != 'package.json'
+            if (PurePosixPath(path).name not in ('package.json', 'Cargo.toml', 'pyproject.toml')
                     or {'test', 'tests', 'fixture', 'fixtures', '__fixtures__', '__tests__', 'snapshots'}
                     .intersection(part.lower() for part in PurePosixPath(path).parts[:-1])):
                 continue
             body = file.get('text') or ''
-            try:
-                manifest = json.loads(normalize_chars(body))
-            except (ValueError, TypeError):
-                continue
-            if (isinstance(manifest, dict) and isinstance(manifest.get('name'), str)
-                    and manifest['name'].strip() and isinstance(manifest.get('author'), str)):
-                self.author_manifests[path] = (normalize_chars(body), manifest['author'])
+            normalized = normalize_chars(body)
+            spans = _manifest_author_spans(normalized, path)
+            if spans:
+                # patch() allocates aliases while visiting these values. Keep
+                # their original source order across processes/hash seeds.
+                self.author_manifests[path] = (normalized, tuple(dict.fromkeys(value for _, _, value in spans)))
         sources = chain(((f['path'], f.get('text') or '') for f in data.get('files', [])),
                         ((p['path'], '\n'.join(line[1:] for line in (p.get('diff') or '').splitlines()
                                             if line[:1] in ('+', '-', ' ') and
@@ -905,6 +1034,21 @@ class Mentions:
                             self.xml_tokens.add(name[1])
             if language in {'JavaScript', 'TypeScript', 'JSON'}:
                 self.package_scopes.update(re.findall(r'''["']@([a-z0-9][a-z0-9._-]*)/[a-z0-9][a-z0-9._/-]*["']''', body))
+            # Learn real code @-syntax symbols (Ruby ivars, Elixir attrs/assigns, TS/Python/Rust decorators)
+            # from non-comment source code and fenced doc blocks so inline-backtick references are verified.
+            if language in {'Ruby', 'Elixir', 'Python', 'TypeScript', 'JavaScript', 'C#', 'PHP', 'Swift', 'Rust'}:
+                if language in {'Python', 'TypeScript', 'JavaScript', 'C#', 'PHP', 'Rust'}:
+                    masked_code, _, _ = context_scan(body, language)
+                else:
+                    masked_code = '\n'.join(ln for ln in body.splitlines() if not ln.lstrip().startswith('#'))
+                for tok in re.findall(r'(?<![A-Za-z0-9_.%+@/\\])@([A-Za-z_][A-Za-z0-9_]{1,60})(?![A-Za-z0-9_/-])', masked_code):
+                    if tok.lower() != self.owner:
+                        self.code_at_tokens.add(tok)
+            elif language in DOCUMENTS and '```' in body:
+                for block_m in re.finditer(r'(?ms)^ {0,3}```[a-zA-Z0-9_+-]*\n(.*?)^ {0,3}```', body):
+                    for tok in re.findall(r'(?<![A-Za-z0-9_.%+@/\\])@([A-Za-z_][A-Za-z0-9_]{1,60})(?![A-Za-z0-9_/-])', block_m[1]):
+                        if tok.lower() != self.owner:
+                            self.code_at_tokens.add(tok)
             if language not in {'Java', 'Kotlin', 'Groovy'}:
                 continue
             masked, _, _ = context_scan(body, language)
@@ -1008,25 +1152,86 @@ class Mentions:
         """Wash attribution; non-manifest or dependent JSON strings need review."""
         evidence = self.author_manifests.get(path)
         confirmed = evidence is not None and evidence[0] == text
+        known_accounts = set()
+        for value in evidence[1] if evidence else ():
+            name = re.split(r'[<(]', value, maxsplit=1)[0].strip()
+            email = EMAIL.search(value)
+            if email and email[0].split('@')[0].lower() == name.lower():
+                known_accounts.add(name.lower())
+
+        def identity(value):
+            name = re.split(r'[<(]', value, maxsplit=1)[0].strip()
+            personal = _is_person_name(name)
+            if not personal and re.fullmatch(r'[a-z][a-z0-9_.-]{1,38}', name) and _personal_byline_login(name):
+                email = EMAIL.search(value)
+                if email:
+                    personal = email[0].split('@')[0].lower() == name
+                    if not personal:
+                        self.review_required = True
+                elif re.search(r'<(?:ANON_EMAIL_[1-9]\d*|x{3,})>', value):
+                    personal = name in known_accounts
+                    if not personal:
+                        self.review_required = True
+            if not personal:
+                return value
+            profile = re.search(r'https?://(?:www\.)?github\.com/([\w-]+)/?(?=[ )]|$)', value, re.I)
+            by = self.author(profile[1] if profile else name)
+            self._alias_name(name, by)
+            start = len(value) - len(value.lstrip())
+            return re.sub(r'https?://[^ ()<>]+', by, value[:start] + by + value[start + len(name):])
+
+        spans = _manifest_author_spans(text, path)
+        if spans:
+            profile_names = {}
+            if PurePosixPath(path or '').name == 'package.json':
+                manifest = json.loads(text)
+                contributors = manifest.get('contributors')
+                authors = [manifest.get('author'), *(contributors if isinstance(contributors, list) else [])]
+                for author in authors:
+                    if (isinstance(author, dict) and _is_person_name(str(author.get('name', '')))
+                            and isinstance(author.get('url'), str)):
+                        profile_names[author['url']] = author['name']
+            chunks, pos = [], 0
+            for begin, end, value in spans:
+                masked = self.author(profile_names[value]) if value in profile_names else identity(value)
+                if masked != value:
+                    # A fixture or an executable expected-value dependency is
+                    # still washed, but requires semantic review.
+                    literals = re.finditer(r'''"(?:\\.|[^"\\])*"|'[^']*' ''', text, re.X)
+                    identities = {value, re.split(r'[<(]', value, maxsplit=1)[0].strip()}
+                    dependency = False
+                    for literal in literals:
+                        if any(a <= literal.start() < b for a, b, _ in spans):
+                            continue
+                        try:
+                            literal_value = (json.loads(literal[0]) if literal[0][0] == '"'
+                                             else tomllib.loads('value = ' + literal[0])['value'])
+                        except ValueError:
+                            continue
+                        dependency |= literal_value in identities
+                    if (code and not confirmed) or dependency:
+                        self.semantic_review_required = True
+                    replacement = ("'" + masked + "'" if text[begin] == "'"
+                                   else json.dumps(masked, ensure_ascii=False))
+                    chunks.extend((text[pos:begin], replacement))
+                    pos = end
+            text = ''.join(chunks) + text[pos:]
 
         def replace(match):
             value = match['value']
             name = re.split(r'[<(]', value, maxsplit=1)[0].strip()
-            if not _is_person_name(name):
+            masked = identity(value)
+            if masked == value:
                 return match[0]
             profile = re.search(r'https?://(?:www\.)?github\.com/([\w-]+)/?(?=[ )]|$)', value, re.I)
             identities = {value, name}
             if profile:
                 identities.add(profile[1])
             identities.update(re.findall(r'https?://[^ ()<>]+', value))
-            if code and (not confirmed or evidence[1] != value
-                         or self._author_identity_dependency(text, match, identities)):
+            if ((code and (not confirmed or value not in evidence[1]))
+                    or self._author_identity_dependency(text, match, identities)):
                 self.semantic_review_required = True
-            by = self.author(profile[1] if profile else name)
-            self._alias_name(name, by)
-            value = by + value[len(name):]
-            value = re.sub(r'https?://[^ ()<>]+', by, value)
-            return match['prefix'] + value + '"'
+            return match['prefix'] + masked + '"'
         return re.sub(r'(?P<prefix>"author"[ \t]*:[ \t]*")(?P<value>[^"\n]+)"', replace, text)
 
     def _roster_line(self, line):
@@ -1064,6 +1269,8 @@ class Mentions:
         """Only explicit technical descriptions resolve short literal tokens."""
         if name.lower() in self.participants or _ADDRESS.search(before) or _PERSON_ROLE.match(after):
             return False
+        if name == 'file' and re.search(r'(?i)\b(?:response[- ]file|command|curl|argument|path|filename|syntax|option|flag|reference)\b', line):
+            return True
         if name in self.template_names and re.search(r'(?i)\b(?:data|values?|reference|each|iteration|template|handlebars)\b', line):
             return True
         if name in self.schema_attributes and re.search(r'(?i)\b(?:prisma|schema|attribute|default|value)\b', line):
@@ -1100,6 +1307,43 @@ class Mentions:
         if (match := _AUTHOR_BYLINE.search(line)) and _personal_byline_login(match['name']):
             line = line[:match.start('name')] + self.author(match['name']) + line[match.end('name'):]
         return line
+
+    def _contact_attribution(self, text):
+        """Mail links and explicit mail bylines are identities, even after mail masking."""
+        def mail_link(match):
+            label = match['label'].strip()
+            if (_COPYRIGHT_LINE.search(text[text.rfind('\n', 0, match.start()) + 1:match.end()])
+                    or not (_is_person_name(label) or
+                            (re.fullmatch(r'@?[A-Za-z][\w.-]{1,38}', label) and _personal_byline_login(label)))):
+                return match[0]
+            return '[' + self.author(label.lstrip('@')) + '](' + match['target'] + ')'
+        text = re.sub(r'\[(?P<label>[^]\n]+)\]\((?P<target>mailto:[^\s)]+)\)', mail_link, text, flags=re.I)
+        # Prose mail destinations are not executable values. A typed placeholder
+        # avoids colliding with the reference verifier's 18-digit ID mask.
+        def mail_destination(match):
+            key = match[0][len('mailto:'):].lower()
+            alias = self.mailboxes.setdefault(key, f'ANON_EMAIL_{len(self.mailboxes) + 1}')
+            return 'mailto:' + alias
+        text = re.sub(r'(?i)mailto:' + EMAIL.pattern, mail_destination, text)
+
+        def credit(match):
+            name = match['name'].strip()
+            address = match['address'].strip()
+            if not (EMAIL.fullmatch(address) or re.fullmatch(r'ANON_EMAIL_[1-9]\d*|x{3,}', address)):
+                return match[0]
+            folded = ''.join(c for c in unicodedata.normalize('NFKD', name.title()) if not unicodedata.combining(c))
+            strong_mail = bool(EMAIL.fullmatch(address) or address.startswith('ANON_EMAIL_')
+                               or '<<' in match['mail'])
+            if not (_is_person_name(name) or _is_person_name(folded) or
+                    (strong_mail and re.fullmatch(r'[A-Za-z][\w.-]{1,38}', name) and _personal_byline_login(name))):
+                return match[0]
+            return match['prefix'] + self.author(name) + match['mail']
+        lines = []
+        for line in text.split('\n'):
+            if not _COPYRIGHT_LINE.search(line):
+                line = re.sub(r'(?P<prefix>\()(?P<name>[\w .\u2019-]+?)(?P<mail>[ \t]+<{1,2}(?P<address>[^<>\n]+)>{1,2}\))', credit, line)
+            lines.append(line)
+        return '\n'.join(lines)
 
     def _prose(self, line, participants=None, language=None):
         line = self.social_links(line)
@@ -1178,12 +1422,18 @@ class Mentions:
             if name.startswith('ts-') and ts_description(m[1], before, after):
                 return m[0]
             issue_credit = bool(re.search(r'(?i)\b(?:thanks|credit|contribut(?:or|ion)|authored|written)\b[^@]*$', before)
-                                or (re.match(r'[ \t]*[-*][ \t]+', m.string)
-                                    and before.rstrip().endswith('(')
-                                    and re.fullmatch(r'\)[.! \t]*', after)))
-            if name == self.owner and line.endswith(m.string):
-                credit = _ISSUE_CREDIT.search(m.string)
-                issue_credit = issue_credit or (credit is not None and credit.start() < m.start())
+                                or (re.match(r'[ \t]*[-*][ \t]+', line)
+                                    and re.search(r'\((?:@[\w-]+(?:,\s*|\s+and\s+))*$', before)
+                                    and re.match(r'(?:(?:,\s*|\s+and\s+)@[\w-]+)*\)[.! \t]*$', after)))
+            if name == self.owner:
+                if line.endswith(m.string):
+                    credit = _ISSUE_CREDIT.search(m.string)
+                    issue_credit = issue_credit or (credit is not None and credit.start() < m.start())
+                if not issue_credit and re.match(r'[ \t]*[-*][ \t]+', line):
+                    issue_credit = any(
+                        credit.start() < m.start() < credit.end()
+                        for credit in _BULLET_ISSUE_CREDIT.finditer(m.string)
+                    )
             if (m[1] == 'this' and not addressed and name not in self.participants
                     and ((re.fullmatch(r'[ \t]*(?://|/\*\*?|\*)[ \t]*', before)
                           and re.match(r'\s+tag\b', after))
@@ -1293,6 +1543,25 @@ class Mentions:
                                     or _ALIAS_SUFFIX.match(line[part.end():]))))):
                     # Package version dist-tags (`@latest`, `@v1`) and tsconfig path aliases (`@app-config`).
                     pass
+                elif (handle[1].lower() not in self.participants
+                      and handle[1].lower() != self.owner
+                      and handle[1].isidentifier()
+                      and (handle[1] in self.code_at_tokens
+                           or re.search(
+                               r'(?i)\b(?:decorated\s+with|annotated\s+with|at-rules?\s+like|assigns?,?\s+such\s+as|'
+                               r'JSDoc(?:\s+tag)?\s+of|documented)\s+$',
+                               line[:part.start()],
+                           )
+                           or re.match(
+                               r'(?i)\s+(?:module\s+attribute|instance\s+variable|class\s+variable|'
+                               r'instance\b|assigns?\b|at-rules?\b|rules?\b|macro\b|pragma\b|selector\b|sigil\b)',
+                               line[part.end():],
+                           )
+                           or (handle[1] == 'file' and re.search(
+                               r'(?i)\b(?:reference|path|argument|syntax|option|flag)\b', line
+                           )))):
+                    # Verified same-repo code symbol or explicit technical syntax reference.
+                    pass
                 elif (not (language == 'reStructuredText' and token.startswith('``'))
                       and handle[1].lower() not in _ANNOTATIONS and handle[1] not in self.annotation_types
                       and not handle[1].lower().startswith('anon_user_')
@@ -1312,10 +1581,11 @@ class Mentions:
     def code(self, text, language, *, path=None):
         if language is None:
             language = language_for('', text)
+        if language in ('JSON', 'TOML'):
+            text = self.author_metadata(text, path=path, code=True)
         if not (('@' in text and _HANDLE.search(text)) or 'github.com/' in text.lower()
                 or 'http' in text.lower() or (self.participants and _ASSIGNEE.search(text)) or _NAME_HINT.search(text)):
             return text
-        text = self.author_metadata(text, path=path, code=True) if language == 'JSON' else text
         _, regions, _ = context_scan(text, language)
         chunks, pos = [], 0
         for r in regions:
@@ -1398,6 +1668,19 @@ class Mentions:
         return self._prose(line, participants, language), ''
 
     def document(self, text, *, language=None, participants=None, _comment_gutter=False):
+        text = self._contact_attribution(text)
+        man_authors = False
+        man_lines = text.split('\n')
+        for index, line in enumerate(man_lines):
+            if re.match(r'^\.SH\s+', line):
+                man_authors = bool(re.fullmatch(r'\.SH\s+"?AUTHORS?"?\s*', line, re.I))
+            elif man_authors and not _COPYRIGHT_LINE.search(line):
+                match = re.fullmatch(r'(?P<name>[^<>\n]+?)(?P<mail>[ \t]+<[^<>\n]*>)[ \t]*', line)
+                if match and _is_person_name(match['name'].strip()):
+                    man_lines[index] = self.author(match['name'].strip()) + match['mail']
+                elif _is_person_name(line.strip()):
+                    man_lines[index] = self.author(line.strip())
+        text = '\n'.join(man_lines)
         if participants:
             # Discussion logs may be indented or fenced. Resolve paths before
             # skipping literal code, using the same aliases as the review bylines.
@@ -1446,6 +1729,66 @@ class Mentions:
         return '\n'.join(lines)
 
     def patch(self, path, diff):
+        # A complete hunk can reconstruct a manifest on each diff side. Keep
+        # the side boundaries, and never interpret functional fixture fields as
+        # confirmed project metadata.
+        if PurePosixPath(path).name in ('package.json', 'Cargo.toml', 'pyproject.toml'):
+            lines = diff.split('\n')
+            values = {}
+            for side in ('-', '+'):
+                indices = [i for i, line in enumerate(lines) if line[:1] in (side, ' ')
+                           and not line.startswith(('---', '+++'))]
+                body = '\n'.join(lines[i][1:] for i in indices)
+                if _manifest_author_spans(body, path):
+                    washed = self.author_metadata(body, path=path, code=path not in self.author_manifests)
+                    for i, value in zip(indices, washed.split('\n')):
+                        values.setdefault(i, set()).add(value)
+            for i, variants in values.items():
+                if len(variants) == 1:
+                    lines[i] = lines[i][0] + variants.pop()
+                else:
+                    self.review_required = True
+            # Hunk fragments can begin in the middle of an author array.
+            # Reuse only identity values actually seen in this fixed manifest.
+            known = (self.author_manifests.get(path) or (None, ()))[1]
+            replacements = {value: json.loads(self.author_metadata(json.dumps({'author': value})))['author']
+                            for value in known}
+            depths = {'-': 0, '+': 0}
+            for i, line in enumerate(lines):
+                if line.startswith('@@'):
+                    depths = {'-': 0, '+': 0}
+                if not line or line[0] not in '+- ' or line.startswith(('+++', '---')):
+                    continue
+                body = line[1:]
+                field = re.match(r'''\s*["']?([A-Za-z_]+)["']?\s*[:=]''', body)
+                key = field[1] if field else None
+                direct = key in ('author', 'authors', 'contributors', 'maintainers')
+                sides = ('-', '+') if line[0] == ' ' else (line[0],)
+                attribution = direct or (all(depths[side] > 0 for side in sides) and key in (None, 'name', 'url'))
+                structure = re.sub(r'''"(?:\\.|[^"\\])*"|'[^']*' ''', '', body, flags=re.X)
+                for side in sides:
+                    if direct or depths[side]:
+                        depths[side] = max(0, depths[side] + structure.count('[') + structure.count('{')
+                                           - structure.count(']') - structure.count('}'))
+                if key == 'author':
+                    body = self.author_metadata(body, path=path)
+                def replace_literal(match):
+                    try:
+                        value = (json.loads(match[0]) if match[0][0] == '"'
+                                 else tomllib.loads('value = ' + match[0])['value'])
+                    except ValueError:
+                        return match[0]
+                    masked = replacements.get(value, value)
+                    if masked == value:
+                        return match[0]
+                    if not attribution:
+                        # A partial hunk can put the same name in an unrelated
+                        # business field. Preserve its bytes and require review.
+                        self.review_required = True
+                        return match[0]
+                    return "'" + masked + "'" if match[0][0] == "'" else json.dumps(masked, ensure_ascii=False)
+                lines[i] = line[0] + re.sub(r'''"(?:\\.|[^"\\])*"|'[^']*' ''', replace_literal, body, flags=re.X)
+            diff = '\n'.join(lines)
         diff = self.social_links(diff, code=language_for(path) not in DOCUMENTS)
         if ('@' not in diff.replace('@@', '') and 'github.com/' not in diff.lower()
                 and not _ASSIGNEE.search(diff) and not _NAME_HINT.search(diff)):

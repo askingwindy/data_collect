@@ -95,11 +95,13 @@ class CostBatchTests(unittest.TestCase):
 
     def test_estimate_prescreen_before_remote_io_pr_and_saved_original_unaffected(self):
         row = dict(gh.candidate('org/fixture', 'a'*40), repo_disk_kb=20481, item_id=7)
-        with patch.object(gh, '_repo_source') as remote:
+        self.assertEqual(repo_disk_kb_limit(), 0)
+        prescreen_repo_cost(row)
+        with patch.dict(os.environ, DATACOLLECT_REPO_MAX_DISK_KB='20480'), \
+                patch.object(gh, '_repo_source') as remote:
             with self.assertRaisesRegex(RepoCostDeferred, 'estimate'):
                 gh.collect(Mock(work=self.work), row)
         remote.assert_not_called()
-        self.assertEqual(repo_disk_kb_limit(), 20480)
         for kind, saved, estimate in [('pr', False, 999999), ('repo', True, 999999),
                                       ('repo', False, None), ('repo', False, 20480)]:
             prescreen_repo_cost(dict(row, kind=kind, raw_location='raw/saved' if saved else None,

@@ -234,6 +234,8 @@ class NativeQualityBoundaries(unittest.TestCase):
         gate = reference.checks()
         body = ('{{ value }}\n' * 20) + ('--8<-- "missing.py"\n' * 10)
         issues = reference.record_issues(gate, body, dict(primary_language='Python'), [], len(body))
-        self.assertTrue(any(s.startswith('placeholder:') for s in issues))
-        self.assertTrue(any(s.startswith('unresolved_include:') for s in issues))
         self.assertIn('bytes<token_min', issues)
+        # placeholder:* and unresolved_include:* are now non-blocking observations.
+        signals = reference.review_signals(gate, body, dict(primary_language='Python', assembly=dict(method='repo-level')), [])
+        self.assertTrue(any(s.startswith('placeholder:') for s in signals))
+        self.assertTrue(any(s.startswith('unresolved_include:') for s in signals))

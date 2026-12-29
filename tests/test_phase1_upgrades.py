@@ -296,9 +296,18 @@ class DeliveryAutoMixTests(unittest.TestCase):
         for iid in selected:
             lang = by_id[iid]
             counts[lang] = counts.get(lang, 0) + 1
-        self.assertEqual(counts, {'Go': 10, 'Python': 40, 'YAML': 10})
+        self.assertEqual(counts, {'Go': 10, 'Python': 80, 'YAML': 10})
         report = delivery.language_share_report(counts)
         self.assertTrue(report['passed'])
+
+    def test_single_programming_language_with_documents_uses_all_rows(self):
+        rows = [{'item_id': i, 'text_id': i, 'primary_language': 'Python'} for i in range(1, 5)]
+        rows.append({'item_id': 5, 'text_id': 5, 'primary_language': 'Markdown'})
+        selected = delivery.select_balanced_ids(self._fake_store(rows), 5)
+        self.assertEqual(selected, [1, 2, 3, 4, 5])
+        report = delivery.language_share_report({'Python': 4, 'Markdown': 1})
+        self.assertTrue(report['passed'])
+        self.assertFalse(report['programming_denom_passed'])
 
     def test_select_balanced_ids_single_language_raises(self):
         rows = [{'item_id': i, 'text_id': i, 'primary_language': 'Python'} for i in range(1, 6)]

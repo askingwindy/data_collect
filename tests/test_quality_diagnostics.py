@@ -42,19 +42,25 @@ class QualityDiagnostics(unittest.TestCase):
         self.assertEqual(note['assembly']['asset_bytes'], 5)
 
     def test_retained_and_pr_private_paths_are_content_rejections(self, _gate):
-        for kind in ('repo', 'pr'):
-            data = material(kind)
-            data['files'][0]['path'] = 'src/alice@example.org.py'
-            with self.subTest(kind=kind), self.assertRaises(assembly.AssemblyRejected) as raised:
-                assembly.build_parsed(row_for(data), data)
-            self.assertEqual(raised.exception.reason_code, 'private_file_path')
-            self.assertNotIn('alice', json.dumps(raised.exception.diagnostics))
+        # A repo whose ONLY file has a private path ends up with no eligible files (AssemblyRejected).
+        data = material('repo')
+        data['files'][0]['path'] = 'src/alice@example.org.py'
+        with self.assertRaises(assembly.AssemblyRejected):
+            assembly.build_parsed(row_for(data), data)
+        # When other valid files exist, the single private-path file is skipped & anonymized.
+        multi = material('repo')
+        multi['files'].append(dict(path='tests/alice@example.org.py', text='x = 1\n', size=6))
+        text, note = assembly.build_parsed(row_for(multi), multi)
+        self.assertNotIn('alice@example.org', text + json.dumps(note))
+        # A license file with a private path remains strictly rejected.
         data = material()
         path = 'vendor/alice@example.org/LICENSE'
         data['files'].append(dict(path=path, text='License material.', size=17))
         data['licenses'] = [dict(path=path, text='License material.')]
-        with self.assertRaises(assembly.AssemblyRejected):
+        with self.assertRaises(assembly.AssemblyRejected) as raised:
             assembly.build_parsed(row_for(data), data)
+        self.assertEqual(raised.exception.reason_code, 'private_file_path')
+        self.assertNotIn('alice', json.dumps(raised.exception.diagnostics))
 
     def test_residual_privacy_and_noise_preserve_safe_categories(self, _gate):
         data = material()

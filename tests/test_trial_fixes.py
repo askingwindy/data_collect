@@ -440,8 +440,8 @@ for line in sys.stdin:
         def blob(b):
             return _sha1(f'blob {len(b)}\0'.encode() + b).hexdigest()
 
-        file_a = '// SPDX-License-Identifier: BSD-2-Clause\nint alpha(void) { return 1; }\n'
-        file_b = '// SPDX-License-Identifier: ISC\nint beta(void) { return 2; }\n'
+        file_a = '// SPDX-License-Identifier: LicenseRef-Custom-A\nint alpha(void) { return 1; }\n'
+        file_b = '// SPDX-License-Identifier: LicenseRef-Custom-B\nint beta(void) { return 2; }\n'
         sha = 'a' * 40
         data = {
             'kind': 'repo',

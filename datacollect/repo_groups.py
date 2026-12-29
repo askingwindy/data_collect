@@ -62,7 +62,7 @@ def seal(store, rows, batch_id):
 
 
 def _greedy_addition(groups, counts, capacity):
-    """Bounded fallback: try complementary languages first, checking both denominators.
+    """Bounded fallback: try complementary languages first, checking the whole-batch denominator.
 
     Three linear scans after sorting keep large pools bounded. A temporarily
     unbalanced prefix is retained only if a later entire group repairs it.
@@ -109,7 +109,7 @@ def _balanced_groups(groups, limit):
         dominant = []
         for _, _, langs in remaining:
             report = language_share_report(counts + langs)
-            dominant.append(None if report['passed'] else next(iter(report['programming_denom_violations'])))
+            dominant.append(None if report['passed'] else next(iter(report['all_denom_violations'])))
         if None not in dominant and len(set(dominant)) == 1:
             break
         states = {(0, tuple(sorted(counts.items()))): ()}

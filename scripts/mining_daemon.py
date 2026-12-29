@@ -520,7 +520,8 @@ def backfill_gharchive(work_dir, state_path, days, verified_with_gid, screened, 
         for proj, nums in pulls.items():
             low = proj.lower()
             if low not in verified_with_gid and low not in screened:
-                if PROHIBITED.search(proj) or NON_ENGINEERING.search(proj) or ASSETS.search(proj):
+                repo_name = proj.split('/', 1)[-1]
+                if PROHIBITED.search(repo_name) or NON_ENGINEERING.search(repo_name) or ASSETS.search(repo_name):
                     continue
                 new_pr_counts[proj] += len(nums)
 
@@ -889,7 +890,7 @@ def build_search_query(slice_obj):
     stars_q = slice_obj.get('stars') or stars_q
     min_size = slice_obj.get('min_size', min_size)
     size_q = slice_obj.get('size') or (f'>={min_size}' if min_size else None)
-    qualifiers = ['fork:false', 'archived:false', stars_q,
+    qualifiers = ['fork:false', stars_q,
                   f"created:{slice_obj['start']}..{slice_obj['end']}"]
     if slice_obj.get('license'):
         qualifiers.insert(0, f"license:{slice_obj['license']}")
@@ -1460,10 +1461,11 @@ def evaluate_search_repo_node(r, *, min_size=500, checked_at=0.0, archive_prs=0,
     if r.get('isPrivate') or r.get('isFork') or r.get('isMirror') or not head_oid:
         rec.update(verdict='exclude', reason='not_original_public_or_empty')
         return rec, rec, 'not_original_public'
-    if r.get('isArchived') or r.get('isDisabled'):
+    if r.get('isDisabled'):
         rec.update(verdict='exclude', reason='archived_or_disabled')
         return rec, rec, 'archived_or_disabled'
-    if PROHIBITED.search(canon) or NON_ENGINEERING.search(canon) or ASSETS.search(canon):
+    repo_name = canon.split('/', 1)[-1]
+    if PROHIBITED.search(repo_name) or NON_ENGINEERING.search(repo_name) or ASSETS.search(repo_name):
         rec.update(verdict='exclude', reason='prohibited_or_non_engineering')
         return rec, rec, 'prohibited_or_non_engineering'
     if hint == 'block' or restricted_name:

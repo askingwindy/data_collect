@@ -187,4 +187,4 @@ class CompleteSingleCommitMetadata(unittest.TestCase):
         self.assertIsNone(gh.detail_rejection(row, repo, pr))
         row, repo, pr = self.source(['Cargo.toml'])
         pr.update(title='Bump runtime from 1 to 2', author=dict(login='dependabot[bot]'))
-        self.assertEqual(gh.detail_rejection(row, repo, pr)['reason_code'], 'trivial_pr_change')
+        self.assertIsNone(gh.detail_rejection(row, repo, pr))

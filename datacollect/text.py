@@ -416,10 +416,11 @@ _CN_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
 _CN_ID_CHECK = '10X98765432'
 _SECRET_PATTERNS = (
     ('-----BEGIN', re.compile(
-        r'-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----'
-        r'[^A-Za-z0-9+/=]{0,8}[A-Za-z0-9+/=]{40,}'
-        r'(?:(?:\s|\\n)+[A-Za-z0-9+/=]{4,})*'
-        r'(?:(?:\s|\\n)*-----END [A-Z ]{0,40}PRIVATE KEY-----)?')),
+        r'-----BEGIN (?:[A-Z0-9]+ ){0,5}PRIVATE KEY-----'
+        r'(?:(?:\s|\\r|\\n|["\'`+#|>,:]|Proc-Type:[^\n\\]{0,80}|DEK-Info:[^\n\\]{0,80})*'
+        r'[A-Za-z0-9+/=]{40,}'
+        r'(?:(?:\s|\\r|\\n|["\'`+#|>,:])+[A-Za-z0-9+/=]{2,})*'
+        r'(?:(?:\s|\\r|\\n|["\'`+#|>,:])*-----END (?:[A-Z0-9]+ ){0,5}PRIVATE KEY-----)?)')),
     ('AKIA', re.compile(r'\bAKIA[0-9A-Z]{16}\b')),
     ('ASIA', re.compile(r'\bASIA[0-9A-Z]{16}\b')),
     (re.compile(r'gh[pousr]_'), re.compile(r'\bgh[pousr]_[A-Za-z0-9]{36,255}\b')),
@@ -824,9 +825,9 @@ def home_paths(value):
         yield match
 
 
-def residual_home_path(value):
-    # Without participant identities a bare home path is ambiguous. Require
-    # a traceback frame, keeping generic CI/service and example homes intact.
+def _traceback_home_path_spans(value):
+    """Return exact (start, end, 'home_user', login, False) spans for personal traceback homes."""
+    found = []
     for match in home_paths(value):
         if match['login'].lower() in _NONPERSONAL_HOME:
             continue
@@ -836,8 +837,15 @@ def residual_home_path(value):
                 and re.match(r'[^\n]*?["\x27],\s*line\s+\d+', after)
                 or re.search(r'\bat\s+(?:[^\n(]*\()?$|\bin $', before)
                 and re.match(r'[^\n]*?:(?:line )?\d+', after)):
-            return True
-    return False
+            a, b = match.span('login')
+            found.append((a, b, 'user', match['login'], False))
+    return found
+
+
+def residual_home_path(value):
+    # Without participant identities a bare home path is ambiguous. Require
+    # a traceback frame, keeping generic CI/service and example homes intact.
+    return bool(_traceback_home_path_spans(value))
 
 
 def find_pii_candidates(value):
@@ -866,6 +874,10 @@ def anonymize(text, language=None, *, aliases=None, plain_prose=False, equal_len
     events = []
     counts = Counter(category for category, _ in replacements)
     matches = _pii_spans(text)
+    for span in _traceback_home_path_spans(text):
+        a, b = span[0], span[1]
+        if not any(a < y and b > x for x, y, *_ in matches):
+            matches.append(span)
     social_values = {m.span('value') for m in SOCIAL_LITERAL.finditer(text)} if equal_length and matches else set()
     masked, regions, error = context_scan(text, language, include_masked=False) if matches and not plain_prose else ('', [], None)
     starts = offsets(text) if matches else ()
@@ -898,7 +910,11 @@ def anonymize(text, language=None, *, aliases=None, plain_prose=False, equal_len
         # A string of x's is itself a valid social login. Keep the explicit
         # alias so the final privacy scan can still flag any unmasked login.
         social = category == 'labelled_identifier' and (encoded or (a, b) in social_values)
-        if equal_length and category == 'secret':
+        if category == 'user':
+            replacement = replacements[key]
+        elif equal_length and category == 'secret':
+            # Only mask base64/key-body material; keep PEM headers readable only if placeholder,
+            # otherwise mask all alphanumeric/+=/ characters so no secret remains.
             replacement = re.sub(r'[A-Za-z0-9+/=]', 'x', text[a:b])
         elif equal_length and not social:
             replacement = 'x' * (b - a)

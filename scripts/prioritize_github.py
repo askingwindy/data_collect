@@ -101,7 +101,8 @@ def prioritize(args):
                 pulls[project].remove(number)
                 if not pulls[project]:
                     del pulls[project]
-    excluded = {p for p in pool if PROHIBITED.search(p) or NON_ENGINEERING.search(p)}
+    excluded = {p for p in pool if PROHIBITED.search(p.split('/', 1)[-1])
+                or NON_ENGINEERING.search(p.split('/', 1)[-1])}
     for project in excluded:
         pulls.pop(project, None)
     report = dict(counts, archive_projects=len(projects), excluded_projects=len(excluded),

@@ -62,12 +62,12 @@ class WhitelistAndFilterTests(unittest.TestCase):
 
     def test_full_2024_payload_filters_over_limit_and_bots_but_keeps_human_and_one_line(self):
         data = _archive(
-            # Over-limit commits (> 250) -> dropped
-            _pr_event(1, commits=251, changed_files=5, user=dict(login='alice'), title='big'),
+            # Over-limit commits (> 1000) -> dropped
+            _pr_event(1, commits=1001, changed_files=5, user=dict(login='alice'), title='big'),
             # Over-limit changed_files (> 3000) -> dropped
             _pr_event(2, commits=3, changed_files=3001, user=dict(login='alice'), title='huge'),
-            # Boundary values (250 commits, 3000 changed_files) -> KEPT
-            _pr_event(3, commits=250, changed_files=3000, user=dict(login='alice'), title='at limit'),
+            # Boundary values (1000 commits, 3000 changed_files) -> KEPT
+            _pr_event(3, commits=1000, changed_files=3000, user=dict(login='alice'), title='at limit'),
             # Dependency bot author -> dropped
             _pr_event(4, commits=1, changed_files=2, user=dict(login='dependabot[bot]'), title='Bump foo'),
             # Renovate bot author -> dropped
@@ -133,8 +133,9 @@ class DiscoverReverseWorkersTests(unittest.TestCase):
 
     def test_reverse_multiprocess_filter_invalid_and_checkpoint_resume(self):
         (self.root / '2026-01-01-0.json.gz').write_bytes(_archive(
-            _pr_event(10, commits=300, user=dict(login='alice'), title='too many commits'),
+            _pr_event(10, commits=300, user=dict(login='alice'), title='keep expanded commit range'),
             _pr_event(11, commits=1, user=dict(login='alice'), title='keep me'),
+            _pr_event(12, commits=1001, user=dict(login='alice'), title='too many commits'),
         ))
         (self.root / '2026-01-01-1.json.gz').write_bytes(_archive(
             _pr_event(20, commits=1, user=dict(login='dependabot[bot]'), title='bump x'),
@@ -163,7 +164,8 @@ class DiscoverReverseWorkersTests(unittest.TestCase):
         self.assertEqual(summary['completed_hours'], 3)
         self.assertEqual(summary['over_limit'], 1)
         self.assertEqual(summary['bot_pr'], 1)
-        self.assertEqual(manifest(self.out / '2026-01-01-0.pr.csv'), [candidate('org/repo', number=11)])
+        self.assertEqual(manifest(self.out / '2026-01-01-0.pr.csv'),
+                         [candidate('org/repo', number=n) for n in (10, 11)])
         self.assertEqual(manifest(self.out / '2026-01-01-1.pr.csv'), [candidate('org/repo', number=21)])
         self.assertEqual(manifest(self.out / '2026-01-01-2.pr.csv'), [candidate('org/repo', number=30)])
 

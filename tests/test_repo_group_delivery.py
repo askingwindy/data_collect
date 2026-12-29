@@ -127,7 +127,7 @@ class RepoGroupDeliveryTests(unittest.TestCase):
         self.assertTrue(delivery.language_share_report(sum((g[2] for g in chosen), Counter()))['passed'])
         self.assertTrue(all(g in groups for g in chosen))
 
-    def test_greedy_documents_cannot_hide_programming_concentration(self):
+    def test_greedy_documents_contribute_to_whole_batch_denominator(self):
         groups = [(1, list(range(20)), Counter(Markdown=20)),
                   (2, [21, 22], Counter(Python=2)),
                   (3, [23, 24], Counter(Go=2))]
@@ -140,7 +140,7 @@ class RepoGroupDeliveryTests(unittest.TestCase):
         if addition:
             counts = sum((groups[i][2] for i in addition), Counter())
             self.assertTrue(delivery.language_share_report(counts)['passed'])
-            self.assertEqual(counts.get('Python', 0), 0)
+            self.assertEqual(counts, Counter(Markdown=20, Python=2))
 
     def test_seal_records_batch_and_removes_both_queue_hints(self):
         store, rows = self.store()

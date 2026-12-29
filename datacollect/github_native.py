@@ -15,7 +15,8 @@ import urllib3
 from . import github_auth, http_client, reference
 from .http_client import Opener, graphql_throttled, record_graphql, server_delay, stats
 from .search_plan import NON_ENGINEERING, PROHIBITED
-from .source_filter import DOCUMENTS, PR_FILE_LIMIT, language_for, path_reason
+from .source_filter import (DOCUMENTS, PR_FILE_LIMIT, PR_COMMIT_LIMIT, PR_CHANGED_FILE_LIMIT,
+                            language_for, path_reason)
 
 SHA = re.compile('[0-9a-f]{40}')
 FIELDS = ['channel', 'project', 'kind', 'native_key', 'url', 'rights_url', 'domain',
@@ -185,7 +186,7 @@ def public_project(repo, *, require_default_branch=True):
     if not repo or repo['isPrivate'] or repo['isFork'] or repo['isMirror'] or (require_default_branch and not repo.get('defaultBranchRef')):
         raise ValueError('Need original public GitHub repository with a default branch')
     name = project_name(repo['nameWithOwner'])
-    if PROHIBITED.search(name):
+    if PROHIBITED.search(name.split('/', 1)[-1]):
         raise ValueError('Prohibited repository')
     return name
 
@@ -237,10 +238,10 @@ class LocalGitRejected(ValueError):
 def _over_limit(pr):
     # Local collection limits, not an assertion about GraphQL server pagination.
     commits = pr.get('commits')
-    for label, count, cap in (('commits', commits.get('totalCount') if isinstance(commits, dict) else None, 250),
-                              ('files', pr.get('changedFiles'), 3000)):
+    for label, count, cap in (('commits', commits.get('totalCount') if isinstance(commits, dict) else None, PR_COMMIT_LIMIT),
+                              ('files', pr.get('changedFiles'), PR_CHANGED_FILE_LIMIT)):
         if type(count) is int and count > cap:
-            return f'{label} {count} > {cap}'
+            return f'local resource limit: {label} {count} > {cap}'
 
 
 def _small_change(pr):
@@ -463,7 +464,8 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
     else:
         lightweight_used = False
         # Retry only the failed page request, before screening or publishing any rows.
-        for attempt in range(1, http_client.MAX_ATTEMPTS + 1):
+        max_attempts = max(http_client.MAX_ATTEMPTS, http_client.MAX_SSL_EOF_ATTEMPTS)
+        for attempt in range(1, max_attempts + 1):
             try:
                 repo = graphql(query, o=owner, n=name, after=cursor)['repository']
                 break
@@ -471,7 +473,7 @@ def inventory(project, cursor=None, line='both', *, errors=None, page_info=None,
                 if isinstance(error, HTTPError) and not 500 <= error.code < 600:
                     raise
                 delay = http_client.retry_delay(error, attempt)
-                if delay is None or delay > http_client.MAX_WAIT:
+                if delay is None or delay > http_client.MAX_WAIT or attempt >= max_attempts:
                     raise
                 if isinstance(error, HTTPError) and error.code in (502, 504):
                     # Drop the expensive file diff and halve page size (100 -> 50 -> 25),
@@ -560,16 +562,56 @@ class RefillUnavailable(ValueError):
     """The verified repository is unavailable for automatic PR replenishment."""
 
 
+_LIST_BOT_AUTHORS = frozenset({
+    'dependabot', 'dependabot[bot]', 'dependabot-preview', 'dependabot-preview[bot]',
+    'renovate', 'renovate[bot]', 'github-actions', 'github-actions[bot]',
+    'pre-commit-ci', 'pre-commit-ci[bot]', 'depfu', 'depfu[bot]',
+    'greenkeeper', 'greenkeeper[bot]', 'snyk-bot', 'pyup-bot',
+})
+_LIST_BOT_BUMP_RE = re.compile(
+    r'^(?:(?:chore|build|ci)\(deps(?:-dev)?\)|(?:deps?|update|upgrade|bump|auto[- ]?update|pre-commit)\b)'
+    r'.*(?:lock|dep(?:s|endenc\w*)?|version|action|hook|package|\bv?\d+\.\d+)',
+    re.IGNORECASE,
+)
+
+
+def _list_bot_trivial_reason(pr, author):
+    if not isinstance(author, str) or author.strip().lower() not in _LIST_BOT_AUTHORS:
+        return None
+    title = pr.get('title')
+    if not isinstance(title, str) or not _LIST_BOT_BUMP_RE.search(title.strip()):
+        return None
+    # Require zero discussion and small diff before list-level rejection.
+    for key in ('comments', 'reviews', 'reviewThreads', 'closingIssuesReferences'):
+        node = pr.get(key)
+        if not isinstance(node, dict) or type(node.get('totalCount')) is not int or node['totalCount'] != 0:
+            return None
+    changed = pr.get('changedFiles')
+    adds = pr.get('additions')
+    dels = pr.get('deletions')
+    if (type(changed) is int and 0 <= changed <= 4
+            and type(adds) is int and type(dels) is int and adds >= 0 and dels >= 0 and adds + dels <= 100):
+        return 'bot_dependency_or_release'
+    return None
+
+
+def _iso_utc(value):
+    if not isinstance(value, str) or not value:
+        return None
+    from datetime import datetime
+    return datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+
 def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC', request_info=None, merged_before=None,
                    cached_screen=None):
     """Read a merged-PR page, optionally checking only existing local material."""
-    if direction != 'DESC':
-        raise ValueError('PR replenishment requires a DESC cursor')
+    if direction not in ('DESC', 'ASC'):
+        raise ValueError('PR replenishment requires direction DESC or ASC')
     from .scheduling import settings as schedule_settings
     page_size = schedule_settings()['page_size']
     fields = REPO_LIGHT + ' pullRequests(states:[MERGED],first:' + str(page_size) + ''',after:$after,
-      orderBy:{field:CREATED_AT,direction:DESC}){''' + PAGE + '''
-      nodes{number title author{login} mergedAt headRefOid additions deletions changedFiles body
+      orderBy:{field:CREATED_AT,direction:''' + direction + '}){' + PAGE + '''
+      nodes{number title author{login} mergedAt createdAt headRefOid additions deletions changedFiles body
         commits{totalCount} comments{totalCount} reviews{totalCount}
         reviewThreads{totalCount} closingIssuesReferences{totalCount}}}'''
     if repository_id:
@@ -580,7 +622,8 @@ def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC'
         query = 'query($o:String!,$n:String!,$after:String){repository(owner:$o,name:$n){' + fields + '}}'
         variables, key = dict(o=owner, n=name, after=cursor), 'repository'
     # Retry the same cursor only; publication happens after full page validation.
-    for attempt in range(1, http_client.MAX_ATTEMPTS + 1):
+    max_attempts = max(http_client.MAX_ATTEMPTS, http_client.MAX_SSL_EOF_ATTEMPTS)
+    for attempt in range(1, max_attempts + 1):
         if request_info is not None:
             request_info['page_attempts'] = attempt
         try:
@@ -594,7 +637,7 @@ def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC'
             if isinstance(error, HTTPError) and not 500 <= error.code < 600:
                 raise
             delay = http_client.retry_delay(error, attempt)
-            if delay is None or delay > http_client.MAX_WAIT:
+            if delay is None or delay > http_client.MAX_WAIT or attempt >= max_attempts:
                 raise
             http_client._wait(delay)
     try:
@@ -615,6 +658,8 @@ def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC'
     if end_cursor is not None and (not isinstance(end_cursor, str) or not end_cursor):
         raise ValueError('Invalid merged PR inventory cursor')
     rows, seen, after_cutoff, cached_pairs = [], {}, 0, []
+    raw_bounds = []
+    cutoff_dt = _iso_utc(merged_before) if merged_before is not None else None
     for pr in page['nodes']:
         if (not isinstance(pr, dict) or type(pr.get('number')) is not int or pr['number'] < 1
                 or not isinstance(pr.get('mergedAt'), str) or not pr['mergedAt']
@@ -626,6 +671,8 @@ def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC'
                 raise ValueError('Conflicting merged PR inventory number')
             continue
         seen[number] = pr
+        created_at = pr.get('createdAt') if isinstance(pr.get('createdAt'), str) and pr.get('createdAt') else None
+        raw_bounds.append((created_at, number))
         counts = {key: pr[key]['totalCount'] for key in (*FIRST, 'comments', 'reviews')
                   if isinstance(pr.get(key), dict) and type(pr[key].get('totalCount')) is int
                   and pr[key]['totalCount'] >= 0}
@@ -638,22 +685,22 @@ def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC'
             counts['body_bytes'] = len(pr['body'].encode('utf-8'))
         row = dict(candidate(canonical, number=number), _repository_id=found_id,
                    _head_sha=pr['headRefOid'], _pull_counts=counts, _merged_at=pr['mergedAt'])
-        if merged_before is not None:
-            from datetime import datetime
-            if datetime.fromisoformat(pr['mergedAt'].replace('Z', '+00:00')) > datetime.fromisoformat(merged_before.replace('Z', '+00:00')):
+        if created_at is not None:
+            row['_created_at'] = created_at
+        if cutoff_dt is not None:
+            if _iso_utc(pr['mergedAt']) > cutoff_dt:
                 after_cutoff += 1
                 continue
         if detail := _over_limit(pr):
             row['_refill_rejection'] = dict(reason_code='over_limit', reason='over_limit: ' + detail)
         else:
-            from .assembly import bot_pr_reason
             author = pr.get('author')
             author = author.get('login') if isinstance(author, dict) else None
             if isinstance(pr.get('title'), str) and isinstance(author, str) and (
-                    reason := bot_pr_reason(pr['title'], author)):
+                    reason := _list_bot_trivial_reason(pr, author)):
                 row['_refill_rejection'] = dict(reason_code='trivial_pr_change',
                     reason=f'Trivial PR change ({reason})', stage='inventory',
-                    evidence='bot_author_and_bump_title')
+                    evidence='bot_bump_zero_discussion_small_change')
         rows.append(row)
         if cached_screen is not None and '_refill_rejection' not in row:
             cached_pairs.append((row, pr))
@@ -667,9 +714,33 @@ def merged_pr_page(project, cursor=None, *, repository_id=None, direction='DESC'
                 row['_refill_rejection'] = rejections[pr['number']]
     if cursor is None and following is None and len(seen) != page['totalCount']:
         raise ValueError('Incomplete merged PR inventory first page')
+    created_values = [(dt, raw) for raw, _ in raw_bounds if raw is not None and (dt := _iso_utc(raw)) is not None]
+    min_created_at = min(created_values, key=lambda pair: pair[0])[1] if created_values else None
+    max_created_at = max(created_values, key=lambda pair: pair[0])[1] if created_values else None
+    boundary = dict(
+        first_created_at=raw_bounds[0][0] if raw_bounds else None,
+        first_number=raw_bounds[0][1] if raw_bounds else None,
+        last_created_at=raw_bounds[-1][0] if raw_bounds else None,
+        last_number=raw_bounds[-1][1] if raw_bounds else None,
+        min_created_at=min_created_at,
+        max_created_at=max_created_at,
+    )
+    asc_cutoff_reached = False
+    exhausted = following is None
+    next_cur = end_cursor if following is None else following
+    # Because createdAt <= mergedAt on GitHub, once ASC sees a page whose
+    # minimum createdAt is strictly past merged_before, no later ASC page can
+    # contain any PR merged on or before merged_before.
+    if (direction == 'ASC' and cutoff_dt is not None and created_values
+            and len(created_values) == len(raw_bounds)
+            and min(dt for dt, _ in created_values) > cutoff_dt):
+        asc_cutoff_reached = True
+        exhausted = True
+        next_cur = None
+        boundary['asc_cutoff_reached'] = True
     return dict(rows=rows, project=canonical, repo_id=found_id, total=page['totalCount'], after_cutoff=after_cutoff,
-                next_cursor=end_cursor if following is None else following,
-                exhausted=following is None)
+                next_cursor=next_cur, exhausted=exhausted, direction=direction,
+                boundary=boundary, asc_cutoff_reached=asc_cutoff_reached)
 
 
 def cached_pr_eligible(pr):
@@ -750,12 +821,12 @@ def search(query, cursor=None):
       search(query:$q, type:REPOSITORY,first:100,after:$after){
         repositoryCount pageInfo{hasNextPage endCursor}
         nodes{... on Repository{''' + REPO + '''}}}}''',
-        q=query + ' fork:false archived:false is:public sort:stars-desc', after=cursor)['search']
+        q=query + ' fork:false is:public sort:stars-desc', after=cursor)['search']
     names = []
     for repo in page['nodes']:
         if repo and not repo['isPrivate'] and not repo['isFork'] and not repo['isMirror'] and repo['defaultBranchRef']:
             name = project_name(repo['nameWithOwner'])
-            if not (NON_ENGINEERING.search(name) or PROHIBITED.search(name)):
+            if not (NON_ENGINEERING.search(name.split('/', 1)[-1]) or PROHIBITED.search(name.split('/', 1)[-1])):
                 names.append(name)
     return names, next_cursor(page, cursor), page['repositoryCount']
 
@@ -1131,7 +1202,7 @@ def _live_prescreen_row(row, repo, pr):
 
 def detail_rejection(row, repo, pr):
     """Reuse existing final decisions only with verified, complete live evidence."""
-    from .assembly import _is_housekeeping_file, _is_release_or_dep_file, _RELEASE_TITLE, bot_pr_reason
+    from .assembly import _is_housekeeping_file
     try:
         if (row.get('kind') != 'pr' or row.get('raw_location') or row.get('rights_location')
                 or public_project(repo) != row['project'] or not repo.get('id')
@@ -1182,14 +1253,7 @@ def detail_rejection(row, repo, pr):
         if not relevant:
             return dict(reject=True, stage='details_metadata', reason_code='no_eligible_pr_file_diffs',
                         reason='No eligible PR file diffs', evidence='complete_single_commit_paths')
-        author = pr.get('author')
-        author = author.get('login') if isinstance(author, dict) else None
-        title = pr.get('title') if isinstance(pr.get('title'), str) else ''
-        reason = bot_pr_reason('', author if isinstance(author, str) else None, paths)
-        if not reason and paths and all(_is_housekeeping_file(p) for p in paths):
-            reason = 'ci_or_housekeeping_only'
-        if not reason and paths and _RELEASE_TITLE.match(title) and all(_is_release_or_dep_file(p) for p in paths):
-            reason = 'release_or_bump_only'
+        reason = 'ci_or_housekeeping_only' if paths and all(_is_housekeeping_file(p) for p in paths) else None
         if reason:
             return dict(reject=True, stage='details_metadata', reason_code='trivial_pr_change',
                         reason=f'Trivial PR change ({reason})',

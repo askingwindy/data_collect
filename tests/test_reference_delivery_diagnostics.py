@@ -14,23 +14,62 @@ class ReferenceDifferenceTests(unittest.TestCase):
     def result(self, name, code, stdout='', stderr=''):
         return dict(script=name, returncode=code, stdout=stdout, stderr=stderr)
 
-    def test_only_completed_audit_can_explain_qc_data_failure(self):
+    def audit_rows(self):
+        return [dict(file='part.jsonl', line=1, id='a' * 64, failures=[],
+                     original_checks=[['信息密度（低熵）', False, 'low_entropy:.01']],
+                     original_unrecounted_checks=[], original_overmask=[], observations=[
+                         dict(name='信息密度（低熵）', detail='low_entropy:.01'),
+                         dict(name='lt_verify content input', detail='low_entropy:.01')])]
+
+    def failure(self, result, **kwargs):
+        return reference_delivery._reference_failure(result, audited=True,
+            independent_passed=True, audit_rows=self.audit_rows(), **kwargs)
+
+    def test_only_completed_per_record_audit_and_independent_can_explain_qc_failure(self):
         result = self.result('lt_qc.py', 2)
         self.assertIsNotNone(reference_delivery._reference_failure(result, audited=False))
-        self.assertIsNone(reference_delivery._reference_failure(result, audited=True))
+        self.assertIsNotNone(reference_delivery._reference_failure(result, audited=True))
+        self.assertIsNone(self.failure(result))
         for name, code in [('lt_qc.py', 1), ('lt_qc.py', 3), ('finalize.py', 2), ('lt_verify.py', -9)]:
-            self.assertIsNotNone(reference_delivery._reference_failure(self.result(name, code), audited=True))
+            self.assertIsNotNone(self.failure(self.result(name, code)))
+        self.assertIsNotNone(self.failure(self.result('lt_qc.py', 2, stderr='Traceback: worker failed')))
+        rows = self.audit_rows()
+        rows[0]['original_checks'].append(['schema', False, 'bad schema'])
+        self.assertIsNotNone(reference_delivery._reference_failure(result, audited=True,
+            independent_passed=True, audit_rows=rows))
 
-    def test_other_verify_failures_and_crashes_remain_failures(self):
-        content = '| 🔴 | 内容判据复查（抽 5%） | **不通过** | low_density |\n'
+    def test_verify_red_rows_are_diagnostics_and_tool_failures_remain_failures(self):
+        content = "| 🔴 | 内容判据复查（抽 100%） | **不通过** | {'low_entropy:.01': 1} |\n"
         tail = '\n🔴 **1 项硬闸门不通过 —— 不要交付。**\n'
-        result = self.result('lt_verify.py', 1, content + tail)
-        self.assertIsNone(reference_delivery._reference_failure(result, audited=True))
+        for body in (content,
+                     content.replace("'low_entropy:.01': 1", "'new_reference_reason': 2"),
+                     '| 🔴 | manifest.csv 校验 | **不通过** | reference mismatch |\n',
+                     '| 🔴 | 未知参考检查 | **不通过** | new diagnostic |\n'):
+            result = self.result('lt_verify.py', 1, body + tail)
+            self.assertIsNone(self.failure(result))
+            diagnostic = reference_delivery.verifier_diagnostics(result)
+            self.assertEqual(diagnostic['role'], 'reference_only')
+            self.assertEqual(len(diagnostic['failed_checks']), 1)
+            self.assertTrue(diagnostic['completed'])
+            self.assertIsNotNone(reference_delivery._reference_failure(result, audited=True))
         for stdout, stderr in [(content, ''), (content + tail, 'Traceback: failed'),
-                               (content + '| 🔴 | manifest.csv 校验 | **不通过** | mismatch |\n' +
-                                tail.replace('1 项', '2 项'), ''), ('', '')]:
-            self.assertIsNotNone(reference_delivery._reference_failure(
-                self.result('lt_verify.py', 1, stdout, stderr), audited=True))
+                               (content + tail.replace('1 项', '2 项'), ''), ('', '')]:
+            self.assertIsNotNone(self.failure(self.result('lt_verify.py', 1, stdout, stderr)))
+        for code in (-9, 2, 3):
+            self.assertIsNotNone(self.failure(self.result('lt_verify.py', code, content + tail)))
+        self.assertIsNotNone(self.failure(self.result('lt_verify.py', 0, stderr='Traceback: failed')))
+
+    def test_reference_red_does_not_replace_independent_language_and_damage_gates(self):
+        result = self.result('lt_verify.py', 1,
+            '| 🔴 | 单一语言占比 | **不通过** | Python 9/10 |\n'
+            '🔴 **1 项硬闸门不通过 —— 不要交付。**')
+        self.assertIsNone(self.failure(result))
+        self.assertIsNotNone(reference_delivery._reference_failure(result, audited=True,
+            independent_passed=False, audit_rows=self.audit_rows()))
+        rows = self.audit_rows()
+        rows[0]['failures'] = [dict(name='independent content', detail='real corruption')]
+        self.assertIsNotNone(reference_delivery._reference_failure(result, audited=True,
+            independent_passed=True, audit_rows=rows))
 
     def test_audit_tool_success_without_summary_still_fails_closed(self):
         with TemporaryDirectory() as tmp, patch.object(reference_delivery, '_run_check',
@@ -55,7 +94,7 @@ class ReferenceDifferenceTests(unittest.TestCase):
         original = Mock(return_value=[('信息密度（低熵）', False, 'low_entropy:.01'),
                                       ('内容判据', False, 'fragmented:lines<40')])
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=False), \
-                patch.object(reference_audit.runpy, 'run_path', return_value={'check_one': original}), \
+                patch.object(reference_audit.runpy, 'run_path', return_value={'check_one': original, '_OVERMASK': ()}), \
                 patch.object(reference_audit.reference, 'checks', return_value=gate), \
                 patch.object(reference_audit, 'CounterTokens', return_value=Mock()), \
                 patch.object(reference_audit.reference, 'reservation_issues', return_value=[
@@ -71,6 +110,90 @@ class ReferenceDifferenceTests(unittest.TestCase):
             self.assertIn('minified:avgline9000', json.dumps(row['failures']))
             self.assertEqual(original.call_count, 2)
             self.assertEqual([c.kwargs['exact'] for c in original.call_args_list], [True, False])
+
+    def test_original_verify_content_reason_is_observation_without_hiding_corrected_audit(self):
+        record = dict(id='a' * 64, text='body', meta={})
+        original = Mock(return_value=[('≥32K token', True, 'exact'),
+                                      ('token_count 实算一致', True, 'exact')])
+        gate = Mock()
+        gate.Q.record_reject.return_value = 'new_reference_only_reason'
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=False), \
+                patch.object(reference_audit.runpy, 'run_path', return_value={'check_one': original, '_OVERMASK': ()}), \
+                patch.object(reference_audit.reference, 'checks', return_value=gate), \
+                patch.object(reference_audit, 'CounterTokens', return_value=Mock()), \
+                patch.object(reference_audit.reference, 'explained_issue', return_value=False), \
+                patch.object(reference_audit.reference, 'reservation_issues', return_value=[]):
+            folder = Path(tmp) / 'data'
+            folder.mkdir()
+            (folder / 'data.jsonl').write_text(json.dumps(record) + '\n')
+            report = Path(tmp) / 'report.jsonl'
+            self.assertEqual(reference_audit.audit(folder, Path(tmp), 'tokenizer.json', report), 0)
+            row = json.loads(report.read_text())
+            self.assertFalse(row['failures'])
+            self.assertIn(dict(name='lt_verify content input', detail='new_reference_only_reason',
+                               reference_only=True, explained=False), row['observations'])
+
+    def test_runtime_generation_explanation_is_local_and_does_not_hide_generated_code(self):
+        safe = ('By default the server provides responses to OPTIONS requests that are '
+                'automatically generated. These responses list the valid methods.')
+        self.assertNotIn('automatically generated', reference._generation_prose_scan(safe))
+        for body in ('// Code generated by Tool. DO NOT EDIT.\n',
+                     'This file is automatically generated for HTTP OPTIONS responses.\n',
+                     'The build output is automatically generated.\n'):
+            self.assertEqual(reference._generation_prose_scan(body), body)
+        mixed = 'OPTIONS responses are automatically generated; the template is automatically generated.'
+        corrected = reference._generation_prose_scan(mixed)
+        self.assertEqual(corrected.count('automatically generated'), 1)
+        imported = 'import { value } from "@generated/components"; // @generated\n'
+        self.assertEqual(reference._generation_prose_scan(imported).count('@generated'), 1)
+
+    def test_audit_report_must_match_each_actual_record_and_have_no_extra_rows(self):
+        from tests.test_verify_package import _make_repo_record
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'data'
+            folder.mkdir()
+            record = _make_repo_record()
+            (folder / 'part.jsonl').write_text(json.dumps(record) + '\n')
+            row = self.audit_rows()[0]
+            row['id'] = record['id']
+            report = Path(tmp) / 'record_checks.jsonl'
+            report.write_text(json.dumps(row) + '\n')
+            self.assertEqual(len(reference_delivery.finished_audit_rows(folder, Path(tmp), dict(records=1))), 1)
+            for wrong in (dict(row, id='0' * 64), dict(row, line=2),
+                          dict(row, failures=[dict(detail='real problem')])):
+                report.write_text(json.dumps(wrong) + '\n')
+                with self.assertRaisesRegex(RuntimeError, 'differs from finished input'):
+                    reference_delivery.finished_audit_rows(folder, Path(tmp), dict(records=1))
+            report.write_text((json.dumps(row) + '\n') * 2)
+            with self.assertRaisesRegex(RuntimeError, 'coverage differs'):
+                reference_delivery.finished_audit_rows(folder, Path(tmp), dict(records=1))
+
+    def test_original_reverse_mask_is_disclosed_and_independent_verifier_enforces_damage(self):
+        original = Mock(return_value=[('≥32K token', True, 'exact'),
+                                      ('token_count 实算一致', True, 'exact')])
+        gate = Mock()
+        gate.Q.record_reject.return_value = None
+        text = 'mailto:' + 'x' * 18 + ')\n'
+        with TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {}, clear=False), \
+                patch.object(reference_audit.runpy, 'run_path', return_value={
+                    'check_one': original, '_OVERMASK': verify_package._OVERMASK}), \
+                patch.object(reference_audit.reference, 'checks', return_value=gate), \
+                patch.object(reference_audit, 'CounterTokens', return_value=Mock()), \
+                patch.object(reference_audit.reference, 'reservation_issues', return_value=[]):
+            folder = Path(tmp) / 'data'
+            folder.mkdir()
+            for index, (body, expected_code) in enumerate([(text, 0),
+                    (text + 'const value = 0x7FFxxxxxxxxxxxxx;\n', 0)]):
+                record = dict(id='a' * 64, text=body, meta={})
+                (folder / 'data.jsonl').write_text(json.dumps(record) + '\n')
+                report = Path(tmp) / f'audit-{index}.jsonl'
+                self.assertEqual(reference_audit.audit(folder, Path(tmp), 'tok.json', report), expected_code)
+                row = json.loads(report.read_text())
+                self.assertTrue(any(hit['explained'] for hit in row['original_overmask']))
+                self.assertFalse(row['failures'])
+                self.assertTrue(all(hit.get('reference_only') for hit in row['observations']
+                                    if hit['name'] == 'lt_verify reverse mask'))
 
     def test_workflow_context_is_recovered_from_finished_repo_and_diff(self):
         body = ('## 文件: .github/workflows/check.yml\n\n````yaml\n'
@@ -100,7 +223,7 @@ class ReferenceDifferenceTests(unittest.TestCase):
 
     def test_only_known_numeric_shape_details_are_diagnostics(self):
         for detail in ('thin_logic:missing_core', 'fragmented:unrelated_sources', 'low_density:new_failure',
-                       'low_entropy:0.05;missing_context', 'fragmented_parts:twenty'):
+                       'low_entropy:0.05;missing_context', 'fragmented_parts:twenty', 'placeholder:new_failure'):
             self.assertFalse(reference.diagnostic_issue(detail), detail)
         for detail in ('thin_logic:defs<8', 'fragmented:lines<40', 'low_density:unique_lines=0.14',
                        'low_entropy:0.051', 'part_dominant:99%', 'fragmented_parts:666/1344'):
@@ -111,20 +234,29 @@ class ReferenceDifferenceTests(unittest.TestCase):
         self.assertEqual(shape, dict(nonblank_lines=100, unique_nonblank_lines=1, unique_line_share=.01))
 
 class ReferenceExportFlowTests(unittest.TestCase):
-    def export_case(self, root, *, fast, verify_failure='content', qc_code=2):
+    def export_case(self, root, *, fast, verify_failure='content', qc_code=2, hard_failure=None):
         import csv
         import hashlib
         from tests.test_verify_package import _make_repo_record
         records = [_make_repo_record(project='fixtures/one', lang='Python'),
                    _make_repo_record(project='fixtures/two', lang='Go')]
-        share = reference_delivery.delivery.language_share_report({'Python': 1, 'Go': 1})
+        if hard_failure == 'damage':
+            records[0]['text'] += '\nconst MASK = 0x7FFxxxxxxxxxxxxx;\n'
+            records[0]['id'] = hashlib.sha256(records[0]['text'].encode()).hexdigest()
+        elif hard_failure == 'privacy':
+            records[0]['text'] += '\nemail: jane@example.org\n'
+            records[0]['id'] = hashlib.sha256(records[0]['text'].encode()).hexdigest()
+        elif hard_failure == 'length':
+            records[0]['meta']['token_count'] = 31999
+        share = reference_delivery.delivery.language_share_report(
+            __import__('collections').Counter(r['meta']['primary_language'] for r in records))
 
         def source(_store, _batch, _counter, *, output_part, fast):
             with output_part(1) as stream:
                 for record in records:
                     stream.write(json.dumps(record, ensure_ascii=False) + '\n')
             path = Path(stream.name)
-            return dict(rows=2, file_bytes=path.stat().st_size, total_tokens=65000,
+            return dict(rows=2, file_bytes=path.stat().st_size, total_tokens=sum(r['meta']['token_count'] for r in records),
                         exact_duplicate_rate=0, language_share=share)
 
         def scripts(command, **kwargs):
@@ -144,10 +276,22 @@ class ReferenceExportFlowTests(unittest.TestCase):
                 (folder / 'SHA256SUMS').write_text(''.join(f'{dig}  {name}\n' for name, _, dig in rows))
                 return Mock(returncode=0, stdout='raw finalize output\n', stderr='')
             if name == 'lt_verify.py':
-                label = '内容判据复查（抽 5%）' if verify_failure == 'content' else 'manifest.csv 字节数与 SHA-256 校验'
-                return Mock(returncode=1, stdout=f'| 🔴 | {label} | **不通过** | detail |\n'
+                if hard_failure == 'manifest':
+                    with (folder / 'qc_report.md').open('a') as stream:
+                        stream.write('unexpected modification after finalize\n')
+                label = f'内容判据复查（抽 {5 if fast else 100}%）' if verify_failure == 'content' else 'manifest.csv 字节数与 SHA-256 校验'
+                return Mock(returncode=1, stdout=f"| 🔴 | {label} | **不通过** | {{'low_entropy:.01': {1 if fast else 2}}} |\n"
                             '\n🔴 **1 项硬闸门不通过 —— 不要交付。**\n', stderr='')
             raise AssertionError(command)
+
+        def audit_records(folder, evidence, pack, tokenizer):
+            path = next(folder.glob('*.jsonl'))
+            with (evidence / 'record_checks.jsonl').open('w') as stream:
+                for line_no, record in enumerate(records, 1):
+                    row = ReferenceDifferenceTests().audit_rows()[0]
+                    row.update(file=path.name, line=line_no, id=record['id'])
+                    stream.write(json.dumps(row) + '\n')
+            return dict(records=2, observation_records=2, blocked_records=0, exact_recount_records=2)
 
         real_verify = verify_package.verify_directory
         independent = lambda folder, **kw: real_verify(folder, fmt='customer', recount_sample=0, grouped=False)
@@ -163,8 +307,7 @@ class ReferenceExportFlowTests(unittest.TestCase):
                 patch.object(reference_delivery.repo_policy, 'grouped', return_value=True), \
                 patch.object(reference_delivery.repo_groups, 'require_complete'), \
                 patch.object(reference_delivery.subprocess, 'run', side_effect=scripts), \
-                patch.object(reference_delivery, 'audit_finished', return_value=dict(
-                    records=2, observation_records=2, blocked_records=0, exact_recount_records=2)) as audit, \
+                patch.object(reference_delivery, 'audit_finished', side_effect=audit_records) as audit, \
                 patch.object(verify_package, 'verify_directory', side_effect=independent):
             target = reference_delivery.export(None, 'fixture', root, fast=fast)
             self.assertEqual(verify.call_args.kwargs['fast'], fast)
@@ -213,15 +356,28 @@ class ReferenceExportFlowTests(unittest.TestCase):
                 self.assertTrue(result['procurement_file_checks_passed'])
                 self.assertEqual([r['returncode'] for r in result['original_scripts']], [2, 0, 1])
 
-    def test_other_package_failure_retains_evidence_and_does_not_block_retry(self):
+    def test_reference_only_manifest_red_keeps_four_material_export(self):
         with TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(RuntimeError, 'lt_verify.py failed'):
-                self.export_case(tmp, fast=True, verify_failure='manifest')
-            self.assertFalse((Path(tmp) / reference_delivery.DATASET).exists())
-            failed = next(Path(tmp).glob('reference-check-*'))
-            self.assertEqual(json.loads((failed / 'lt_verify.py.json').read_text())['returncode'], 1)
-            self.assertTrue(list(failed.glob('*/03_native_code_longtext/*.jsonl')))
-            self.assertTrue(self.export_case(tmp, fast=False).exists())
+            target = self.export_case(tmp, fast=True, verify_failure='manifest')
+            self.assertTrue(target.exists())
+            evidence = next(Path(tmp).glob('reference-check-*'))
+            outcome = json.loads((evidence / 'outcome.json').read_text())
+            self.assertEqual(outcome['verifier_diagnostics']['failed_checks'][0]['name'],
+                             'manifest.csv 字节数与 SHA-256 校验')
+            self.assertFalse(outcome['original_all_passed'])
+            self.assertTrue(outcome['procurement_file_checks_passed'])
+
+    def test_real_independent_failures_retain_evidence_without_publishing(self):
+        for failure in ('damage', 'privacy', 'length', 'manifest'):
+            with self.subTest(failure=failure), TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(RuntimeError, 'Independent finished-file verification failed'):
+                    self.export_case(tmp, fast=True, hard_failure=failure)
+                self.assertFalse((Path(tmp) / reference_delivery.DATASET).exists())
+                failed = next(Path(tmp).glob('reference-check-*'))
+                report = json.loads((failed / 'independent.json').read_text())
+                self.assertTrue(report['failed_count'])
+                self.assertTrue(list(failed.glob('*/03_native_code_longtext/*.jsonl')))
+                self.assertTrue(self.export_case(tmp, fast=False).exists())
 
     def test_tool_failure_is_not_downgraded_even_if_record_audit_is_clean(self):
         with TemporaryDirectory() as tmp:

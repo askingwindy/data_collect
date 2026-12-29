@@ -58,7 +58,7 @@ class MergedPageTests(unittest.TestCase):
         self.assertTrue(result['exhausted'])
 
     def test_bot_bump_rule_needs_both_author_and_existing_title_pattern(self):
-        candidates = [pull(1, title='Bump requests from 1 to 2', author=dict(login='dependabot[bot]')),
+        candidates = [pull(1, title='Bump requests from 1.0.0 to 2.0.0', author=dict(login='dependabot[bot]')),
                       pull(2, title='Bump requests from 1 to 2', author=dict(login='maintainer')),
                       pull(3, title='Bumping version for next v2.0 release', author=dict(login='custom-bot')),
                       pull(4, title='fix: guard parser input', author=dict(login='custom-bot')),
@@ -123,17 +123,28 @@ class MergedPageTests(unittest.TestCase):
         missing = pull()
         del missing['body']
         with patch.object(gh, 'graphql', return_value=dict(node=repository(
-                missing, pull(2, commits=dict(totalCount=251)), pull(3, changedFiles=3001)))):
+                missing, pull(2, commits=dict(totalCount=1001)), pull(3, changedFiles=3001)))):
             rows = gh.merged_pr_page('org/fixture', repository_id='R_fixture')['rows']
         self.assertNotIn('body_bytes', rows[0]['_pull_counts'])
         self.assertNotIn('_refill_rejection', rows[0])
         self.assertEqual(rows[1]['_refill_rejection']['reason_code'], 'over_limit')
         self.assertIn('files 3001 > 3000', rows[2]['_refill_rejection']['reason'])
 
-    def test_asc_cursor_is_rejected_before_any_request(self):
+    def test_invalid_direction_is_rejected_before_any_request(self):
         with patch.object(gh, 'graphql') as request, self.assertRaises(ValueError):
-            gh.merged_pr_page('org/fixture', 'old-asc', direction='ASC')
+            gh.merged_pr_page('org/fixture', 'old-cursor', direction='SIDEWAYS')
         request.assert_not_called()
+
+    def test_asc_direction_is_supported_and_returns_boundaries(self):
+        p1 = pull(10, createdAt='2020-01-01T00:00:00Z', mergedAt='2020-01-02T00:00:00Z')
+        p2 = pull(11, createdAt='2020-01-03T00:00:00Z', mergedAt='2020-01-04T00:00:00Z')
+        with patch.object(gh, 'graphql', return_value=dict(node=repository(p1, p2, more=True, cursor='asc-next', total=50))) as request:
+            result = gh.merged_pr_page('org/fixture', 'old-asc', repository_id='R_fixture', direction='ASC')
+        self.assertIn('direction:ASC', request.call_args.args[0])
+        self.assertEqual(result['direction'], 'ASC')
+        self.assertEqual(result['boundary']['first_created_at'], '2020-01-01T00:00:00Z')
+        self.assertEqual(result['boundary']['last_created_at'], '2020-01-03T00:00:00Z')
+        self.assertEqual(result['boundary']['last_number'], 11)
 
     def test_missing_private_and_nonoriginal_repository_require_long_cooldown(self):
         for repo in (None, repository(isPrivate=True), repository(isFork=True), repository(isMirror=True)):
@@ -456,22 +467,20 @@ class RefillStoreIntegrationTests(unittest.TestCase):
             dict(node=repository(*(pull(n) for n in (1, 2, 3)), more=True, cursor='duplicate-page', total=4)),
             dict(node=repository(pull(4), cursor='terminal-page', total=4)),
         ]
-        with patch.object(gh, 'graphql', side_effect=responses) as network, \
+        with patch.dict(os.environ, {'DATACOLLECT_PR_PREFETCH_THRESHOLD': '0'}), \
+                patch.object(gh, 'graphql', side_effect=responses) as network, \
                 patch.object(pr_refill.http_client, 'github_wait', return_value=0):
             tail = self.db.claim_batch(None, 'fixture-worker', pr_limit=10, refill=callback)
             self.assertEqual([r['item_id'] for r in tail], old[2:])
-            network.assert_not_called()
-            self.assertEqual(self.db.claim_batch(None, 'fixture-worker', refill=callback), [])
-            network.assert_not_called()  # In flight is still inventory, never replenish over it.
-            self.db.finish(tail[0], 'rejected', 'finished existing tail')
-            self.assertEqual(self.db.claim_batch(None, 'fixture-worker', refill=callback), [])
-            self.assertTrue(self.db._refill_progress)
+            # With low-watermark prefetch enabled (no longer blocked by working items),
+            # claiming the last queued PR immediately triggers refill of the next page.
             self.assertEqual(network.call_count, 1)
             new = self.db.claim_batch(None, 'fixture-worker', refill=callback)
             self.assertEqual([r['native_key'] for r in new], ['pull/4'])
             self.assertEqual(network.call_count, 2)
             self.assertEqual([call.kwargs['after'] for call in network.call_args_list],
                              ['seed', 'duplicate-page'])
+            self.db.finish(tail[0], 'rejected', 'finished existing tail')
             self.db.finish(new[0], 'rejected', 'finished newly discovered terminal PR')
             self.assertEqual(self.db.claim_batch(None, 'fixture-worker', refill=callback), [])
             self.assertEqual(network.call_count, 2)
@@ -502,8 +511,8 @@ class RefillStoreIntegrationTests(unittest.TestCase):
 
     def test_over_limit_numbers_are_retained_new_only_and_do_not_need_details(self):
         source, old = self.empty_source('new/fixture', 'R_fixture')
-        listed = (pull(1, commits=dict(totalCount=251)), pull(2, commits=dict(totalCount=251)),
-                  pull(3, changedFiles=3001), pull(4, changedFiles=3000, commits=dict(totalCount=250)))
+        listed = (pull(1, commits=dict(totalCount=1001)), pull(2, commits=dict(totalCount=1001)),
+                  pull(3, changedFiles=3001), pull(4, changedFiles=3000, commits=dict(totalCount=1000)))
         with patch.object(gh, 'graphql', return_value=dict(node=repository(*listed, cursor='end'))), \
                 patch.object(pr_refill.http_client, 'github_wait', return_value=0):
             self.assertTrue(pr_refill.callback(self.db, 'limits-worker')(source))

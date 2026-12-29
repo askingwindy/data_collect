@@ -31,20 +31,24 @@ def callback(store, worker, *, stop=None):
         try:
             state = store.claim_refill_source(source_id, worker)
             if state is not None and not state.get('exhausted') and state.get('channel') == 'GitHub':
+                direction = state.get('direction', 'DESC')
                 store._require_refill_owner(source_id, worker)
                 page = github_native.merged_pr_page(
                     state['project'], state.get('cursor'), repository_id=state.get('github_repo_id'),
-                    direction=state.get('direction', 'DESC'), request_info=info,
+                    direction=direction, request_info=info,
                     **({'cached_screen': lambda pairs: github_native.cached_pr_rejections(store.work, pairs)}
                        if grouped() else {}),
                     **({'merged_before': state['merged_before']} if state.get('merged_before') else {}))
                 if stop is not None and stop.is_set():
                     status = 'interrupted'
                 else:
+                    commit_kwargs = dict(repo_id=page['repo_id'], project=page['project'],
+                                         total=page['total'], direction=direction)
+                    if page.get('boundary'):
+                        commit_kwargs['boundary'] = page['boundary']
                     store.commit_refill_page(
                         source_id, worker, state.get('cursor'), page['rows'], page['next_cursor'], page['exhausted'],
-                        repo_id=page['repo_id'], project=page['project'], total=page['total'],
-                        direction=state.get('direction', 'DESC'))
+                        **commit_kwargs)
                     success, status = True, 'published'
         except TaskOwnershipError as exc:
             status, error_type = 'ownership_lost', type(exc).__name__
@@ -116,6 +120,10 @@ def callback(store, worker, *, stop=None):
                     if page is not None:
                         usage.update(next_cursor=page['next_cursor'], exhausted=page['exhausted'],
                                      after_cutoff_prs=page.get('after_cutoff', 0))
+                        if page.get('asc_cutoff_reached'):
+                            usage['asc_cutoff_reached'] = True
+                        if page.get('boundary'):
+                            usage['boundary'] = page['boundary']
                     if error_type:
                         usage.update(error_type=error_type, unavailable=unavailable)
                         print(json.dumps(dict(stage='pr_refill', source_id=source_id, status=status,

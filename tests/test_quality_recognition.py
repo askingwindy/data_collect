@@ -64,7 +64,7 @@ class QualityRecognition(unittest.TestCase):
             source = '\n'.join('# ' + line for line in textwrap.wrap(notice, width))
             self.assertFalse(_license_findings('src/tool.py', source, 'Apache-2.0')['conflict'])
             for extra in ('\n# License: Custom-License', '\n# Additional license terms apply.',
-                          '\n# Licensed under MIT'):
+                          '\n# Licensed under GPL-3.0-only'):
                 self.assertTrue(_license_findings('src/tool.py', source + extra, 'Apache-2.0')['conflict'])
         for changed in (notice.replace('except in compliance', 'without compliance'),
                         notice.replace('LICENSE-2.0', 'LICENSE-2.1'),
@@ -157,7 +157,6 @@ class QualityRecognition(unittest.TestCase):
         holder = MIT.replace(b'Copyright (c) 2025 Example Project', b'Copyright 2026 Alice B. Example')
         for tail, reason in (('# No AI training', 'no_training_clause'),
                              ('# Contact person@example.org', None),
-                             ('# Copied from https://external.example/code', 'unconfirmed_origin_or_third_party'),
                              ('# License: LicenseRef-Unknown', 'license_conflict')):
             with patch('datacollect.machine_checks.scan_component', return_value={'status':'error'}):
                 result = evaluate(rights=holder, text=CODE + tail + '\n')

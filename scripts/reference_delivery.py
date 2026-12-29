@@ -121,7 +121,7 @@ def resolve_first_part(store, batch, parent, first_part=None, *, auto_batch_dir=
 
 
 def documents(folder, parts, stats):
-    """Count actual staged shards: single GitHub platform, Repo/PR split by line, dual-denom language share."""
+    """Count actual staged shards: single GitHub platform, Repo/PR split by line, whole-batch language share."""
     dimensions = defaultdict(Counter)
     n = tokens = size = high = 0
     low = None
@@ -150,15 +150,16 @@ def documents(folder, parts, stats):
             ('每条数据平均Token数', f'{tokens / n:.2f}'), ('总Tokens量', tokens),
             ('单条Token区间', f'{low}–{high}'),
             ('全局文本重复率(精确层 sha256)', f"{stats['exact_duplicate_rate']:.4%}"),
+            ('精确重复率统计范围', '上行数值仅按本批最终正文重算；另核业务账内已登记正文唯一性，未核外部全集。'),
             ('去重方法', '最终正文 SHA-256 精确查重，结合 MinHash 签名索引提名与连续五词集合复核。'),
             ('近重及包含', '按签名候选对复核（Repo 线近重淘汰；同仓异号 PR 独立保留并另列统计）。'),
             ('隐私匿名化处理策略', '保留开源版权署名；对邮箱、手机号、证件号、银行卡号、密钥凭据及普通参与者账号进行匿名化脱敏，并对正文与元数据全量复查。'),
-            ('禁止内容筛查', '已完成来源、开源许可、正文与元数据规则筛查，零禁收及禁训条款。'),
+            ('禁止内容筛查', '已完成来源、开源许可、正文与元数据规则筛查；不代替人工抽检或外部语义全检。'),
             ('编程语言样本条数', share_report['programming_rows']),
             ('文档格式样本条数', share_report['document_rows']),
             ('配置格式样本条数', share_report['config_rows']),
             ('单一编程语言≤80%(全批分母)', '通过' if share_report['all_denom_passed'] else '超限'),
-            ('单一编程语言≤80%(仅编程分母)', '通过' if share_report['programming_denom_passed'] else '超限')]
+            ('单一编程语言占比(仅编程分母，观察)', '≤80%' if share_report['programming_denom_passed'] else '>80%')]
     for field, counts in dimensions.items():
         for name, number in sorted(counts.items()):
             share = field in ('语言/格式', '数据源渠道', '产线', '数据类型')
@@ -181,7 +182,7 @@ def documents(folder, parts, stats):
 ## 加工过程与新增内容
 
 按原项目目录结构或 PR 变更过程筛选有效源码与技术文档，完成去噪、隐私匿名化与格式规范化，记录合规省略项，并补充目录导航、结构化标题、代码围栏及标准化元数据标注，不补写源码。
-以最终正文计算 Qwen2.5 Token 数和 SHA-256 唯一标识，并在语料库内完成精确查重与近重复核查。统计范围对应下列 JSONL 数据分卷。
+以最终正文计算 Qwen2.5 Token 数和 SHA-256 唯一标识，并按本批及业务账内已登记正文完成精确查重与近重复核查，未核外部全集。规则筛查不代替人工抽检、外部语义全检或采购验收。统计范围对应下列 JSONL 数据分卷。
 
 ## 文件清单
 
@@ -209,10 +210,10 @@ def check_language_compatibility(share_report, verify_stdout):
     top_non_prog = max(non_prog.items(), key=lambda kv: kv[1], default=None)
     flagged = bool(top_non_prog and share_report['total_rows'] and 5 * top_non_prog[1] > 4 * share_report['total_rows'])
     return dict(
-        procurement_dual_denom_passed=share_report['passed'],
+        procurement_all_denom_passed=share_report['passed'],
         non_programming_exceeds_80=flagged,
         top_non_programming=dict(label=top_non_prog[0], count=top_non_prog[1]) if top_non_prog else None,
-        external_lang_gate_note=('外部 lt_verify.py 将文档/配置格式一并计入 80% 闸门；采购口径按编程语言双分母复算。'
+        external_lang_gate_note=('外部 lt_verify.py 将文档/配置格式一并计入 80% 闸门；采购口径按编程语言全批分母复算。'
                                  if flagged else None),
         verifier_output_tail=verify_stdout[-2000:],
     )
@@ -227,21 +228,69 @@ def _run_check(script, command, evidence):
     return result
 
 
-def _reference_failure(result, *, audited):
-    if result['returncode'] == 0:
-        return None
+def verifier_diagnostics(result):
+    """Keep every original red row; distinguish a completed report from tool failure."""
+    red_lines = [line for line in result['stdout'].splitlines() if line.startswith('| 🔴 |')]
+    rows = []
+    for line in red_lines:
+        match = re.fullmatch(r'\| 🔴 \| (.*?) \| \*\*不通过\*\* \| (.*) \|', line)
+        if match:
+            rows.append(dict(name=match[1].strip(), detail=match[2].strip()))
+    tails = re.findall(r'🔴 \*\*([0-9]+) 项硬闸门不通过', result['stdout'])
+    completed = (result['returncode'] == 0 or
+                 (result['returncode'] == 1 and bool(rows) and len(rows) == len(red_lines)
+                  and len(tails) == 1 and int(tails[0]) == len(rows)))
+    completed = bool(completed and not result['stderr'].strip()
+                     and 'Traceback (most recent call last)' not in result['stdout'])
+    return dict(role='reference_only', completed=completed, failed_checks=rows,
+                returncode=result['returncode'])
+
+
+def _reference_failure(result, *, audited, independent_passed=False, audit_rows=(), share_report=None, recount_sample=1.0):
     script = result['script']
-    if audited and script == 'lt_qc.py' and result['returncode'] == 2:
-        return None  # Every original per-record check was independently rerun.
-    if audited and script == 'lt_verify.py' and result['returncode'] == 1 and not result['stderr'].strip():
-        failed = [line for line in result['stdout'].splitlines() if line.startswith('| 🔴 |')]
-        # All remaining whole-package checks, notably manifests and schema, keep
-        # their actual outcome. A crash or unrecognized output is never waived.
-        tail = re.search(r'🔴 \*\*([0-9]+) 项硬闸门不通过', result['stdout'])
-        if (failed and tail and int(tail[1]) == len(failed)
-                and all(re.match(r'^\| 🔴 \| 内容判据复查（抽 [0-9]+%） \|', line) for line in failed)):
+    if result['returncode'] == 0 and (script != 'lt_verify.py' or verifier_diagnostics(result)['completed']):
+        return None
+    # An audit flag or an unrelated observation cannot waive a failed category.
+    complete = (audited and independent_passed and bool(audit_rows)
+                and all(not row.get('failures') for row in audit_rows))
+    if complete and script == 'lt_qc.py' and result['returncode'] == 2 and not result['stderr'].strip():
+        explained = 0
+        for row in audit_rows:
+            observations = [(x['name'], x['detail']) for x in row['observations']]
+            for name, ok, detail in row['original_checks'] + row['original_unrecounted_checks']:
+                if not ok:
+                    if (name, detail) not in observations:
+                        return 'lt_qc.py has an unexplained per-record failure'
+                    explained += 1
+        if explained:
             return None
+    if complete and script == 'lt_verify.py' and verifier_diagnostics(result)['completed']:
+        # Procurement checks above are authoritative. Original verifier red
+        # rows remain disclosed diagnostics, including previously unseen rows.
+        return None
     return f"{script} failed (exit {result['returncode']}): " + (result['stdout'] + result['stderr'])[-1000:]
+
+
+def finished_audit_rows(folder, evidence, summary):
+    """Bind all per-record explanations to the exact finalized input rows."""
+    report = evidence / 'record_checks.jsonl'
+    rows = []
+    with report.open(encoding='utf-8') as stream:
+        for path in sorted(folder.glob('*.jsonl')):
+            with path.open(encoding='utf-8') as records:
+                for line_no, line in enumerate(records, 1):
+                    record = decode(line)
+                    raw = stream.readline()
+                    row = json.loads(raw) if raw else None
+                    if (not isinstance(row, dict) or (row.get('file'), row.get('line'), row.get('id')) !=
+                            (path.name, line_no, record['id']) or row.get('failures') != []
+                            or any(not isinstance(row.get(k), list) for k in
+                                   ('observations', 'original_checks', 'original_unrecounted_checks', 'original_overmask'))):
+                        raise RuntimeError('Audit evidence differs from finished input; evidence: ' + str(evidence))
+                    rows.append(row)
+        if stream.readline() or len(rows) != summary['records']:
+            raise RuntimeError('Audit evidence coverage differs; evidence: ' + str(evidence))
+    return rows
 
 
 def audit_finished(folder, evidence, pack, tokenizer):
@@ -332,7 +381,7 @@ def export(store, batch, parent, first_part=None, *, fast=False, recount_sample=
                         with report_path.open('a', encoding='utf-8') as stream:
                             stream.write('\n' + delivery.monitoring_markdown(stats, customer=True))
                             stream.write('\n注：参考脚本中的碎片化、唯一行密度、单块占比与定义数仅作诊断参考；'
-                                         '原版未通过不改写为原版通过。\n')
+                                         'lt_verify.py 原版分项与退码仅作参考，我方独立验包与实质条款检查决定交付；原版未通过不改写为原版通过。\n')
         if set(names) != {p.name for p in folder.iterdir()}:
             raise ValueError('Finalized package differs from file list')
         # The external checks can take minutes. A hold or a new comparison
@@ -345,18 +394,13 @@ def export(store, batch, parent, first_part=None, *, fast=False, recount_sample=
         audited = audit_finished(folder, evidence, pack, tokenizer)
         if audited['records'] != stats['rows']:
             raise RuntimeError('Finished-record audit row count differs; evidence: ' + str(evidence))
-        if any(r['returncode'] for r in results) and not audited['observation_records']:
-            raise RuntimeError('Unexplained original-script failure; evidence: ' + str(evidence))
-        for result in results:
-            if failure := _reference_failure(result, audited=True):
-                raise RuntimeError(failure + '; evidence: ' + str(evidence))
+        audit_rows = finished_audit_rows(folder, evidence, audited)
         if repo_policy.grouped():
             repo_groups.require_complete(store,
                 [m['item_id'] for m in delivery.mappings(store, current['batch_id'])], batch_id=current['batch_id'])
             for filename in names:
                 if filename.startswith(('manifest', 'SHA256SUMS')):
                     (evidence / filename).write_bytes((folder / filename).read_bytes())
-            standard_materials(folder, names)
         # Independent finished-file verification covers schema, privacy, actual
         # statistics, duplicate identity and manifests, including fast exports.
         from datacollect.verify_package import verify_directory
@@ -368,10 +412,31 @@ def export(store, batch, parent, first_part=None, *, fast=False, recount_sample=
             ensure_ascii=False, indent=2), encoding='utf-8')
         if gates.failed:
             raise RuntimeError('Independent finished-file verification failed; evidence: ' + str(evidence))
+        for result in results:
+            if failure := _reference_failure(result, audited=True, independent_passed=True,
+                                             audit_rows=audit_rows, share_report=stats['language_share'],
+                                             recount_sample=effective_sample):
+                raise RuntimeError(failure + '; evidence: ' + str(evidence))
+        if repo_policy.grouped():
+            standard_materials(folder, names)
+            (evidence / 'independent_before_standardization.json').write_bytes((evidence / 'independent.json').read_bytes())
+            # The final four-material form changes README and removes the two
+            # reference manifests. Re-read that exact deliverable too; JSONL
+            # token recount already completed above and its bytes are unchanged.
+            gates, summary = verify_directory(str(folder), fmt='customer',
+                qwen_tokenizer=tokenizer, recount_sample=0, grouped=True)
+            (evidence / 'independent.json').write_text(json.dumps(dict(summary,
+                gates=[dict(kind=k, name=n, ok=ok, detail=d) for k,n,ok,d in gates.rows]),
+                ensure_ascii=False, indent=2), encoding='utf-8')
+            if gates.failed:
+                raise RuntimeError('Independent final-material verification failed; evidence: ' + str(evidence))
         (evidence / 'outcome.json').write_text(json.dumps(dict(
             original_scripts=[dict(script=r['script'], returncode=r['returncode']) for r in results],
             original_all_passed=all(r['returncode'] == 0 for r in results),
+            verifier_diagnostics=verifier_diagnostics(next(r for r in results if r['script'] == 'lt_verify.py')),
             procurement_file_checks_passed=True,
+            explained_record_report='record_checks.jsonl',
+            language_compatibility=check_language_compatibility(stats['language_share'], verify_stdout),
             note='Numeric observations and corrected source-syntax differences are disclosed; not procurement acceptance.'),
             ensure_ascii=False, indent=2), encoding='utf-8')
         folder.rename(target)

@@ -33,9 +33,8 @@ class RepoPolicyTests(unittest.TestCase):
         self.assertEqual([row['native_key'] for row in page['rows']], ['pull/2'])
         self.assertNotIn('_refill_rejection', page['rows'][0])
 
-    def test_low_yield_closure_uses_upper_bound_but_waits_for_pipeline(self):
-        for status, closes in [('needs_review', True), ('failed', True), ('passed', False),
-                               ('pending_dedup', False), ('pending_review', False)]:
+    def test_low_yield_does_not_auto_close_normal_repository(self):
+        for status in ('needs_review', 'failed', 'passed', 'pending_dedup', 'pending_review'):
             with self.subTest(status=status), patch.dict(os.environ, DATACOLLECT_GROUPED='1'):
                 store = object.__new__(Store)
                 meta = dict(stars=10000, pr_inventory=dict(merged_before='2026-01-01T00:00:00Z'),
@@ -51,9 +50,7 @@ class RepoPolicyTests(unittest.TestCase):
                 store._apply_pr_cooldown = Mock()
                 store._refresh_repo_priority([7])
                 closures = [call for call in store._meta_set.call_args_list if call.args[1] == 'pr_inventory']
-                self.assertEqual(bool(closures), closes)
-                if closes:
-                    self.assertEqual(closures[0].args[2]['closed_reason'], 'low_yield')
+                self.assertEqual(closures, [])
 
     def test_cli_init_register_default_groups_without_pr_cutoff(self):
         from datacollect import __main__ as cli
@@ -453,8 +450,8 @@ class GroupCollectionTests(unittest.TestCase):
                 self.db.execute("UPDATE data_text SET content_status=%s,proof_location='proof/fixture' WHERE text_id=%s",
                                 ('held' if manual else 'pending_dedup', text_id))
                 self.db._refresh_source(source, refresh_priority=False)
-                if not manual:
-                    self.assertIsNone(self.db.query('SELECT pr_refill_at FROM data_source_registry WHERE source_id=%s',
+                # Under low-watermark prefetch, pending_dedup no longer blocks refill.
+                self.assertIsNotNone(self.db.query('SELECT pr_refill_at FROM data_source_registry WHERE source_id=%s',
                                                    (source,))[0]['pr_refill_at'])
                 with patch.object(selection, 'checked_source', return_value=Mock(text='fixture')), \
                         patch.object(selection, 'sample', return_value={}), patch.object(selection, 'validate_sample'):
@@ -465,7 +462,7 @@ class GroupCollectionTests(unittest.TestCase):
                         self.assertEqual(selection.finalize_text(self.db, text_id)['status'], 'selected')
                 self.assertIsNotNone(self.db.query('SELECT pr_refill_at FROM data_source_registry WHERE source_id=%s',
                                                   (source,))[0]['pr_refill_at'])
-                following = self.db.claim_refill_source(source, 'w')
+                following = self.db.claim_refill_source(source, 'w', direction='DESC')
                 self.assertIsNotNone(following)
                 self.assertEqual(following['cursor'], 'next')
                 self.db.release_refill_source(source, 'w')
@@ -480,7 +477,7 @@ class GroupCollectionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'saved repository cutoff'):
                 self.db.claim_refill_source(source, 'w')
 
-    def test_zero_yield_pages_close_after_validation_without_package_feedback(self):
+    def test_zero_yield_pages_do_not_auto_close_but_manual_close_works(self):
         repo, pr, source = self.register()
         self.select(repo)
         self.db.execute("UPDATE data_candidate SET status='rejected' WHERE item_id=%s", (pr,))
@@ -488,19 +485,29 @@ class GroupCollectionTests(unittest.TestCase):
         cursor = None
         with patch.dict(os.environ, DATACOLLECT_PR_PAGE_SIZE='1'):
             for number in range(1, 6):
-                state = self.db.claim_refill_source(source, 'w')
+                state = self.db.claim_refill_source(source, 'w', direction='DESC')
                 self.assertIsNotNone(state, number)
                 self.assertEqual(state.get('cursor'), cursor)
                 row = gh.candidate('org/engine', number=number)
                 row['_refill_rejection'] = dict(reason_code='trivial_pr_change', reason='fixture valid negative')
                 following = str(number)
-                self.db.commit_refill_page(source, 'w', cursor, [row], following, False, total=12)
+                self.db.commit_refill_page(source, 'w', cursor, [row], following, False, total=12, direction='DESC')
                 self.db.release_refill_source(source, 'w')
                 self.db._refresh_source(source)
                 cursor = following
         meta = json.loads(self.db.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s', (source,))[0]['repo_meta'])
         self.assertFalse(meta['pr_inventory']['exhausted'])
-        self.assertEqual(meta['pr_inventory']['closed_reason'], 'low_yield')
+        self.assertNotIn('closed_reason', meta['pr_inventory'])
+        self.assertEqual(meta['pr_schedule']['state'], 'later')
+        self.assertEqual(meta['pr_schedule']['retry_at'], 0)
+        # Still claimable until exhausted or explicitly closed by operator.
+        next_state = self.db.claim_refill_source(source, 'w', direction='DESC')
+        self.assertIsNotNone(next_state)
+        self.db.release_refill_source(source, 'w')
+        # Explicit manual close seals inventory discovery cleanly.
+        self.db.close_repo_inventory(source, reason='manual_blackhole')
+        meta = json.loads(self.db.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s', (source,))[0]['repo_meta'])
+        self.assertEqual(meta['pr_inventory']['closed_reason'], 'manual_blackhole')
         self.assertIsNone(self.db.claim_refill_source(source, 'w'))
         self.assertEqual(self.db.repo_group_state(source)['reason'], 'no_qualified_pr')
 

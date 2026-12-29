@@ -13,11 +13,12 @@ from datacollect.store import Store, TaskOwnershipError
 
 
 class WholeSampleLimits(unittest.TestCase):
-    def test_repo_has_no_body_ceiling_and_pr_limits_remain(self):
+    def test_repo_resource_budget_and_pr_limits_remain_separate(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertIsNone(limit_reason('repo', 10**12, 10**11))
+            self.assertIsNone(limit_reason('repo', 32 * 1024 * 1024, 10**11))
+            self.assertIn('Repo body resource limit', limit_reason('repo', 32 * 1024 * 1024 + 1))
             with patch.dict(os.environ, DATACOLLECT_REPO_MAX_BYTES='1', DATACOLLECT_REPO_MAX_TOKENS='invalid'):
-                self.assertIsNone(limit_reason('repo', 10**12, 10**11))
+                self.assertIsNone(limit_reason('repo', 32 * 1024 * 1024, 10**11))
             prefix = 'DATACOLLECT_PR_MAX_'
             with patch.dict(os.environ, {prefix + 'BYTES': '6', prefix + 'TOKENS': '32000'}):
                 self.assertIsNone(limit_reason('pr', 6, 32000))

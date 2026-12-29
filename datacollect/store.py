@@ -6,7 +6,7 @@ import os
 import sys
 import uuid
 from socket import gethostname
-from datetime import date
+from datetime import date, datetime
 from hashlib import sha256
 from itertools import chain
 import time
@@ -18,7 +18,8 @@ import pymysql
 from .objects import Objects, proof_key
 from . import repo_origin
 from .repo_policy import grouped, merged_before, excluded as source_excluded, explicitly_excluded
-from .scheduling import evaluate as evaluate_schedule, page_feedback, settings as schedule_settings
+from .scheduling import (bidirectional as bidirectional_pr, evaluate as evaluate_schedule,
+                         page_feedback, settings as schedule_settings)
 from .github_native import INVENTORY_TTL, RefillUnavailable, max_pr_batch, normalize, pr_batch_size
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -401,7 +402,9 @@ class Store:
         """
         eligible = self._inventory_candidate_sql('c', 'seed') if grouped() else 'true'
         unavailable = self._group_unavailable_sql()
-        inflight = ("(c.status='working' OR (c.status IN ('passed','pending_dedup','queued_for_dedup','pending_review') AND " + eligible + "))") if grouped() else "c.status='working'"
+        threshold = schedule_settings()['prefetch_threshold']
+        refill_gate = (f"COALESCE(q.pr_queued,0)>={threshold}" if threshold > 0
+                       else "COALESCE(q.pr_queued,0)>0")
         allowed = ("NOT " + unavailable + " AND EXISTS (SELECT 1 FROM data_candidate r "
                    "JOIN data_text t ON t.text_id=r.text_id WHERE r.source_id=s.source_id "
                    "AND r.kind='repo' AND r.status='selected' AND t.content_status='selected' "
@@ -411,14 +414,13 @@ class Store:
         self.execute("UPDATE data_source_registry s LEFT JOIN (SELECT c.source_id,"
             "MIN(CASE WHEN c.kind='pr' AND c.status='queued' AND " + eligible + " THEN c.next_run_at END) pr_at,"
             "MIN(CASE WHEN c.kind='repo' AND c.status='queued' THEN c.next_run_at END) repo_at,"
-            "SUM(c.kind='pr' AND " + inflight + ") pr_working FROM data_candidate c "
+            "SUM(c.kind='pr' AND c.status='queued' AND " + eligible + ") pr_queued FROM data_candidate c "
             "JOIN data_source_registry seed ON seed.source_id=c.source_id "
-            "WHERE " + self._schedule_repair_sql('seed.') + " AND c.status IN ('queued','working','passed','pending_dedup','queued_for_dedup','pending_review') GROUP BY c.source_id) q ON q.source_id=s.source_id "
+            "WHERE " + self._schedule_repair_sql('seed.') + " AND c.status='queued' GROUP BY c.source_id) q ON q.source_id=s.source_id "
             "SET s.pr_queue_at=IF(" + allowed + ",IF(q.pr_at IS NULL,NULL,GREATEST(q.pr_at,"
             "FROM_UNIXTIME(s.pr_reprobe_at))),NULL),"
             "s.repo_queue_at=IF(" + unavailable + (" OR s.repo_pr_band=6" if grouped() else '') + ",NULL,q.repo_at),"
-            "s.pr_refill_at=CASE WHEN NOT (" + allowed + ") OR q.pr_at IS NOT NULL "
-            "OR COALESCE(q.pr_working,0)>0 THEN NULL ELSE " + self._refill_due_sql('s.') + " END,"
+            "s.pr_refill_at=CASE WHEN NOT (" + allowed + ") OR " + refill_gate + " THEN NULL ELSE " + self._refill_due_sql('s.') + " END,"
             "s.repo_meta=JSON_REMOVE(COALESCE(s.repo_meta,JSON_OBJECT()),'$.queue_grouped') WHERE " + self._schedule_repair_sql('s.'))
         self.execute("UPDATE data_source_registry SET "
             "queue_ready_at=CASE WHEN pr_queue_at IS NULL THEN repo_queue_at "
@@ -683,18 +685,12 @@ class Store:
             result = evaluate_schedule(meta.get('stars'), pages, pages_seen=completed_pages,
                 exhausted=exhausted and completed_pages == pages_seen,
                 previous=previous, now=time.time(), config=config)
-            # Grouped collection uses provisional qualified output for scheduling.
-            # Only completed native pages can close a low-yield repository.
-            if (grouped() and completed_pages >= config['validation_pages'] and pages
-                    and not any(page['processing'] for page in pages)
-                    and result['state'] != 'extra_validation'
-                    and result.get('rate_upper', 100) < 5):
-                inventory = dict(_note_object(meta.get('pr_inventory')))
-                if not inventory.get('closed_reason') and not inventory.get('sealed'):
-                    inventory.update(closed_reason='low_yield', closed_at=time.time())
-                    meta['pr_inventory'] = inventory
-                    self._meta_set(source, 'pr_inventory', inventory)
-                    self._refresh_source(source, refresh_priority=False)
+            # Option B: automatic low_yield sealing is disabled so normal
+            # engineering repos scan to exhaustion. Convert 'paused' to 'later'
+            # in grouped mode so low-yield repos deprioritize cleanly without
+            # stalling for a 24-hour cooldown.
+            if grouped() and result['state'] == 'paused':
+                result.update(state='later', priority=4, continuous=False, retry_at=0)
             if not grouped() and not due and previous.get('state') != 'awaiting_package' and result['state'] != 'awaiting_package':
                 for key in ('state', 'priority', 'continuous', 'retry_at', 'zero_probe_until'):
                     if key in previous:
@@ -1123,11 +1119,97 @@ class Store:
 
     # ------------------------------------------------------------------ queue + ownership
 
-    def _refill_lock_name(self, source_id):
-        return f'dc:pr:{self.database[:32]}:{source_id}'
+    @staticmethod
+    def _iso_dt(value):
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            return datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            return None
 
-    def _require_refill_owner(self, source_id, worker):
-        name = self._refill_lock_name(source_id)
+    @staticmethod
+    def _empty_dir_state():
+        return dict(cursor=None, exhausted=False, recent_cursors=[], pages=0,
+                    first_created_at=None, first_number=None,
+                    last_created_at=None, last_number=None,
+                    min_created_at=None, max_created_at=None,
+                    failures=0, retry_at=0)
+
+    @classmethod
+    def _normalize_dual_progress(cls, progress):
+        """Normalize pr_inventory JSON into dual-cursor desc/asc sub-dicts with zero DDL."""
+        progress = dict(progress or {})
+        raw_desc = progress.get('desc')
+        raw_asc = progress.get('asc')
+        desc = cls._empty_dir_state()
+        asc = cls._empty_dir_state()
+        if isinstance(raw_desc, dict):
+            desc.update(raw_desc)
+            if not isinstance(desc.get('recent_cursors'), list):
+                desc['recent_cursors'] = []
+        else:
+            # Seamless migration of legacy single-cursor DESC rows.
+            # Legacy non-DESC rows (e.g. old ASC) are NOT migrated into desc so
+            # we never corrupt a saved legacy field.
+            if progress.get('direction') in (None, 'DESC'):
+                desc.update(
+                    cursor=progress.get('cursor'),
+                    exhausted=bool(progress.get('exhausted') is True),
+                    recent_cursors=list(progress.get('recent_cursors') or []),
+                    failures=progress.get('failures', 0) if type(progress.get('failures', 0)) is int else 0,
+                    retry_at=progress.get('retry_at', 0) if type(progress.get('retry_at', 0)) in (int, float) else 0,
+                )
+        if isinstance(raw_asc, dict):
+            asc.update(raw_asc)
+            if not isinstance(asc.get('recent_cursors'), list):
+                asc['recent_cursors'] = []
+        progress['desc'] = desc
+        progress['asc'] = asc
+        return progress
+
+    @classmethod
+    def _dual_inventory_exhausted(cls, progress):
+        """Strict meet-in-the-middle proof: zero missed PRs even with same-second ties."""
+        if progress.get('exhausted') is True:
+            return True
+        desc = _note_object(progress.get('desc'))
+        asc = _note_object(progress.get('asc'))
+        desc_done = desc.get('exhausted') is True
+        asc_done = asc.get('exhausted') is True
+        asc_pages = asc.get('pages', 0) if type(asc.get('pages', 0)) is int else 0
+        desc_pages = desc.get('pages', 0) if type(desc.get('pages', 0)) is int else 0
+        # Both DESC and ASC start from cursor=None (their true ends), so either
+        # direction reaching hasNextPage=False (or ASC crossing merged_before)
+        # proves 100% inventory coverage on its own.
+        if desc_done or asc_done:
+            return True
+        if desc_pages >= 1 and asc_pages >= 1:
+            asc_last = cls._iso_dt(asc.get('last_created_at'))
+            desc_last = cls._iso_dt(desc.get('last_created_at'))
+            # Closed intervals [T_min, asc_last] and [desc_last, T_max] overlap
+            # with a non-empty interior iff asc_last > desc_last strictly.
+            if asc_last is not None and desc_last is not None and asc_last > desc_last:
+                return True
+        return False
+
+    def _refill_lock_name(self, source_id, direction=None):
+        base = f'dc:pr:{self.database[:32]}:{source_id}'
+        if direction in (None, 'DESC'):
+            return base
+        return f'{base}:{direction.lower()}'
+
+    def _refill_lock_busy(self, source_id):
+        for direction in ('DESC', 'ASC'):
+            if self.query('SELECT IS_USED_LOCK(%s) AS owner',
+                          (self._refill_lock_name(source_id, direction),))[0]['owner'] is not None:
+                return True
+        return False
+
+    def _require_refill_owner(self, source_id, worker, direction=None):
+        if direction is None:
+            direction = getattr(self, '_refill_directions', {}).get(source_id, 'DESC')
+        name = self._refill_lock_name(source_id, direction)
         rows = self.query('SELECT IS_USED_LOCK(%s)=CONNECTION_ID() AS owned,repo_meta '
                           'FROM data_source_registry WHERE source_id=%s', (name, source_id))
         if rows and source_excluded(_note_object(rows[0].get('repo_meta'))):
@@ -1135,9 +1217,11 @@ class Store:
         if not rows or rows[0]['owned'] != 1 or getattr(self, '_refill_owners', {}).get(source_id) != worker:
             raise TaskOwnershipError('PR inventory is no longer owned by this collector')
 
-    def _release_refill_lock(self, source_id):
+    def _release_refill_lock(self, source_id, direction=None):
+        if direction is None:
+            direction = getattr(self, '_refill_directions', {}).pop(source_id, 'DESC')
         try:
-            self.query('SELECT RELEASE_LOCK(%s)', (self._refill_lock_name(source_id),))
+            self.query('SELECT RELEASE_LOCK(%s)', (self._refill_lock_name(source_id, direction),))
         except Exception as exc:
             self._refill_cleanup_error = str(exc)
 
@@ -1147,6 +1231,51 @@ class Store:
         if progress.get('direction') != 'DESC' and progress.get('exhausted') is not True:
             progress.update(cursor=None, recent_cursors=[])
         return progress
+
+    @staticmethod
+    def _prefetch_needed(pr_queued, threshold):
+        return pr_queued < threshold if threshold > 0 else pr_queued == 0
+
+    def _pr_queued_count(self, source_id, merged_before_val=None):
+        if grouped() and merged_before_val is not None:
+            row = self.query(
+                "SELECT COUNT(*) AS n FROM data_candidate FORCE INDEX (source_queue) "
+                "WHERE source_id=%s AND kind='pr' AND status='queued' "
+                "AND JSON_UNQUOTE(JSON_EXTRACT(boundary_note,'$.inventory_merged_before'))=%s",
+                (source_id, merged_before_val))[0]
+        else:
+            row = self.query(
+                "SELECT COUNT(*) AS n FROM data_candidate FORCE INDEX (source_queue) "
+                "WHERE source_id=%s AND kind='pr' AND status='queued'",
+                (source_id,))[0]
+        return int(row['n'] or 0)
+
+    def close_repo_inventory(self, source_id, reason='manual_close'):
+        """Explicitly close a repository's PR inventory (manual ops action)."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError('Closing a repository inventory requires a nonempty reason')
+        reason = reason.strip()[:64]
+        self.conn.begin()
+        try:
+            rows = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s FOR UPDATE',
+                              (source_id,))
+            if not rows:
+                raise ValueError(f'Source not found: {source_id}')
+            meta = _note_object(rows[0].get('repo_meta'))
+            inventory = dict(_note_object(meta.get('pr_inventory')))
+            if inventory.get('sealed'):
+                raise ValueError('Repository inventory is already sealed into a delivery batch')
+            inventory.update(closed_reason=reason, closed_at=time.time())
+            meta['pr_inventory'] = inventory
+            self._meta_set(source_id, 'pr_inventory', inventory)
+            self._refresh_source(source_id, refresh_priority=False)
+            if grouped():
+                self.fallback_origin(source_id, meta=meta)
+            self.conn.commit()
+            return dict(source_id=source_id, closed_reason=reason, closed_at=inventory['closed_at'])
+        except BaseException:
+            self.conn.rollback()
+            raise
 
     def _group_repo_selected(self, source_id):
         return bool(self.query("SELECT c.item_id FROM data_candidate c JOIN data_text t ON t.text_id=c.text_id "
@@ -1203,7 +1332,7 @@ class Store:
             result['reason'] = 'inventory_incomplete'
         elif processing:
             result['reason'] = 'processing_candidates'
-        elif working or self.query('SELECT IS_USED_LOCK(%s) AS owner', (self._refill_lock_name(source_id),))[0]['owner'] is not None:
+        elif working or self._refill_lock_busy(source_id):
             result['reason'] = 'working_candidates'
         elif progress.get('sealed') and progress['sealed'] != batch_id:
             result['reason'] = 'group_already_assigned'
@@ -1217,14 +1346,61 @@ class Store:
             result.update(ready=True, reason='complete')
         return result
 
-    def claim_refill_source(self, source_id, worker):
-        """Own an empty inventory across I/O, without retaining InnoDB row locks."""
+    def claim_refill_source(self, source_id, worker, direction=None):
+        """Own one direction (DESC/ASC) of a repository inventory across I/O without InnoDB locks."""
+        if direction is not None and direction not in ('DESC', 'ASC'):
+            raise ValueError('PR refill direction must be DESC or ASC')
         scope = self.__dict__.get('_collection_source_ids')
         if scope is not None and source_id not in scope:
             return None
         if source_id in getattr(self, '_refill_owners', {}):
             return None
-        if self.query('SELECT GET_LOCK(%s,0) AS acquired', (self._refill_lock_name(source_id),))[0]['acquired'] != 1:
+        now = time.time()
+        threshold = schedule_settings()['prefetch_threshold']
+        # Quick non-locking hint to pick direction order before taking an advisory lock.
+        hint_rows = self.query('SELECT channel,repo_meta,pr_reprobe_at FROM data_source_registry '
+                               'WHERE source_id=%s AND shard_id=%s', (source_id, self.shard_id))
+        if not hint_rows or hint_rows[0]['channel'] != 'GitHub':
+            return None
+        hint_meta = _note_object(hint_rows[0].get('repo_meta'))
+        if source_excluded(hint_meta):
+            return None
+        if hint_rows[0]['pr_reprobe_at'] > now:
+            return None
+        hint_progress = self._normalize_dual_progress(_note_object(hint_meta.get('pr_inventory')))
+        if (hint_progress.get('exhausted') is True or hint_progress.get('closed_reason')
+                or hint_progress.get('sealed')):
+            return None
+        if hint_progress.get('retry_at', 0) > now:
+            return None
+        if direction is not None:
+            candidates = [direction]
+        elif not grouped() or not bidirectional_pr():
+            candidates = ['DESC']
+        else:
+            desc_st = hint_progress['desc']
+            asc_st = hint_progress['asc']
+            desc_pages = desc_st.get('pages', 0) if type(desc_st.get('pages', 0)) is int else 0
+            asc_pages = asc_st.get('pages', 0) if type(asc_st.get('pages', 0)) is int else 0
+            if desc_pages == 0 and not desc_st.get('exhausted'):
+                # Always run DESC page 1 first so <=100-PR repos finish in 1 call.
+                candidates = ['DESC']
+            else:
+                avail = []
+                for d, st, pages in (('DESC', desc_st, desc_pages), ('ASC', asc_st, asc_pages)):
+                    if not st.get('exhausted') and st.get('retry_at', 0) <= now:
+                        avail.append((pages, 0 if d == 'DESC' else 1, d))
+                avail.sort()
+                candidates = [item[2] for item in avail]
+        if not candidates:
+            return None
+        chosen = None
+        for cand in candidates:
+            if self.query('SELECT GET_LOCK(%s,0) AS acquired',
+                          (self._refill_lock_name(source_id, cand),))[0]['acquired'] == 1:
+                chosen = cand
+                break
+        if chosen is None:
             return None
         acquired = False
         try:
@@ -1237,29 +1413,43 @@ class Store:
                     not source_excluded(_note_object(rows[0].get('repo_meta'))) and
                     (not grouped() or self._group_repo_selected(source_id))):
                 row = rows[0]
-                progress = self._refill_progress_state(row.get('repo_meta'))
+                raw_inv = self._refill_progress_state(row.get('repo_meta'))
+                progress = self._normalize_dual_progress(raw_inv)
                 if grouped() and progress.get('merged_before') and progress['merged_before'] != merged_before():
                     raise ValueError('DATACOLLECT_MERGED_BEFORE differs from the saved repository cutoff')
                 if grouped() and not progress.get('merged_before'):
-                    progress.update(merged_before=merged_before(), cursor=None, exhausted=False, recent_cursors=[], listed_count=0, coverage_complete=False)
+                    progress.update(merged_before=merged_before(), cursor=None, exhausted=False,
+                                    recent_cursors=[], listed_count=0, coverage_complete=False,
+                                    desc=self._empty_dir_state(), asc=self._empty_dir_state())
                     self._meta_set(source_id, 'pr_inventory', progress)
-                if (progress.get('exhausted') is not True and not progress.get('closed_reason') and not progress.get('sealed')
-                        and progress.get('retry_at', 0) <= time.time()
-                        and row['pr_reprobe_at'] <= time.time()
-                        and not self.query("SELECT item_id FROM data_candidate FORCE INDEX (source_queue) "
-                            "WHERE source_id=%s AND kind='pr' AND (status='working' OR (" +
-                            ("status IN ('queued','passed','pending_dedup','queued_for_dedup','pending_review')" if grouped() else "status='queued'") +
-                            (" AND JSON_UNQUOTE(JSON_EXTRACT(boundary_note,'$.inventory_merged_before'))=%s" if grouped() else '') +
-                            ")) LIMIT 1", (source_id, progress.get('merged_before')) if grouped() else (source_id,))):
+                dir_key = chosen.lower()
+                dir_state = progress[dir_key]
+                now_locked = time.time()
+                pr_queued = self._pr_queued_count(
+                    source_id, progress.get('merged_before') if grouped() else None)
+                if (not self._dual_inventory_exhausted(progress)
+                        and progress.get('exhausted') is not True
+                        and not progress.get('closed_reason')
+                        and not progress.get('sealed')
+                        and not dir_state.get('exhausted')
+                        and progress.get('retry_at', 0) <= now_locked
+                        and dir_state.get('retry_at', 0) <= now_locked
+                        and row['pr_reprobe_at'] <= now_locked
+                        and self._prefetch_needed(pr_queued, threshold)):
                     state = dict(source_id=source_id, channel=row['channel'], project=row['project'],
-                                 github_repo_id=row.get('github_repo_id'), cursor=progress.get('cursor'),
-                                 recent_cursors=progress.get('recent_cursors') or [], exhausted=False,
-                                 direction='DESC', failures=progress.get('failures', 0),
+                                 github_repo_id=row.get('github_repo_id'),
+                                 cursor=dir_state.get('cursor'),
+                                 recent_cursors=list(dir_state.get('recent_cursors') or []),
+                                 exhausted=False,
+                                 direction=chosen,
+                                 failures=dir_state.get('failures', 0),
                                  **({'merged_before': progress['merged_before']} if progress.get('merged_before') else {}))
             self.conn.commit()
             if state is not None:
                 self._refill_owners = getattr(self, '_refill_owners', {})
+                self._refill_directions = getattr(self, '_refill_directions', {})
                 self._refill_owners[source_id] = worker
+                self._refill_directions[source_id] = chosen
                 acquired = True
             return state
         except BaseException:
@@ -1270,8 +1460,9 @@ class Store:
             raise
         finally:
             if not acquired:
-                self._release_refill_lock(source_id)
+                self._release_refill_lock(source_id, chosen)
                 getattr(self, '_refill_owners', {}).pop(source_id, None)
+                getattr(self, '_refill_directions', {}).pop(source_id, None)
 
     def _assign_schedule_page(self, source_id, item_ids):
         """Assign distinct native candidates once, inside the owning source transaction."""
@@ -1300,29 +1491,41 @@ class Store:
         return number
 
     def commit_refill_page(self, source_id, worker, expected_cursor, rows, next_cursor, exhausted,
-                           *, repo_id=None, project=None, total=None, direction='DESC'):
-        """Publish a replayable page before advancing its cursor.
+                           *, repo_id=None, project=None, total=None, direction='DESC', boundary=None):
+        """Publish a replayable page before advancing its direction cursor.
 
         Registration commits first. A crash between registration and the cursor
         update replays the same page while keeping every existing candidate ID,
         status, failure reason and attempt unchanged.
         """
-        if direction != 'DESC':
-            raise ValueError('PR refill cursor direction must be DESC')
+        if direction not in ('DESC', 'ASC'):
+            raise ValueError('PR refill cursor direction must be DESC or ASC')
         if type(exhausted) is not bool:
             raise ValueError('exhausted must be boolean')
         if next_cursor is not None and (not isinstance(next_cursor, str) or not next_cursor):
             raise ValueError('next_cursor must be a nonempty string or None')
         if not exhausted and (next_cursor is None or next_cursor == expected_cursor):
             raise ValueError('A continuing PR page must advance its cursor')
-        self._require_refill_owner(source_id, worker)
+        self._require_refill_owner(source_id, worker, direction=direction)
+        dir_key = direction.lower()
         state = self.query('SELECT channel,project,github_repo_id,repo_meta FROM data_source_registry '
                            'WHERE source_id=%s', (source_id,))[0]
-        progress = self._refill_progress_state(state.get('repo_meta'))
-        if (progress.get('cursor') != expected_cursor or progress.get('exhausted') is True
+        raw_inv = self._refill_progress_state(state.get('repo_meta'))
+        progress = self._normalize_dual_progress(raw_inv)
+        dir_state = progress[dir_key]
+        if (progress.get('exhausted') is True
+                and dir_state.get('cursor') == expected_cursor
+                and not dir_state.get('exhausted')
+                and not progress.get('closed_reason')
+                and not progress.get('sealed')):
+            # Sibling direction concurrently finished the repo while this page
+            # was in flight: register idempotently and return cleanly.
+            pass
+        elif (dir_state.get('cursor') != expected_cursor or progress.get('exhausted') is True
+                or dir_state.get('exhausted') is True
                 or progress.get('closed_reason') or progress.get('sealed')):
             raise TaskOwnershipError('PR inventory cursor has changed; replay from the saved cursor')
-        if not exhausted and next_cursor in (progress.get('recent_cursors') or []):
+        if not exhausted and next_cursor in (dir_state.get('recent_cursors') or []):
             raise ValueError('PR inventory cursor cycle; saved cursor was not advanced')
         if total is not None and (type(total) is not int or total < 0):
             raise ValueError('total must be a nonnegative integer')
@@ -1346,7 +1549,6 @@ class Store:
             self._alias_add(source_id, project)
         rows = [normalize(row) for row in rows]
         if grouped():
-            from datetime import datetime
             cutoff = datetime.fromisoformat(progress['merged_before'].replace('Z', '+00:00'))
             rows = [row for row in rows if row.get('_merged_at') is None or
                     datetime.fromisoformat(row['_merged_at'].replace('Z', '+00:00')) <= cutoff]
@@ -1367,40 +1569,81 @@ class Store:
             raise RefillUnavailable('Refill candidates must remain bound to the claimed repository')
         self.conn.begin()
         try:
-            self._require_refill_owner(source_id, worker)
+            self._require_refill_owner(source_id, worker, direction=direction)
             current = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s '
                                  'FOR UPDATE', (source_id,))[0]
             if source_excluded(_note_object(current.get('repo_meta'))):
                 raise SourceUnavailable(_note_object(current.get('repo_meta')))
-            progress = self._refill_progress_state(current.get('repo_meta'))
-            if (progress.get('cursor') != expected_cursor or progress.get('exhausted') is True
+            raw_inv = self._refill_progress_state(current.get('repo_meta'))
+            progress = self._normalize_dual_progress(raw_inv)
+            dir_state = dict(progress[dir_key])
+            # If the opposite direction concurrently crossed and marked the
+            # whole repository exhausted while this page was in flight, treat
+            # our already-registered page as a clean idempotent completion.
+            if (progress.get('exhausted') is True
+                    and dir_state.get('cursor') == expected_cursor
+                    and not dir_state.get('exhausted')
+                    and not progress.get('closed_reason')
+                    and not progress.get('sealed')):
+                self._merge_refill_evidence(source_id, rows, ids, state,
+                                            progress.get('merged_before') if grouped() else None)
+                self._refresh_source(source_id, refresh_priority=False)
+                self.conn.commit()
+                return ids
+            if (dir_state.get('cursor') != expected_cursor or progress.get('exhausted') is True
+                or dir_state.get('exhausted') is True
                 or progress.get('closed_reason') or progress.get('sealed')):
                 raise TaskOwnershipError('PR inventory cursor has changed; replay from the saved cursor')
-            history = progress.get('recent_cursors') or []
+            history = list(dir_state.get('recent_cursors') or [])
             if not exhausted and next_cursor in history:
                 raise ValueError('PR inventory cursor cycle; saved cursor was not advanced')
             self._merge_refill_evidence(source_id, rows, ids, state,
                                         progress.get('merged_before') if grouped() else None)
+            now = time.time()
+            new_history = (history + ([expected_cursor] if expected_cursor else []))[-32:]
+            dir_state.update(
+                cursor=next_cursor,
+                exhausted=exhausted,
+                failures=0,
+                retry_at=0,
+                pages=int(dir_state.get('pages', 0) or 0) + 1,
+                checked_at=now,
+                recent_cursors=new_history,
+            )
+            if isinstance(boundary, dict):
+                for bkey in ('first_created_at', 'first_number', 'last_created_at', 'last_number',
+                             'min_created_at', 'max_created_at', 'asc_cutoff_reached'):
+                    if bkey in boundary and boundary[bkey] is not None:
+                        dir_state[bkey] = boundary[bkey]
+            progress[dir_key] = dir_state
+            whole_exhausted = self._dual_inventory_exhausted(progress)
             if grouped():
                 progress['listed_count'] = progress.get('listed_count', 0) + len(set(ids))
                 if total is not None:
                     progress['coverage_total'] = total
-                progress['coverage_complete'] = bool(exhausted and total is not None and progress['listed_count'] == total)
-            progress = dict(progress, cursor=next_cursor, direction=direction, exhausted=exhausted, failures=0, checked_at=time.time(),
-                            recent_cursors=(history + ([expected_cursor] if expected_cursor else []))[-32:])
+                progress['coverage_complete'] = bool(whole_exhausted and total is not None and progress['listed_count'] == total)
+            # Mirror DESC state at top-level for backward compatibility with
+            # existing diagnostics and readers.
+            if direction == 'DESC':
+                progress['cursor'] = next_cursor
+                progress['recent_cursors'] = new_history
+                progress['direction'] = 'DESC'
+            elif not progress.get('direction'):
+                progress['direction'] = 'DESC'
+            progress.update(exhausted=whole_exhausted, failures=0, checked_at=now)
             self._meta_set(source_id, 'pr_inventory', progress)
             if grouped():
-                if exhausted:
+                if whole_exhausted:
                     covered = self.query("SELECT COUNT(*) AS n FROM data_candidate WHERE source_id=%s AND kind='pr' AND JSON_UNQUOTE(JSON_EXTRACT(boundary_note,'$.inventory_merged_before'))=%s", (source_id, progress['merged_before']))[0]['n']
                     progress.update(listed_count=covered, coverage_complete=total is not None and covered == total)
                     self._meta_set(source_id, 'pr_inventory', progress)
             page = self._assign_schedule_page(source_id, ids)
-            if page or exhausted:
+            if page or whole_exhausted:
                 self.refresh_repo_priority([source_id])
             self._refresh_source(source_id, refresh_priority=False)
             if total is not None:
                 self.set_repo_volume(source_id, total)
-            if grouped() and exhausted:
+            if grouped() and whole_exhausted:
                 self.fallback_origin(source_id)
             self.conn.commit()
         except BaseException:
@@ -1503,13 +1746,14 @@ class Store:
                          (cutoff, source_id, tuple(cutoff_ids)))
 
     def release_refill_source(self, source_id, worker, *, retry_after=0, error=None, unavailable=False, failure=True):
-        """Always clear local ownership; failed requests back off per repository."""
+        """Always clear local ownership; failed requests back off per repository/direction."""
         local_owner = getattr(self, '_refill_owners', {}).get(source_id)
         if local_owner != worker:
             return False
+        direction = getattr(self, '_refill_directions', {}).get(source_id, 'DESC')
         try:
             try:
-                self._require_refill_owner(source_id, worker)
+                self._require_refill_owner(source_id, worker, direction=direction)
             except TaskOwnershipError:
                 return False
             if retry_after or error or unavailable:
@@ -1517,15 +1761,30 @@ class Store:
                 try:
                     row = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s FOR UPDATE',
                                      (source_id,))[0]
-                    progress = dict(_note_object(_note_object(row['repo_meta']).get('pr_inventory')))
+                    raw_inv = dict(_note_object(_note_object(row['repo_meta']).get('pr_inventory')))
+                    progress = self._normalize_dual_progress(raw_inv)
                     previous = progress.get('failures', 0)
                     failures = (previous if type(previous) is int and previous >= 0 else 0) + int(failure)
                     schedule = (60, 300, 1800, 21600, 86400)
                     delay = max(float(retry_after), schedule[min(failures, len(schedule)) - 1] if failure else 1,
                                 21600 if unavailable else 0)
-                    progress.update(failures=failures, retry_at=time.time() + delay)
+                    retry_ts = time.time() + delay
+                    dir_key = direction.lower()
+                    dir_state = dict(progress[dir_key])
+                    dir_prev = dir_state.get('failures', 0)
+                    dir_state.update(
+                        failures=(dir_prev if type(dir_prev) is int and dir_prev >= 0 else 0) + int(failure),
+                        retry_at=retry_ts,
+                    )
                     if error:
                         progress['error'] = str(error)[:512]
+                        dir_state['error'] = str(error)[:512]
+                    progress[dir_key] = dir_state
+                    progress['failures'] = failures
+                    # Transient per-direction errors back off that direction only;
+                    # repo-level unavailability or single-direction mode backs off top-level too.
+                    if unavailable or not grouped() or not bidirectional_pr():
+                        progress['retry_at'] = retry_ts
                     self._meta_set(source_id, 'pr_inventory', progress)
                     self.conn.commit()
                     return delay
@@ -1538,7 +1797,7 @@ class Store:
             return True
         finally:
             getattr(self, '_refill_owners', {}).pop(source_id, None)
-            self._release_refill_lock(source_id)
+            self._release_refill_lock(source_id, direction=direction)
 
     def _schedule_stream(self, lane, *, kind, local_only=False, reprobe=False):
         """Read one indexed lane with the exact same tuple used by stream merging."""
@@ -1746,17 +2005,17 @@ class Store:
     def _refresh_source_locked(self, source, *, refresh_priority=None):
         if refresh_priority is None:
             refresh_priority = collection_kind() == 'pr' and not getattr(self, '_explicit_claim', False)
+        eligible = (" AND " + self._inventory_candidate_sql()) if grouped() else ""
         row = self.query("SELECT COUNT(CASE WHEN status='queued' THEN 1 END) AS queued, "
+            "COUNT(CASE WHEN kind='pr' AND status='queued'" + eligible + " THEN 1 END) AS pr_queued, "
             "MIN(CASE WHEN status='queued' THEN next_run_at END) AS ready_at, "
-            "MIN(CASE WHEN kind='pr' AND status='queued'" +
-            (" AND " + self._inventory_candidate_sql() if grouped() else "") +
+            "MIN(CASE WHEN kind='pr' AND status='queued'" + eligible +
             " THEN next_run_at END) AS pr_at, "
-            "MIN(CASE WHEN kind='repo' AND status='queued' THEN next_run_at END) AS repo_at, "
-            "SUM(kind='pr' AND (status='working'" +
-            (" OR (status IN ('passed','pending_dedup','queued_for_dedup','pending_review') AND " + self._inventory_candidate_sql() + ")" if grouped() else "") +
-            ")) AS pr_working FROM data_candidate WHERE source_id=%s AND status IN "
-            "('queued','working','passed','pending_dedup','queued_for_dedup','pending_review')", (source,))[0]
+            "MIN(CASE WHEN kind='repo' AND status='queued' THEN next_run_at END) AS repo_at "
+            "FROM data_candidate WHERE source_id=%s AND status='queued'", (source,))[0]
         pr_at, repo_at = row.get('pr_at'), row.get('repo_at')
+        pr_queued = int(row.get('pr_queued') or 0)
+        threshold = schedule_settings()['prefetch_threshold']
         current = self.query('SELECT repo_meta,repo_pr_band FROM data_source_registry WHERE source_id=%s', (source,))
         meta = _note_object(current[0].get('repo_meta')) if current else {}
         sealed = bool(_note_object(meta.get('pr_inventory')).get('sealed'))
@@ -1773,12 +2032,13 @@ class Store:
             pr_at = repo_at = None
         ready = None if blocked else (min((value for value in (pr_at, repo_at) if value is not None), default=None)
                                     if grouped() else row.get('ready_at'))
+        refill_blocked = pr_blocked or not self._prefetch_needed(pr_queued, threshold)
         self.execute("UPDATE data_source_registry SET queue_state=%s,queue_ready_at=%s,"
-            "pr_queue_at=%s,repo_queue_at=%s,pr_refill_at=CASE WHEN %s OR %s OR %s THEN NULL ELSE " +
+            "pr_queue_at=%s,repo_queue_at=%s,pr_refill_at=CASE WHEN %s THEN NULL ELSE " +
             self._refill_due_sql() + " END,repo_meta=JSON_SET(COALESCE(repo_meta,JSON_OBJECT()),'$.queue_grouped'," +
             ('true' if grouped() else 'false') + ') WHERE source_id=%s',
             ('active' if ready is not None else 'idle', ready, pr_at, repo_at,
-             row.get('pr_at') is not None, bool(row.get('pr_working')), pr_blocked, source))
+             refill_blocked, source))
         self._apply_pr_cooldown(source)
         if refresh_priority:
             current = self.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s', (source,))
@@ -1968,13 +2228,11 @@ class Store:
                 if not rows:
                     if kind is None:
                         self._refresh_source(source, refresh_priority=False)
-                    pending = refill and self.query(
-                        "SELECT item_id FROM data_candidate FORCE INDEX (source_queue) "
-                        "WHERE source_id=%s AND kind='pr' AND (status='working' OR (status='queued'" +
-                        (" AND " + self._inventory_candidate_sql() if grouped() else '') + ")) LIMIT 1",
-                        (source,))
+                    threshold = schedule_settings()['prefetch_threshold']
+                    pr_queued = self._pr_queued_count(
+                        source, saved_cutoff if grouped() else None) if refill else 0
                     self.conn.commit()
-                    if not refill or pending or cutoff_conflict or group_filter:
+                    if not refill or not self._prefetch_needed(pr_queued, threshold) or cutoff_conflict or group_filter:
                         continue
                     # Never keep a source/candidate row lock while the callback
                     # talks to GitHub. Each claim has a bounded request budget.
@@ -2067,7 +2325,22 @@ class Store:
                         value = facts.get(key)
                         row['repo_' + key] = value if type(value) is int and value >= 0 else None
                 self._cost_claims = {row['item_id']: row for row in claimed if row['kind'] == 'repo'}
+                prefetch_after = False
+                if (refill and refill_budget > 0 and not cutoff_conflict and not group_filter
+                        and rows[0]['kind'] == 'pr'):
+                    inv = _note_object(facts.get('pr_inventory'))
+                    if (inv.get('exhausted') is not True and not inv.get('closed_reason')
+                            and not inv.get('sealed')):
+                        threshold = schedule_settings()['prefetch_threshold']
+                        remaining_queued = self._pr_queued_count(
+                            source, saved_cutoff if grouped() else None)
+                        prefetch_after = self._prefetch_needed(remaining_queued, threshold)
                 self.conn.commit()
+                if prefetch_after:
+                    # Release InnoDB row locks FIRST, then top up the buffer.
+                    refill_budget -= 1
+                    if refill(source):
+                        self._refill_progress = True
                 if continuation and rows[0]['kind'] == 'pr' and rows[0]['raw_location'] is None:
                     count = (last['count'] if last and last['source'] == source
                              and last['worker'] == worker and last['count'] < continuation else 0)

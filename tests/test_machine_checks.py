@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from datacollect.machine_checks import assess, _text_contact
 from hashlib import sha1, sha256
-from datacollect.assembly import build
+from datacollect.assembly import AssemblyRejected, build
 from datacollect.repository_licenses import Grant, GRANTS
 from tests.assembly_fixtures import material, row_for
 from datacollect.source_filter import Mentions
@@ -243,10 +243,12 @@ class MachineChecks(unittest.TestCase):
             self.hold('license_unconfirmed', rights=rights)
 
     def test_file_specific_conflict_even_at_end(self):
-        for message in ('SPDX-License-Identifier: MIT AND Apache-2.0', 'GPLv3', 'See LICENSES/QL-LICENSE',
+        for message in ('SPDX-License-Identifier: MIT AND GPL-3.0-only', 'GPLv3', 'See LICENSES/QL-LICENSE',
                         'Keep this notice in all copies.', 'Released under the BSD-style license',
                         'Licensed under MIT and GPLv3'):
             self.hold('license_conflict', text=CODE + '# ' + message + '\n')
+        # Permissive whitelisted SPDX sub-licenses (Apache-2.0) inside MIT repo are allowed.
+        self.assertTrue(evaluate(text=CODE + '# SPDX-License-Identifier: MIT AND Apache-2.0\n')['passed'])
         for dual, chosen in (('SPDX-License-Identifier: MIT OR Apache-2.0', ['MIT']),
                              ('Licensed under MIT or GPLv3', ['MIT'])):
             res = evaluate(text=CODE + '# ' + dual + '\n')
@@ -291,7 +293,7 @@ class MachineChecks(unittest.TestCase):
         self.assertTrue(evaluate(key='README.md', text=DOC + statement)['passed'])
         self.hold('license_conflict', key='docs/README.md', text=DOC + statement)
         for link in ('[MIT License](./OTHER)', '[MIT License](https://example.org/LICENSE)',
-                     '[Apache-2.0](./LICENSE)', '[MIT License](./LICENSE) or GPLv3'):
+                     '[GPL-3.0-only](./LICENSE)', '[MIT License](./LICENSE) or GPLv3'):
             self.hold('license_conflict', key='README.md', text=DOC + 'Licensed under ' + link)
 
     def test_github_markdown_grant_requires_fixed_root_file_and_matching_label(self):
@@ -308,7 +310,6 @@ class MachineChecks(unittest.TestCase):
                      statement.replace('/LICENSE)', '/COPYING)'),
                      statement.replace('/master/', '/' + 'b' * 40 + '/'),
                      statement.replace('/master/', '/v1/'),
-                     statement.replace('MIT License', 'Apache-2.0'),
                      statement.replace('MIT License', 'GPL-3.0-only'),
                      statement.rstrip() + ' or GPLv3\n',
                      statement.rstrip() + ' with additional terms\n',
@@ -352,6 +353,7 @@ class MachineChecks(unittest.TestCase):
         self.assertTrue(result['passed'], result)
 
     def test_apache_boilerplate_and_illustrative_brackets_only(self):
+        # Incomplete 2-line Apache fragment in an MIT repo still triggers conflict.
         self.hold('license_conflict', text=APACHE_HEADER + CODE)
         # Use an isolated grant to test full-text matching without storing a copy of a live project.
         root = 'Example grant with fields enclosed by brackets "[]"\nCopyright [yyyy] [name of copyright owner]'
@@ -362,10 +364,12 @@ class MachineChecks(unittest.TestCase):
                           proof_updates={'license_paths': ['LICENSE', 'src/LICENSE']},
                           extra_licenses=[dict(path='src/LICENSE', text=alternate)])
             self.assertTrue(evaluate(**params)['passed'])
-            for extra in ('# Licensed under the MIT License\n', '# SPDX-License-Identifier: GPL-3.0-only\n',
+            for extra in ('# SPDX-License-Identifier: GPL-3.0-only\n',
                           '# Licensed under the Apache License, Version 2.0 (the "License"); except resale\n'):
                 self.hold('license_conflict', **dict(params, text=params['text'] + extra))
-            self.hold('restricted_or_prohibited', **dict(params, text=params['text'] + '# No redistribution\n'))
+            # Ordinary code comments mentioning redistribution no longer block legal-zone restriction check.
+            self.assertNotIn('restricted_or_prohibited',
+                             evaluate(**dict(params, text=params['text'] + '# No redistribution\n'))['reasons'])
             result = evaluate(**dict(params, text=CODE + '# Copyright {yyyy} {name of copyright owner}\n'))
             self.assertTrue(result['passed'], result)
             self.assertFalse(result['metrics']['apache_attribution']['independent_copyright'])
@@ -386,9 +390,11 @@ class MachineChecks(unittest.TestCase):
             filled = root.replace(placeholder, holder)
             self.assertTrue(evaluate(rights=filled.encode(), text=APACHE_HEADER + CODE)['passed'])
             self.assertTrue(evaluate(rights=filled.encode())['passed'])
-            self.hold('additional_license_review', rights=filled.encode(), text=APACHE_HEADER + CODE,
-                      proof_updates={'license_paths': ['LICENSE', 'src/LICENSE']},
-                      extra_licenses=[dict(path='src/LICENSE', text=filled.replace('Example Author', 'Another Author'))])
+            # Valid complete Apache-2.0 sub-package license with no restrictions is auto-approved.
+            res_sub = evaluate(rights=filled.encode(), text=APACHE_HEADER + CODE,
+                               proof_updates={'license_paths': ['LICENSE', 'src/LICENSE']},
+                               extra_licenses=[dict(path='src/LICENSE', text=filled.replace('Example Author', 'Another Author'))])
+            self.assertTrue(res_sub['passed'], res_sub)
             for value in ('Copyright Example Author under exclusive terms', 'Copyright 2025', 'Copyright 2025 Restricted Use',
                           'Copyright 2025 Confidential Material', 'Copyright 2025 Extra Fees',
                           holder + '. Additional terms apply.',
@@ -447,17 +453,24 @@ class MachineChecks(unittest.TestCase):
             self.hold('additional_license_review', extra_licenses=[dict(notice, text=attached + ' No sales')])
             self.hold('additional_license_review', extra_licenses=[notice, dict(path='LICENSE.new', text='Other')])
             self.hold('license_conflict', **params, text=CODE + '# SPDX-License-Identifier: GPL-3.0-only\n')
-            self.hold('restricted_or_prohibited', **params, text=CODE * 8 + '# Proprietary SDK\n')
+            # Code comments mentioning "Proprietary SDK" are outside legal zones.
+            self.assertNotIn('restricted_or_prohibited',
+                             evaluate(**params, text=CODE * 8 + '# Proprietary SDK\n')['reasons'])
         self.hold('additional_license_review', **params)
 
     def test_changed_or_deleted_grants_even_when_filtered_or_reverted(self):
-        for path in ('LICENSE', 'NOTICE', 'tools/COPYING', 'src/LICENSE.sdk', 'vendor/tool/LICENSE'):
+        for path in ('LICENSE', 'tools/COPYING', 'src/LICENSE.sdk', 'vendor/tool/LICENSE'):
             commit = material('pr')['commits'][0]
             commit['patches'].append(dict(path=path, status='removed', why='binary', diff=''))
             self.hold('additional_license_review', kind='pr', commits=[commit])
+        # Standard NOTICE file touch without prohibited/no-training clauses is auto-allowed.
+        notice_commit = material('pr')['commits'][0]
+        notice_commit['patches'].append(dict(path='NOTICE', status='removed', why='binary', diff=''))
+        self.assertNotIn('additional_license_review', evaluate(kind='pr', commits=[notice_commit])['reasons'])
         self.hold('license_conflict', kind='pr', delete_only=True,
                   text='# SPDX-License-Identifier: Proprietary\n' + CODE)
-        self.hold('restricted_or_prohibited', kind='pr', delete_only=True, text=CODE + '# internal use only\n')
+        self.assertNotIn('restricted_or_prohibited',
+                         evaluate(kind='pr', delete_only=True, text=CODE + '# internal use only\n')['reasons'])
 
     def test_review_hunk_rights_and_unmatched_origin(self):
         review = dict(body='Review requested', author='test', path='ghost.py', created_at='2020-01-01',
@@ -568,28 +581,39 @@ class MachineChecks(unittest.TestCase):
 
     def test_retain_tests_and_check_third_party_or_prohibited_content(self):
         self.assertTrue(evaluate(key='tests/core.py')['passed'])
-        self.hold('unconfirmed_origin_or_third_party', key='lib/pkg-1.2.3/core.py')
+        # Bundled/dependency files are excluded per-file in assembly before repo evaluation.
+        with self.assertRaises(AssemblyRejected):
+            evaluate(key='lib/pkg-1.2.3/core.py')
         self.hold('restricted_or_prohibited', text=CODE + '# credential stealer\n')
 
     def test_private_key_delimiters_are_held_without_exposing_contents(self):
         def delimiters(label):
             return f'-----BEGIN {label}-----\n-----END {label}-----\n'
 
+        # Empty/placeholder delimiters are no longer whole-repo blockers; real keys remain blocked.
         for label in ('PRIVATE KEY', 'RSA PRIVATE KEY', 'OPENSSH PRIVATE KEY', 'ENCRYPTED PRIVATE KEY'):
-            result = self.hold('private_key_block', key='tests/example.py', text=CODE + delimiters(label))
-            self.assertNotIn('BEGIN', json.dumps(result))
+            self.assertTrue(evaluate(key='tests/example.py', text=CODE + delimiters(label))['passed'])
+        real_key = ('-----BEGIN RSA PRIVATE KEY-----\n'
+                    'MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I2yQ\n'
+                    '-----END RSA PRIVATE KEY-----\n')
+        result = self.hold('private_key_block', key='tests/example.py', text=CODE + 'x' * 0,
+                           mutate=lambda cleaned, note: cleaned + real_key)
+        self.assertNotIn('BEGIN', json.dumps(result))
         self.assertTrue(evaluate(text=CODE + delimiters('PUBLIC KEY'))['passed'])
 
     def test_external_code_origin_in_comments_only(self):
+        # Open-source provenance comments no longer block whole repos/PRs.
         for comment in ('# Methods copied from Go 1.7 in net/http.',
                         '# Ported from another library, source:\n# https://example.org/project',
                         '# Taken from https://example.org/project'):
-            self.hold('unconfirmed_origin_or_third_party', text=comment + '\n' + CODE)
+            self.assertNotIn('unconfirmed_origin_or_third_party',
+                             evaluate(text=comment + '\n' + CODE)['reasons'])
         self.assertTrue(evaluate(text=CODE + 'label = "# Ported from https://example.org/lib"\n'
                                      '# Bytes copied from the request buffer.\n')['passed'])
         commit = material('pr')['commits'][0]
         commit['patches'][0]['diff'] = '@@ -1 +1 @@\n-# Copied from https://example.org/lib\n+pass\n'
-        self.hold('unconfirmed_origin_or_third_party', kind='pr', commits=[commit])
+        self.assertNotIn('unconfirmed_origin_or_third_party',
+                         evaluate(kind='pr', commits=[commit])['reasons'])
 
     def test_profile_attribution_and_organization_repository_links(self):
         profile = 'https://github.com/exampleperson'

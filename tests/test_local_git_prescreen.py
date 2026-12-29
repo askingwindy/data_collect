@@ -225,7 +225,7 @@ class LocalGitPrescreenTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {'DATACOLLECT_LOCAL_GIT_PRESCREEN': '1'}):
             self.assertTrue(pipeline.local_git_prescreen_enabled())
 
-    def test_metadata_only_bot_rule_runs_before_git_even_when_local_screen_disabled(self):
+    def test_metadata_only_bot_title_needs_actual_patch_evidence(self):
         row = self._detail_row(1, 1, 'a' * 40, title='Bump requests from 1 to 2',
                                author=dict(login='dependabot[bot]'), files=dict(totalCount=1,
                                    nodes=[dict(path='Cargo.toml', changeType='MODIFIED')],
@@ -235,15 +235,15 @@ class LocalGitPrescreenTest(unittest.TestCase):
               mock.patch('datacollect.git_material.GitObjects') as git):
             gh.prescreen_details(store, [row])
         git.assert_not_called()
-        self.assertEqual(row['_detail_prescreen']['reason_code'], 'trivial_pr_change')
-        self.assertEqual(row['_detail_prescreen']['stage'], 'details_metadata')
+        self.assertNotIn('_detail_prescreen', row)
+        store.finish.assert_not_called()
 
     def test_path_metadata_requires_complete_single_commit_inventory(self):
         nodes = [dict(path='Cargo.toml', changeType='MODIFIED')]
         row = self._detail_row(1, 1, 'a' * 40, title='Update dependencies',
                                author=dict(login='custom-bot'),
                                files=dict(totalCount=1, nodes=nodes, pageInfo=dict(hasNextPage=False)))
-        self.assertTrue(gh.detail_rejection(row, *row['_detail'])['reject'])
+        self.assertIsNone(gh.detail_rejection(row, *row['_detail']))
         for mutate in (lambda p: p['files']['pageInfo'].update(hasNextPage=True),
                        lambda p: p['files'].update(totalCount=2),
                        lambda p: p['commits'].update(totalCount=2),

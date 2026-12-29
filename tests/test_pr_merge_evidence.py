@@ -184,8 +184,9 @@ class MergeEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Private file path'):
             build(row_for(data), json.dumps(data).encode())
         del sync['merge_parent_sync']
-        with self.assertRaisesRegex(ValueError, 'Private file path'):
-            build(row_for(data), json.dumps(data).encode())
+        data['files'].append(dict(path='assets/icon@1x.png', size=5, why='asset'))
+        text, note = build(row_for(data), json.dumps(data).encode())
+        self.assertNotIn('icon@1x.png', text + json.dumps(note))
 
     @patch.dict('os.environ', GIT_ALLOW_PROTOCOL='file')
     def test_pre_merge_change_already_present_on_both_parents_keeps_its_patch(self):

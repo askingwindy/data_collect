@@ -985,7 +985,7 @@ class GitHubTests(unittest.TestCase):
                    entry(5, 'unknown.py'), entry(audit, 'small.py')]
         answer = dict(repository=repo(pullRequests=page(*records)))
         sizes = {'a'*40 + ':' + r['files']['nodes'][0]['path']: n for r, n in
-                 zip(records, (150000, 0, 120000, 500001, None, 100)) if n is not None}
+                 zip(records, (150000, 0, 120000, 1500001, None, 100)) if n is not None}
         args = ['--project', 'org/fixture', '--line', 'pr', '--pages', '1']
         first, second = self.work / 'normal.csv', self.work / 'ordered.csv'
         state = self.work / 'ordered.json'
@@ -1012,7 +1012,7 @@ class GitHubTests(unittest.TestCase):
         records = [tiny(i) for i in range(1, 7)]
         records[3]['files']['totalCount'] = 2
         records[4]['comments']['totalCount'] = 17
-        records[5]['commits']['totalCount'] = 251
+        records[5]['commits']['totalCount'] = 1001
         removed = tiny(7)
         removed['files']['nodes'][0]['changeType'] = 'DELETED'
         self.assertEqual(gh.prefilter('org/fixture', [removed]), {})
@@ -1119,7 +1119,7 @@ class GitHubTests(unittest.TestCase):
                   deletions=1, changedFiles=4, files=page(*files), commits=page(1), comments=page(),
                   reviews=page(), reviewThreads=page(), closingIssuesReferences=page())
         result = dict(data=dict(repository=dict(f0=dict(byteSize=120000), f1=dict(byteSize=0),
-                                                   f2=dict(byteSize=500001))),
+                                                   f2=dict(byteSize=1500001))),
                       errors=[dict(path=['repository', 'f1', 'byteSize'], message='incomplete')])
         with patch.dict(os.environ, DATACOLLECT_GITHUB_TOKEN='fixture'), patch.object(gh, 'Opener') as opener:
             response = opener.return_value.open.return_value.__enter__.return_value
@@ -1135,7 +1135,7 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(info['priorities'][2], 'large_post')
         self.assertEqual(info['decisions'], {})
         self.assertEqual(gh._signals(pr, {})['post_bytes'], None)
-        self.assertEqual(gh._signals(pr, {'a'*40 + ':one.py': 500001})['paths'], ['two.py'])
+        self.assertEqual(gh._signals(pr, {'a'*40 + ':one.py': 1500001})['paths'], ['two.py'])
 
     def test_conflicting_duplicate_skip_evidence_queues_each_number_once(self):
         one = dict(number=1, mergedAt='2021-01-01', headRefOid='a'*40, changedFiles=3001)
@@ -1237,7 +1237,7 @@ class GitHubTests(unittest.TestCase):
             self.assertEqual(error.exception.reason, 'platform_truncated')
 
     def test_local_pr_caps_and_terminal_platform_truncation_are_not_retryable(self):
-        for count, files, reason in [(251, 2, 'over_limit'), (1, 3001, 'over_limit'),
+        for count, files, reason in [(1001, 2, 'over_limit'), (1, 3001, 'over_limit'),
                                      (2, 1, 'platform_truncated')]:
             pr = dict(merged=True, mergedAt='2021-01-01', state='MERGED', changedFiles=files,
                       commits=page(total=count), comments=page(), reviews=page())

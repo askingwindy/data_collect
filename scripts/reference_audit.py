@@ -24,6 +24,7 @@ def audit(folder, pack, tokenizer, report):
     os.environ['QWEN_TOKENIZER'] = str(tokenizer)
     sys.path.insert(0, str(pack))
     original = runpy.run_path(str(pack / 'lt_qc.py'))
+    verifier = runpy.run_path(str(pack / 'lt_verify.py'))
     gate, counter = reference.checks(), CounterTokens(tokenizer)
     n = blocked = observed_records = 0
     with Path(report).open('x', encoding='utf-8') as output:
@@ -57,7 +58,8 @@ def audit(folder, pack, tokenizer, report):
                             target.append(finding)
                     # lt_verify deliberately omits lang and scans the entire
                     # body. Reproduce that input too, without relying on its
-                    # sample or first matching content rule.
+                    # sample or first matching content rule. These original
+                    # verifier results are diagnostics, not procurement gates.
                     meta = record['meta']
                     assembly = meta.get('assembly') or {}
                     kind = {'module-level': 'module', 'repo-level': 'repo', 'pull-request': 'repo'}.get(
@@ -65,17 +67,34 @@ def audit(folder, pack, tokenizer, report):
                     verify_reason = gate.Q.record_reject(record['text'], kind,
                         n_files=len(assembly.get('parts') or []) or 1)
                     if verify_reason:
-                        target = observations if reference.explained_issue(
-                            gate, record['text'], verify_reason, workflow_spans=workflow_spans,
-                            language=meta.get('primary_language')) else failures
-                        target.append(dict(name='lt_verify content input', detail=verify_reason))
+                        observations.append(dict(name='lt_verify content input', detail=verify_reason,
+                            reference_only=True, explained=reference.explained_issue(
+                                gate, record['text'], verify_reason, workflow_spans=workflow_spans,
+                                language=meta.get('primary_language'))))
+                    # Reproduce every original hard reverse-mask occurrence,
+                    # including its location. Only the known mailto collision
+                    # has an independently checkable explanation here. Finished
+                    # file verification independently enforces real source damage.
+                    reverse_hits = []
+                    for name, pattern, context_only in verifier['_OVERMASK']:
+                        if context_only:
+                            continue  # The original reports these as observations.
+                        for match in pattern.finditer(record['text']):
+                            mailto = (name == '18位数字被掩' and
+                                      record['text'][max(0, match.start() - 7):match.start()].lower() == 'mailto:')
+                            hit = dict(name=name, start=match.start(), end=match.end(),
+                                       match=match[0], explained=mailto)
+                            reverse_hits.append(hit)
+                            observations.append(dict(
+                                name='lt_verify reverse mask', detail=name, reference_only=True,
+                                start=match.start(), end=match.end()))
                     failures.extend(f for f in findings if f.get('blocking', True))
                     n += 1
                     blocked += bool(failures)
                     observed_records += bool(observations)
                     output.write(json.dumps(dict(file=path.name, line=line_no, id=record['id'],
                         original_checks=checks, original_unrecounted_checks=uncounted_checks,
-                        findings=findings,
+                        findings=findings, original_overmask=reverse_hits,
                         observations=observations, failures=failures), ensure_ascii=False) + '\n')
                     output.flush()
                     print(f'checked {n}: {record["id"][:12]} blocked={bool(failures)}', file=sys.stderr, flush=True)

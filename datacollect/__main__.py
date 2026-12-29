@@ -18,7 +18,7 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False, description='DataCollect 未审核内部小样 CLI')
     parser.add_argument('command', choices=['init', 'register', 'run', 'status', 'retry', 'recover',
                                            'export', 'verify', 'quality', 'holds', 'resolve-hold',
-                                           'semantic-review', 'delivery', 'delivery-verify'])
+                                           'semantic-review', 'delivery', 'delivery-verify', 'close-repo'])
     parser.add_argument('--manifest')
     parser.add_argument('--tokenizer', default=str(WORK / 'models/qwen2.5.json'))
     parser.add_argument('--directory', help='Preview directory, or a separate directory for a delivery batch')
@@ -31,6 +31,7 @@ def main():
     parser.add_argument('--continuous', action='store_true', help='Poll registered tasks until stopped')
     parser.add_argument('--max-batches', type=int, help='Run up to N registered queue claims, stopping when idle')
     parser.add_argument('--item', type=int)
+    parser.add_argument('--source-id', type=int, help='close-repo only: exact data_source_registry.source_id')
     parser.add_argument('--reason')
     parser.add_argument('--decision', choices=['passed', 'rejected'])
     parser.add_argument('--reviewer')
@@ -60,6 +61,9 @@ def main():
         if args.worker_index < 0:
             parser.error('--worker-index must be nonnegative')
         os.environ['DATACOLLECT_WORKER_INDEX'] = str(args.worker_index)
+    if args.command == 'close-repo' and (
+            args.source_id is None or args.source_id < 1 or not (args.reason or '').strip()):
+        parser.error('close-repo requires a positive --source-id and a nonempty --reason')
     if args.command in ('retry', 'recover') and (
             args.item is None or args.item < 1 or not (args.reason or '').strip()):
         parser.error('retry/recover requires a positive --item and a nonempty --reason')
@@ -155,6 +159,13 @@ def main():
                                          enforce_language_share=not args.allow_internal_imbalance,
                                          fast=True if args.fast else None,
                                          auto_mix=args.auto_mix)
+            print(json.dumps(result, ensure_ascii=False))
+            return
+        if args.command == 'close-repo':
+            try:
+                result = store.close_repo_inventory(args.source_id, reason=args.reason)
+            except ValueError as error:
+                parser.error(str(error))
             print(json.dumps(result, ensure_ascii=False))
             return
         if args.command in ('retry', 'recover'):

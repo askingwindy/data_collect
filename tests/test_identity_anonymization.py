@@ -132,8 +132,11 @@ class IdentityAnonymization(unittest.TestCase):
         m = Mentions('org/demo')
         m.code('const endpoint = "https://twitter.com/alice";\nfetch(endpoint);', 'TypeScript')
         self.assertTrue(m.semantic_review_required)
-        result = evaluate(mutate=lambda body, note: note.update(identity_semantic_review_required=True) or body)
+        result = evaluate(kind='pr', mutate=lambda body, note: note.update(identity_semantic_review_required=True) or body)
         self.assertIn('redaction_semantic_risk', result['reasons'])
+        repo_res = evaluate(kind='repo', mutate=lambda body, note: note.update(identity_semantic_review_required=True) or body)
+        self.assertNotIn('redaction_semantic_risk', repo_res['reasons'])
+        self.assertIn('identity_semantic_review_required', repo_res['metrics']['observed_redaction_semantic_risk'])
 
     def test_organization_roles_need_matching_root_and_fixed_org_evidence(self):
         for line in ('Maintainer: Example Foundation <https://example.org/>',
@@ -153,10 +156,13 @@ class JsonAuthorSemantics(unittest.TestCase):
         self.assertNotEqual(output['author'], output['expected_author'])
         self.assertTrue(m.semantic_review_required)
         self.assertTrue(output['author'].startswith('ANON_USER_'))
-        # The final decision exposes the semantic risk rather than claiming a
-        # clean record merely because the author field itself was anonymized.
-        result = evaluate(extra_files=[dict(path='fixture.json', text=original)])
-        self.assertIn('redaction_semantic_risk', result['reasons'])
+        # The final decision records semantic risk as an observation on Repos
+        # (decoupled from PR holds) while PRs still hold redaction_semantic_risk.
+        repo_result = evaluate(kind='repo', extra_files=[dict(path='fixture.json', text=original)])
+        self.assertNotIn('redaction_semantic_risk', repo_result['reasons'])
+        self.assertIn('identity_semantic_review_required', repo_result['metrics']['observed_redaction_semantic_risk'])
+        pr_result = evaluate(kind='pr', mutate=lambda body, note: note.update(identity_semantic_review_required=True) or body)
+        self.assertIn('redaction_semantic_risk', pr_result['reasons'])
 
     def test_fixed_production_manifest_proves_attribution_but_fixtures_do_not(self):
         import json

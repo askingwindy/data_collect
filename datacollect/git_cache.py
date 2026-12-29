@@ -101,3 +101,67 @@ def reclaim_grouped_cache(store, project, batch_name, *, apply=False):
     finally:
         # This operation never writes the ledger, including on apply.
         store.conn.rollback()
+
+
+def evict_sealed_grouped_cache(store, source_id, *, apply=False):
+    """Safely evict the local grouped Git cache for a sealed/completed repository.
+
+    Preview by default (apply=False). Refuses eviction if the repository is not
+    sealed or has active/working/processing candidates, an active refill lock
+    (:desc, :asc, or legacy), or an active Git fetch.lock.
+    """
+    report = dict(source_id=source_id, project=None, path=None, exists=False,
+                  eligible=False, removed=False, reasons=[])
+    store.conn.begin()
+    try:
+        sources = store.query("SELECT source_id,channel,project,queue_state,repo_meta "
+                              "FROM data_source_registry WHERE source_id=%s FOR UPDATE", (source_id,))
+        if not sources:
+            report['reasons'].append('source_missing')
+            return report
+        source = sources[0]
+        if source.get('channel') != 'GitHub':
+            report['reasons'].append('not_github_source')
+            return report
+        project = project_name(source['project'])
+        target = grouped_cache_path(store.work, project)
+        report.update(project=project, path=str(target), exists=target.is_dir())
+        meta = _object(source.get('repo_meta'))
+        inv = _object(meta.get('pr_inventory'))
+        if not inv.get('sealed'):
+            report['reasons'].append('repository_not_sealed')
+        if source.get('queue_state') == 'active' or inv.get('worker'):
+            report['reasons'].append('active_source_task')
+        if store._refill_lock_busy(source_id):
+            report['reasons'].append('active_refill_lock')
+        active = store.query(
+            'SELECT item_id FROM data_candidate WHERE source_id=%s '
+            "AND (status IN ('working','queued','passed','pending_dedup','queued_for_dedup','pending_review') "
+            'OR lease_until IS NOT NULL) LIMIT 1 FOR UPDATE', (source_id,))
+        if active:
+            report['reasons'].append('active_candidate_task')
+        report['eligible'] = not report['reasons']
+        if not report['eligible'] or not report['exists']:
+            return report
+        lockpath = target / 'fetch.lock'
+        try:
+            fd = os.open(lockpath, os.O_RDWR | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            report.update(eligible=False, reasons=['cache_lock_missing'])
+            return report
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                report.update(eligible=False, reasons=['active_git_operation'])
+                return report
+            if grouped_cache_path(store.work, project) != target:
+                raise ValueError('Grouped cache path changed')
+            if apply:
+                shutil.rmtree(target)
+                report['removed'] = True
+        finally:
+            os.close(fd)
+        return report
+    finally:
+        store.conn.rollback()

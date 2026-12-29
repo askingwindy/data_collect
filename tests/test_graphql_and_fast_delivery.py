@@ -268,7 +268,7 @@ class TestGraphQLAndFastDelivery(unittest.TestCase):
 
     def test_reference_delivery_fast_and_default_flags(self):
         fake_gate = Mock()
-        fake_stats = {'rows': 100, 'language_share': {'passed': True}}
+        fake_stats = {'rows': 100, 'language_share': reference_delivery.delivery.language_share_report({'Python': 50, 'Go': 50})}
         env = {'DATACOLLECT_REFERENCE_PACK': str(self.work), 'QWEN_TOKENIZER': 'tok.json'}
 
         for fast, expected_exact, expect_jobs, expected_verify_flag in [
@@ -280,6 +280,7 @@ class TestGraphQLAndFastDelivery(unittest.TestCase):
                   patch.object(reference_delivery, 'CounterTokens', return_value=Mock()),
                   patch.object(reference_delivery.delivery, 'verify_delivery', return_value=fake_stats) as vd,
                   patch.object(reference_delivery, 'documents', return_value=[]),
+                  patch.object(reference_delivery, 'finished_audit_rows', return_value=[]),
                   patch.object(reference_delivery.delivery, 'batch_row', return_value={'status': 'internal_verified', 'batch_id': 1}),
                   patch.object(reference_delivery.delivery, 'mappings', return_value=[]),
                   patch.object(reference_delivery.delivery, 'qualified_sources', return_value=iter([])),

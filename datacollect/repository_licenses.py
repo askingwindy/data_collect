@@ -7,6 +7,7 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from hashlib import sha256
 import atexit
+import html
 import json
 import os
 from pathlib import Path
@@ -126,7 +127,7 @@ osl-3.0 afl-3.0 cecill-2.1 lppl-1.3c odbl-1.0 mulanpsl-2.0
 ALLOWED_SPDX = OPEN_SPDX | frozenset("""
 mit-0 mit-modern-variant mit-open-group apache-1.0 apache-1.1
 bsd-1-clause bsd-2-clause-patent bsd-2-clause-freebsd bsd-2-clause-netbsd
-bsd-3-clause-clear bsd-3-clause-no-nuclear-license bsd-3-clause-no-nuclear-warranty
+bsd-3-clause-clear bsd-3-clause-no-nuclear-warranty
 mpl-1.0 mpl-1.1 gpl-1.0 lgpl-2.0 agpl-1.0 ofl-1.0
 cc-by-1.0 cc-by-2.0 cc-by-2.5 cc-by-3.0
 cc-by-sa-1.0 cc-by-sa-2.0 cc-by-sa-2.5 cc-by-sa-3.0
@@ -140,6 +141,7 @@ commons-clause commons-clause-1.0 rsalv2 rsal-2.0 redis-source-available-2.0 spl
 polyform-noncommercial-1.0.0 polyform-small-business-1.0.0 polyform-strict-1.0.0
 polyform-internal-use-1.0.0 polyform-free-trial-1.0.0 polyform-shield-1.0.0
 proprietary commercial unlicensed all-rights-reserved none
+bsd-3-clause-no-nuclear-license bsd-3-clause-no-nuclear-license-2014
 """.split())
 
 _ALLOWED_EXCEPTIONS = frozenset("""
@@ -154,7 +156,8 @@ qt-gpl-exception-1.0 swift-exception wxwindows-exception-3.1
 # so it is only treated as prohibited when explicitly declared as a standalone license
 # (via BLOCKED_SPDX / no-grant check), never via substring scan of full grant texts.
 PROHIBITED_LICENSE_NAME = re.compile(
-    r'\b(?:sspl(?:[- ]?1\.0)?|server[- ]side[- ]public[- ]license|'
+    r'\b(?:bsd[- ]3[- ]clause[- ]no[- ]nuclear[- ]license(?:[- ]2014)?|'
+    r'sspl(?:[- ]?1\.0)?|server[- ]side[- ]public[- ]license|'
     r'busl(?:[- ]?1\.[01])?|business[- ]source[- ]license(?:[ ]+1\.[01])?|'
     r'elastic[- ]?(?:license[- ]?)?2\.0|elv2|'
     r'commons[- ]clause(?:[- ]?1\.0)?|'
@@ -169,11 +172,15 @@ PROHIBITED_LICENSE_NAME = re.compile(
 
 _SPDX_TOKEN = re.compile(r'\(|\)|[A-Za-z0-9._+-]+')
 _ORDINARY_ALIAS = (
-    (re.compile(r'^(?:the )?apache(?: licen[cs]e)?(?:,? version)?[- ]?2\.0$', re.I), 'Apache-2.0'),
-    (re.compile(r'^(?:the )?apache(?: licen[cs]e)?(?:,? version)?[- ]?1\.1$', re.I), 'Apache-1.1'),
-    (re.compile(r'^(?:the )?mit(?: licen[cs]e)?$', re.I), 'MIT'),
-    (re.compile(r'^(?:the )?bsd[- ]?2[- ]clause(?: licen[cs]e)?$', re.I), 'BSD-2-Clause'),
-    (re.compile(r'^(?:the )?bsd[- ]?3[- ]clause(?: licen[cs]e)?$', re.I), 'BSD-3-Clause'),
+    (re.compile(r'^ASL[- ]?2\.0$', re.I), 'Apache-2.0'),
+    (re.compile(r'^BSD[- ]3[- ]Clause[- ]No[- ]Nuclear[- ]License[- ]2014$', re.I), 'BSD-3-Clause-No-Nuclear-License-2014'),
+    (re.compile(r'^BSD[- ]3[- ]Clause[- ]No[- ]Nuclear[- ]License$', re.I), 'BSD-3-Clause-No-Nuclear-License'),
+    (re.compile(r'^BSD[- ]3[- ]Clause[- ]No[- ]Nuclear[- ]Warranty$', re.I), 'BSD-3-Clause-No-Nuclear-Warranty'),
+    (re.compile(r'^(?:the )?apache(?: licen[cs]e)?(?:,? (?:version|v))?[- ]?v?2\.0(?: \(apache[- ]2\.0\))?$', re.I), 'Apache-2.0'),
+    (re.compile(r'^(?:the )?apache(?: licen[cs]e)?(?:,? (?:version|v))?[- ]?v?1\.1$', re.I), 'Apache-1.1'),
+    (re.compile(r'^(?:the )?mit(?: licen[cs]e)?(?: \(mit\))?$', re.I), 'MIT'),
+    (re.compile(r'^(?:the )?bsd[- ]?2[- ]clause(?: licen[cs]e)?(?: \(bsd[- ]2[- ]clause\))?$', re.I), 'BSD-2-Clause'),
+    (re.compile(r'^(?:the )?bsd[- ]?3[- ]clause(?: licen[cs]e)?(?: \(bsd[- ]3[- ]clause\))?$', re.I), 'BSD-3-Clause'),
     (re.compile(r'^(?:the )?isc(?: licen[cs]e)?$', re.I), 'ISC'),
     (re.compile(r'^(?:the )?mpl[- ]?2\.0|mozilla public licen[cs]e(?:,? version)?[- ]?2\.0$', re.I), 'MPL-2.0'),
     (re.compile(r'^(?:the )?(?:gnu )?gpl[- ]?v?2(?:\.0)?(\+|[- ]only|[- ]or[- ]later)?$', re.I), 'GPL-2.0'),
@@ -631,11 +638,16 @@ def _attribution_holder(line):
     """Recognize a whole attribution, never a sentence containing extra terms."""
     line = re.sub(r'\[([^\]]+)\]\(https?://[^)]+\)', r'\1', line)
     line = re.sub(r'<[^<>\s]+@[^<>\s]+>|<https?://[^<>]+>', '', line).strip()
-    match = re.fullmatch(r'(?i)(?:copyright|版权所有)\s*(?:\(c\)|©)?\s*'
-                         r'(?:\d{4}(?:[ \t]*(?:-|–|to)[ \t]*(?:\d{4}|present))?[, \t]*)?(.+)', line)
+    match = re.fullmatch(
+        r'(?i)(?:copyright|版权所有)\s*(?:\(c\)|©)?\s*'
+        r'(?:\d{4}(?:[ \t]*(?:-|–|to|,)[ \t]*(?:\d{4}|present|now))*[, \t]*)?'
+        r'(?:by[ \t]+)?(.+)',
+        line,
+    )
     if not match:
         return None
-    holder = match[1].strip().rstrip('.')
+    holder = match[1].strip()
+    holder = re.sub(r'(?i)(?:[.,]?[ \t]+all rights reserved\.?)$', '', holder).strip().rstrip('.')
     holder = re.sub(r'(?i)\b(inc|ltd|corp|co)\.(?=\s+and\b|$)', r'\1', holder)
     holder = re.sub(r'(?i)(?<![\w.])([a-z])\.(?= +[a-z\u00c0-\u024f])', r'\1', holder)
     # An unindented/wrapped operative copyright clause is not a holder.
@@ -646,7 +658,59 @@ def _attribution_holder(line):
     return holder
 
 
+_BARE_COPYRIGHT_YEAR = re.compile(
+    r'(?i)^(?:copyright|版权所有)\s*(?:\(c\)|©)?\s*'
+    r'\d{4}(?:[ \t]*(?:-|–|to|,)[ \t]*(?:\d{4}|present|now))*\.?$'
+)
+_UNCOVERED_CODE_SYNTAX = re.compile(
+    r'(?:\(\)\s*;?|=>|::|\{|\}|#!?\[|'
+    r'^[ \t]*(?:import|export|from|def|fn|func|class|struct|enum|const|let|var|return|package|module|use|pub|public|private|protected)\b)'
+)
+_UNCOVERED_DISALLOWED = re.compile(
+    r'(?i)\b(?:except|unless|only|must|shall|not|no|restrict\w*|grant\w*|permission\w*|'
+    r'(?:re)?distribut\w*|commercial|sale|additional|extra|obligations?|apply|private|'
+    r'prohibit\w*|forbid\w*|requir\w*|fees?|payments?|warrant\w*|liabilit\w*|patents?|'
+    r'proprietary|confidential|[al]?gpl\w*|sspl\w*|busl\w*|cc[- ]?by[- ]?n[cd]|'
+    r'train\w*|clauses?|terms?|conditions?|sublicens\w*|terminat\w*|revok\w*)\b|'
+    r'禁止|商业|付费|仅限|不得|限制|协议|条款|许可'
+)
+_BENIGN_PROVENANCE_BLOCK = re.compile(
+    r'(?i)^(?:'
+    r'https?://\S+|'
+    r'(?:all|some)\s+rights\s+reserved\.?|'
+    r'see\s+(?:authors?|contributors?|credits?|notice|git\s+history)\b[^\n]{0,80}|'
+    r'(?:portions?\s+of\b|files?\s+(?:under|in)\b|'
+    r'this\s+(?:file|package|directory|module|project|library|code)\s+'
+    r'(?:contains|originated|(?:is|was)\s+(?:derived|adapted|based|copied|ported))|'
+    r'originally\s+(?:forked|derived|adapted|copied|ported|from)\b|'
+    r'(?:derived|based|adapted|copied|ported)\s+from\b|'
+    r'the\s+[\w`\'".-]+\s+licen[cs]e\s+is\s+reproduced\s+below\.?)'
+    r'[\s\S]*)$'
+)
+
+
+def _benign_uncovered_block(block_lines):
+    """Allow strictly benign provenance/attribution/URL headers in verified permissive grants."""
+    if not block_lines or len(block_lines) > 6:
+        return False
+    joined = ' '.join(line.strip() for line in block_lines if line.strip())
+    if not joined or len(joined) > 600:
+        return False
+    if any(_UNCOVERED_CODE_SYNTAX.search(line) for line in block_lines):
+        return False
+    if _UNCOVERED_DISALLOWED.search(joined):
+        return False
+    if _BENIGN_PROVENANCE_BLOCK.fullmatch(joined):
+        return True
+    # Allow a copyright attribution line immediately followed by a benign "See AUTHORS ..." pointer.
+    see_split = re.match(r'(?i)^(.+?)\.[ \t]+(see\s+(?:authors?|contributors?|credits?|notice)\b.+)$', joined)
+    if see_split and _attribution_holder(see_split[1]):
+        return True
+    return False
+
+
 def _license_words(text):
+    text = html.unescape(text)
     lines = [re.sub(r'^(?:[123]\.|[*-])[ \t]+', '', line) for line in _license_lines(text)]
     # Attribution is checked independently. Rule reference texts also contain
     # placeholders in example copyright lines; these are not operative grants.
@@ -736,12 +800,53 @@ def _scancode_result(payload, digest, rights_bytes):
             return result('defer', expr, ev, 'scancode_match_extent_unconfirmed')
         # A confidence floor alone does not authorize anything. The complete
         # operative words must independently match the identified rule below.
-        if any(not isinstance(match.get(key), (int, float)) or match[key] < 90
-               for key in ('score', 'match_coverage', 'rule_relevance')):
+        score, cov, rel = match.get('score'), match.get('match_coverage'), match.get('rule_relevance')
+        if not all(isinstance(v, (int, float)) for v in (score, cov, rel)):
             return result('defer', expr, ev, 'scancode_low_confidence_match')
+        is_grant_rule = bool(rule.get('is_license_text') or rule.get('is_license_notice'))
         words = _license_words('\n'.join(original_lines[start - 1:end]))
-        if not words or words != _license_words(rule['text']):
+        rule_words = _license_words(rule['text'])
+        if not words:
             return result('defer', expr, ev, 'scancode_unconfirmed_grant_words')
+        if words != rule_words:
+            # Non-grant reference/intro matches (e.g. "Apache-2.0 or MIT. See below" or
+            # "The MIT License" on a copyright line) span whole lines that can include adjacent
+            # license names or attribution. Allow sub-line containment ONLY for non-grant matches
+            # inside a whitelisted expression when no disallowed legal terms appear on those lines.
+            seg_text = '\n'.join(original_lines[start - 1:end])
+            non_grant_subline = (
+                not is_grant_rule
+                and ev['status'] == 'allow'
+                and bool(rule_words)
+                and f' {rule_words} ' in f' {words} '
+                and not _UNCOVERED_DISALLOWED.search(seg_text)
+                and not _UNCOVERED_CODE_SYNTAX.search(seg_text)
+            )
+            if not non_grant_subline:
+                return result('defer', expr, ev, 'scancode_unconfirmed_grant_words')
+        # Standard full-length permissive notices such as ScanCode's 87-word mit_17.RULE
+        # carry static rule_relevance=80 (capping score at 80.0 even at 100% exact word match).
+        exact_full_notice = (
+            ev['status'] == 'allow'
+            and cov == 100
+            and score >= 80
+            and rel >= 80
+            and is_grant_rule
+            and len(words.split()) >= 40
+        )
+        # Benign non-grant intro match ("This software is licensed under either of ...")
+        # carries low relevance (e.g. 50) by design in ScanCode when paired with full grants below.
+        benign_intro_ref = (
+            not is_grant_rule
+            and ev['status'] == 'allow'
+            and cov == 100
+            and score >= 50
+            and rel >= 50
+            and not _UNCOVERED_DISALLOWED.search('\n'.join(original_lines[start - 1:end]))
+            and not _UNCOVERED_CODE_SYNTAX.search('\n'.join(original_lines[start - 1:end]))
+        )
+        if not exact_full_notice and not benign_intro_ref and any(v < 90 for v in (score, cov, rel)):
+            return result('defer', expr, ev, 'scancode_low_confidence_match')
         covered.update(range(start - 1, end))
         if rule.get('is_license_text') or rule.get('is_license_notice'):
             expression = match.get('license_expression_spdx')
@@ -778,14 +883,23 @@ def _scancode_result(payload, digest, rights_bytes):
     if not set(needed) <= evidenced:
         return result('defer', expr, ev, 'scancode_incomplete_grant_expression')
     holders = {holder.casefold() for line in lines if (holder := _attribution_holder(line))}
+    uncovered_blocks = []
+    current_block = []
     for index, line in enumerate(lines):
-        if index in covered or not line or re.fullmatch(r'[-=*_# \t]+', line):
+        if (index in covered or not line or re.fullmatch(r'[-=*_# \t]+', line)
+                or _attribution_holder(line) or line.casefold().rstrip('.') in holders
+                or _BARE_COPYRIGHT_YEAR.fullmatch(line)
+                or re.fullmatch(r'(?i)(?:(?:all|some) rights reserved\.?|licen[cs]ing|licen[cs]e|copyright|attributions?)', line)):
+            if current_block:
+                uncovered_blocks.append(current_block)
+                current_block = []
             continue
-        if _attribution_holder(line) or line.casefold().rstrip('.') in holders:
-            continue
-        if re.fullmatch(r'(?i)(?:all rights reserved\.?|licen[cs]ing|licen[cs]e|copyright|attributions?)', line):
-            continue
-        return result('defer', expr, ev, 'scancode_uncovered_terms')
+        current_block.append(line)
+    if current_block:
+        uncovered_blocks.append(current_block)
+    if uncovered_blocks:
+        if ev['status'] != 'allow' or not all(_benign_uncovered_block(block) for block in uncovered_blocks):
+            return result('defer', expr, ev, 'scancode_uncovered_terms')
     return result(ev['status'], expr, ev, matched_grants=grants)
 
 

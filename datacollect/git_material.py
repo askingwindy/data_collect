@@ -15,7 +15,8 @@ from pathlib import PurePosixPath
 
 from . import reference
 from .github_native import SHA, project_name
-from .source_filter import PR_FILE_LIMIT, path_reason
+from .source_filter import (PR_FILE_LIMIT, PR_COMMIT_LIMIT, PR_CHANGED_FILE_LIMIT,
+                            PR_FETCH_DEPTH_LIMIT, path_reason)
 from .resources import check_bytes
 from .engineering import SourceRejected
 
@@ -51,8 +52,7 @@ class RepoCostDeferred(ValueError):
 
 def repo_disk_kb_limit():
     """GitHub diskUsage is an estimate in KiB; zero disables this prescreen."""
-    from .repo_policy import grouped
-    raw = os.getenv('DATACOLLECT_REPO_MAX_DISK_KB', '0' if grouped() else '20480').strip()
+    raw = os.getenv('DATACOLLECT_REPO_MAX_DISK_KB', '0').strip()
     if not raw.isdecimal():
         raise ValueError('DATACOLLECT_REPO_MAX_DISK_KB must be a nonnegative integer (0 disables)')
     return int(raw)
@@ -413,7 +413,7 @@ class GitObjects:
         ids = sorted(set(commits))
         if not ids or not all(SHA.fullmatch(oid) for oid in ids):
             raise ValueError('Invalid Git commit id')
-        if type(depth) is not int or not 1 <= depth <= 260:
+        if type(depth) is not int or not 1 <= depth <= PR_FETCH_DEPTH_LIMIT:
             raise ValueError('Invalid Git fetch depth')
         with self._locked_cache():
             known = self.git('cat-file', '--batch-check', data=('\n'.join(ids) + '\n').encode())
@@ -571,8 +571,8 @@ class GitObjects:
                 if check_owner is not None:
                     check_owner(index)
                 count, file_count = pr['commits']['totalCount'], pr['changedFiles']
-                if (type(count) is not int or not 1 <= count <= 250
-                        or type(file_count) is not int or not 0 <= file_count <= 3000):
+                if (type(count) is not int or not 1 <= count <= PR_COMMIT_LIMIT
+                        or type(file_count) is not int or not 0 <= file_count <= PR_CHANGED_FILE_LIMIT):
                     continue
                 pages = [pr['commits'], pr.get('files') or {}]
                 complete = all(isinstance(page.get('nodes'), list)
@@ -1011,7 +1011,7 @@ class GitObjects:
                               '--ignore-submodules=none', base, head, '--').split(b'\0')[:-1]
             for meta, path in zip(fields[::2], fields[1::2], strict=True):
                 status = meta.split()[-1]
-                changes[path.decode()] = {b'A': 'added', b'D': 'removed', b'M': 'modified'}.get(status)
+                changes[path.decode()] = {b'A': 'added', b'D': 'removed', b'M': 'modified', b'T': 'modified'}.get(status)
             if None not in changes.values() and changes == expected_changes:
                 break
         else:
@@ -1039,12 +1039,12 @@ class GitObjects:
         """Reconstruct PR commit list and net changed files from local Git with strict count verification."""
         if not SHA.fullmatch(base_oid or '') or not SHA.fullmatch(head_oid or ''):
             raise ReconstructionMismatch('Missing baseRefOid or headRefOid')
-        if type(expected_commits) is not int or expected_commits < 1 or expected_commits > 250:
+        if type(expected_commits) is not int or expected_commits < 1 or expected_commits > PR_COMMIT_LIMIT:
             raise ReconstructionMismatch('Unexpected PR commit count')
-        if type(expected_files) is not int or expected_files < 0 or expected_files > 3000:
+        if type(expected_files) is not int or expected_files < 0 or expected_files > PR_CHANGED_FILE_LIMIT:
             raise ReconstructionMismatch('Unexpected PR changed file count')
         self.select_pr_cache()
-        depth = min(expected_commits + 4, 260)
+        depth = min(expected_commits + 4, PR_FETCH_DEPTH_LIMIT)
         need = list(dict.fromkeys((base_oid, head_oid)))
         with self._locked_cache():
             # Reconstruction uses the PR base/head only. The platform's merge
@@ -1494,11 +1494,11 @@ class GitObjects:
             if counts.get('source') == 'graphql' and (
                     type(counts.get('changed_files')) is not int or len(changed) != counts['changed_files']):
                 continue
-            if len(changed) > 3000:
+            if len(changed) > PR_CHANGED_FILE_LIMIT:
                 verdicts[n] = dict(
                     reject=True,
                     reason_code='over_limit',
-                    reason='over_limit: files > 3000 (local_git_prescreen)',
+                    reason=f'over_limit: local resource limit: files > {PR_CHANGED_FILE_LIMIT} (local_git_prescreen)',
                     file_count=len(changed),
                     mode=mode,
                 )

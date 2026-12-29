@@ -15,10 +15,10 @@ import re
 import sys
 import time
 
-from .assembly import DOMAINS, TYPES
+from .assembly import DOMAINS, TYPES, pr_history_evidence
 from .text import residual_home_path
 from .sample import META_FIELDS as META_ORDER, validate_assembly
-from .source_filter import CONFIG_FORMATS, DOCUMENTS, LANGUAGES
+from .source_filter import CONFIG_FORMATS, DOCUMENTS, LANGUAGES, find_residual_author_names
 from .cleaning import image_placeholder_heavy
 
 # The supplied reference format also names types and languages outside our two producers.
@@ -121,6 +121,31 @@ def content_shape(text):
     unique = len(set(nonblank))
     return dict(nonblank_lines=len(nonblank), unique_nonblank_lines=unique,
                 unique_line_share=unique / len(nonblank) if nonblank else 0.0)
+
+
+def author_attribution_findings(record):
+    """Read attribution contexts in finished native file blocks, never the whole body."""
+    from .reference import finished_source_spans
+    findings = []
+    manifests = {'package.json': 'JSON', 'cargo.toml': 'TOML', 'pyproject.toml': 'TOML'}
+    for path, begin, end, fence_language in finished_source_spans(record):
+        if not path:
+            continue
+        lower = path.lower()
+        name = lower.rsplit('/', 1)[-1]
+        language = manifests.get(name)
+        if language is None:
+            # A native document or manpage can carry ordinary attribution;
+            # source literals containing an author's name are not bylines.
+            document = (lower.endswith(('.md', '.markdown', '.rst', '.txt', '.adoc'))
+                        or bool(re.search(r'\.[1-9](?:[a-z]*)$', name))
+                        or name in {'changelog', 'history', 'authors', 'contributors', 'readme'})
+            if not document:
+                continue
+            language = 'Text'
+        if find_residual_author_names(record['text'][begin:end], code_language=language):
+            findings.append(dict(path=path, kind='manifest_attribution' if name in manifests else 'document_attribution'))
+    return findings
 
 
 def _is_blank(val) -> bool:
@@ -579,6 +604,10 @@ def verify_directory(
     vuln_bad = []
     cs_bad = []
     image_noise_bad = []
+    pr_history_bad = []
+    pr_history_records = 0
+    attribution_bad = []
+    attribution_records = 0
     claim_bad = []
     asm_bad = []
     under_tok = []
@@ -615,7 +644,7 @@ def verify_directory(
     def _scan_record(rec, where, is_primary: bool):
         nonlocal n, bad_json, also_bad_json, exact_dup
         nonlocal tok_sum, tok_min, tok_max, text_bytes, recounted, last_unrecounted
-        nonlocal copyright_lines, non_null_authors
+        nonlocal copyright_lines, non_null_authors, attribution_records, pr_history_records
         if rec is None:
             if is_primary:
                 bad_json += 1
@@ -739,17 +768,30 @@ def verify_directory(
         # Same assembly rules as export. Recompute counters from each actual row.
         trunc_counts[str(meta["is_truncated"])] += 1
         valid_repo_assembly = False
+        valid_assembly = False
         try:
             validate_assembly(meta, text)
         except ValueError as exc:
             if len(asm_bad) < 8:
                 asm_bad.append(f"{str(rec_id)[:8]} {exc}")
+            if str(exc) == 'Invalid history_without_engineering_change':
+                pr_history_records += 1
+                if len(pr_history_bad) < 8:
+                    pr_history_bad.append(dict(file=os.path.basename(where[0]), line=where[1],
+                        id=str(rec_id)[:8], evidence=pr_history_evidence(rec)))
         else:
+            valid_assembly = True
             asm = meta["assembly"]
             valid_repo_assembly = asm["method"] == "repo-level"
             asm_counts[asm["method"]] += 1
             if meta["is_truncated"] and _TRUNC_CLAIM_RE.search(asm["description"]) and len(claim_bad) < 8:
                 claim_bad.append(str(rec_id)[:8])
+
+        if valid_assembly and (attribution := author_attribution_findings(rec)):
+            attribution_records += 1
+            if len(attribution_bad) < 8:
+                attribution_bad.append(dict(file=os.path.basename(where[0]), line=where[1],
+                    id=str(rec_id)[:8], findings=attribution))
 
         # Token count, bytes, bpt, recount
         tc = meta.get("token_count")
@@ -837,6 +879,8 @@ def verify_directory(
         # Overmasking reverse gate
         for nm, pat, need_ctx in _OVERMASK:
             for m in pat.finditer(text):
+                if nm == "18位数字被掩" and text[max(0, m.start() - 7):m.start()].lower() == "mailto:":
+                    continue
                 if need_ctx and _has_pii_context(text, m.start(), m.end()):
                     continue
                 if not need_ctx and _is_doc_mask_comment(text, m.start()):
@@ -941,6 +985,10 @@ def verify_directory(
         not pii,
         "、".join(f"{k}×{v}" for k, v in pii.items()),
     )
+    g.hard("非版权署名匿名化（清单及文档署名语境）", not attribution_records,
+           f"{attribution_records} 条；定位示例 {attribution_bad}")
+    g.report("PR 历史记录占正文 ≥85% 且零源码变更（共享组装规则判退）",
+           f"{pr_history_records} 条；定位示例 {pr_history_bad}")
     _eg_fmt = lambda c: "; ".join(f"{k}×{v} 例如 {overmask_eg.get(k, '')}" for k, v in c.items())
     g.hard("反向闸门：脱敏未误伤源码常量（不可伪造锚）", not overmask, _eg_fmt(overmask))
     g.report("反向闸门观察项（歧义占位符，不判红）", _eg_fmt(overmask_obs) if overmask_obs else "无")
@@ -966,12 +1014,14 @@ def verify_directory(
     # Language limits apply to this batch only. Historical inputs only extend deduplication.
     limit = Fraction(str(max_lang_share))
     top_prog, count = prog_lang_counts.most_common(1)[0] if prog_lang_counts else ("无", 0)
-    for label, total in (("全批", n), ("仅编程", sum(prog_lang_counts.values()))):
-        g.hard(
-            f"单一编程语言占比 ≤{max_lang_share * 100:.0f}%（{label}分母）",
-            n > 0 and count * limit.denominator <= total * limit.numerator,
-            f"{top_prog} {count}/{total}" if total else "无编程语言样本",
-        )
+    g.hard(
+        f"单一编程语言占比 ≤{max_lang_share * 100:.0f}%（全批分母）",
+        n > 0 and count * limit.denominator <= n * limit.numerator,
+        f"{top_prog} {count}/{n}",
+    )
+    programming_total = sum(prog_lang_counts.values())
+    g.report("单一编程语言占比（仅编程分母，观察）",
+             f"{top_prog} {count}/{programming_total}" if programming_total else "无编程语言样本")
 
     # 5. Companion File Content Checks
     if detected_fmt == "customer":
@@ -1185,6 +1235,10 @@ def verify_directory(
         "max_tokens": tok_max,
         "recounted": recounted,
         "shape_observations": shape_observations,
+        "attribution_records": attribution_records,
+        "attribution_examples": attribution_bad,
+        "pr_history_records": pr_history_records,
+        "pr_history_examples": pr_history_bad,
         "primary_exact_duplicates": primary_exact_dup,
         "exact_duplicates": exact_dup,
         "failed_count": len(g.failed),

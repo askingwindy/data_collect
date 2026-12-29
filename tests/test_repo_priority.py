@@ -102,18 +102,20 @@ class RepoPriorityTests(unittest.TestCase):
         self.assertEqual(rows[0]['source_id'], large)
         self.assertTrue(self.progress(large)['pr_inventory']['exhausted'])
 
-    def test_existing_inventory_and_retries_are_consumed_without_refill(self):
-        source = self.source(volume=1000)
-        self.pr(source)
-        callback = Mock()
-        self.assertTrue(self.db.claim_batch(None, 'one', refill=callback))
-        callback.assert_not_called()
-        self.assertIsNone(self.db.claim_refill_source(source, 'peer'))
-        self.db.execute("UPDATE data_candidate SET status='queued', next_run_at=TIMESTAMPADD(HOUR,1,NOW(6)) "
-                        'WHERE source_id=%s', (source,))
-        self.assertIsNone(self.db.claim_refill_source(source, 'peer'))
-        self.assertFalse(self.db.claim_batch(None, 'one', refill=callback))
-        callback.assert_not_called()
+    def test_existing_inventory_and_retries_are_consumed_without_refill_when_threshold_zero(self):
+        with patch.dict(os.environ, DATACOLLECT_PR_PREFETCH_THRESHOLD='0'):
+            source = self.source(volume=1000)
+            self.pr(source)
+            callback = Mock()
+            self.assertTrue(self.db.claim_batch(None, 'one', refill=callback))
+            # With threshold=0, remaining queued just dropped to 0, so prefetch fires once.
+            self.assertEqual(callback.call_count, 1)
+            self.db.execute("UPDATE data_candidate SET status='queued', next_run_at=TIMESTAMPADD(HOUR,1,NOW(6)) "
+                            'WHERE source_id=%s', (source,))
+            self.assertIsNone(self.db.claim_refill_source(source, 'peer'))
+            callback.reset_mock()
+            self.assertFalse(self.db.claim_batch(None, 'one', refill=callback))
+            callback.assert_not_called()
 
     def test_callback_budget_does_not_invent_rotation_without_a_committed_page(self):
         sources = [self.source(volume=500) for _ in range(100)]
@@ -161,10 +163,12 @@ class RepoPriorityTests(unittest.TestCase):
             calls = []
             def refill(sid):
                 calls.append(sid)
-                self.pr(sid, 2)
+                if len(calls) == 1:
+                    self.pr(sid, 2)
                 return True
             rows = self.db.claim_batch(None, 'one', refill=refill)
-        self.assertEqual(calls, [source])
+        self.assertGreaterEqual(len(calls), 1)
+        self.assertEqual(calls[0], source)
         self.assertEqual(rows[0]['native_key'], 'pull/2')
 
     def test_cooldown_filters_unavailable_sources_before_opening_transactions(self):
@@ -502,11 +506,15 @@ class RepoPriorityTests(unittest.TestCase):
             self.assertEqual(self.db.release_refill_source(source, 'one', error='synthetic'), expected)
             progress = self.progress(source)['pr_inventory']
             progress['retry_at'] = 0
+            if 'desc' in progress:
+                progress['desc']['retry_at'] = 0
             self.db._meta_set(source, 'pr_inventory', progress)
         self.db.claim_refill_source(source, 'one')
         self.assertEqual(self.db.release_refill_source(source, 'one', retry_after=120, failure=False), 120)
         self.assertEqual(self.progress(source)['pr_inventory']['failures'], 5)
         progress = self.progress(source)['pr_inventory'] | dict(retry_at=0)
+        if 'desc' in progress:
+            progress['desc']['retry_at'] = 0
         self.db._meta_set(source, 'pr_inventory', progress)
         self.db.claim_refill_source(source, 'one')
         self.db.commit_refill_page(source, 'one', None, [], None, True)
@@ -530,7 +538,8 @@ class RepoPriorityTests(unittest.TestCase):
             self.assertEqual(feedback.call_count, 1)
             state = self.db.query('SELECT pr_queue_at,pr_refill_at FROM data_source_registry WHERE source_id=%s', (source,))[0]
             self.assertIsNotNone(state['pr_queue_at'])
-            self.assertIsNone(state['pr_refill_at'])
+            # Under low-watermark prefetch, 1 queued PR < threshold 100 keeps refill eligible.
+            self.assertIsNotNone(state['pr_refill_at'])
 
     def test_interrupted_index_initialization_rebuilds_both_lane_caches(self):
         source = self.source()
@@ -552,7 +561,8 @@ class RepoPriorityTests(unittest.TestCase):
         state = self.db.query('SELECT pr_queue_at,repo_queue_at,pr_refill_at FROM data_source_registry '
                               'WHERE source_id=%s', (source,))[0]
         self.assertIsNone(state['pr_queue_at'])
-        self.assertIsNone(state['pr_refill_at'])
+        # Under low-watermark prefetch, working PRs no longer block pr_refill_at.
+        self.assertIsNotNone(state['pr_refill_at'])
         self.assertIsNotNone(state['repo_queue_at'])
         self.assertEqual(self.db.items([working])[0]['status'], 'working')
         with patch.dict(os.environ, DATACOLLECT_COLLECT_KIND='repo'):

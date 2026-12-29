@@ -215,8 +215,8 @@ _PERSON_ROLE = re.compile(r'(?i)\s*(?:(?:approved|reviewed|commented|reported|re
                           r'in the (?:review thread|discussion)\b|\((?:lead |core )?'
                           r'(?:reviewer|maintainer|contributor|author|维护者|作者)\))')
 _TOOL_PRAGMAS = frozenset(
-    'prettier format nofmt jest-environment vitest-environment ts-expect-error ts-ignore ts-nocheck '
-    'jsx jsxfrag jsxruntime'.split())
+    'prettier noprettier format noformat nofmt jest-environment vitest-environment '
+    'ts-expect-error ts-ignore ts-nocheck jsx jsxfrag jsxruntime'.split())
 _TOOL_PRAGMA_NAMES = '|'.join(re.escape(tag) for tag in sorted(_TOOL_PRAGMAS))
 _TOOL_PRAGMA_LINE = re.compile(r'[ \t]*@(' + _TOOL_PRAGMA_NAMES + r')[ \t]*', re.I)
 _PRAGMA_DESCRIPTION = re.compile(
@@ -494,6 +494,23 @@ def _patch_literal_context(line, end, language):
     return end, opaque
 
 
+_JS_SENTINEL_CONTEXT = re.compile(
+    r'(?i)(?:\b(?:hash|_hash|key)\s*[+]?=|\bexpect\(\s*hash\()')
+_JS_TYPE_SENTINEL = re.compile(
+    r'''(?P<quote>["'])@(?P<name>null|nil|undefined|true|false|NaN|Infinity|\d+|Symbol\([^@\n"']*\)),?(?P=quote)''')
+_ESLINT_SCOPE_KEY = re.compile(
+    r'''(?P<quote>["'])(?P<handle>@[a-z0-9][a-z0-9._-]*-eslint)(?P=quote)[ \t]*:''')
+_CSS_DYNAMIC_KEY = re.compile(
+    rf'''(?P<quote>["'])(?P<handle>@(?:\s*(?:{_CSS_AT_NAMES})))(?:[ \t]+)?(?P=quote)''')
+_GO_SQL_NAMED = re.compile(r'\bsql\.Named\(\s*"([A-Za-z_]\w*)"\s*,')
+_ECLIPSE_FORMATTER_ATTR = re.compile(
+    r'''\bvalue=(?P<quote>["'])(?P<handle>@formatter):(?:off|on)(?P=quote)''')
+_STANDALONE_LICENSE_TAG = re.compile(
+    r'(?i)[ \t]*@license[ \t]+(?:MIT|ISC|BSD-[23]-Clause|Apache-2\.0|CC0-1\.0|Unlicense|MPL-2\.0)[ \t]*')
+_PY_RST_DECORATOR = re.compile(
+    r'''[ \t]*(?::(?:meth|func|class|obj):)?`+@([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\([^@\n`]*\))(?:[ \t]+<[^>@\n]+>)?`+[^@\n]*''')
+
+
 def _code_line_handles_benign(line, language, participants, *, template_context=True,
                             annotation_types=(), annotation_wildcards=False, xml_tokens=()):
     """True only if the code line has no comment/name hint and every @handle is proven technical syntax."""
@@ -506,18 +523,42 @@ def _code_line_handles_benign(line, language, participants, *, template_context=
     # Preserve that pair only, including in log fragments; inspect every other @.
     type_keys = {m.start('handle') for m in _PROTO_JSON_TYPE_FIELD.finditer(line)}
     xml_templates = _xml_template_handles(line) if language == 'XML' and template_context else {}
-    if language == 'XML' and xml_tokens:
-        xml_templates.update((m.start(), m[1].lower()) for m in re.finditer(r'@([A-Z][A-Z0-9_]*)@', line)
-                             if m[1] in xml_tokens)
+    if language == 'XML':
+        if xml_tokens:
+            xml_templates.update((m.start(), m[1].lower()) for m in re.finditer(r'@([A-Z][A-Z0-9_]*)@', line)
+                                 if m[1] in xml_tokens)
+        if 'formatter' not in participants:
+            xml_templates.update((m.start('handle'), 'formatter')
+                                 for m in _ECLIPSE_FORMATTER_ATTR.finditer(line))
     if any(name in participants for name in xml_templates.values()):
         return False
-    if language not in _CODE_TOKEN_LANGUAGES and not type_keys and not xml_templates:
+    yaml_dsn = ({m.start() for m in handles
+                 if m.start() >= 1 and line[m.start() - 1] == ':'
+                 and m[1] in {'tcp', 'unix'} and line[m.end():].startswith('(')}
+                if language == 'YAML' else set())
+    if language not in _CODE_TOKEN_LANGUAGES and not type_keys and not xml_templates and not yaml_dsn:
         return False
+    ts_comment_handles = set()
     if language in _CODE_TOKEN_LANGUAGES:
         masked, regions, _ = context_scan(line, language)
-        if any(r['kind'] == 'comment' and (_HANDLE.search(line[r['start_offset']:r['end_offset']])
-                                          or _NAME_HINT.search(line[r['start_offset']:r['end_offset']]))
-               for r in regions):
+        for r in regions:
+            if r['kind'] != 'comment':
+                continue
+            comment_text = line[r['start_offset']:r['end_offset']]
+            if _NAME_HINT.search(comment_text):
+                return False
+            c_handles = list(_HANDLE.finditer(comment_text))
+            if not c_handles:
+                continue
+            # Allow JS/TS inline compiler directives like `? // @ts-expect-error`
+            # or `: // @ts-ignore` when it is the sole @handle in that comment.
+            if (language in {'JavaScript', 'TypeScript'}
+                    and len(c_handles) == 1
+                    and _TS_NAME.fullmatch(c_handles[0][1])
+                    and c_handles[0][1].lower() not in participants
+                    and re.match(r'^//[ \t]*@ts-(?:ignore|expect-error|check|nocheck)(?=[ \t]|$)', comment_text)):
+                ts_comment_handles.add(r['start_offset'] + c_handles[0].start())
+                continue
             return False
         # A decorator must be in code, not inside a literal. Never exempt
         # another account in its arguments, a trailing comment or a byline.
@@ -545,13 +586,23 @@ def _code_line_handles_benign(line, language, participants, *, template_context=
                            if re.search(r'(?i)\bHTTP (?:method|verb) annotations?\b', line) else set())
     cypress = ({m.start('handle') for m in _CYPRESS_ALIAS.finditer(line)}
                if language in {'JavaScript', 'TypeScript'} else set())
+    js_syntax = set()
+    if language in {'JavaScript', 'TypeScript'}:
+        js_syntax.update(m.start('handle') for m in _ESLINT_SCOPE_KEY.finditer(line))
+        js_syntax.update(m.start('handle') for m in _CSS_DYNAMIC_KEY.finditer(line))
+        if _JS_SENTINEL_CONTEXT.search(line):
+            js_syntax.update(m.start('name') - 1 for m in _JS_TYPE_SENTINEL.finditer(line))
+    go_sql_params = set(_GO_SQL_NAMED.findall(line)) if language == 'Go' else set()
     for m in handles:
         ident = m[1]
         if ident.lower() in participants:
             return False
         start, end = m.span()
         if (start in type_keys or start in xml_templates or start in typed_annotations
-                or start in cypress or start in annotation_messages or annotations):
+                or start in cypress or start in annotation_messages or annotations
+                or start in yaml_dsn or start in ts_comment_handles or start in js_syntax):
+            continue
+        if language == 'Go' and ident in go_sql_params:
             continue
         if language not in _CODE_TOKEN_LANGUAGES:
             return False
@@ -588,8 +639,14 @@ def _code_line_handles_benign(line, language, participants, *, template_context=
         return False
     return True
 _INSTA_SNAPSHOT = re.compile(
-    r'\s*insta::assert_(?:json_|debug_)?snapshot!\([^@\n]+,\s*@r#+"\s*')
+    r'\s*(?:insta::assert_(?:[a-z_]+_)?snapshot!\([^@\n]+|[)\]]+|\.arg\([^@\n]+\)),\s*@r#*"\s*')
 _MAKE_LOOP = re.compile(r'\t@for\s+[a-zA-Z_]\w*\s+in\s+\$\([\w.-]+\);\s*do\s*\\?')
+_MAKE_SILENT = re.compile(
+    r'\t@(?:[A-Za-z_]\w*=[^\s@]*[ \t]+)*((?:\./)?[A-Za-z_][\w./-]*)(?:[ \t]+[^@\n]*)?')
+_BAT_SILENT = re.compile(
+    r'(?i)[ \t]*@(echo|set|if|for|call|rem|exit|cd|pushd|popd|mkdir|md|rmdir|rd|del|'
+    r'copy|xcopy|move|goto|endlocal|setlocal|title|cls|pause|type|chcp)\b[^@\n]*')
+_PY_BUILTIN_DECORATORS = frozenset({'property', 'classmethod', 'staticmethod', 'abstractmethod'})
 _INLINE = re.compile(r'</?[a-z][\w:-]*(?:\s+[^>]*)?/?>|https?://[^\s<>]+', re.I)
 _LOGIN = re.compile(r'''((?<![\w?&])(?:github_)?login["']?\s*[:=]\s*["']?)@?([\w-]+)(?![\w.@/-])(?:(\s*/\s*name:\s*)[^<>(\n]+(?<!\s))?''', re.I)
 _LABEL = re.compile(r'(?<=>)@?[\w-]+(?=</a>)|(?<=\[)@?[\w-]+(?:,\s*@?[\w-]+)*(?=\](?!\())', re.I)
@@ -1210,7 +1267,7 @@ class Mentions:
         if name.isidentifier() and re.search(
                 r'(?i)\b(?:JSDoc|TSDoc|JavaDoc|Doxygen)\s+(?:tag|command)\s*:?\s*$', before):
             return True
-        if name == 'file' and re.search(r'(?i)\b(?:response[- ]file|command|curl|argument|path|filename|syntax|option|flag|reference)\b', line):
+        if name == 'file' and re.search(r'(?i)\b(?:response[- ]file|command|curl|argument|path|filename|syntax|option|flag|references?|manifest|literal\s+json)\b', line):
             return True
         if name in self.template_names and re.search(r'(?i)\b(?:data|values?|reference|each|iteration|template|handlebars)\b', line):
             return True
@@ -1468,8 +1525,24 @@ class Mentions:
                     pass
                 elif (handle[1].lower() not in self.participants
                       and re.fullmatch(_CSS_AT_NAMES, handle[1])
-                      and re.search(r'(?i)\bat-rules?\s*\(\s*(?:like|such as|including)\s+$',
+                      and re.search(r'(?i)(?:\bat-rules?\s*\(\s*(?:like|such as|including)\s+$|\(\s*(?:like|such as|including)(?:\s+in)?\s+$|\b(?:adds?|supports?)\s+$)',
                                     line[:part.start()])):
+                    pass
+                elif (handle[1].lower() not in self.participants
+                      and handle[1].lower() != self.owner
+                      and re.fullmatch(r'\d{4}-\d{2}-\d{2}', handle[1])):
+                    # ISO calendar date literal (e.g. `@2020-01-01`).
+                    pass
+                elif (handle[1].lower() not in self.participants
+                      and handle[1].lower() != self.owner
+                      and re.search(r'(?i)\b(?:subdirectory|directory|folder)\s+$', line[:part.start()])):
+                    # Explicit directory name literal (e.g. `in the subdirectory `@template``).
+                    pass
+                elif (handle[1].lower() not in self.participants
+                      and handle[1].lower() != self.owner
+                      and handle[1].isidentifier()
+                      and re.match(r'(?i)\s+(?:into|as)\s+a\s+decorator\b', line[part.end():])):
+                    # Explicit decorator description (e.g. `Made `@before_first_request` into a decorator`).
                     pass
                 elif (handle[1].lower() not in self.participants
                       and handle[1].lower() != self.owner
@@ -1513,7 +1586,7 @@ class Mentions:
                                line[part.end():],
                            )
                            or (handle[1] == 'file' and re.search(
-                               r'(?i)\b(?:reference|path|argument|syntax|option|flag)\b', line
+                               r'(?i)\b(?:references?|path|argument|syntax|option|flag|manifest|literal\s+json)\b', line
                            )))):
                     # Verified same-repo code symbol or explicit technical syntax reference.
                     pass
@@ -1927,12 +2000,19 @@ class Mentions:
                     following = lines[i+1] if i+1 < len(lines) else ''
                     decorator = _PY_TYPED_DECORATOR.fullmatch(line)
                     if decorator:
+                        dec_name = re.match(r'[ \t]*@([^\W\d]\w*)', line)
+                        is_builtin = (dec_name and dec_name[1] in _PY_BUILTIN_DECORATORS
+                                      and dec_name[1].lower() not in self.participants)
                         # A type directive can hide the end of a hunk. Do not
                         # let the general annotation check discard that context.
-                        if not (following and following[0] in (' ', prefix)
+                        if not is_builtin and not (following and following[0] in (' ', prefix)
                                 and re.match(re.escape(decorator[1]) + r'(?:(?:async +)?def|class) +[^\W\d]\w*\b',
                                              following[1:])):
                             self.review_required = True
+                        continue
+                    if (not _NAME_HINT.search(line)
+                            and _PY_RST_DECORATOR.fullmatch(line)
+                            and not any(name.lower() in self.participants for name in _HANDLE.findall(line))):
                         continue
                     if (call and call[1].lower() not in self.participants
                             and following and following[0] in (' ', prefix)
@@ -1949,10 +2029,27 @@ class Mentions:
                     continue
                 if (language == 'CSS' or path.endswith(('.ts', '.tsx'))) and _CSS_RULE.fullmatch(line):
                     continue
-                if path.endswith('.rs') and _INSTA_SNAPSHOT.fullmatch(line):
+                if (path.endswith('.rs') and not _NAME_HINT.search(line)
+                        and _INSTA_SNAPSHOT.fullmatch(line)):
                     continue
-                if (_MAKE_LOOP.fullmatch(line) and (language == 'Makefile' or
-                        (language is None and PurePosixPath(path).name.lower().startswith('makefile.')))):
+                if ((language == 'Makefile' or
+                        (language is None and PurePosixPath(path).name.lower().startswith('makefile.')))
+                        and not _NAME_HINT.search(line)):
+                    if _MAKE_LOOP.fullmatch(line):
+                        continue
+                    if (mk := _MAKE_SILENT.fullmatch(line)):
+                        cmd_base = PurePosixPath(mk[1]).name.lower()
+                        if cmd_base not in self.participants:
+                            continue
+                if ((language == 'Batchfile' or path.lower().endswith(('.bat', '.cmd')))
+                        and not _NAME_HINT.search(line)
+                        and (bat := _BAT_SILENT.fullmatch(line))
+                        and bat[1].lower() not in self.participants):
+                    continue
+                if (language in {'JavaScript', 'TypeScript'}
+                        and 'license' not in self.participants
+                        and not _NAME_HINT.search(line)
+                        and _STANDALONE_LICENSE_TAG.fullmatch(line)):
                     continue
                 if ((path.endswith(('.mlir', '.ll', '.td'))
                      or language in {'Python', 'C', 'C++', 'Rust', 'CUDA'})

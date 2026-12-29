@@ -77,3 +77,115 @@ class TwoLineLicenseTests(unittest.TestCase):
         match['license_expression_spdx'] = 'BSD-3-Clause'
         entry['detected_license_expression_spdx'] = 'MIT OR BSD-3-Clause'
         self.assertEqual(scan(MIT + second)['status'], 'allow')
+
+    def test_markdown_bold_license_cli_doc_and_dual_license_rules(self):
+        for rules in (repo_checks, pr_checks):
+            # Markdown bold license declaration
+            m = rules._LICENSE_DECL.match('**License:** Apache 2.0')
+            self.assertIsNotNone(m)
+            self.assertEqual(m[1], 'Apache 2.0')
+            m2 = rules._LICENSE_DECL.match('__License:__ MIT')
+            self.assertIsNotNone(m2)
+            self.assertEqual(m2[1], 'MIT')
+
+            # CLI command help page is not a license grant
+            cli_doc = (
+                '## tool license\n\n### Synopsis\n\nOutputs dependency licenses.\n\n'
+                '### Options\n\n  -d, --dir string   Output dir\n'
+            )
+            self.assertTrue(rules._is_cli_command_doc('site/content/en/docs/commands/license.md', cli_doc))
+            self.assertFalse(rules._is_cli_command_doc('images/logo/LICENSE', '# Logo is Apache-2.0 or CC-BY-4.0'))
+            self.assertFalse(rules._is_cli_command_doc(
+                'site/content/en/docs/commands/license.md',
+                cli_doc + '\nLicensed under Proprietary Terms. No redistribution.',
+            ))
+
+            # Copyright-less exact standard MIT grant only allowed when explicitly requested
+            bare_mit = MIT[MIT.index(b'Permission is hereby granted'):]
+            self.assertIsNone(rules._family(bare_mit))
+            self.assertEqual(rules._family(bare_mit, allow_copyrightless_mit=True), 'MIT')
+            self.assertIsNone(rules._family(bare_mit + b'\nAdditional fees apply.', allow_copyrightless_mit=True))
+
+            # Provenance header with complete MIT grant passes; restricted preamble fails
+            php_header = (
+                '/*\n'
+                ' * This file contains parts of https://example.com/pkg.\n'
+                ' *\n'
+                ' * (c) Example Org <info@example.com>\n'
+                ' *\n'
+                ' * For the full copyright and license information, please review its LICENSE:\n'
+                ' *\n'
+                ' * The MIT License (MIT)\n'
+                ' *\n'
+                + ''.join(' * ' + ln.decode() + '\n' for ln in MIT.splitlines() if ln.strip() != b'MIT License')
+                + ' */'
+            )
+            self.assertEqual(rules._header_grant(php_header), 'MIT')
+            bad_header = php_header.replace('The MIT License (MIT)', 'Non-commercial use only')
+            self.assertIsNone(rules._header_grant(bad_header))
+
+            # Capnp-style "Licensed under the MIT License:" between copyright and grant
+            capnp_header = (
+                '# Copyright (c) 2020 Example Org\n'
+                '# Licensed under the MIT License:\n'
+                '#\n'
+                + ''.join('# ' + ln.decode() + '\n' for ln in MIT[MIT.index(b'Permission is hereby granted'):].splitlines())
+            )
+            self.assertEqual(rules._header_grant(capnp_header), 'MIT')
+
+            # Docblock /** with @license MIT and benign fork provenance footer
+            css_header = (
+                '/**\n'
+                + ''.join(' * ' + ln.decode() + '\n' for ln in MIT.splitlines()[:1])
+                + ' * Copyright (c) 2020 Example Contributor (MIT License)\n'
+                ' * https://github.com/example/repo\n'
+                ' * @license MIT\n'
+                ' *\n'
+                + ''.join(' * ' + ln.decode() + '\n' for ln in MIT[MIT.index(b'Permission is hereby granted'):].splitlines())
+                + ' *\n'
+                ' * Originally forked from (with the author\'s permission):\n'
+                ' *   Example upstream\n'
+                ' */'
+            )
+            self.assertEqual(rules._header_grant(css_header), 'MIT')
+            self.assertIsNone(rules._header_grant(css_header.replace('Example upstream', 'No commercial use allowed.')))
+            self.assertIsNone(rules._header_grant(css_header.replace('Example upstream', 'SSPL-1.0 terms apply.')))
+            self.assertIsNone(rules._header_grant(css_header.replace('Example upstream', 'x' * 450)))
+
+            # Prohibited / no-training / extra terms in prefix before MIT grant
+            for bad_prefix in (
+                'This file contains parts of Foo under SSPL-1.0\n\n',
+                'No AI training is permitted.\n\n',
+                'Additional fees apply.\n\n',
+            ):
+                self.assertIsNone(rules._family((bad_prefix + MIT.decode()).encode()), bad_prefix)
+
+            # Leading <?php / #!... marker before header block vs code before comment
+            self.assertTrue(rules._starts_with_header_block('<?php\n\n/* MIT */\n', '/* MIT */'))
+            self.assertTrue(rules._starts_with_header_block('#!/usr/bin/env python3\n# MIT\n', '# MIT'))
+            self.assertFalse(rules._starts_with_header_block('<?php\n\n$x = 1;\n/* MIT */\n', '/* MIT */'))
+            self.assertFalse(rules._starts_with_header_block('import os\n# MIT\n', '# MIT'))
+
+            # Standard Rust Markdown dual-license block
+            rust_md = (
+                '## License\n\n'
+                'Licensed under either of\n\n'
+                ' * Apache License, Version 2.0\n'
+                '   ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)\n'
+                ' * MIT license\n'
+                '   ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)\n\n'
+                'at your option.\n'
+            )
+            ok = rules._license_findings('lib/a/README.md', rust_md, 'Apache-2.0 OR MIT', prose=True)
+            self.assertFalse(ok['conflict'], ok)
+            self.assertFalse(ok['prohibited'], ok)
+            # Negative: repo root only MIT must NOT consume dual block
+            mit_only = rules._license_findings('lib/a/README.md', rust_md, 'MIT', prose=True)
+            self.assertTrue(mit_only['conflict'], mit_only)
+            # Negative: prohibited/extra clause inside or adjacent to block
+            bad_md = rust_md.replace('MIT license', 'CC-BY-NC-4.0 license')
+            bad_res = rules._license_findings('lib/a/README.md', bad_md, 'Apache-2.0 OR MIT', prose=True)
+            self.assertTrue(bad_res['conflict'], bad_res)
+            fee_res = rules._license_findings('lib/a/README.md', rust_md + '\nAdditional fees apply.\n',
+                                              'Apache-2.0 OR MIT', prose=True)
+            self.assertTrue(fee_res['conflict'], fee_res)

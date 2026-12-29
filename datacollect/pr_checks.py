@@ -2341,6 +2341,8 @@ def _scope(row, rights, data, paths, proof, grant, approved, additional=None, di
             continue
         if not in_catalog and not grant and _is_non_license_code_file(path, body, paths, root_family):
             continue
+        if not in_catalog and _is_cli_command_doc(path, body):
+            continue
         unresolved = True
         issue('additional_license_body', path)
         if additional is not None:
@@ -2360,8 +2362,10 @@ _TERMS = {
     '44aca940e68f81e4afc7821c4d6e720a3b81db685e24d72c63dbe2c78aafe2e3': 'BSD-3-Clause',
     'e67a28b98bc45809b4963df778c62512492386503bfb2d148039abcf2d3525a7': 'BSD-3-Clause',
     '40cd9e1cc6e0b36048b8e1ecd816aec250f0e86350edc8954333e85de55f55c8': 'BSD-3-Clause',
+    '72c0fa4dbab90ff95125682e7e7e24e08605ad47e0047f7953078d2c10eccb4f': 'BSD-3-Clause',
     '948703bcf1cb4a2dafd21676dd01e40a58fe21bd9b425c000b9070eccb441092': 'Apache-2.0',
     '00ba6706c5869521a92da29aadc5e24300fd19b07c3151c433314059a2003aa1': 'Apache-2.0',
+    '95cef6332b35354c12f9d666ab9ff47002e6f7ef937924896882b2e0cdb7a0d6': 'Apache-2.0',
 }
 _RESTRICTION = re.compile(
     r'\b(?:proprietary|confidential|non[- ]?commercial|non[- ]?free|no redistribution|'
@@ -2405,7 +2409,7 @@ _EXAMPLE_LINE = re.compile(
     r'(?i)(?:\b(?:for example|e\.g\.|such as|unlike|compared? (?:with|to)|instead of|versus|vs\.?|'
     r'reject(?:ed)? (?:if|when)|detect(?:s|ing)?|fixture|mock)\b|例如|示例|举例|对照|比如|不同于)')
 _LICENSE_DECL = re.compile(
-    r'(?i)^(?:(?:released|distributed|licensed)\s+under\s+(?:the\s+)?|licen[cs]e\s*[:：]\s*)(.*)')
+    r'(?i)^(?:(?:released|distributed|licensed)\s+under\s+(?:the\s+)?|(?:\*\*|__)?licen[cs]e\s*[:：](?:\*\*|__)?\s*)(.*)')
 _NO_LICENSE = re.compile(
     r'(?i)\b(?:no license granted|without any license|all rights reserved\.?\s+no permission|'
     r'not licensed for use|no permission is granted)\b|无明确授权|未授权|禁止使用和分发')
@@ -2509,7 +2513,29 @@ def _mit_organization_qualifier(line):
     return normalized if _copyright(normalized.lower()) else line
 
 
-def _family(rights):
+_BENIGN_HEADER_PREAMBLE = re.compile(
+    r'(?i)^(?:'
+    r'https?://\S+|'
+    r'@license[ \t]+(?:mit|isc|bsd-[23]-clause|apache-2\.0)|'
+    r'this file contains (?:parts|some unit tests) (?:of|copied from) [^\n]+|'
+    r'for the full copyright and license information, please review its license:?|'
+    r'\(c\)[ \t]+[^\n]+(?:<[^>]+>)?'
+    r')$')
+
+
+def _is_cli_command_doc(path, body):
+    """CLI command help page named license.md under docs/commands/, never a license grant."""
+    if not re.search(r'(?i)(?:^|/)docs/commands/license\.(?:md|rst|adoc|txt)$', path):
+        return False
+    if not (re.search(r'(?m)^###\s+Synopsis\b', body) and re.search(r'(?m)^###\s+Options\b', body)):
+        return False
+    if re.search(r'(?i)\b(?:permission is hereby granted|redistribution and use|spdx-license-identifier|'
+                 r'licensed under|creative commons|all rights reserved)\b', body):
+        return False
+    return not _RESTRICTION.search(body) and not _training_clause(body) and not _NO_LICENSE.search(body)
+
+
+def _family(rights, *, allow_copyrightless_mit=False):
     declared = None
     try:
         original = rights.decode('utf-8-sig').strip()
@@ -2524,21 +2550,34 @@ def _family(rights):
         if grant_text.startswith('permission is hereby granted'):
             lines = [_mit_organization_qualifier(line) for line in lines]
         lines = [line.lower() for line in lines]
-        title = (r'\((?:the )?mit license\)|(?:the )?mit license(?: \(mit\))?|isc license|'
+        title = (r'\((?:the )?mit license\)|(?:the )?mit license(?: \(mit\))?:?|'
+                 r'licensed under the mit license:?|isc license|'
                  r'(?:the )?bsd [23]-clause (?:"simplified" |"new" or "revised" )?license')
+        if lines:
+            # Drop strictly benign provenance lines ahead of title/copyright.
+            while lines and _BENIGN_HEADER_PREAMBLE.fullmatch(lines[0]):
+                lines.pop(0)
         if lines and re.fullmatch(title, lines[0]):
             declared = lines.pop(0)
         elif lines and re.fullmatch(title, lines[-1]):
             declared = lines.pop()
-        if lines and re.fullmatch(r'all rights reserved\.?', lines[-1]):
+        if lines and re.fullmatch(r'(?:all|some) rights reserved\.?', lines[-1]):
             lines.pop()
+        if lines:
+            lines = [re.sub(r' \(mit license\)$', '', ln) if ln.startswith('copyright') else ln for ln in lines]
+            lines = [ln for ln in lines if not _BENIGN_HEADER_PREAMBLE.fullmatch(ln)]
         # A corporate attribution can use "YEAR to present" and end in
         # "Inc. and individual contributors." Only normalize the whole form
         # for classification. Do not remove arbitrary sentences after a period.
         lines = [re.sub(r'^(copyright (?:\(c\) )?\d{4}) to (present (?:[a-z][\w-]* )+inc)\.'
                         r'( and individual contributors\.)$', r'\1-\2\3', line) for line in lines]
-        if _RESTRICTION.search(prefix) or not lines or not all(map(_copyright, lines)):
+        if (_RESTRICTION.search(prefix) or _training_clause(prefix) or _NO_LICENSE.search(prefix)
+                or PROHIBITED_LICENSE_NAME.search(prefix) or _EXTRA_LICENSE_TERMS.search(prefix)
+                or not all(map(_copyright, lines))):
             return None
+        if not lines:
+            if not (allow_copyrightless_mit and grant_text.startswith('permission is hereby granted')):
+                return None
         declaration = grant_text
         if declaration.startswith('redistribution and use in source'):
             # Unordered BSD clauses carry exactly the same obligations. Number
@@ -2599,7 +2638,7 @@ def _normalize_cargo_license(terms):
 
 def _dual_license(data, inventory, manifests=None):
     """Two complete grants plus an explicit root package OR declaration."""
-    if (_family((inventory.get('LICENSE-MIT') or '').encode()) != 'MIT'
+    if (_family((inventory.get('LICENSE-MIT') or '').encode(), allow_copyrightless_mit=True) != 'MIT'
             or _family((inventory.get('LICENSE-APACHE') or '').encode()) != 'Apache-2.0'):
         return False
     try:
@@ -2850,6 +2889,24 @@ def _github_root_license_reference(target, root_license, root_link):
                 and match[2] in ('master', 'main', sha))
 
 
+_RUST_MARKDOWN_DUAL_GRANT = re.compile(
+    r'(?i)^Licensed under either of\s+'
+    r'Apache License, Version 2\.0\s*'
+    r'\((?:\[LICENSE-APACHE\]\((?:\./|\.\./)*LICENSE-APACHE\)|LICENSE-APACHE)\s+or\s+https?://www\.apache\.org/licenses/LICENSE-2\.0/?\)\s+'
+    r'MIT [Ll]icense\s*'
+    r'\((?:\[LICENSE-MIT\]\((?:\./|\.\./)*LICENSE-MIT\)|LICENSE-MIT)\s+or\s+https?://opensource\.org/licenses/MIT/?\)\s+'
+    r'at your option\.$'
+)
+
+
+def _starts_with_header_block(original, block):
+    stripped = original.lstrip()
+    if stripped.startswith(block):
+        return True
+    marker = re.match(r'^(?:<\?php\b|#![^\n]*)[ \t]*\r?\n(?:[ \t]*\r?\n)*', stripped, re.I)
+    return bool(marker and stripped[marker.end():].startswith(block))
+
+
 def _license_findings(path, text, family, *, prose=False, root_license=None, root_link=None,
                       verified_paths=()):
     lowered = text.lower()
@@ -2911,6 +2968,21 @@ def _license_findings(path, text, family, *, prose=False, root_license=None, roo
                 lines[i:i + 5] = [''] * 5
             else:
                 conflict = True
+    if prose and {'Apache-2.0', 'MIT'} <= set(families):
+        for i, line in enumerate(lines):
+            if line.lower() != 'licensed under either of':
+                continue
+            end = next((j for j in range(i + 1, min(len(lines), i + 10))
+                        if lines[j].lower() == 'at your option.'), None)
+            if end is not None:
+                joined = ' '.join(s for s in lines[i:end + 1] if s)
+                prev_ne = next((lines[k] for k in range(i - 1, -1, -1) if lines[k]), '')
+                next_ne = next((lines[k] for k in range(end + 1, len(lines)) if lines[k]), '')
+                if (_RUST_MARKDOWN_DUAL_GRANT.fullmatch(joined)
+                        and not _EXTRA_LICENSE_TERMS.match(prev_ne)
+                        and not _EXTRA_LICENSE_TERMS.match(next_ne)):
+                    selected.extend(name for name in ('Apache-2.0', 'MIT') if name not in selected)
+                    lines[i:end + 1] = [''] * (end + 1 - i)
     for index, line in enumerate(lines):
         if not line:
             continue
@@ -3040,6 +3112,19 @@ _SOURCE_BYLINE = re.compile(
     rf'''|(?<!@){_SOURCE_CREDIT}[ \t]*[:：][^\n]{{0,100}}'''
     rf'''|["'`][^"'`\n]*{_SOURCE_CREDIT}[^"'`\n]{{0,100}})'''
     r'''(?<![\w}$])@(?!ANON_USER_[1-9]\d*\b)[\w-]+(?![\w/-])''')
+
+
+def _has_source_byline(body):
+    if '@' not in body:
+        return False
+    for match in _SOURCE_BYLINE.finditer(body):
+        end = match.end()
+        if body[max(0, end - 10):end].lower() == 'author:@me':
+            continue
+        if re.search(r'(?i)\blike[ \t]+@(?:name|username|handle)$', body[max(0, end - 20):end]):
+            continue
+        return True
+    return False
 _BARE_AT_PROSE_WORDS = frozenset("""
 found available hosted located contacted documented records published running served
 deployed listed stored defined maintained built created seen read view shown described
@@ -3631,7 +3716,7 @@ def _residual_mentions(text, note, project, documents, data=None):
         if not 0 <= begin < end <= len(text):
             return True
         body = text[begin:end]
-        if '@' in body and _SOURCE_BYLINE.search(body):
+        if _has_source_byline(body):
             return True
         headers = list(re.finditer(r'(?m)^diff --git a/(.+) b/(.+)$', body))
         if headers:
@@ -3696,7 +3781,7 @@ def _residual_mentions(text, note, project, documents, data=None):
             return True
     for (begin, end, language), path in zip(code_spans, code_paths):
         body = text[begin:end]
-        if (('@' in body and _SOURCE_BYLINE.search(body))
+        if (_has_source_byline(body)
                 or mentions.code(body, language, path=path) != body or mentions.review_required
                 or find_residual_author_names(body, code_language=language)):
             return True
@@ -3769,9 +3854,20 @@ def _header_grant(block):
     # Strip only comment delimiters. The complete terms and attribution
     # must still match an existing whole-license template.
     if block.startswith('/*') and block.endswith('*/'):
-        body = re.sub(r'(?m)^[ \t]*\* ?', '', block[2:-2])
+        inner = block[2:-2]
+        if inner.startswith('*'):
+            inner = inner[1:]
+        body = re.sub(r'(?m)^[ \t]*\* ?', '', inner)
     else:
         body = re.sub(r'(?m)^[ \t]*(?://|#) ?', '', block)
+    # Allow a strictly benign provenance footer after a complete MIT grant.
+    if '\n\nOriginally forked from ' in body:
+        head, _, tail = body.partition('\n\nOriginally forked from ')
+        if (len(tail) <= 400 and not _RESTRICTION.search(tail) and not _training_clause(tail)
+                and not _NO_LICENSE.search(tail) and not _EXTRA_LICENSE_TERMS.search(tail)
+                and not PROHIBITED_LICENSE_NAME.search(tail)
+                and not re.search(r'(?i)\b(?:no commercial|not for commercial|non[- ]?commercial|prohibited|forbidden|restricted)\b', tail)):
+            body = head
     return _family(body.encode())
 
 
@@ -3881,7 +3977,7 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         reasons.append('source_or_license_boundary')
     root_template_family = None if grant and scope == 'root' else _family(rights)
     family = grant.family if grant and scope == 'root' else root_template_family
-    if scope == 'root' and {'LICENSE-MIT', 'LICENSE-APACHE'} <= approved.keys():
+    if scope and {'LICENSE-MIT', 'LICENSE-APACHE'} <= approved.keys():
         family = 'Apache-2.0 OR MIT'
     scancode_info = None
     selected_options, supplemental = [], []
@@ -4054,7 +4150,7 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             block = _grant_comment(original) if original else None
             if block and block not in body:
                 block = None
-            if block and original.lstrip().startswith(block):
+            if block and _starts_with_header_block(original, block):
                 known = _header_grant(block)
                 if known and allowed_spdx_options([known]) and _notice_retained(block, text, path):
                     selected_options.append(known)

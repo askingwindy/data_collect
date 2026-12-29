@@ -2,6 +2,10 @@
 import os
 
 
+DEFAULT_PREFETCH_THRESHOLD = 300
+MAX_PREFETCH_THRESHOLD = 2000
+
+
 def _setting(name, default, maximum, minimum=1):
     value = os.getenv('DATACOLLECT_' + name, str(default))
     if not value.isdecimal() or not minimum <= int(value) <= maximum:
@@ -19,7 +23,8 @@ def settings():
                 rolling_pages=_setting('PR_ROLLING_PAGES', 5, 100),
                 reevaluate_pages=_setting('PR_REEVALUATE_PAGES', 1, 100),
                 reprobe_seconds=_setting('PR_REPROBE_SECONDS', 86400, 31536000),
-                prefetch_threshold=_setting('PR_PREFETCH_THRESHOLD', 100, 1000, minimum=0))
+                prefetch_threshold=_setting('PR_PREFETCH_THRESHOLD', DEFAULT_PREFETCH_THRESHOLD,
+                                            MAX_PREFETCH_THRESHOLD, minimum=0))
 
 
 def star_band(stars):

@@ -74,6 +74,14 @@ class RepoStreamTests(unittest.TestCase):
         self.assertIn('why', by_path['assets/picture.png'])
         self.assertNotIn('text', by_path['assets/picture.png'])
 
+    def test_catalog_blobs_are_evidence_without_becoming_root_grants(self):
+        loaded = self.load(self.entries + [('LICENSES/MIT.txt', 'MIT terms', '100644'),
+                                          ('licenses/Extra', 'Extra terms', '100644'),
+                                          ('docs/licenses/demo.txt', 'Sample', '100644')])
+        self.assertEqual([record['path'] for record in loaded['licenses']],
+                         ['LICENSE', 'LICENSES/MIT.txt', 'licenses/Extra'])
+        self.assertEqual(loaded['licenses'][1]['text'], 'MIT terms')
+
     def test_inventory_sort_and_list_do_not_load_body(self):
         record = next(item for item in self.load()['files'] if item['path'] == 'src/main.py')
         with patch.object(Path, 'open', side_effect=AssertionError('body was read')):

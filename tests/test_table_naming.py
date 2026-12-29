@@ -19,6 +19,9 @@ class SchemaStore(Store):
             block = next(part for part in schema.split(';') if 'CREATE TABLE IF NOT EXISTS ' + args[0] + ' ' in part)
             return [dict(COLUMN_NAME=name,COLUMN_TYPE='bigint unsigned' if name=='pr_rotation' else '') for name in re.findall(r'^  (\w+)\s+', block, re.M)
                     if name not in ('KEY','UNIQUE','CHECK')]
+        if 'information_schema.STATISTICS' in sql and "INDEX_NAME='by_source_item'" in sql:
+            return [dict(INDEX_NAME='by_source_item', COLUMN_NAME=name, COLLATION='A',
+                         SUB_PART=None, IS_VISIBLE='YES') for name in ('source_id', 'item_id')]
         if 'information_schema.STATISTICS' in sql:
             block = next(part for part in schema.split(';') if 'CREATE TABLE IF NOT EXISTS ' + args[0] + ' ' in part)
             return [dict(INDEX_NAME=name, COLUMN_NAME=column.strip().split()[0], COLLATION='D' if column.strip().endswith(' DESC') else 'A')

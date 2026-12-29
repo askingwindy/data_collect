@@ -232,7 +232,7 @@ def stage_source_json(path, work):
 
 
 def _inventory(git, sha):
-    from .git_material import LICENSE, ConfirmedMissingRootLicense
+    from .git_material import LICENSE, ConfirmedMissingRootLicense, license_file
     gate = reference.checks()
     files = []
     for entry in git.tree_entries(sha, None):
@@ -242,7 +242,7 @@ def _inventory(git, sha):
         mode, kind, oid = meta.decode().split()
         path = name.decode('utf-8')
         record = dict(path=path, blob=oid, mode=mode)
-        license = kind == 'blob' and bool(LICENSE.fullmatch(path.rsplit('/', 1)[-1]))
+        license = kind == 'blob' and license_file(path)
         if kind != 'blob':
             record.update(why='submodule', size=0)
         elif mode == '120000':
@@ -258,9 +258,9 @@ def _inventory(git, sha):
 
 
 def _selected(record):
-    from .git_material import LICENSE
+    from .git_material import license_file
     return record['mode'] not in ('120000', '160000') and ('why' not in record or
-           bool(LICENSE.fullmatch(record['path'].rsplit('/', 1)[-1])))
+           license_file(record['path']))
 
 
 def _body(stream, record, owner, index):
@@ -308,9 +308,9 @@ def _body(stream, record, owner, index):
 
 
 def _licenses(git, source):
-    from .git_material import LICENSE, MissingRootLicense
+    from .git_material import MissingRootLicense, license_file
     licenses = [dict(record.items()) for record in source['files']
-                if record['mode'] != '160000' and LICENSE.fullmatch(record['path'].rsplit('/', 1)[-1])]
+                if record['mode'] != '160000' and license_file(record['path'])]
     licenses.sort(key=lambda record: ('/' in record['path'],
                   not record['path'].lower().startswith(('license', 'licence', 'copying')),
                   record['path'].lower() != 'license', record['path']))
@@ -381,12 +381,12 @@ class _CountedReader:
 
 def read_codeload(git, sha, *, opener=None, max_compressed_bytes=None, max_extracted_bytes=None):
     """Network -> gzip -> tar -> per-file SSD, checked against the fixed Git tree."""
-    from .git_material import LICENSE, repo_fetch_byte_limit
+    from .git_material import license_file, repo_fetch_byte_limit
     from .http_client import Opener
     files = _prepare(git, sha, archive=True)
     # Git archives may transform export-subst contents and omit export-ignore
     # files. Blob hashes and full selected-path coverage detect either case.
-    if any(record['mode'] == '120000' and LICENSE.fullmatch(record['path'].rsplit('/', 1)[-1])
+    if any(record['mode'] == '120000' and license_file(record['path'])
            for record in files):
         raise ArchiveTreeMismatch('Tree-local license symlink requires fixed Git evidence')
     by_path = {record['path']: record for record in files}
@@ -467,11 +467,11 @@ def read_codeload(git, sha, *, opener=None, max_compressed_bytes=None, max_extra
 
 def read_git_repo(git, source):
     """Fixed Git fallback, fetching the selected blobs once and staging sequentially."""
-    from .git_material import LICENSE
+    from .git_material import license_file
     files = _prepare(git, source['sha'])
     selected = [record for record in files if _selected(record)]
     license_links = [record for record in files if record['mode'] == '120000'
-                     and LICENSE.fullmatch(record['path'].rsplit('/', 1)[-1])]
+                     and license_file(record['path'])]
     fetch_ids = sorted({record['blob'] for record in (*selected, *license_links)})
     git.fetch_blobs(fetch_ids)
     sizes = git.sizes(fetch_ids)

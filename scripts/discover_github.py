@@ -145,13 +145,20 @@ def collected_paths(store, project, signals):
     if store is None or not paths:
         return set()
     rows = store.query("""
-        SELECT DISTINCT part.path FROM (
-          SELECT kind,text_id,processing_note FROM data_candidate FORCE INDEX (source_queue)
-          WHERE source_id=(SELECT source_id FROM data_source_registry
-                           WHERE channel=%s AND project=%s)
-            AND status IN ('selected', 'pending_review')
+        WITH target AS (
+          SELECT source_id FROM data_source_registry WHERE channel=%s AND project=%s
+        ), recent_ids AS (
+          (SELECT item_id FROM data_candidate FORCE INDEX (source_queue)
+           WHERE source_id=(SELECT source_id FROM target) AND status='selected'
+           ORDER BY item_id DESC LIMIT 128)
+          UNION ALL
+          (SELECT item_id FROM data_candidate FORCE INDEX (source_queue)
+           WHERE source_id=(SELECT source_id FROM target) AND status='pending_review'
+           ORDER BY item_id DESC LIMIT 128)
           ORDER BY item_id DESC LIMIT 128
-        ) recent
+        )
+        SELECT DISTINCT part.path FROM recent_ids
+        JOIN data_candidate recent FORCE INDEX (PRIMARY) USING (item_id)
         JOIN JSON_TABLE(COALESCE(recent.processing_note,JSON_OBJECT()), '$.assembly.parts[*]'
           COLUMNS(role VARCHAR(32) PATH '$.role',path VARCHAR(2048) PATH '$.path')) part
         JOIN JSON_TABLE(%s, '$[*]' COLUMNS(path VARCHAR(2048) PATH '$')) hint

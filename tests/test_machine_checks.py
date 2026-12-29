@@ -243,9 +243,9 @@ class MachineChecks(unittest.TestCase):
             self.hold('license_unconfirmed', rights=rights)
 
     def test_file_specific_conflict_even_at_end(self):
-        for message in ('SPDX-License-Identifier: MIT AND GPL-3.0-only', 'GPLv3', 'See LICENSES/QL-LICENSE',
+        for message in ('SPDX-License-Identifier: MIT AND LicenseRef-Unknown', 'GPLv3', 'See LICENSES/QL-LICENSE',
                         'Keep this notice in all copies.', 'Released under the BSD-style license',
-                        'Licensed under MIT and GPLv3'):
+                        'Licensed under MIT and LicenseRef-Unknown'):
             self.hold('license_conflict', text=CODE + '# ' + message + '\n')
         # Permissive whitelisted SPDX sub-licenses (Apache-2.0) inside MIT repo are allowed.
         self.assertTrue(evaluate(text=CODE + '# SPDX-License-Identifier: MIT AND Apache-2.0\n')['passed'])
@@ -364,7 +364,7 @@ class MachineChecks(unittest.TestCase):
                           proof_updates={'license_paths': ['LICENSE', 'src/LICENSE']},
                           extra_licenses=[dict(path='src/LICENSE', text=alternate)])
             self.assertTrue(evaluate(**params)['passed'])
-            for extra in ('# SPDX-License-Identifier: GPL-3.0-only\n',
+            for extra in ('# SPDX-License-Identifier: LicenseRef-Unknown\n',
                           '# Licensed under the Apache License, Version 2.0 (the "License"); except resale\n'):
                 self.hold('license_conflict', **dict(params, text=params['text'] + extra))
             # Ordinary code comments mentioning redistribution no longer block legal-zone restriction check.
@@ -410,14 +410,14 @@ class MachineChecks(unittest.TestCase):
 
     def test_non_net_patch_licenses_and_scope(self):
         path = 'tools/temp.py'
-        change = dict(path=path, status='added', diff='@@ -0,0 +1 @@\n+# SPDX-License-Identifier: GPL-3.0-only\n')
-        undo = dict(path=path, status='removed', diff='@@ -1 +0,0 @@\n-# SPDX-License-Identifier: GPL-3.0-only\n')
+        change = dict(path=path, status='added', diff='@@ -0,0 +1 @@\n+# SPDX-License-Identifier: LicenseRef-Unknown\n')
+        undo = dict(path=path, status='removed', diff='@@ -1 +0,0 @@\n-# SPDX-License-Identifier: LicenseRef-Unknown\n')
         commits = [dict(sha='b' * 40, message='Try helper', patches=[change]), material('pr')['commits'][0]]
         commits[-1]['patches'].append(undo)
         self.hold('license_conflict', kind='pr', commits=commits)
         change.update(status='modified', before='c'*40, diff='@@ -1 +1 @@\n-old\n+new\n')
         undo.update(status='modified', after='c'*40,
-                    diff='@@ -1,2 +1,2 @@\n # SPDX-License-Identifier: GPL-3.0-only\n-new\n+old\n')
+                    diff='@@ -1,2 +1,2 @@\n # SPDX-License-Identifier: LicenseRef-Unknown\n-new\n+old\n')
         self.hold('license_conflict', kind='pr', commits=commits)
         undo.update(diff='@@ -1 +1 @@\n-new\n+old\n')
         self.assertTrue(evaluate(kind='pr', commits=commits)['passed'])
@@ -427,7 +427,7 @@ class MachineChecks(unittest.TestCase):
 
     def test_same_path_only_one_round_filtered(self):
         omitted = dict(path='a.py', status='modified', why='oversize', diff='')
-        retained = dict(path='a.py', status='modified', diff='@@ -1 +1 @@\n-# SPDX-License-Identifier: GPL-3.0-only\n+new\n')
+        retained = dict(path='a.py', status='modified', diff='@@ -1 +1 @@\n-# SPDX-License-Identifier: LicenseRef-Unknown\n+new\n')
         commits = [dict(sha='b' * 40, message='First edit', patches=[omitted]),
                    dict(sha=PIN, message='Last edit', patches=[retained])]
         self.hold('license_conflict', kind='pr', commits=commits)
@@ -452,7 +452,7 @@ class MachineChecks(unittest.TestCase):
             self.hold('additional_license_review', kind='pr')
             self.hold('additional_license_review', extra_licenses=[dict(notice, text=attached + ' No sales')])
             self.hold('additional_license_review', extra_licenses=[notice, dict(path='LICENSE.new', text='Other')])
-            self.hold('license_conflict', **params, text=CODE + '# SPDX-License-Identifier: GPL-3.0-only\n')
+            self.hold('license_conflict', **params, text=CODE + '# SPDX-License-Identifier: LicenseRef-Unknown\n')
             # Code comments mentioning "Proprietary SDK" are outside legal zones.
             self.assertNotIn('restricted_or_prohibited',
                              evaluate(**params, text=CODE * 8 + '# Proprietary SDK\n')['reasons'])
@@ -475,7 +475,7 @@ class MachineChecks(unittest.TestCase):
     def test_review_hunk_rights_and_unmatched_origin(self):
         review = dict(body='Review requested', author='test', path='ghost.py', created_at='2020-01-01',
                       originalCommit={'oid': 'b' * 40},
-                      diff_hunk='@@ -4 +5 @@\n+# SPDX-License-Identifier: GPL-3.0-only\n')
+                      diff_hunk='@@ -4 +5 @@\n+# SPDX-License-Identifier: LicenseRef-Unknown\n')
         self.hold('license_conflict', kind='pr', review_comments=[review])
         review['diff_hunk'] = '@@ -4 +5 @@\n+print(1)\n'
         def check_discussion(text, note):
@@ -491,12 +491,12 @@ class MachineChecks(unittest.TestCase):
             self.assertEqual(result['metrics']['discussion_hunks'], 1)
         review['originalCommit'] = {'oid': PIN}
         self.assertTrue(evaluate(kind='pr', review_comments=[review])['passed'])
-        review['diff_hunk'] = '@@ -4 +5 @@\n # SPDX-License-Identifier: GPL-3.0-only\n+print(1)\n'
+        review['diff_hunk'] = '@@ -4 +5 @@\n # SPDX-License-Identifier: LicenseRef-Unknown\n+print(1)\n'
         self.hold('license_conflict', kind='pr', review_comments=[review])
 
     def test_only_rendered_review_hunks_affect_license(self):
         review = dict(body='Review requested', author='test', path='ghost.py', created_at='2020-01-01',
-                      originalCommit=None, diff_hunk='@@ -4 +5 @@\n+# SPDX-License-Identifier: GPL-3.0-only\n')
+                      originalCommit=None, diff_hunk='@@ -4 +5 @@\n+# SPDX-License-Identifier: LicenseRef-Unknown\n')
         for changes in (dict(diff_hunk=None), dict(path='Cargo.lock'), dict(body=' ')):
             with self.subTest(changes=changes):
                 self.assertTrue(evaluate(kind='pr', review_comments=[dict(review, **changes)])['passed'])

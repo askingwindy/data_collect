@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from datacollect import github_native as gh
+from datacollect.scheduling import settings
 from datacollect.store import Store, TaskOwnershipError
 from tests.assembly_fixtures import independent_commit
 from tests.test_pr_refill import pull, repository
@@ -14,6 +15,17 @@ CUTOFF = '2026-01-01T00:00:00Z'
 
 
 class DualCursorGraphQLTests(unittest.TestCase):
+    def test_prefetch_range(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(settings()['prefetch_threshold'], 300)
+            for value in (0, 2000):
+                os.environ['DATACOLLECT_PR_PREFETCH_THRESHOLD'] = str(value)
+                self.assertEqual(settings()['prefetch_threshold'], value)
+            for value in ('-1', '2001'):
+                os.environ['DATACOLLECT_PR_PREFETCH_THRESHOLD'] = value
+                with self.assertRaises(ValueError):
+                    settings()
+
     def test_asc_early_stop_when_min_created_at_after_cutoff(self):
         p1 = pull(101, createdAt='2026-01-02T00:00:00Z', mergedAt='2026-01-03T00:00:00Z')
         p2 = pull(102, createdAt='2026-01-04T00:00:00Z', mergedAt='2026-01-05T00:00:00Z')
@@ -119,6 +131,44 @@ class DualCursorStoreTests(unittest.TestCase):
         self.assertEqual(inv['desc']['pages'], 1)
         self.assertEqual(inv['asc']['pages'], 0)
         self.assertIsNone(self.db.claim_refill_source(source, 'w1'))
+
+    def test_first_page_requires_known_large_count_and_bidirectional_mode(self):
+        _, source = self._setup_repo('org/parallel-gate')
+        for count, enabled in ((None, '1'), (100, '1'), (101, '0')):
+            with self.subTest(count=count, enabled=enabled), patch.dict(
+                    os.environ, DATACOLLECT_PR_BIDIRECTIONAL=enabled):
+                if count is not None:
+                    self.db._meta_set(source, 'merged_prs', count)
+                self.assertEqual(self.db.claim_refill_source(source, 'd')['direction'], 'DESC')
+                try:
+                    self.assertIsNone(self.peer.claim_refill_source(source, 'a'))
+                    self.assertIsNone(self.peer.claim_refill_source(source, 'a', direction='ASC'))
+                finally:
+                    self.db.release_refill_source(source, 'd')
+
+    def test_both_first_pages_can_run_and_asc_commit_first(self):
+        project = 'org/parallel-large'
+        _, source = self._setup_repo(project)
+        self.db._meta_set(source, 'merged_prs', 101)
+        self.assertEqual(self.db.claim_refill_source(source, 'd')['direction'], 'DESC')
+        self.assertEqual(self.peer.claim_refill_source(source, 'a')['direction'], 'ASC')
+        try:
+            for conn, worker, side, numbers in (
+                    (self.peer, 'a', 'ASC', range(1, 61)), (self.db, 'd', 'DESC', range(101, 40, -1))):
+                def stamp(n):
+                    return f'2025-01-01T00:{n // 60:02d}:{n % 60:02d}Z'
+                rows = [gh.candidate(project, number=n) | dict(_merged_at=stamp(n)) for n in numbers]
+                conn.commit_refill_page(source, worker, None, rows, side + '-next', False,
+                                        total=101, direction=side,
+                                        boundary=dict(first_created_at=stamp(numbers[0]), first_number=numbers[0],
+                                                      last_created_at=stamp(numbers[-1]), last_number=numbers[-1]))
+                self.assertEqual(self._inv(source)['exhausted'], side == 'DESC')
+        finally:
+            self.db.release_refill_source(source, 'd')
+            self.peer.release_refill_source(source, 'a')
+        keys = self.db.query("SELECT native_key FROM data_candidate WHERE kind='pr' AND source_id=%s", (source,))
+        self.assertCountEqual([r['native_key'] for r in keys], [f'pull/{n}' for n in range(1, 102)])
+        self.assertIsNone(self.db.claim_refill_source(source, 'd'))
 
     def test_2_dual_cursor_concurrent_locks_and_strict_tie_safe_meeting(self):
         _, source = self._setup_repo('org/mega-dual')

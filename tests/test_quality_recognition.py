@@ -64,7 +64,7 @@ class QualityRecognition(unittest.TestCase):
             source = '\n'.join('# ' + line for line in textwrap.wrap(notice, width))
             self.assertFalse(_license_findings('src/tool.py', source, 'Apache-2.0')['conflict'])
             for extra in ('\n# License: Custom-License', '\n# Additional license terms apply.',
-                          '\n# Licensed under GPL-3.0-only'):
+                          '\n# Licensed under LicenseRef-Unknown'):
                 self.assertTrue(_license_findings('src/tool.py', source + extra, 'Apache-2.0')['conflict'])
         for changed in (notice.replace('except in compliance', 'without compliance'),
                         notice.replace('LICENSE-2.0', 'LICENSE-2.1'),

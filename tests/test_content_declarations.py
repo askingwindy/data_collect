@@ -167,7 +167,7 @@ class ContentDeclarations(unittest.TestCase):
             self.assertIn('additional_license_review', result['reasons'])
         scan.return_value = dict(status='defer', reason='unconfirmed')
         conflict = evaluate(rights=root.encode(), extra_licenses=[entry(child)],
-                            text=CODE + '# SPDX-License-Identifier: GPL-3.0-only\n')
+                            text=CODE + '# SPDX-License-Identifier: LicenseRef-Unknown\n')
         self.assertIn('license_conflict', conflict['reasons'])
 
 

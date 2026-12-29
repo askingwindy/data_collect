@@ -41,6 +41,10 @@ class RolePlanTests(unittest.TestCase):
         self.assertEqual(plan.env['DATACOLLECT_PRE_SCREEN'], '1')
         self.assertEqual(plan.env['DATACOLLECT_GRAPHQL_MAX_INFLIGHT'], '1')
         self.assertEqual(plan.env['DATACOLLECT_PR_OVERLAP'], '0')
+        self.assertEqual(plan.env['DATACOLLECT_PR_BIDIRECTIONAL'], '1')
+        self.assertEqual(plan.env['DATACOLLECT_PR_PREFETCH_THRESHOLD'], '300')
+        self.assertEqual(plan.env['DATACOLLECT_REPO_BODY_MAX_BYTES'], '33554432')
+        self.assertEqual(plan.env['DATACOLLECT_LOCAL_GIT_PRESCREEN'], '0')
         self.assertEqual(plan.env['TOKENIZERS_PARALLELISM'], 'false')
         for _, command in plan.jobs[1:]:
             self.assertEqual(command[command.index('--shard-id') + 1], '7')
@@ -65,10 +69,26 @@ class RolePlanTests(unittest.TestCase):
         self.assertEqual(plan.env['DATACOLLECT_REPO_TRANSPORT'], 'selective')
         self.assertEqual(plan.env['DATACOLLECT_PRE_SCREEN'], '1')
 
+    def test_node_tuning_is_public_and_preserved(self):
+        values = dict(DATACOLLECT_REPO_PROCESSES='2', DATACOLLECT_PR_PROCESSES='4',
+                      DATACOLLECT_SCANCODE_WORKERS='2', DATACOLLECT_PR_OVERLAP='1',
+                      DATACOLLECT_GRAPHQL_MAX_INFLIGHT='4', DATACOLLECT_PR_BIDIRECTIONAL='0',
+                      DATACOLLECT_PR_PREFETCH_THRESHOLD='2000', DATACOLLECT_LOCAL_GIT_PRESCREEN='1',
+                      DATACOLLECT_REPO_BODY_MAX_BYTES='67108864')
+        os.environ.update(values)
+        plan = role_plan.build_plan('collector')
+        self.assertEqual([name for name, _ in plan.jobs],
+                         ['scancode', 'repo-0', 'repo-1', 'pr-2', 'pr-3', 'pr-4', 'pr-5'])
+        for key, value in values.items():
+            self.assertIn(key, role_plan.PUBLIC_ENV_KEYS)
+            self.assertEqual(plan.env[key], value)
+
     def test_invalid_counts_flags_and_batch_rejected(self):
         cases = [dict(DATACOLLECT_REPO_PROCESSES='0', DATACOLLECT_PR_PROCESSES='0'),
                  dict(DATACOLLECT_PR_PROCESSES='-1'), dict(DATACOLLECT_SCANCODE_WORKERS='0'),
                  dict(DATACOLLECT_SHARD_ID='65536'), dict(DATACOLLECT_PR_BATCH='21'),
+                 dict(DATACOLLECT_PR_BIDIRECTIONAL='2'), dict(DATACOLLECT_PR_PREFETCH_THRESHOLD='2001'),
+                 dict(DATACOLLECT_LOCAL_GIT_PRESCREEN='no'), dict(DATACOLLECT_REPO_BODY_MAX_BYTES='-1'),
                  dict(DATACOLLECT_PR_SLIM='0', DATACOLLECT_PR_BATCH='11'),
                  dict(DATACOLLECT_GIT_BATCH='yes'), dict(DATACOLLECT_GRAPHQL_INTERVAL='nan'),
                  dict(DATACOLLECT_GRAPHQL_INTERVAL='61')]
@@ -207,7 +227,7 @@ class RolePreflightTests(unittest.TestCase):
         self.store = self.connect.return_value
         self.store.schema_report.return_value = dict(tables=list(TABLES), views=[], foreign_keys=0,
                                                      engines={table: 'InnoDB' for table in TABLES},
-                                                     github_repo_id_collation='utf8mb4_bin', scheduling_ready=True)
+                                                     github_repo_id_collation='utf8mb4_bin', scheduling_ready=True, source_item_index_ready=True)
         self.real_auth = role_plan.github_auth.has_credentials
         self.auth = self.enterContext(patch.object(role_plan.github_auth, 'has_credentials', return_value=True))
         self.tokenizer = self.enterContext(patch.object(role_plan.check_prod, 'check_tokenizer', return_value={'ready': True}))
@@ -377,6 +397,7 @@ class RolePreflightTests(unittest.TestCase):
         valid = self.store.schema_report.return_value
         for updates, message in ((dict(github_repo_id_collation=None), 'github_repo_id'),
                                  (dict(github_repo_id_collation='utf8mb4_0900_ai_ci'), 'github_repo_id'),
+                                 (dict(source_item_index_ready=False), 'by_source_item'),
                                  (dict(scheduling_ready=False), 'scheduling columns and visible indexes')):
             for name in ('hub', 'collector'):
                 with self.subTest(role=name, updates=updates):

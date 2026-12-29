@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import ast
+import csv
 import json
 import io
 import posixpath
@@ -435,12 +436,17 @@ def _files(data, spool=None):
             raise ValueError('Missing file or inconsistent original length')
         language = language_for(path, raw)
         reason = path_reason(path, pr=pr) or f.get('why')
+        verified_download_index = False
         if not reason and _BUNDLED_PATH.search(path.lower()):
             reason = 'dependency'
         if (not reason and not f.get('required') and raw
                 and path.lower().endswith(_FIXTURE_KEY_EXT)
                 and _KEY_BLOCK_RE.search(raw)):
             reason = 'credential_fixture'
+        if pr and raw and reason in (None, 'data_table:download_index'):
+            verified_download_index = _download_index_reason(path, raw) == 'data_table:download_index'
+            if verified_download_index:
+                reason = 'data_table:download_index'
         if gate and not reason:
             reason = reference.file_issue(gate, path) or reference.file_issue(gate, path, gate.C.clean(raw))
         if pr and size > PR_FILE_LIMIT:
@@ -467,7 +473,8 @@ def _files(data, spool=None):
                     raise
                 reason = 'private_file_path'
         if reason:
-            if f.get('required') or reason in {'missing', 'incomplete', 'truncated', 'fetch_failed'}:
+            if ((f.get('required') and not (verified_download_index and reason == 'data_table:download_index'))
+                    or reason in {'missing', 'incomplete', 'truncated', 'fetch_failed'}):
                 raise ValueError('Missing key file context')
             skipped[path] = reason
             continue
@@ -1056,6 +1063,8 @@ def trivial_pr_reason(title, author, patches, changes, *, discussion=False, file
     Never rejects solely on small diff size (`tiny`).
     """
     patch_list = list(patches)
+    if _test_data_only(patch_list, file_bodies or {}):
+        return 'test_data_or_mock_only'
     if patch_list and changes and set(changes) <= {'no_diff', 'whitespace'} and all(
             _is_format_only_diff(diff, path) for path, diff in patch_list):
         return 'trivial_whitespace_or_empty'
@@ -1107,8 +1116,9 @@ def trivial_pr_reason(title, author, patches, changes, *, discussion=False, file
 def _embedded_pr_code(diff, body):
     """Keep changed commands and inline implementations within static formats."""
     changed = '\n'.join(sum(_diff_changed_lines(diff), []))
-    executable = re.compile(r'(?i)^(?:scripts?|commands?|run|exec(?:ute)?|entrypoint|inlineScript|code)$')
-    keys = set(re.findall(r'(?m)["\']?([\w.-]+)["\']?\s*[:=]', changed))
+    scan = changed if diff else body
+    executable = re.compile(r'(?i)^(?:scripts?|commands?|run|exec(?:ute)?|entrypoint|inlineScript|code|assert(?:ions?)?|expect(?:ations?)?)$')
+    keys = set(re.findall(r'(?m)(?<![\w.-])["\']?([\w.-]+)["\']?\s*[:=]', scan))
     if any(executable.fullmatch(key) for key in keys):
         return True
     scope_indent = None
@@ -1174,6 +1184,130 @@ def _pr_source_change(path, diff, body):
     return True  # Unknown formats remain unclassified, never guessed static.
 
 
+_TEST_DATA_DIRS = frozenset({'mocks', '__mocks__', 'testdata', 'fixtures', '__fixtures__',
+                            'test_data', 'test-data'})
+_TEST_DATA_SUFFIXES = frozenset({'.tab', '.tsv', '.csv', '.txt', '.json', '.yaml', '.yml',
+                                '.xml', '.html', '.snap'})
+
+
+def _test_data_path(path):
+    parts = PurePosixPath(path.lower()).parts
+    return bool(_TEST_DATA_DIRS.intersection(parts[:-1]))
+
+
+def _static_test_data(path, diff, body):
+    """Directory and static format are both required; executable fixtures survive."""
+    if not _test_data_path(path) or PurePosixPath(path).suffix.lower() not in _TEST_DATA_SUFFIXES | {''}:
+        return False
+    changed = '\n'.join(sum(_diff_changed_lines(diff), []))
+    # YAML task files can be executable tests even when the changed assertion
+    # is just a scalar and its action key is outside the visible diff hunk.
+    if PurePosixPath(path).suffix.lower() in {'.yaml', '.yml'} and re.search(
+            r'(?im)^\s*(?:-\s*)?(?:ansible\.builtin\.)?'
+            r'(?:assert(?:ions?)?|expect(?:ations?)?|command|shell|script|raw)\s*:', body):
+        return False
+    # Extensionless shell fixtures and HTML/templated test programs are code.
+    if re.search(r'(?im)^#!|<script\b|\bon\w+\s*=|javascript:|<\?php', changed + '\n' + body[:256]):
+        return False
+    if PurePosixPath(path).suffix == '':
+        if language_for(path, body) not in (None, 'Text'):
+            return False
+        if re.search(r'(?m)[$`;{}]|^\s*(?:if|then|else|fi|for|while|do|done|echo|printf|test|exit|exec)\b',
+                     changed + '\n' + body):
+            return False
+        # An absent suffix is not evidence of data: preserve unknown test
+        # programs. Only explicit index values justify this classification.
+        values = [line.strip() for line in (changed if diff else body).splitlines() if line.strip()]
+        if not diff and values and re.fullmatch(
+                r'(?i)(?:version|date|url|sha(?:256)?|hash|files)(?:[\s,|]+(?:version|date|url|sha(?:256)?|hash|files))*',
+                values[0]):
+            values = values[1:]
+        if not values or not all(re.match(
+                r'(?:v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?|https?://\S+|[0-9a-fA-F]{7,64})(?:\s|[,|]|$)',
+                line) for line in values):
+            return False
+    return not _embedded_pr_code(diff, body)
+
+
+def _test_data_only(patches, bodies):
+    """A complete set of static fixture changes cannot supply engineering work."""
+    if not patches or not all(_test_data_path(path) for path, _ in patches):
+        return False
+    if any(not _complete_pr_patch(diff) for _, diff in patches):
+        return False
+    substantive = [(path, diff) for path, diff in patches if not _is_format_only_diff(diff, path)]
+    return bool(substantive and all(_static_test_data(path, diff, bodies.get(path, ''))
+                                   for path, diff in substantive))
+
+
+def _download_index_reason(path, body):
+    """Large, regular fixture indexes containing versions/URLs/dates/hashes only.
+
+    Handwritten source, executable tests and arbitrary long fixture text have
+    no such evidence. Measure the actual UTF-8 input, not a declared file size.
+    """
+    if not _test_data_path(path) or _utf8_size(body) <= 500_000 or not _static_test_data(path, '', body):
+        return None
+    rows = [line.strip() for line in body.splitlines() if line.strip()]
+    if len(rows) < 33:
+        return None
+    delimiter = '\t' if '\t' in rows[0] else ',' if ',' in rows[0] else None
+    try:
+        cells = (list(csv.reader(rows, delimiter=delimiter, strict=True)) if delimiter
+                 else [line.split() for line in rows])
+    except csv.Error:
+        return None
+    cells = [[cell.strip() for cell in row] for row in cells]
+    # Only complete release-index fields establish that this is downloaded
+    # catalog data. A semver buried in prose or an executable JSON object is
+    # insufficient, and an arbitrary 10% tail must not disappear as an asset.
+    version = re.compile(r'v?\d+\.\d+(?:\.\d+){0,2}[a-z]?(?:[-+][A-Za-z0-9.+-]+)?', re.I)
+    date = re.compile(r'(?:19|20)\d{2}-\d{2}-\d{2}')
+    url = re.compile(r'https?://[^\s<>{}"\']+')
+    digest = re.compile(r'[0-9a-fA-F]{7,128}')
+    fields = {'version', 'date', 'url', 'sha', 'sha1', 'sha256', 'hash', 'files',
+              'npm', 'v8', 'uv', 'zlib', 'openssl', 'modules', 'lts', 'security'}
+    header = [cell.lower() for cell in cells[0]] if cells[0] and cells[0][0].lower() == 'version' else None
+    if header:
+        if (len(header) != len(set(header)) or not set(header) <= fields
+                or not {'date', 'url', 'sha', 'sha1', 'sha256', 'hash'}.intersection(header)):
+            return None
+        cells = cells[1:]
+    width = len(header or cells[0])
+    if width < 2 or any(len(row) != width or not version.fullmatch(row[0]) for row in cells):
+        return None
+
+    def indexed_value(name, value):
+        if name == 'version':
+            return bool(version.fullmatch(value))
+        if name == 'date':
+            return bool(date.fullmatch(value))
+        if name == 'url':
+            return bool(url.fullmatch(value))
+        if name in {'sha', 'sha1', 'sha256', 'hash'}:
+            return bool(digest.fullmatch(value))
+        if name == 'files':
+            return bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.+-]*(?:,[A-Za-z0-9][A-Za-z0-9_.+-]*)*', value))
+        if name == 'lts':
+            return value == '-' or bool(re.fullmatch(r'[A-Za-z][A-Za-z-]*', value))
+        if name == 'security':
+            return value.lower() in {'true', 'false', '-'}
+        if name == 'modules':
+            return value == '-' or value.isdecimal()
+        if name in {'npm', 'v8', 'uv', 'zlib', 'openssl'}:
+            return value == '-' or bool(version.fullmatch(value))
+        return bool(version.fullmatch(value) or date.fullmatch(value) or url.fullmatch(value)
+                    or digest.fullmatch(value) or value.isdecimal() or value == '-')
+
+    for row in cells:
+        if not all(indexed_value(header[index] if header else None, value)
+                   for index, value in enumerate(row)):
+            return None
+        if not any(date.fullmatch(value) or url.fullmatch(value) or digest.fullmatch(value) for value in row[1:]):
+            return None
+    return 'data_table:download_index'
+
+
 def _complete_pr_patch(diff):
     """Do not prove a mechanical edit from a partial or unsupported diff."""
     old = new = 0
@@ -1208,10 +1342,8 @@ def _complete_pr_patch(diff):
     return old == new == 0
 
 
-def pr_history_evidence(record):
-    """Re-read finished PR files and patches; a high history share alone is no verdict."""
-    if (record.get('meta', {}).get('assembly') or {}).get('method') != 'pull-request':
-        return None
+def _finished_pr_changes(record):
+    """Read patch and post-file evidence from the finished body, not saved flags."""
     text = record['text']
     bodies, patches, unparsed = {}, [], False
     for path, begin, end, language in reference.finished_source_spans(record):
@@ -1229,6 +1361,29 @@ def pr_history_evidence(record):
                    if p.get('role') == 'patch')
     if expected and len(patches) != expected:
         unparsed = True
+    return bodies, patches, unparsed
+
+
+def pr_test_data_evidence(record):
+    """Check static-fixture-only changes and retained large download indexes."""
+    if (record.get('meta', {}).get('assembly') or {}).get('method') != 'pull-request':
+        return None
+    bodies, patches, unparsed = _finished_pr_changes(record)
+    unparsed = unparsed or any(not _complete_pr_patch(diff) for _, diff in patches)
+    indexes = sorted(path for path, body in bodies.items() if _download_index_reason(path, body))
+    only_data = not unparsed and _test_data_only(patches, bodies)
+    return dict(test_data_paths=sorted({path for path, _ in patches if _test_data_path(path)}),
+                download_index_paths=indexes, unparsed_patch=unparsed,
+                reason='test_data_or_mock_only' if only_data else 'download_index_retained' if indexes else None,
+                rejected=bool(only_data or indexes))
+
+
+def pr_history_evidence(record):
+    """Re-read finished PR files and patches; a high history share alone is no verdict."""
+    if (record.get('meta', {}).get('assembly') or {}).get('method') != 'pull-request':
+        return None
+    text = record['text']
+    bodies, patches, unparsed = _finished_pr_changes(record)
     history = {p for p in bodies if _is_history_document(p)}
     # The no-engineering proof depends on complete non-history diffs. History
     # documents cannot supply that proof and may lose final blank context lines
@@ -1525,6 +1680,14 @@ def _pr(data, url, files, skipped, sizes, mentions, restore):
     if (not data.get('merged_at') or data.get('merged') is False
             or (data.get('created_at') and _time(data['created_at']) > _time(data['merged_at']))):
         raise ValueError('Expected merged PR with verified dates')
+    # Check native changes before filtering removes the only large index.
+    # Imported merge-parent paths are already verified non-changes.
+    native_pairs = [(p['path'], normalize(p.get('diff') or ''))
+                    for commit in data['commits'] for p in commit['patches']
+                    if not p.get('merge_parent_sync')]
+    if _test_data_only(native_pairs, {f['path']: f.get('text') or '' for f in data['files']}):
+        raise AssemblyRejected('Trivial PR change (test_data_or_mock_only)',
+                               reason_code='test_data_or_mock_only')
     omitted = list(data.get('omitted_parts') or [])
     if any(o.get('critical') or o['role'] in ('commits', 'files') for o in omitted):
         raise ValueError('Missing critical PR context')

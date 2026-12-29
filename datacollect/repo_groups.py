@@ -12,9 +12,13 @@ def require_complete(store, ids, *, batch_id=None, lock=False):
     sources = sorted({row['source_id'] for row in rows})
     if lock and sources:
         # Lock every source before any candidate/text row, in global source order.
-        store.query('SELECT source_id FROM data_source_registry WHERE source_id IN %s '
-                    'ORDER BY source_id FOR UPDATE', (sources,))
+        for start in range(0, len(sources), 1000):
+            store.query('SELECT source_id FROM data_source_registry FORCE INDEX (PRIMARY) '
+                        'WHERE source_id IN %s ORDER BY source_id FOR UPDATE', (sources[start:start+1000],))
         rows = store.items(sorted(ids))
+    members = defaultdict(set)
+    for row in rows:
+        members[row['source_id']].add(row['item_id'])
     cutoffs = set()
     for source_id in sources:
         state = store.repo_group_state(source_id, batch_id=batch_id, lock=lock)
@@ -23,17 +27,16 @@ def require_complete(store, ids, *, batch_id=None, lock=False):
         cutoffs.add(state.get('merged_before'))
         if len(cutoffs) > 1:
             raise ValueError('Delivery repository groups must share one merged cutoff')
-        selected = {row['item_id'] for row in rows if row['source_id'] == source_id}
-        if selected != set(state['item_ids']):
+        if members[source_id] != set(state['item_ids']):
             raise ValueError('Delivery must contain the entire repository group')
     return store.items(sorted(ids)) if lock else rows
 
 
 def _candidate_rows(store):
     """One cheap inventory hint; only chosen sources incur authoritative group reads."""
-    return store.query(
+    rows = store.query(
         "SELECT c.item_id,c.source_id,t.primary_language,"
-        "JSON_UNQUOTE(JSON_EXTRACT(s.repo_meta,'$.pr_inventory.merged_before')) AS merged_before FROM data_text t "
+        "CAST(JSON_UNQUOTE(JSON_EXTRACT(s.repo_meta,'$.pr_inventory.merged_before')) AS CHAR(64)) AS merged_before FROM data_text t "
         'JOIN data_candidate c ON c.item_id=t.winner_item_id '
         'JOIN data_source_registry s ON s.source_id=c.source_id '
         "WHERE t.content_status='selected' AND t.batch_id IS NULL "
@@ -44,8 +47,8 @@ def _candidate_rows(store):
         "AND JSON_EXTRACT(s.repo_meta,'$.pr_inventory.merged_before') IS NOT NULL "
         "AND (c.kind='repo' OR (c.kind='pr' AND "
         "JSON_UNQUOTE(JSON_EXTRACT(c.boundary_note,'$.inventory_merged_before'))="
-        "JSON_UNQUOTE(JSON_EXTRACT(s.repo_meta,'$.pr_inventory.merged_before')))) "
-        'ORDER BY c.source_id,c.item_id')
+        "JSON_UNQUOTE(JSON_EXTRACT(s.repo_meta,'$.pr_inventory.merged_before'))))")
+    return sorted(rows, key=lambda row: (row['source_id'], row['item_id']))
 
 
 # Bound both memory and the number of subset transitions per candidate.

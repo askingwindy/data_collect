@@ -394,8 +394,8 @@ class Round6ComplianceFixesTests(unittest.TestCase):
             '# limitations under the License.\n'
         )
         self.assertFalse(machine_checks._conflicting_terms(cosign_hdr, 'Apache-2.0'))
-        # Negative: GPL / unknown license still strictly flagged!
-        self.assertTrue(machine_checks._conflicting_terms('/* License: GPL-3.0-only (https://example.org/LICENSE) */\n', 'MIT'))
+        # Whitelisted GPL is compatible; unknown declarations stay flagged.
+        self.assertFalse(machine_checks._conflicting_terms('/* License: GPL-3.0-only (https://example.org/LICENSE) */\n', 'MIT'))
         self.assertTrue(machine_checks._conflicting_terms('/* License: LicenseRef-Custom */\n', 'MIT'))
 
         # Configuration volume does not negate a substantive source inventory.
@@ -569,7 +569,7 @@ class Round6ComplianceFixesTests(unittest.TestCase):
         self.assertIsNone(_cargo_conflict('[package]\nlicense = "MIT/Apache-2.0"\n', 'Apache-2.0 OR MIT'))
         self.assertIsNone(_cargo_conflict('[package]\nlicense = "Unlicense/MIT"\n', 'MIT'))
         self.assertEqual(_cargo_conflict('[package]\nlicense = "SSPL-1.0/BUSL-1.1"\n', 'MIT'), 'prohibited')
-        self.assertEqual(_cargo_conflict('[package]\nlicense = "GPL-3.0-only/LGPL-3.0-only"\n', 'MIT'), 'conflict')
+        self.assertIsNone(_cargo_conflict('[package]\nlicense = "GPL-3.0-only/LGPL-3.0-only"\n', 'MIT'))
 
         # 3. _grant_comment separates // from Rust #![...] attributes and handles blank-line MIT headers.
         rust_attr = '// Copyright 2018 Parity\n//\n// Permission is hereby granted, free of charge.\n#![allow(clippy::all)]\n'
@@ -593,7 +593,7 @@ class Round6ComplianceFixesTests(unittest.TestCase):
             extra_licenses=[dict(path='src/components/notice-bar.tsx', text=ui_code)],
         )
         self.assertTrue(res_ui['passed'], res_ui)
-        bad_ui = "// SPDX-License-Identifier: GPL-3.0-only\n" + ui_code
+        bad_ui = "// SPDX-License-Identifier: LicenseRef-Unknown\n" + ui_code
         res_bad_ui = evaluate(
             extra_files=[dict(path='src/components/notice-bar.tsx', text=bad_ui)],
             extra_licenses=[dict(path='src/components/notice-bar.tsx', text=bad_ui)],

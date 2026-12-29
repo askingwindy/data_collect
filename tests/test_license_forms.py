@@ -36,9 +36,9 @@ class LicenseForms(unittest.TestCase):
                 found = _license_findings('src/lib.rs', '// ' + prefix + 'MIT AND Apache-2.0', family)
                 self.assertEqual(found['selected'], ['MIT', 'Apache-2.0'])
                 self.assertEqual(found['conflict'], conflict)
-            # Copyleft (GPL-3.0-only) inside permissive root remains a conflict.
+            # Whitelisted copyleft is compatible with a separately verified permissive root.
             gpl = _license_findings('src/lib.rs', '// ' + prefix + 'MIT AND GPL-3.0-only', 'MIT')
-            self.assertTrue(gpl['conflict'])
+            self.assertFalse(gpl['conflict'])
 
     def test_mixed_or_uses_only_the_selected_legal_branch(self):
         for prefix in ('License: ', 'Licensed under ', 'SPDX-License-Identifier: '):
@@ -49,7 +49,7 @@ class LicenseForms(unittest.TestCase):
                 self.assertEqual(found['conflict'], conflict)
                 self.assertEqual(found['prohibited'], [])
             gpl_or = _license_findings('src/lib.rs', '// ' + prefix + '(MIT AND SSPL-1.0) OR GPL-3.0-only', 'MIT')
-            self.assertTrue(gpl_or['conflict'])
+            self.assertFalse(gpl_or['conflict'])
             self.assertEqual(gpl_or['selected'], ['GPL-3.0'])
             found = _license_findings('src/lib.rs', '// ' + prefix +
                                      '(MIT AND Apache-2.0) OR SSPL-1.0', 'MIT OR Apache-2.0')
@@ -76,27 +76,27 @@ class LicenseForms(unittest.TestCase):
             self.assertFalse(found['conflict'])
             self.assertEqual(found['selected'], [obligation, 'MIT'])
             mismatch = _license_findings('src/lib.rs', '// ' + prefix + obligation, 'GPL-2.0')
-            self.assertTrue(mismatch['conflict'])
+            self.assertFalse(mismatch['conflict'])
             self.assertEqual(mismatch['selected'], [obligation])
 
     def test_cargo_checks_all_obligations_of_the_selected_branch(self):
         for expr, family, expected in (
                 ('MIT AND Apache-2.0', 'MIT', None),
-                ('MIT AND GPL-3.0-only', 'MIT', 'conflict'),
+                ('MIT AND GPL-3.0-only', 'MIT', None),
                 ('MIT AND Apache-2.0', 'MIT OR Apache-2.0', None),
                 ('MIT AND Apache-2.0', 'MIT AND Apache-2.0', None),
                 ('(MIT AND SSPL-1.0) OR Apache-2.0', 'MIT', None),
-                ('(MIT AND SSPL-1.0) OR GPL-3.0-only', 'MIT', 'conflict'),
+                ('(MIT AND SSPL-1.0) OR GPL-3.0-only', 'MIT', None),
                 ('(MIT AND SSPL-1.0) OR Apache-2.0', 'Apache-2.0', None),
                 ('MIT OR SSPL-1.0', 'MIT', None), ('MIT AND SSPL-1.0', 'MIT', 'prohibited'),
                 ('LicenseRef-Custom', 'MIT', 'conflict'), ('CustomTerms-1.0', 'MIT', 'conflict')):
             self.assertEqual(_cargo_conflict('[package]\nlicense="' + expr + '"\n', family),
                              expected, (expr, family))
 
-    def test_cargo_reports_all_selected_obligations_even_for_root_mismatch(self):
+    def test_cargo_reports_all_selected_whitelisted_obligations(self):
         selected = []
         self.assertEqual(_cargo_conflict('[package]\nlicense="MIT AND GPL-3.0-only"\n',
-                                        'MIT', selected), 'conflict')
+                                        'MIT', selected), None)
         self.assertEqual(selected, ['MIT', 'GPL-3.0'])
 
     def test_apache_official_urls_require_complete_unchanged_terms(self):

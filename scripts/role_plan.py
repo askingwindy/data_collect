@@ -17,6 +17,8 @@ from datacollect import github_auth, repo_policy
 from datacollect.github_native import MAX_PR_BATCH, SLIM_MAX_PR_BATCH
 from datacollect.objects import production_storage
 from datacollect.store import Store, TABLES
+from datacollect.scheduling import DEFAULT_PREFETCH_THRESHOLD, MAX_PREFETCH_THRESHOLD
+from datacollect.resources import repo_body_byte_limit
 from scripts import check_prod
 
 
@@ -31,6 +33,9 @@ PUBLIC_ENV_KEYS = (
     'DATACOLLECT_SCANCODE_BIN', 'DATACOLLECT_MERGED_BEFORE',
     'DATACOLLECT_MERGE_WORKERS', 'DATACOLLECT_PAIRS_PROCESSES', 'DATACOLLECT_FINALIZE_SHARDS',
     'DATACOLLECT_PR_SLIM', 'DATACOLLECT_GIT_BATCH', 'DATACOLLECT_PR_BATCH',
+    'DATACOLLECT_REPO_PROCESSES', 'DATACOLLECT_PR_PROCESSES', 'DATACOLLECT_SCANCODE_WORKERS',
+    'DATACOLLECT_PR_BIDIRECTIONAL', 'DATACOLLECT_PR_PREFETCH_THRESHOLD',
+    'DATACOLLECT_REPO_BODY_MAX_BYTES', 'DATACOLLECT_LOCAL_GIT_PRESCREEN',
     'DATACOLLECT_PR_OVERLAP', 'DATACOLLECT_GRAPHQL_INTERVAL',
     'DATACOLLECT_GRAPHQL_MAX_INFLIGHT', 'DATACOLLECT_GRAPHQL_CPU_BUDGET_S',
     'DATACOLLECT_REPO_TRANSPORT', 'TOKENIZERS_PARALLELISM',
@@ -145,7 +150,19 @@ def build_plan(role):
             raise PlanError('At least one Repo or PR process is required')
         scanners = _integer('DATACOLLECT_SCANCODE_WORKERS', 1)
         shard = str(_integer('DATACOLLECT_SHARD_ID', 1, 1, 65535))
-        env.update(DATACOLLECT_SHARD_ID=shard, DATACOLLECT_PRE_SCREEN='1',
+        try:
+            body_limit = repo_body_byte_limit()
+        except ValueError as exc:
+            raise PlanError(str(exc)) from None
+        prefetch = _integer('DATACOLLECT_PR_PREFETCH_THRESHOLD', DEFAULT_PREFETCH_THRESHOLD,
+                            0, MAX_PREFETCH_THRESHOLD)
+        env.update(DATACOLLECT_REPO_PROCESSES=str(repos), DATACOLLECT_PR_PROCESSES=str(prs),
+                   DATACOLLECT_SCANCODE_WORKERS=str(scanners),
+                   DATACOLLECT_REPO_BODY_MAX_BYTES=str(body_limit),
+                   DATACOLLECT_PR_BIDIRECTIONAL=_flag('DATACOLLECT_PR_BIDIRECTIONAL', '1'),
+                   DATACOLLECT_PR_PREFETCH_THRESHOLD=str(prefetch),
+                   DATACOLLECT_LOCAL_GIT_PRESCREEN=_flag('DATACOLLECT_LOCAL_GIT_PRESCREEN', '0'),
+                   DATACOLLECT_SHARD_ID=shard, DATACOLLECT_PRE_SCREEN='1',
                    DATACOLLECT_SCANCODE_SOCKET=os.getenv('DATACOLLECT_SCANCODE_SOCKET') or str(Path(work) / 'scancode.sock'),
                    DATACOLLECT_SCANCODE_CACHE=os.getenv('DATACOLLECT_SCANCODE_CACHE') or str(Path(work) / 'scancode-cache'),
                    DATACOLLECT_PR_SLIM=_flag('DATACOLLECT_PR_SLIM', '1'),
@@ -238,5 +255,7 @@ def preflight(role, plan):
             raise PlanError('Production schema must contain exactly five InnoDB tables without foreign keys or views')
         if report.get('github_repo_id_collation') != 'utf8mb4_bin':
             raise PlanError('Production github_repo_id must use utf8mb4_bin collation')
+        if not report.get('source_item_index_ready'):
+            raise PlanError('Production data_candidate requires the by_source_item index')
         if not report.get('scheduling_ready'):
             raise PlanError('Production scheduling columns and visible indexes must match the current schema')

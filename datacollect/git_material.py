@@ -25,6 +25,14 @@ LICENSE = re.compile(r'(?:licen[cs]es?|copying|copyright|notice)(?:[-._].*)?$', 
 LOCAL_GIT_SHORT_BYTE_LIMIT = 56_000
 
 
+def license_catalog(path):
+    return path.lower().startswith(('licenses/', 'licences/'))
+
+
+def license_file(path):
+    return license_catalog(path) or bool(LICENSE.fullmatch(path.rsplit('/', 1)[-1]))
+
+
 class MissingRootLicense(ValueError):
     """Root grant evidence is unresolved; confirmed complete-tree absence is typed separately."""
 
@@ -463,7 +471,7 @@ class GitObjects:
                 paths.add(name.decode())
                 # Path-filtered assets have no textual context to inspect. Keep
                 # their Git IDs and explicit unknown byte sizes, without bodies.
-                if grouped() and path_reason(name.decode(), pr=True) and not LICENSE.fullmatch(name.decode().rsplit('/', 1)[-1]):
+                if grouped() and path_reason(name.decode(), pr=True) and not license_file(name.decode()):
                     continue
                 ids.update(oid for file_mode, oid in ((old_mode, old), (mode, new))
                            if file_mode != '160000' and oid != '0' * 40)
@@ -481,7 +489,7 @@ class GitObjects:
             meta, name = entry.split(b'\t', 1)
             mode, kind, oid = meta.decode().split()
             path = name.decode()
-            is_license = LICENSE.fullmatch(path.rsplit('/', 1)[-1])
+            is_license = license_file(path)
             if kind == 'blob' and ((path in paths and (not grouped() or not path_reason(path, pr=True))) or is_license or PurePosixPath(path).name == 'Cargo.toml'):
                 ids.add(oid)
                 if is_license and mode == '120000':
@@ -742,7 +750,7 @@ class GitObjects:
                 old_mode, mode, old, new, status = meta.decode().lstrip(':').split()
                 path = name.decode()
                 why = path_reason(path, pr=True)
-                if not why or LICENSE.fullmatch(path.rsplit('/', 1)[-1]):
+                if not why or license_file(path):
                     retained.append(path)
                 else:
                     omitted.append(dict(path=path, status={'A': 'added', 'D': 'removed'}.get(status, 'modified'),
@@ -778,7 +786,7 @@ class GitObjects:
             change = dict(path=path, status={'A': 'added', 'D': 'removed'}.get(status, 'modified'),
                           before=old, after=new)
             why = path_reason(path, pr=True)
-            if not why and not LICENSE.fullmatch(path.rsplit('/', 1)[-1]) and (gate := reference.checks()):
+            if not why and not license_file(path) and (gate := reference.checks()):
                 why = reference.file_issue(gate, path)
             if '160000' in (old_mode, mode):
                 why = 'submodule'
@@ -845,7 +853,12 @@ class GitObjects:
             for entry in folders.pop(pending.pop(), ()):
                 if entry.startswith(b'040000 tree '):
                     path = entry.partition(b'\t')[2].decode()
-                    if path in ancestors:
+                    if '/' not in path and license_catalog(path + '/'):
+                        # The pinned root listing supplies the actual spelling.
+                        # Read that subtree once even when the PR never touched it.
+                        raw = self.git('ls-tree', '-r', '-z', head, '--', path + '/')
+                        yield from (record for record in raw.split(b'\0') if record)
+                    elif path in ancestors:
                         pending.append(path)
                 else:
                     yield entry
@@ -1227,8 +1240,7 @@ class GitObjects:
             if targets is not None and path.rsplit('/', 1)[-1] == 'Cargo.toml':
                 manifest_entries.append(entry)
             selected = targets is None or path in targets
-            is_license = (kind == 'blob' and LICENSE.fullmatch(path.rsplit('/', 1)[-1])
-                          and (ancestors is None or str(PurePosixPath(path).parent) in ancestors))
+            is_license = kind == 'blob' and license_file(path)
             if not selected and not is_license:
                 continue
             record = dict(path=path, blob=oid, mode=mode)

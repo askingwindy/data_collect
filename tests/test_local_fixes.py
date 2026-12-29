@@ -103,7 +103,7 @@ class LocalFixes(unittest.TestCase):
         self.assertFalse(_dual_license(data, dict(grants, **{'LICENSE-MIT': 'MIT'})))
         self.assertFalse(_conflicting_terms('# SPDX-License-Identifier: MIT OR Apache-2.0\n', 'Apache-2.0 OR MIT'))
         self.assertFalse(_conflicting_terms('# SPDX-License-Identifier: GPL-3.0 OR MIT\n', 'Apache-2.0 OR MIT'))
-        self.assertTrue(_conflicting_terms('# SPDX-License-Identifier: GPL-3.0 AND MIT\n', 'Apache-2.0 OR MIT'))
+        self.assertFalse(_conflicting_terms('# SPDX-License-Identifier: GPL-3.0 AND MIT\n', 'Apache-2.0 OR MIT'))
         cargo = '[package]\nname="sample"\nlicense="MIT OR Apache-2.0"\n'
         options = dict(rights=MIT, witness='LICENSE-MIT',
                        extra_licenses=[dict(path='LICENSE-APACHE', text=apache)])
@@ -112,7 +112,7 @@ class LocalFixes(unittest.TestCase):
         self.assertEqual(result['license_family'], 'Apache-2.0 OR MIT')
         # Complete whitelisted MIT + Apache-2.0 additional license files auto-approve even without Cargo.toml.
         self.assertTrue(evaluate(**options)['passed'])
-        self.assertIn('license_conflict', evaluate(**options, text=CODE+'# SPDX-License-Identifier: GPL-3.0\n',
+        self.assertIn('license_conflict', evaluate(**options, text=CODE+'# SPDX-License-Identifier: LicenseRef-Unknown\n',
                       extra_files=[dict(path='Cargo.toml', text=cargo, size=len(cargo))])['reasons'])
         self.assertFalse(evaluate(rights=b'Unknown root terms',
                          extra_licenses=[dict(path=k, text=v) for k, v in grants.items()],

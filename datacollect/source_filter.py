@@ -321,7 +321,15 @@ _ADDRESS = re.compile(r'(?i)\b(?:thanks(?: to)?|ask|contact|ping|cc|consult|user
 _PERSON_ROLE = re.compile(r'(?i)\s*(?:(?:approved|reviewed|commented|reported|replied)\b|'
                           r'in the (?:review thread|discussion)\b|\((?:lead |core )?'
                           r'(?:reviewer|maintainer|contributor|author|维护者|作者)\))')
-_ANNOTATIONS = set('param params return returns throws throw see deprecated override example type author link '
+_TOOL_PRAGMAS = frozenset(
+    'prettier format nofmt jest-environment vitest-environment ts-expect-error ts-ignore ts-nocheck '
+    'jsx jsxfrag jsxruntime'.split())
+_TOOL_PRAGMA_NAMES = '|'.join(re.escape(tag) for tag in sorted(_TOOL_PRAGMAS))
+_TOOL_PRAGMA_LINE = re.compile(r'[ \t]*@(' + _TOOL_PRAGMA_NAMES + r')[ \t]*', re.I)
+_PRAGMA_DESCRIPTION = re.compile(
+    r'@(?:' + _TOOL_PRAGMA_NAMES + r')(?:[ \t]+(?:and|or)[ \t]+@(?:' + _TOOL_PRAGMA_NAMES +
+    r'))*[ \t]+(?:pragmas?|directives?)\b', re.I)
+_ANNOTATIONS = _TOOL_PRAGMAS | set('param params return returns throws throw see deprecated override example type author link '
                    'todo license flow interface implements test property classmethod staticmethod dataclass '
                    'abstractmethod nullable notnull suppresswarnings since inheritdoc media import keyframes '
                    'font-face supports charset private public protected internal readonly abstract async api '
@@ -502,6 +510,11 @@ _CSS_RULE = re.compile(
     r'(?:[ \t]+(?:[^@\n;/*{}"\']|"(?:\\.|[^"\\@\n])*"|\'(?:\\.|[^\'\\@\n])*\'|/(?![/*]))*)?'
     r'[ \t]*[;{][ \t]*'
 )
+_CSS_AT_LITERAL = r'`@(?:' + _CSS_AT_NAMES + r')`'
+_CSS_AT_LIST = _CSS_AT_LITERAL + r'(?:[ \t]+(?:and|or)[ \t]+' + _CSS_AT_LITERAL + r')*'
+_CSS_AT_DESCRIPTION = re.compile(
+    _CSS_AT_LIST + r'[ \t]+(?:directives?|at-rules?)\b|'
+    r'\b(?:CSS|SCSS|Sass)\b[^.\n]{0,160}\b(?:using|via)[ \t]+' + _CSS_AT_LIST, re.I)
 _IR_SYMBOL_LINE = re.compile(
     r'[ \t]*(?:'
     r'(?:%[A-Za-z0-9_.$]+(?::\d+)?[ \t]*=[ \t]*)?[A-Za-z_]\w*\.(?:func|call)\b'
@@ -854,11 +867,21 @@ def social_url_safe(url):
     return True
 
 
-def _technical_comment_tag(line, handle, participants):
+def _technical_comment_tag(line, handle, participants, *, comment=False, language=None):
     """JSDoc/LuaDoc tag positions, never arbitrary prose containing a tag name."""
     if handle[1].lower() in participants or _ADDRESS.search(line[:handle.start()]):
         return False
     before, after = line[:handle.start()], line[handle.end():]
+    if handle[1].lower() in _TOOL_PRAGMAS:
+        mdx = language == 'Markdown' and re.fullmatch(r'[ \t]*\{/\*[ \t]*', before)
+        prefix = r'[ \t]*(?:///?|/\*\*?|\*|<!--' + (r'|#' if comment else '') + r')[ \t]*'
+        if not mdx and not re.fullmatch(prefix, before):
+            return False
+        # Permit a tool argument, never prose or another account in its place.
+        argument = (r'(?:[ \t]+[\w.$/-]+)?' if handle[1].lower().startswith(('jsx', 'jest-', 'vitest-'))
+                    else '')
+        ending = r'\*/\}' if mdx else r'(?:\*/|-->)?'
+        return bool(re.fullmatch(argument + r'[ \t]*' + ending + r'[ \t]*', after))
     if not re.fullmatch(r'[ \t]*(?:///?|/\*\*?|\*|---?)[ \t]*', before):
         return False
     name = handle[1]
@@ -1345,8 +1368,9 @@ class Mentions:
             lines.append(line)
         return '\n'.join(lines)
 
-    def _prose(self, line, participants=None, language=None):
+    def _prose(self, line, participants=None, language=None, *, comment=False):
         line = self.social_links(line)
+        known_participants = self.participants | set(participants or ())
         if ('@' not in line and 'github.com/' not in line.lower() and participants is None
                 and not _NAME_HINT.search(line)):
             return line
@@ -1405,10 +1429,14 @@ class Mentions:
             # Keep only the compiler directive itself, scanning its explanation.
             if m[1].startswith('ts-') and (directive := _TS_DIRECTIVE.match(m.string)) and directive.end() == m.end():
                 return m[0]
-            if _technical_comment_tag(m.string, m, self.participants):
+            if _technical_comment_tag(m.string, m, known_participants, comment=comment, language=language):
                 return m[0]
             name = m[1].lower()
             before, after = m.string[:m.start()], m.string[m.end():]
+            if name in _TOOL_PRAGMAS and name not in known_participants and not _ADDRESS.search(before):
+                if any(part.start() <= m.start() and m.end() <= part.end()
+                       for part in _PRAGMA_DESCRIPTION.finditer(m.string)):
+                    return m[0]
             if (m[1] in self.xml_tokens and name not in self.participants and after.startswith('@')):
                 return m[0]
             if (name in self.package_scopes and name not in self.participants
@@ -1443,7 +1471,7 @@ class Mentions:
                 # A JSDoc tag and its type are syntax, not an addressed account.
                 return m[0]
             if not addressed and not issue_credit and name not in (participants or ()) and (
-                    name in _ANNOTATIONS or re.match(r'(?:\.\w+)?\(', after)):
+                    (name in _ANNOTATIONS and name not in _TOOL_PRAGMAS) or re.match(r'(?:\.\w+)?\(', after)):
                 return m[0]
             # An earlier issue credit does not resolve a later ambiguous owner reference.
             if ((name == self.owner and name not in self.participants
@@ -1515,6 +1543,15 @@ class Mentions:
                 elif self._documented_technical_handle(handle[1], line[:part.start()], line[part.end():], line):
                     pass
                 elif ts_description(handle[1], line[:part.start()], line[part.end():]):
+                    pass
+                elif (handle[1].lower() not in self.participants
+                      and any(description.start() <= part.start() and part.end() <= description.end()
+                              for description in _CSS_AT_DESCRIPTION.finditer(line))):
+                    pass
+                elif (handle[1].lower() not in self.participants
+                      and re.fullmatch(_CSS_AT_NAMES, handle[1])
+                      and re.search(r'(?i)\bat-rules?\s*\(\s*(?:like|such as|including)\s+$',
+                                    line[:part.start()])):
                     pass
                 elif (handle[1].lower() not in self.participants
                       and handle[1].lower() != self.owner
@@ -1646,6 +1683,12 @@ class Mentions:
         literal = next((m for m in _LITERAL.finditer(line)
                         if not any(span.start() <= m.start() < span.end()
                                    for span in _LITERAL_SPAN.finditer(line))), None)
+        if (literal and comment_gutter and literal[1]
+                and _COMMENT_GUTTER.sub('', line[:literal.start()], count=1).strip()):
+            # A tag named in a JSDoc sentence is prose, rather than the start
+            # of a multiline executable example. Standalone example tags keep
+            # their block and unknown-handle checks.
+            literal = None
         if literal:
             tag, org, tex = literal.groups()
             end = (f'</{tag}>' if tag else f'#+end_{org}' if org else '\\end{' + tex + '}').lower()
@@ -1653,6 +1696,8 @@ class Mentions:
                 return self._prose(line[:literal.start()]) + line[literal.start():], end
         if language == 'Markdown' and '@' in line:
             token = line.strip()
+            if re.fullmatch(r'@ANON_USER_[1-9]\d*\{\}', token):
+                return line, ''
             if _DOC_OPEN.fullmatch(token):
                 directives.append(token)
             elif _DOC_SINGLE.fullmatch(token):
@@ -1663,9 +1708,9 @@ class Mentions:
                 # Preserve unrecognized syntax for review, including isolated diff fragments.
                 self.review_required = True
             else:
-                return self._prose(line, participants, language), ''
+                return self._prose(line, participants, language, comment=comment_gutter), ''
             return line, ''
-        return self._prose(line, participants, language), ''
+        return self._prose(line, participants, language, comment=comment_gutter), ''
 
     def document(self, text, *, language=None, participants=None, _comment_gutter=False):
         text = self._contact_attribution(text)
@@ -1701,8 +1746,56 @@ class Mentions:
                         for title, rule in re.findall(r'(?m)^(\S[^\n]*)\n(~{5,})$', text))):
             language = 'reStructuredText'
         lines, block, directives, block_start = text.split('\n'), '', [], None
+        # Sphinx .txt examples can be indented by just two spaces. A
+        # decorator must lead directly to a definition at the same indent.
+        syntax_lines = set()
+        if language == 'Markdown':
+            syntax_participants = self.participants | set(participants or ())
+            # Prove closure in one pass. Only independent pragma lines are
+            # syntax; all other comment text still receives identity checks.
+            comment_start, pragma_lines = None, []
+            for i, line in enumerate(lines):
+                if re.fullmatch(r'[ \t]*<!--[ \t]*', line):
+                    comment_start, pragma_lines = (i, []) if comment_start is None else (None, [])
+                elif comment_start is not None:
+                    if '<!--' in line:
+                        comment_start, pragma_lines = None, []
+                    elif '-->' in line:
+                        syntax_lines.update(pragma_lines)
+                        comment_start, pragma_lines = None, []
+                    else:
+                        pragma = _TOOL_PRAGMA_LINE.fullmatch(line)
+                        if pragma and pragma[1].lower() not in syntax_participants:
+                            pragma_lines.append(i)
+            for i in range(len(lines) - 2):
+                binding = re.fullmatch(r'([ \t]*[-*][ \t]+)`v-([A-Za-z_]\w*)`[ \t]*', lines[i])
+                if (binding and binding[2].lower() not in syntax_participants
+                        and re.search(r'(?i)\bVue(?:-specific)?\b[^\n]*(?:syntax|attributes?|bindings?)',
+                                      '\n'.join(lines[max(0, i-8):i]))
+                        and lines[i+1].rstrip() == binding[1] + '`:' + binding[2] + '`'
+                        and lines[i+2].rstrip() == binding[1] + '`@' + binding[2] + '`'):
+                    # The same attribute in directive, binding and event forms
+                    # proves Vue syntax without treating a lone name as code.
+                    syntax_lines.add(i + 2)
+        if language == 'Text' and '@' in text and re.search(
+                r'(?m)^\.\. [\w-]+::|:(?:ref|mod|func|class|meth|doc):`[^`\n]+`', text):
+            indent = None
+            for i in range(len(lines) - 1, -1, -1):
+                line = lines[i]
+                if (line.startswith('~~~~~') and i and len(lines[i-1]) == len(line)
+                        and not line.strip('~') and any(ch.isalpha() for ch in lines[i-1])):
+                    syntax_lines.add(i)
+                if (indent and line.startswith(indent + '@')
+                        and re.fullmatch(r'@[A-Za-z_]\w*(?:\.\w+)*[ \t]*', line[len(indent):])
+                        and line.strip()[1:].lower() not in self.participants):
+                    syntax_lines.add(i)
+                    continue
+                definition = re.match(r'^([ \t]+)(?:(?:async +)?def +\w+\s*\(|class +\w+\s*[:(])', line)
+                indent = definition[1] if definition else None
         roster = False
         for i, line in enumerate(lines):
+            if not block and i in syntax_lines:
+                continue
             if not block and re.match(r'^#{1,6}[ \t]+', line):
                 roster = bool(re.search(r'(?i)\b(?:authors?|contributors?|acknowledg(?:e)?ments?|credits?|sponsors?)\b|致谢|贡献者|作者', line))
             if roster and not block and not re.match(r'^#{1,6}[ \t]+', line):
@@ -1724,7 +1817,8 @@ class Mentions:
         # and the rest of the unclosed example retain review.
         unclosed_probe = (re.sub(r'`@layer[ \t]+[A-Za-z_][\w.-]*`', '', unclosed)
                           if 'layer' not in self.participants else unclosed)
-        if directives or (block and _HANDLE.search(unclosed_probe)):
+        if directives or (block and any(not _ANON_LOGIN.fullmatch(m[1])
+                                        for m in _HANDLE.finditer(unclosed_probe))):
             self.review_required = True
         return '\n'.join(lines)
 

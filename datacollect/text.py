@@ -121,9 +121,11 @@ CONTACT = re.compile(
     r'_dot_(?P<tld>[a-z]{2,})(?![\w-])', re.I | re.ASCII
 )
 SPACED_CONTACT = re.compile(
-    r'(?P<label>(?:(?P<bracket><)|\be-?mail:)[ \t]*)(?P<user>[a-z0-9._%+-]+)[ \t]+at[ \t]+'
+    r'(?P<label>(?:(?P<bracket><)|(?P<paren>\()|\be-?mail:)[ \t]*)'
+    r'(?P<user>[a-z0-9._%+-]+(?:[ \t]+dot[ \t]+[a-z0-9._%+-]+)*)[ \t]+at[ \t]+'
     r'(?P<domain>[a-z0-9.-]+(?:[ \t]+dot[ \t]+[a-z0-9-]+)*)'
-    r'[ \t]+dot[ \t]+(?P<tld>[a-z]{2,})(?(bracket)(?=[ \t]*>)|(?![\w-]))', re.I | re.ASCII
+    r'[ \t]+dot[ \t]+(?P<tld>[a-z]{2,})(?![\w-])(?(bracket)(?=[ \t]*>))(?(paren)(?=[ \t]*\)))',
+    re.I | re.ASCII
 )
 # A literal dot is common in addresses quoted from mailing-list archives.
 # Require enclosing brackets or an attributed archive quote, since phrases
@@ -663,7 +665,8 @@ def _pii_spans(value):
             elif 'user' in match.groupdict():
                 a, b = match.start('user'), match.end('tld')
                 domain = re.sub(r'_dot_|[ \t]+dot[ \t]+', '.', match['domain'], flags=re.I)
-                identity = f"{match['user']}@{domain}.{match['tld']}"
+                user = re.sub(r'[ \t]+dot[ \t]+', '.', match['user'], flags=re.I)
+                identity = f"{user}@{domain}.{match['tld']}"
             else:
                 a, b = match.span()
                 while b < len(decoded) and decoded[b] == '@':

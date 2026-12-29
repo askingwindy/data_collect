@@ -50,7 +50,7 @@ def claim(store, worker, lease_seconds=600):
     def _claim():
         with transaction(store):
             rows = store.query(
-                "SELECT * FROM data_pair_review_task WHERE status='queued_cpu' AND next_run_at<=NOW(6) "
+                "SELECT task_id FROM data_pair_review_task WHERE status='queued_cpu' AND next_run_at<=NOW(6) "
                 "AND NOT EXISTS (SELECT 1 FROM data_text t WHERE t.text_id IN (text_id_a,text_id_b) "
                 "AND t.dedup_state='pending') "
                 "ORDER BY next_run_at,task_id LIMIT 1 FOR UPDATE SKIP LOCKED")
@@ -205,11 +205,18 @@ def _settle(store, seeds):
         batch = sorted(frontier)
         visited.update(batch)
         frontier.clear()
-        tasks = store.query(
-            "SELECT * FROM data_pair_review_task WHERE (text_id_a IN %s OR text_id_b IN %s) "
+        # Sort only IDs. The row locks keep the evidence stable for the primary-key read.
+        locked = store.query(
+            "SELECT task_id FROM data_pair_review_task WHERE (text_id_a IN %s OR text_id_b IN %s) "
             "AND status IN ('verified','queued_cpu','running_cpu') ORDER BY task_id FOR UPDATE",
             (batch, batch))
-        for task in tasks:
+        if not locked:
+            continue
+        tasks = store.query(
+            'SELECT task_id,text_id_a,text_id_b,status,decision,sha_a,sha_b,hit_summary,evidence_key,evidence_sha256 '
+            'FROM data_pair_review_task FORCE INDEX (PRIMARY) WHERE task_id IN %s',
+            ([row['task_id'] for row in locked],))
+        for task in sorted(tasks, key=lambda row: row['task_id']):
             if task['status'] != 'verified':
                 return {}
             pair = task['text_id_a'], task['text_id_b']

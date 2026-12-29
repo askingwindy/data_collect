@@ -197,7 +197,7 @@ footer{padding-block:15px 34px;border-top:1px solid var(--rule)}
 
 <main class="wrap">
 <header id="summary">
-  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-27">2026 年 12 月 27 日 · 第二轮完整性与隐私复核</time></div>
+  <div class="title"><h1>原生代码长文采集与交付方案</h1><time datetime="2026-12-29">2026 年 12 月 29 日 · 代码优化与同件隔离复验</time></div>
   <p><b>剩余 15 天，按仓绑定的持续产能尚未验证。</b> 第二轮 235 个整仓从 13 个机审通过增至 24 个。原包 450 条独立回读通过，7 个整仓另有原版碎片判据冲突。<a href="#issues">查看同件差异</a>。早前按仓试采交付格式回读通过 2 个整仓、4 个 PR，共 593,933 Token。按 5 条和 100 条分页复采一致，不重复计量。旧同批 56 条成品保持一致，独立新仓仅 10/600 入包，至客户格式复验 65.08 条/小时。仍缺指定 420 件逐条对照、真实 OSS 跨机读写、断机恢复和 24 小时净增证据。</p>
   <p>优先处理高 Star、合并 PR 多的成熟工程。先核整仓，再尽可能多收录本轮挖掘截止时点及以前合并的合格 PR。到末页或低产时收口。仓库只计一次，同仓合格 PR 逐条计数并随仓同批交付。仅交标准成品，内部保留复验材料。新加坡常规采集机先比较 2 台 4 核 8 GiB 与 1 台 8 核 16 GiB，中央机兼做验包。参见<a href="产能与资源试算.html">按仓试算</a>。</p>
   <div class="milestones" aria-label="供给、采集与出包">
@@ -1041,6 +1041,9 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
 <section id="issues">
   <h2><span>05</span>当前进度与实测验证</h2>
+  <h3>代码优化与同件隔离复验 <em>2026-12-29</em></h3>
+  <p>PR 单文件取件上限 1,500,000 字节，提交尝试最多 1,000 次。只改静态测试数据的 PR 退回。测试目录的大型下载版本表按结构识别并同步省略文件与补丁，其余正文独立达 32,000 Token 才可继续。不同白名单许可须逐项核证，禁训、受限及未确认材料继续排除。文档只按明确技术语法消除误报。</p>
+  <p>本机隔离库使用 256 KiB 排序缓冲区。全量回归 1,842 项通过，0 失败、0 跳过。第七轮 30 个通过仓均保留，23 个待核仓没有转通过。第六轮同件复验保留全部 299 条，原件重建 299/299，双格式独立复算通过。采购参考脚本仍有 5 件提示，待首包核对。两仓离线分页对照中，两个 PR 进程同时持有首轮方向锁，独立 Hub 完成终审，6 个原号全部重建并复算。分页使用留存编号的模拟响应。<a href="项目进度.md#代码优化与同件隔离复验">核对完整回归、同件分母及待核项 ↗</a></p>
   <h3>第二轮整仓同件复核 <em>2026-12-27</em></h3>
   <p>235 个原号机审通过 <b>13 → 24</b>。恢复许可工具新增 7 个，技术主机、同仓根许可链接及整仓图片各新增 1 个，另 1 个需要同时恢复扫描和调整图片规则。新增中 3 个未发现参考预约冲突，2 个原版逐件通过，Hyperapp 未完成。隔离全量 1,531 项通过。未补采配对 PR，成品净增 0。</p>
   <p>整仓保留图片引用，按最终正文字符数检查密度。原参考包仍有 20 处限制。第二轮原包 450 条独立回读通过，其中 10 个整仓有 7 个触发原版文件碎片提示，另有 1 条 PR 命中唯一行比例。项目按诊断记录，保留原版报告及差异，未取得采购验收结论。<a href="项目进度.md#第二轮整仓同件复核">查看逐仓证据与回归结果 ↗</a></p>
@@ -1205,6 +1208,7 @@ output_delivery_batch (batch_id)  1 ┬─ 0..* output_delivery_part    PK(batch
 
 <section id="five-table-1224">
   <h2><span>06</span>五表改造与需求对齐</h2>
+  <p>新库 <code>data_candidate</code> 增加 <code>by_source_item(source_id, item_id)</code>。封仓按来源、候选、正文依次加锁。既有库只核对索引，变更须另行授权。分组采集默认预取水位 300，已知超过 100 个合并 PR 时首轮可双向领取，小仓和未知仓先取降序首页。<a href="运行手册.md#云端角色启停与并发设置">核对角色参数与索引预检 ↗</a></p>
   <p>12 月 24 日完成五表改造。12 月 26 日复验 652 项通过。12 月 27 日本机五表原地升级并核对断点，<a href="#single-host">六仓单机对照</a> 在隔离库完成。旧 420 件改造后对照、跨机恢复、有效供给与稳定出包仍须核验。</p>
   <p><strong>现行存储改为 5 张 InnoDB 表、零外键</strong>：<code>data_source_registry</code>、<code>data_candidate</code>、<code>data_text</code>、<code>data_pair_review_task</code>、<code>output_delivery_batch</code>。签名合并入 <code>data_text.sig_blob</code>，入选与出包用 <code>winner_item_id/content_status/batch_id/part_no/line_no</code>；审核不再建逐条账，前置机审通过证据存 OSS <code>proof/</code>，流量/事件写结构化 JSONL。</p>
   <p>会话 A 完成静态分片、<code>claim_batch</code> 按 <code>by_shard_queue</code> 领仓、<code>finalize_text</code> 零 ScanCode 终选、出包/回读与 CLI 分片参数；会话 B 完成默认路径清洗与实测 <code>cleaning_status</code>、讨论区 HTML 实体与 Outlook/引用邮件头清理、<code>github_repo_id/root_commit_sha</code> 与改名复用、软 Fork 跨仓提名钩子、质检报告 §8 观察栏位以及 <code>examples/official_docs_projects.csv</code>。</p>

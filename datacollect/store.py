@@ -435,10 +435,22 @@ class Store:
                       self._schedule_repair_sql() + ' LIMIT 1'):
             self._backfill_source_schedule()
 
+    def _source_item_index_ready(self):
+        rows = self.query(
+            'SELECT COLUMN_NAME,COLLATION,SUB_PART,IS_VISIBLE FROM information_schema.STATISTICS '
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s "
+            "AND INDEX_NAME='by_source_item' ORDER BY SEQ_IN_INDEX", ('data_candidate',))
+        return (len(rows) == 2 and [row['COLUMN_NAME'] for row in rows] == ['source_id', 'item_id']
+                and all(row['COLLATION'] == 'A' and row['SUB_PART'] is None
+                        and row['IS_VISIBLE'] == 'YES' for row in rows))
+
     def init(self):
         present = self.named_tables(initializing=True)
         if present and present != TABLES:
             raise ValueError('Incomplete DataCollect tables; initialize a fresh database or recover missing tables')
+        if present and not self._source_item_index_ready():
+            raise ValueError('data_candidate.by_source_item must be a visible full-column '
+                             '(source_id,item_id) ascending index; apply the explicit schema change before init')
         for statement in Path(__file__).with_name('schema.sql').read_text().split(';'):
             if statement.strip():
                 self.execute(statement)
@@ -468,7 +480,8 @@ class Store:
                     views=[r['TABLE_NAME'] for r in rows if r['TABLE_TYPE'] != 'BASE TABLE'],
                     foreign_keys=int(fks[0]['n']),
                     github_repo_id_collation=identity[0]['COLLATION_NAME'] if identity else None,
-                    scheduling_ready=not self._queue_ddl())
+                    scheduling_ready=not self._queue_ddl(),
+                    source_item_index_ready=self._source_item_index_ready())
 
     def set_metadata(self, item_id, *, public_date=None, author=None, vuln_related=None, reviewer, basis):
         """Record explicitly verified optional facts; never change assigned metadata."""
@@ -1070,20 +1083,14 @@ class Store:
                     'SELECT item_id,native_key,s.github_repo_id FROM data_candidate c JOIN data_source_registry s USING (source_id) '
                     'WHERE s.channel=%s AND s.github_repo_id=%s AND c.kind=%s AND c.native_key_sha256=%s',
                     (row['channel'], str(repo), row['kind'], digest))
-            if not result:
-                alias = self.query(
-                    'SELECT 1 FROM data_source_registry WHERE channel=%s AND JSON_VALID(repo_meta) '
-                    "AND JSON_CONTAINS(COALESCE(JSON_EXTRACT(repo_meta,'$.aliases'),JSON_ARRAY()), "
-                    'JSON_QUOTE(%s)) LIMIT 1', (row['channel'], row['project']))
-                if alias:
-                    if repo is None:
-                        raise RefillUnavailable('Repository alias requires a verified GitHub repository identity')
-                    result = self.query(
-                        'SELECT item_id,native_key,s.github_repo_id FROM data_candidate c JOIN data_source_registry s '
-                        'USING (source_id) WHERE s.channel=%s AND JSON_VALID(s.repo_meta) '
-                        "AND JSON_CONTAINS(COALESCE(JSON_EXTRACT(s.repo_meta,'$.aliases'),JSON_ARRAY()), "
-                        'JSON_QUOTE(%s)) AND c.kind=%s AND c.native_key_sha256=%s',
-                        (row['channel'], row['project'], row['kind'], digest))
+            if not result and repo is None and row['channel'] == 'GitHub':
+                # The name may be an unregistered repository or a historical
+                # alias. Both require a verified immutable ID before binding;
+                # do not scan all wide source metadata looking for aliases.
+                known = self.query('SELECT source_id FROM data_source_registry '
+                                   'WHERE channel=%s AND project=%s', (row['channel'], row['project']))
+                if not known:
+                    raise RefillUnavailable('Repository alias or unregistered name requires a verified GitHub repository identity')
         if result and repo is not None and result[0]['github_repo_id'] != repo:
             raise RefillUnavailable('Registered candidate belongs to a different GitHub repository identity')
         if result and result[0]['native_key'] != row['native_key']:
@@ -1094,17 +1101,20 @@ class Store:
 
     def items(self, ids=None):
         if ids is not None:
-            ids = list(ids)
+            ids = sorted(set(ids))
             if not ids:
                 return []
-        where = '' if ids is None else ' WHERE c.item_id IN (' + ','.join(['%s'] * len(ids)) + ')'
-        rows = self.query(
-            'SELECT c.*,s.channel,s.project,s.github_repo_id AS _registry_github_repo_id,'
-            't.text_location,t.text_bytes,t.line_breaks,t.token_count,'
-            't.text_sha256,t.dedup_state,t.content_status,t.proof_location,t.proof_sha256,'
-            't.batch_id,t.part_no,t.line_no,t.winner_item_id,t.sig_blob AS text_sig_blob '
-            'FROM data_candidate c JOIN data_source_registry s USING(source_id) '
-            'LEFT JOIN data_text t ON t.text_id=c.text_id' + where, ids or ())
+        chunks = [None] if ids is None else [ids[offset:offset + 1000] for offset in range(0, len(ids), 1000)]
+        rows = []
+        for chunk in chunks:
+            where = '' if chunk is None else ' WHERE c.item_id IN %s'
+            rows.extend(self.query(
+                'SELECT c.*,s.channel,s.project,s.github_repo_id AS _registry_github_repo_id,'
+                't.text_location,t.text_bytes,t.line_breaks,t.token_count,'
+                't.text_sha256,t.dedup_state,t.content_status,t.proof_location,t.proof_sha256,'
+                't.batch_id,t.part_no,t.line_no,t.winner_item_id,t.sig_blob AS text_sig_blob '
+                'FROM data_candidate c JOIN data_source_registry s USING(source_id) '
+                'LEFT JOIN data_text t ON t.text_id=c.text_id' + where, () if chunk is None else (tuple(chunk),)))
         rows.sort(key=lambda r: r['item_id'])
         for row in rows:
             if row.get('channel') == 'GitHub' and row.get('kind') == 'pr':
@@ -1300,26 +1310,42 @@ class Store:
         if source_excluded(meta):
             result['reason'] = 'same_origin_superseded'
             return result
-        rows = self.query('SELECT c.item_id,c.kind,c.status,c.reason_code,c.boundary_note,t.content_status,'
-            't.dedup_state,t.winner_item_id,t.batch_id,t.text_id,t.source_id AS text_source_id,t.kind AS text_kind FROM data_candidate c '
-            'LEFT JOIN data_text t ON t.text_id=c.text_id WHERE c.source_id=%s ORDER BY c.item_id' + suffix,
-            (source_id,))
+        if lock:
+            # Own sources, then candidates in native ID order, then texts in
+            # text ID order. Sort only narrow keys, never JSON/TEXT payloads.
+            candidates = self.query('SELECT item_id,text_id FROM data_candidate FORCE INDEX (by_source_item) '
+                                    'WHERE source_id=%s ORDER BY item_id FOR UPDATE', (source_id,))
+            text_ids = sorted({row['text_id'] for row in candidates if row['text_id'] is not None})
+            for offset in range(0, len(text_ids), 1000):
+                self.query('SELECT text_id FROM data_text FORCE INDEX (PRIMARY) '
+                           'WHERE text_id IN %s ORDER BY text_id FOR UPDATE',
+                           (tuple(text_ids[offset:offset + 1000]),))
+        cutoff_value = "JSON_UNQUOTE(JSON_EXTRACT(c.boundary_note,'$.inventory_merged_before'))"
+        # A long or non-string value must not turn into a matching valid cutoff
+        # merely because CHAR(64) truncates it. Keep the sort payload bounded.
+        cutoff_sql = ("CASE WHEN JSON_TYPE(JSON_EXTRACT(c.boundary_note,'$.inventory_merged_before'))='STRING' "
+                      f"AND CHAR_LENGTH({cutoff_value})<=64 THEN CAST({cutoff_value} AS CHAR(64)) END")
+        rows = self.query('SELECT c.item_id,c.kind,c.status,c.reason_code,' + cutoff_sql + ' AS inventory_merged_before,'
+            't.content_status,t.dedup_state,t.winner_item_id,t.batch_id,t.text_id,'
+            't.source_id AS text_source_id,t.kind AS text_kind FROM data_candidate c '
+            'LEFT JOIN data_text t ON t.text_id=c.text_id WHERE c.source_id=%s', (source_id,))
+        rows.sort(key=lambda row: row['item_id'])
         selected = [row for row in rows if row['status'] == 'selected' and row['content_status'] == 'selected'
                     and row['dedup_state'] == 'checked' and row['winner_item_id'] == row['item_id']
                     and row['text_source_id'] == source_id and row['text_kind'] == row['kind']]
         repos = [row for row in selected if row['kind'] == 'repo']
         prs = [row for row in selected if row['kind'] == 'pr' and
-               _note_object(row.get('boundary_note')).get('inventory_merged_before') == progress.get('merged_before')]
+               row.get('inventory_merged_before') == progress.get('merged_before')]
         working = [row['item_id'] for row in rows if row['status'] == 'working']
         pending = [row['item_id'] for row in rows if row['kind'] == 'pr' and
                    row['status'] in ('queued', 'passed', 'pending_dedup', 'queued_for_dedup', 'pending_review')]
         failed = [row['item_id'] for row in rows if row['status'] in ('failed', 'interrupted', 'error')]
         review = [row['item_id'] for row in rows if row['status'] == 'needs_review']
         uncovered = [row['item_id'] for row in rows if row['kind'] == 'pr' and
-                     _note_object(row.get('boundary_note')).get('inventory_merged_before') != progress.get('merged_before')]
+                     row.get('inventory_merged_before') != progress.get('merged_before')]
         processing = [row['item_id'] for row in rows if row['kind'] == 'pr' and
                       row['status'] in ('queued', 'passed', 'pending_dedup', 'queued_for_dedup', 'pending_review') and
-                      _note_object(row.get('boundary_note')).get('inventory_merged_before') == progress.get('merged_before')]
+                      row.get('inventory_merged_before') == progress.get('merged_before')]
         result.update(item_ids=[row['item_id'] for row in repos + prs], pending_ids=pending,
                       working_ids=working, processing_ids=processing, failed_ids=failed, review_ids=review, uncovered_ids=uncovered,
                       repo_count=len(repos), pr_count=len(prs),
@@ -1346,6 +1372,13 @@ class Store:
             result.update(ready=True, reason='complete')
         return result
 
+    @staticmethod
+    def _asc_refill_allowed(row, progress):
+        # Unknown counts (-1) and small repositories should normally finish in one request.
+        pages = progress['desc'].get('pages')
+        return (grouped() and bidirectional_pr()
+                and (row['repo_pr_sort'] > 100 or (type(pages) is int and pages > 0)))
+
     def claim_refill_source(self, source_id, worker, direction=None):
         """Own one direction (DESC/ASC) of a repository inventory across I/O without InnoDB locks."""
         if direction is not None and direction not in ('DESC', 'ASC'):
@@ -1358,7 +1391,7 @@ class Store:
         now = time.time()
         threshold = schedule_settings()['prefetch_threshold']
         # Quick non-locking hint to pick direction order before taking an advisory lock.
-        hint_rows = self.query('SELECT channel,repo_meta,pr_reprobe_at FROM data_source_registry '
+        hint_rows = self.query('SELECT channel,repo_meta,pr_reprobe_at,repo_pr_sort FROM data_source_registry '
                                'WHERE source_id=%s AND shard_id=%s', (source_id, self.shard_id))
         if not hint_rows or hint_rows[0]['channel'] != 'GitHub':
             return None
@@ -1373,29 +1406,22 @@ class Store:
             return None
         if hint_progress.get('retry_at', 0) > now:
             return None
-        if direction is not None:
-            candidates = [direction]
-        elif not grouped() or not bidirectional_pr():
-            candidates = ['DESC']
-        else:
-            desc_st = hint_progress['desc']
-            asc_st = hint_progress['asc']
-            desc_pages = desc_st.get('pages', 0) if type(desc_st.get('pages', 0)) is int else 0
-            asc_pages = asc_st.get('pages', 0) if type(asc_st.get('pages', 0)) is int else 0
-            if desc_pages == 0 and not desc_st.get('exhausted'):
-                # Always run DESC page 1 first so <=100-PR repos finish in 1 call.
-                candidates = ['DESC']
-            else:
-                avail = []
-                for d, st, pages in (('DESC', desc_st, desc_pages), ('ASC', asc_st, asc_pages)):
-                    if not st.get('exhausted') and st.get('retry_at', 0) <= now:
-                        avail.append((pages, 0 if d == 'DESC' else 1, d))
-                avail.sort()
-                candidates = [item[2] for item in avail]
+        candidates = []
+        for side in ('DESC', 'ASC'):
+            if direction and side != direction:
+                continue
+            if side == 'ASC' and not self._asc_refill_allowed(hint_rows[0], hint_progress):
+                continue
+            state = hint_progress[side.lower()]
+            if not state.get('exhausted') and state.get('retry_at', 0) <= now:
+                pages = state.get('pages')
+                candidates.append((pages if type(pages) is int else 0, side))
+        # Stable sort keeps DESC first on ties. The other worker can immediately try ASC.
+        candidates.sort(key=lambda entry: entry[0])
         if not candidates:
             return None
         chosen = None
-        for cand in candidates:
+        for _, cand in candidates:
             if self.query('SELECT GET_LOCK(%s,0) AS acquired',
                           (self._refill_lock_name(source_id, cand),))[0]['acquired'] == 1:
                 chosen = cand
@@ -1405,7 +1431,7 @@ class Store:
         acquired = False
         try:
             self.conn.begin()
-            rows = self.query('SELECT source_id,channel,project,github_repo_id,repo_meta,pr_reprobe_at '
+            rows = self.query('SELECT source_id,channel,project,github_repo_id,repo_meta,pr_reprobe_at,repo_pr_sort '
                               'FROM data_source_registry WHERE source_id=%s AND shard_id=%s '
                               'FOR UPDATE', (source_id, self.shard_id))
             state = None
@@ -1428,6 +1454,7 @@ class Store:
                 pr_queued = self._pr_queued_count(
                     source_id, progress.get('merged_before') if grouped() else None)
                 if (not self._dual_inventory_exhausted(progress)
+                        and (chosen != 'ASC' or self._asc_refill_allowed(row, progress))
                         and progress.get('exhausted') is not True
                         and not progress.get('closed_reason')
                         and not progress.get('sealed')
@@ -1668,7 +1695,7 @@ class Store:
         saved = self.query('SELECT item_id,kind,native_key,url,boundary_note,status,attempts,worker,'
                            'reason,reason_code,last_error,raw_location,rights_location,text_id,'
                            '(processing_note IS NOT NULL) AS has_processing '
-                           'FROM data_candidate WHERE source_id=%s AND item_id IN %s '
+                           'FROM data_candidate FORCE INDEX (PRIMARY) WHERE source_id=%s AND item_id IN %s '
                            'ORDER BY item_id FOR UPDATE', (source_id, tuple(incoming)))
         if len(saved) != len(incoming):
             raise RefillUnavailable('Refill candidate disappeared from the claimed repository')
@@ -1944,20 +1971,21 @@ class Store:
         # hide older actual completions. Very long runs of such rejections may
         # require a longer indexed rejected-branch walk, only on completion feedback.
         statuses = ('passed','selected','needs_review','pending_review','rejected','quality_rejected','duplicate')
-        branches = ["(SELECT item_id,text_id,status,processing_note,updated_at FROM data_candidate "
+        token = "JSON_EXTRACT(processing_note,'$.screened_out.token_count')"
+        screened_tokens = (f"CASE WHEN JSON_TYPE({token}) IN ('INTEGER','UNSIGNED INTEGER') "
+                           f"THEN CAST(JSON_UNQUOTE({token}) AS UNSIGNED) END")
+        branches = ["(SELECT item_id,text_id,status," + screened_tokens + " AS screened_tokens,updated_at FROM data_candidate "
                     "FORCE INDEX (source_recent) WHERE source_id=%s AND kind='pr' "
                     f"AND status='{status}' " +
                     ("AND JSON_EXTRACT(boundary_note,'$.inventory_rejection') IS NULL "
                      "AND NOT (attempts=0 AND COALESCE(reason_code,'') IN ('over_limit','trivial_pr_change')) "
                      if status == 'rejected' else '') +
                     "ORDER BY updated_at DESC,item_id DESC LIMIT 20)" for status in statuses]
-        token = "JSON_EXTRACT(c.processing_note,'$.screened_out.token_count')"
         row = self.query("SELECT COUNT(*) AS finished, SUM(CASE WHEN COALESCE(t.token_count, "
-            f"CASE WHEN JSON_TYPE({token}) IN ('INTEGER','UNSIGNED INTEGER') "
-            f"THEN CAST(JSON_UNQUOTE({token}) AS UNSIGNED) END,0)>=32000 THEN 1 ELSE 0 END) AS yielded, "
+            "c.screened_tokens,0)>=32000 THEN 1 ELSE 0 END) AS yielded, "
             "SUM(c.status IN ('passed','selected')) AS passed, "
             "SUM(c.status IN ('needs_review','pending_review')) AS pending "
-            "FROM (SELECT * FROM (" + ' UNION ALL '.join(branches) +
+            "FROM (SELECT item_id,text_id,status,screened_tokens,updated_at FROM (" + ' UNION ALL '.join(branches) +
             ") trials ORDER BY updated_at DESC,item_id DESC LIMIT 20) c "
             "LEFT JOIN data_text t ON t.text_id=c.text_id", (source_id,) * len(statuses))[0]
         result = dict(finished=int(row['finished'] or 0), reached=int(row['yielded'] or 0),
@@ -2216,7 +2244,7 @@ class Store:
                            _note_object(row.get('boundary_note'))['inventory_merged_before'] != saved_cutoff
                            for row in named):
                         raise RefillUnavailable('Candidate inventory cutoff differs from the saved repository cutoff')
-                sql = ('SELECT item_id,status,kind,raw_location,boundary_note,schedule_page FROM data_candidate ' +
+                sql = ('SELECT item_id FROM data_candidate ' +
                        ('' if explicit else 'FORCE INDEX (' +
                         ('native_object' if kind == 'repo' else 'source_queue') + ') ') +
                        'WHERE source_id=%s AND ' + condition + group_filter +
@@ -2224,7 +2252,20 @@ class Store:
                        ' ORDER BY item_id LIMIT %s FOR UPDATE SKIP LOCKED')
                 args = (source, *((kind,) if kind else ()), *((tuple(ids),) if explicit else ()),
                         100 if prioritize or (not explicit and kind == 'pr') else take)
-                rows = self.query(sql, args)
+
+                def claim_rows():
+                    keys = self.query(sql, args)
+                    if not keys:
+                        return []
+                    # The first query has already locked every returned native
+                    # ID. Primary-key reads cannot sort their wide payloads.
+                    fetched = self.query(
+                        'SELECT item_id,status,kind,raw_location,boundary_note,schedule_page '
+                        'FROM data_candidate FORCE INDEX (PRIMARY) WHERE item_id IN %s',
+                        (tuple(row['item_id'] for row in keys),))
+                    fetched.sort(key=lambda row: row['item_id'])
+                    return fetched
+                rows = claim_rows()
                 if not rows:
                     if kind is None:
                         self._refresh_source(source, refresh_priority=False)
@@ -2256,7 +2297,7 @@ class Store:
                             (grouped() and kind == 'pr' and not self._group_repo_selected(source))):
                         self.conn.rollback()
                         continue
-                    rows = self.query(sql, args)
+                    rows = claim_rows()
                     if not rows:
                         self.conn.commit()
                         if refill_budget == 0:

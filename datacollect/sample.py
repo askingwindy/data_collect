@@ -177,6 +177,8 @@ def validate_assembly(meta, text):
         _pr(meta, a, text, omitted)
         history = assembly.pr_history_evidence(dict(text=text, meta=meta))
         _require(not history or not history['rejected'], 'history_without_engineering_change')
+        test_data = assembly.pr_test_data_evidence(dict(text=text, meta=meta))
+        _require(not test_data or not test_data['rejected'], 'PR test_data_or_download_index')
     else:
         raise ValueError('Invalid assembly method')
 

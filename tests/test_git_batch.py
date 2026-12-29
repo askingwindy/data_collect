@@ -9,6 +9,37 @@ from datacollect.git_material import GitObjects
 
 
 class GitBatchTests(unittest.TestCase):
+    def test_pr_reads_unchanged_nested_license_catalog_only_once(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ['git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                     '-c', 'commit.gpgsign=false', *args], cwd=root, text=True).strip()
+
+            git('init', '-q')
+            terms = 'LiCenSes/vendor/fixtures/terms.txt'
+            for name in ('LICENSE', terms, 'assets/private.txt', 'src/main.py'):
+                path = root / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_text('No AI training.' if name == terms else 'test')
+            git('add', '-A')
+            git('commit', '-qm', 'base')
+            base = git('rev-parse', 'HEAD')
+            (root / 'src/main.py').write_text('print(1)\n')
+            git('commit', '-qam', 'source')
+            head = git('rev-parse', 'HEAD')
+            cache = GitObjects(root, 'test/fixture')
+            cache.root = root / '.git'
+            source = dict(sha=head, review_comments=[])
+            cache.read(source, [dict(oid=head, parents=dict(nodes=[dict(oid=base)]), message='source')],
+                       [dict(path='src/main.py', changeType='MODIFIED')])
+            self.assertCountEqual([f['path'] for f in source['licenses']], ['LICENSE', terms])
+            self.assertEqual([f['path'] for f in source['files']], ['src/main.py'])
+            entries = list(cache.tree_entries(head, {'.', 'LiCenSes', 'LiCenSes/vendor'}))
+            self.assertEqual(sum(e.endswith(terms.encode()) for e in entries), 1)
+
     def test_nested_licenses_and_file_order_with_one_directory_query(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

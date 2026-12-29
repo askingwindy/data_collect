@@ -25,7 +25,8 @@ class ApacheAttributionEvidenceTests(unittest.TestCase):
         wrapped = self.root.replace('copyright license to reproduce', '\n   copyright license to reproduce')
         wrapped = wrapped.replace('copyright notice for easier', '\n   copyright notice for easier')
         self.assertEqual(_apache_attribution_relation(self.root, wrapped), 'same')
-        for changed in ('Copyright 2014 Example Corporation',
+        for changed in ('Copyright: 2024 Example Corporation and contributors',
+                        'Copyright 2014 Example Corporation',
                         'Copyright 2016 Another Corporation',
                         'Copyright 2016 EXAMPLE Corporation',
                         'Copyright 2016 Example Corporation.'):
@@ -37,10 +38,11 @@ class ApacheAttributionEvidenceTests(unittest.TestCase):
             self.assertEqual(_apache_attribution_relation(self.root, template), 'template_or_missing')
 
     @patch('datacollect.machine_checks.scan_component')
-    def test_complete_same_grant_with_different_attribution_stays_pending(self, scan):
+    def test_complete_same_grant_with_different_attribution_is_approved(self, scan):
         # Complete whitelisted same-family grants with different holders are now
         # auto-approved while preserving actual component attribution metrics.
-        for changed in ('Copyright 2014 Example Corporation',
+        for changed in ('Copyright: 2024 Example Corporation and contributors',
+                        'Copyright 2014 Example Corporation',
                         'Copyright 2016 Another Corporation'):
             with self.subTest(changed=changed):
                 body = self.root.replace('Copyright 2016 Example Corporation', changed)
@@ -55,7 +57,7 @@ class ApacheAttributionEvidenceTests(unittest.TestCase):
     def test_unfilled_appendix_is_distinct_and_other_reasons_remain(self, scan):
         scan.return_value = dict(status='defer', reason='unconfirmed')
         result = evaluate(rights=self.root.encode(), extra_licenses=[self.child(self.template)],
-                          text=CODE + '# SPDX-License-Identifier: GPL-3.0-only\n', author='@someone')
+                          text=CODE + '# SPDX-License-Identifier: LicenseRef-Unknown\n', author='@someone')
         self.assertFalse(result['passed'])
         self.assertTrue({'additional_license_review', 'license_conflict', 'privacy_signal'}
                         <= set(result['reasons']))
@@ -65,7 +67,8 @@ class ApacheAttributionEvidenceTests(unittest.TestCase):
     @patch('datacollect.machine_checks.scan_component')
     def test_modified_terms_and_notice_still_need_component_review(self, scan):
         scan.return_value = dict(status='defer', reason='unconfirmed')
-        for extra in (self.child(self.root + '\nAdditional license terms apply.\n'),
+        for extra in (self.child(self.root.replace('Copyright 2016', 'Copyright: 2016 only for research by')),
+                      self.child(self.root + '\nAdditional license terms apply.\n'),
                       self.child(self.root + '\nNo AI training.\n'),
                       dict(path='src/NOTICE', text='Additional license terms apply.')):
             with self.subTest(path=extra['path'], body_end=extra['text'][-45:]):

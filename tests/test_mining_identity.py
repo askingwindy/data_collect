@@ -143,6 +143,24 @@ class MiningIdentityTests(unittest.TestCase):
             self.db.lookup(candidate('org/historical-wrong-alias', 'a' * 40))
         self.assertEqual(self.db.lookup(self.row('org/historical-wrong-alias', 'R_kgDOCase')), self.item)
 
+    def test_lookup_missing_names_and_missing_native_object_stay_unregistered(self):
+        self.db._alias_add(self.source, 'org/renamed')
+        for project, repo in (('org/unknown', 'R_missing'),
+                              ('org/original', None), ('org/original', 'R_kgDOCase'),
+                              ('org/renamed', 'R_kgDOCase')):
+            row = candidate(project, 'b' * 40, number=77)
+            if repo is not None:
+                row['github_repo_id'] = repo
+            with self.subTest(project=project, repo=repo), self.assertRaisesRegex(ValueError, 'Object not registered'):
+                self.db.lookup(row)
+        with self.assertRaisesRegex(RefillUnavailable, 'requires a verified'):
+            self.db.lookup(candidate('org/unknown', 'a' * 40))
+        # A forged immutable ID never authorizes the canonical object.
+        for repo in ('R_forged', 'R_kgDOcase'):
+            with self.subTest(repo=repo), self.assertRaises(RefillUnavailable):
+                self.db.lookup(self.row('org/original', repo))
+        self.assertEqual(self.db.lookup(self.row('org/renamed', 'R_kgDOCase')), self.item)
+
     def test_known_same_identity_registration_does_not_recheck_database(self):
         with patch.object(self.db, 'set_source_identity', wraps=self.db.set_source_identity) as update:
             self.assertEqual(self.db.register(self.original), self.item)

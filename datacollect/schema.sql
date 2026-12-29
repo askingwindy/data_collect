@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS data_candidate (
   updated_at        DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   UNIQUE KEY native_object (source_id, kind, native_key_sha256),
   KEY source_queue (source_id, status, item_id),
+  KEY by_source_item (source_id, item_id),
   KEY source_page (source_id, schedule_page, item_id),
   KEY source_recent (source_id, kind, status, updated_at DESC, item_id DESC),
   KEY source_lane (source_id, kind, status, next_run_at, item_id),

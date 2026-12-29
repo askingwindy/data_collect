@@ -132,7 +132,7 @@ mpl-1.0 mpl-1.1 gpl-1.0 lgpl-2.0 agpl-1.0 ofl-1.0
 cc-by-1.0 cc-by-2.0 cc-by-2.5 cc-by-3.0
 cc-by-sa-1.0 cc-by-sa-2.0 cc-by-sa-2.5 cc-by-sa-3.0
 artistic-1.0 eupl-1.1 mulanpsl-1.0 blueoak-1.0.0 zpl-2.1
-cdla-permissive-1.0 cdla-permissive-2.0
+cdla-permissive-1.0 cdla-permissive-2.0 psf-2.0
 """.split())
 
 BLOCKED_SPDX = frozenset("""
@@ -340,6 +340,13 @@ def evaluate_spdx(expr, *, allowed=None, repo_families=()):
         return dict(status='defer', selected=[], blocked=[], deferred=[text], all_ids=[], normalized=text)
     result['normalized'] = ' AND '.join(result['selected']) if result['status'] == 'allow' and result['selected'] else text
     return result
+
+
+def allowed_spdx_options(options):
+    """Check actual selected obligations with the shared whitelist and WITH rules."""
+    return (isinstance(options, (list, tuple)) and bool(options)
+            and all(isinstance(option, str) and evaluate_spdx(option)['status'] == 'allow'
+                    for option in options))
 
 
 def license_hint(spdx):
@@ -700,6 +707,11 @@ def _benign_uncovered_block(block_lines):
         return False
     if _UNCOVERED_DISALLOWED.search(joined):
         return False
+    # A bare permalink identifies the original source. It supplies no grant
+    # itself; the scanner still has to cover every operative term.
+    if re.fullmatch(r'(?i)modified from https://[a-z0-9.-]+/[\w.-]+/[\w.-]+/blob/[a-f0-9]{40}/[\w./-]+',
+                    joined):
+        return True
     if _BENIGN_PROVENANCE_BLOCK.fullmatch(joined):
         return True
     # Allow a copyright attribution line immediately followed by a benign "See AUTHORS ..." pointer.

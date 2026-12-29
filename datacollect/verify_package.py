@@ -15,7 +15,7 @@ import re
 import sys
 import time
 
-from .assembly import DOMAINS, TYPES, pr_history_evidence
+from .assembly import DOMAINS, TYPES, pr_history_evidence, pr_test_data_evidence
 from .text import residual_home_path
 from .sample import META_FIELDS as META_ORDER, validate_assembly
 from .source_filter import CONFIG_FORMATS, DOCUMENTS, LANGUAGES, find_residual_author_names
@@ -606,6 +606,8 @@ def verify_directory(
     image_noise_bad = []
     pr_history_bad = []
     pr_history_records = 0
+    pr_test_data_bad = []
+    pr_test_data_records = 0
     attribution_bad = []
     attribution_records = 0
     claim_bad = []
@@ -644,7 +646,7 @@ def verify_directory(
     def _scan_record(rec, where, is_primary: bool):
         nonlocal n, bad_json, also_bad_json, exact_dup
         nonlocal tok_sum, tok_min, tok_max, text_bytes, recounted, last_unrecounted
-        nonlocal copyright_lines, non_null_authors, attribution_records, pr_history_records
+        nonlocal copyright_lines, non_null_authors, attribution_records, pr_history_records, pr_test_data_records
         if rec is None:
             if is_primary:
                 bad_json += 1
@@ -779,6 +781,11 @@ def verify_directory(
                 if len(pr_history_bad) < 8:
                     pr_history_bad.append(dict(file=os.path.basename(where[0]), line=where[1],
                         id=str(rec_id)[:8], evidence=pr_history_evidence(rec)))
+            if str(exc) == 'Invalid PR test_data_or_download_index':
+                pr_test_data_records += 1
+                if len(pr_test_data_bad) < 8:
+                    pr_test_data_bad.append(dict(file=os.path.basename(where[0]), line=where[1],
+                        id=str(rec_id)[:8], evidence=pr_test_data_evidence(rec)))
         else:
             valid_assembly = True
             asm = meta["assembly"]
@@ -989,6 +996,8 @@ def verify_directory(
            f"{attribution_records} 条；定位示例 {attribution_bad}")
     g.report("PR 历史记录占正文 ≥85% 且零源码变更（共享组装规则判退）",
            f"{pr_history_records} 条；定位示例 {pr_history_bad}")
+    g.report("PR 纯测试数据或下载索引表残留（从成品重读）",
+           f"{pr_test_data_records} 条；定位示例 {pr_test_data_bad}")
     _eg_fmt = lambda c: "; ".join(f"{k}×{v} 例如 {overmask_eg.get(k, '')}" for k, v in c.items())
     g.hard("反向闸门：脱敏未误伤源码常量（不可伪造锚）", not overmask, _eg_fmt(overmask))
     g.report("反向闸门观察项（歧义占位符，不判红）", _eg_fmt(overmask_obs) if overmask_obs else "无")
@@ -1239,6 +1248,8 @@ def verify_directory(
         "attribution_examples": attribution_bad,
         "pr_history_records": pr_history_records,
         "pr_history_examples": pr_history_bad,
+        "pr_test_data_records": pr_test_data_records,
+        "pr_test_data_examples": pr_test_data_bad,
         "primary_exact_duplicates": primary_exact_dup,
         "exact_duplicates": exact_dup,
         "failed_count": len(g.failed),

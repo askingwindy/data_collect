@@ -46,6 +46,16 @@ class RepoGroupDeliveryTests(unittest.TestCase):
         with patch.dict(os.environ, DATACOLLECT_MERGED_BEFORE='2026-01-01T00:00:00Z'):
             self.assertEqual(len(repo_groups.require_complete(store, [1, 2], batch_id=7)), 2)
 
+    def test_many_group_locks_follow_one_ascending_source_order(self):
+        store = Mock()
+        ids = list(range(2003, 0, -1))
+        store.items.return_value = [dict(source_id=i, item_id=i) for i in ids]
+        store.repo_group_state.side_effect = lambda sid, **kw: dict(ready=True, item_ids=[sid])
+        repo_groups.require_complete(store, ids, lock=True)
+        chunks = [call.args[1][0] for call in store.query.call_args_list]
+        self.assertEqual(list(map(len, chunks)), [1000, 1000, 3])
+        self.assertEqual([sid for chunk in chunks for sid in chunk], sorted(ids))
+
     def test_auto_mix_partitions_cutoffs_and_skips_bad_pool(self):
         store = Mock()
         rows = [dict(item_id=2*sid+i, source_id=sid, primary_language=lang, merged_before=cutoff)

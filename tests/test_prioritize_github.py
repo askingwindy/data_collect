@@ -50,7 +50,12 @@ class PrioritizeTests(unittest.TestCase):
         sql, args = store.query.call_args.args
         self.assertEqual(args, ('GitHub', 'org/repo', '["Core.py", "mid.py"]'))
         self.assertIn('FORCE INDEX (source_queue)', sql)
-        self.assertIn("status IN ('selected', 'pending_review')", sql)
+        for status in ('selected', 'pending_review'):
+            self.assertIn(f"AND status='{status}'", sql)
+        self.assertEqual(sql.count('ORDER BY item_id DESC LIMIT 128'), 3)
+        narrow, wide = sql.split('JOIN data_candidate recent FORCE INDEX (PRIMARY)')
+        self.assertNotIn('processing_note', narrow)
+        self.assertIn('recent.processing_note', wide)
         self.assertLess(sql.index('LIMIT 128'), sql.index('JOIN JSON_TABLE'))
         self.assertIn('recent.text_id IS NOT NULL', sql)
         self.assertIn("recent.kind='pr' AND part.role='post-file'", sql)

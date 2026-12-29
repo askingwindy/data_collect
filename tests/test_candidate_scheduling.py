@@ -97,8 +97,12 @@ class QueueFixture(Store):
                     and r['status'] == 'working' and r['raw_location'] is None
                     and (len(args)<2 or r['kind']==args[1])][:1]
         if 'SELECT item_id,status,kind' in sql:
+            assert 'FORCE INDEX (PRIMARY)' in sql and 'ORDER BY' not in sql
+            return self.items(args[0])
+        if sql.startswith('SELECT item_id FROM data_candidate ') and 'FOR UPDATE SKIP LOCKED' in sql:
             explicit = 'item_id IN %s' in sql
-            return [r for r in self.rows if r['source_id'] == args[0] and r['status'] == 'queued'
+            return [dict(item_id=r['item_id']) for r in self.rows
+                    if r['source_id'] == args[0] and r['status'] == 'queued'
                     and (not kind or r['kind'] == kind)
                     and (not explicit or r['item_id'] in args[1 + bool(kind)])][:args[-1]]
         if 'SELECT item_id,attempts' in sql:
@@ -363,8 +367,10 @@ class CandidateSchedulingTests(unittest.TestCase):
             self.assertEqual([r['item_id'] for r in db.claim_batch(None, 'worker')], [1])
         sql = [s for s, _ in db.statements if 'FORCE INDEX (repo_star_queue)' in s][0]
         self.assertIn('repo_queue_at<=NOW(6)', sql)
-        sql = [s for s, _ in db.statements if s.startswith('SELECT item_id,status,kind')][0]
+        sql = next(s for s, _ in db.statements if 'FOR UPDATE SKIP LOCKED' in s and 'data_candidate' in s)
         self.assertIn('FORCE INDEX (native_object)', sql)
+        self.assertNotIn('boundary_note', sql)
+        self.assertTrue(any('FORCE INDEX (PRIMARY)' in s and 'boundary_note' in s for s, _ in db.statements))
 
     @staticmethod
     def settle(db, claimed, *, profitable=False, content_status='pending_dedup', winner=True):
@@ -539,7 +545,7 @@ class CandidateSchedulingTests(unittest.TestCase):
             claimed = db.claim_batch(None, 'worker', pr_limit=None)
         self.assertEqual(len(claimed), 2)
         self.assertIn(1, [r['item_id'] for r in claimed])
-        probe = [args for sql, args in db.statements if sql.startswith('SELECT item_id,status,kind')]
+        probe = [args for sql, args in db.statements if 'FOR UPDATE SKIP LOCKED' in sql and 'data_candidate' in sql]
         self.assertEqual(probe[0][-1], 100)
 
     def test_candidate_known_signals_can_deprioritize_only_known_covered_paths(self):

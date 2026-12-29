@@ -357,11 +357,14 @@ def _auto_mix_batch(store, name, limit, directory_key, rows_per_part, *, enforce
                     raise ReservationConflict('Objects belong to another frozen planning batch')
             if repo_policy.grouped():
                 repo_groups.require_complete(store, ids, batch_id=batch['batch_id'] if batch else None, lock=True)
-            text_ids = [row['text_id'] for row in rows]
-            locked = store.query('SELECT t.text_id,t.primary_language,t.domain FROM data_text t JOIN data_candidate c '
-                                 'ON c.item_id=t.winner_item_id WHERE t.text_id IN %s '
-                                 'ORDER BY t.text_id FOR UPDATE', (text_ids,))
-            text_meta = {row['text_id']: (row['primary_language'], row['domain']) for row in locked}
+            text_ids = sorted({row['text_id'] for row in rows})
+            text_meta = {}
+            for start in range(0, len(text_ids), 1000):
+                locked = store.query(
+                    'SELECT t.text_id,t.primary_language,t.domain FROM data_text t FORCE INDEX (PRIMARY) '
+                    'STRAIGHT_JOIN data_candidate c ON c.item_id=t.winner_item_id '
+                    'WHERE t.text_id IN %s ORDER BY t.text_id FOR UPDATE', (text_ids[start:start+1000],))
+                text_meta.update((row['text_id'], (row['primary_language'], row['domain'])) for row in locked)
             current = store.items(ids)
             if repo_policy.grouped() and len({r['text_id'] for r in current}) != len(current):
                 raise ValueError('Repository group has a conflicting customer text identity')

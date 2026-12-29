@@ -9,7 +9,7 @@ import sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from datacollect import reference
+from datacollect import reference, pr_checks, repo_checks
 from datacollect.sample import decode
 from datacollect.text import CounterTokens
 
@@ -34,7 +34,8 @@ def audit(folder, pack, tokenizer, report):
                     record = decode(line)
                     checks = original['check_one'](record, counter, exact=True)
                     uncounted_checks = original['check_one'](record, counter, exact=False)
-                    findings = reference.reservation_issues(gate, record)
+                    rules = repo_checks if (record['meta'].get('assembly') or {}).get('method') == 'repo-level' else pr_checks
+                    findings = rules.reservation_issues(gate, record)
                     failures = []
                     observations = []
                     workflow_spans = reference.finished_workflow_spans(record)
@@ -46,8 +47,8 @@ def audit(folder, pack, tokenizer, report):
                         # Full corrected checks run even when the original
                         # short-circuits at a density or placeholder observation.
                         explained = (((name == '信息密度（低熵）' or name.startswith('单块占比/碎片化'))
-                                      and reference.diagnostic_issue(detail))
-                                     or (name == '内容判据' and reference.explained_issue(
+                                      and rules.diagnostic_issue(detail))
+                                     or (name == '内容判据' and rules.explained_issue(
                                          gate, record['text'], detail, workflow_spans=workflow_spans,
                                          language=record['meta'].get('primary_language')))
                                      or (name.startswith('token_count 落在实测非空白字节/token 区间')
@@ -68,7 +69,7 @@ def audit(folder, pack, tokenizer, report):
                         n_files=len(assembly.get('parts') or []) or 1)
                     if verify_reason:
                         observations.append(dict(name='lt_verify content input', detail=verify_reason,
-                            reference_only=True, explained=reference.explained_issue(
+                            reference_only=True, explained=rules.explained_issue(
                                 gate, record['text'], verify_reason, workflow_spans=workflow_spans,
                                 language=meta.get('primary_language'))))
                     # Reproduce every original hard reverse-mask occurrence,

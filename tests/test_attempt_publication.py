@@ -6,8 +6,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tests.assembly_fixtures import independent_commit, material
+from datacollect import pr_checks, repo_checks
 from datacollect.github_native import candidate
-from datacollect.pipeline import run, fetch, prepare, limit_reason, process
+from datacollect.pipeline import run, fetch, prepare, process
 from datacollect.selection import rebuild
 from datacollect.store import Store, TaskOwnershipError
 
@@ -15,19 +16,19 @@ from datacollect.store import Store, TaskOwnershipError
 class WholeSampleLimits(unittest.TestCase):
     def test_repo_resource_budget_and_pr_limits_remain_separate(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertIsNone(limit_reason('repo', 32 * 1024 * 1024, 10**11))
-            self.assertIn('Repo body resource limit', limit_reason('repo', 32 * 1024 * 1024 + 1))
+            self.assertIsNone(repo_checks.limit_reason(32 * 1024 * 1024, 10**11))
+            self.assertIn('Repo body resource limit', repo_checks.limit_reason(32 * 1024 * 1024 + 1))
             with patch.dict(os.environ, DATACOLLECT_REPO_MAX_BYTES='1', DATACOLLECT_REPO_MAX_TOKENS='invalid'):
-                self.assertIsNone(limit_reason('repo', 32 * 1024 * 1024, 10**11))
+                self.assertIsNone(repo_checks.limit_reason(32 * 1024 * 1024, 10**11))
             prefix = 'DATACOLLECT_PR_MAX_'
             with patch.dict(os.environ, {prefix + 'BYTES': '6', prefix + 'TOKENS': '32000'}):
-                self.assertIsNone(limit_reason('pr', 6, 32000))
-                self.assertIn(prefix + 'BYTES', limit_reason('pr', 7, 32000))
-                self.assertIn(prefix + 'TOKENS', limit_reason('pr', 6, 32001))
-                self.assertIsNone(limit_reason('repo', 7, 32001))
+                self.assertIsNone(pr_checks.limit_reason(6, 32000))
+                self.assertIn(prefix + 'BYTES', pr_checks.limit_reason(7, 32000))
+                self.assertIn(prefix + 'TOKENS', pr_checks.limit_reason(6, 32001))
+                self.assertIsNone(repo_checks.limit_reason(7, 32001))
                 os.environ[prefix + 'TOKENS'] = '0'
                 with self.assertRaisesRegex(ValueError, prefix + 'TOKENS'):
-                    limit_reason('pr', 6, 32000)
+                    pr_checks.limit_reason(6, 32000)
 
     def test_exact_digest_hit_rechecks_identities_and_current_token_ceiling(self):
         store, counter = Mock(), Mock()

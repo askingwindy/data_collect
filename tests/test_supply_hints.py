@@ -1,7 +1,8 @@
 """Generated markers and path hints do not depend on discovery transport."""
 import unittest
 
-from datacollect.generated import HINTS, generated_header
+from datacollect.generated import HINTS
+from datacollect.repo_checks import generated_header
 
 
 def candidate(path):

@@ -7,6 +7,7 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
+from datacollect import pr_checks, repo_checks
 from datacollect import github_native as gh, pipeline, reference, selection
 from datacollect.store import Store
 
@@ -25,8 +26,8 @@ class ReferenceCollectionHolds(unittest.TestCase):
         record = self.record()
         original = deepcopy(record)
         gate = self.gate(images=21, known=False)
-        with patch.object(reference, 'noise_issues', return_value={}):
-            issues = reference.collection_issues(record, gate)
+        with patch.object(repo_checks, 'noise_issues', return_value={}):
+            issues = repo_checks.collection_issues(record, gate)
         self.assertEqual([i['reason_code'] for i in issues],
                          ['reference_image_placeholder_heavy', 'reference_unknown_language'])
         self.assertTrue(all(i['blocking'] for i in issues))
@@ -36,23 +37,23 @@ class ReferenceCollectionHolds(unittest.TestCase):
 
     def test_mts_cts_outer_fences_match_per_file_template_scan(self):
         body = 'export const fixture = { value: "{{ slot }}" };'
-        expected = reference._placeholder_scan(body, javascript=True)
+        expected = repo_checks._placeholder_scan(body, javascript=True)
         self.assertNotEqual(expected, body)
         for tag in ('ts', 'mts', 'cts', 'tsx'):
             wrapped = '```' + tag + '\n' + body + '\n```'
-            self.assertEqual(reference._placeholder_scan(wrapped), '```' + tag + '\n' + expected + '\n```')
+            self.assertEqual(repo_checks._placeholder_scan(wrapped), '```' + tag + '\n' + expected + '\n```')
 
     def test_no_reference_and_pr_skip_repo_image_scan(self):
         with patch.object(reference, 'checks', return_value=None):
-            self.assertEqual(reference.collection_issues(self.record()), [])
+            self.assertEqual(repo_checks.collection_issues(self.record()), [])
         gate = self.gate(images=21, known=False)
-        self.assertEqual([i['reason_code'] for i in reference.collection_issues(self.record('pull-request'), gate)],
+        self.assertEqual([i['reason_code'] for i in pr_checks.collection_issues(self.record('pull-request'), gate)],
                          ['reference_unknown_language'])
         gate.NZ.residual_noise.assert_not_called()
-        with patch.object(reference, 'noise_issues', return_value={'image_placeholder_heavy': 21}):
+        with patch.object(repo_checks, 'noise_issues', return_value={'image_placeholder_heavy': 21}):
             # Real project-density failures remain the normal quality rule;
             # this helper only names the difference from the original exporter.
-            self.assertEqual(reference.collection_issues(self.record(), self.gate(images=21)), [])
+            self.assertEqual(repo_checks.collection_issues(self.record(), self.gate(images=21)), [])
 
     def test_deferred_quality_pass_keeps_proof_and_true_failure_takes_precedence(self):
         store = Mock()
@@ -88,8 +89,8 @@ class ReferenceCollectionHolds(unittest.TestCase):
         proof = dict(passed=True, disposition='pass', reasons=[])
         with patch.dict(os.environ, DATACOLLECT_PRE_SCREEN='0'), \
                 patch('datacollect.assembly.build', return_value=(text, note)), \
-                patch('datacollect.machine_checks.assess', return_value=proof) as assess, \
-                patch.object(pipeline, 'screen', return_value=None), \
+                patch('datacollect.repo_checks.assess', return_value=proof) as assess, \
+                patch.object(repo_checks, 'quick_screen', return_value=None), \
                 patch.object(reference, 'checks', return_value=None), \
                 patch.object(pipeline, 'prepare', wraps=pipeline.prepare) as prepare, \
                 patch.object(pipeline, 'signature', return_value=b'deferred-signature') as signature:

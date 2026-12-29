@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 import unittest
 
+from datacollect import errors, pr_checks
 from datacollect import assembly, sample
 from datacollect.verify_package import verify_directory
 from tests.assembly_fixtures import material, row_for
@@ -56,7 +57,7 @@ class PureTestDataTests(unittest.TestCase):
             for suffix in ('.tab', '.tsv', '.csv', '.txt', '.json', '.yaml', '.yml', '.xml', '.html', '.snap', ''):
                 path = f'test/{directory}/release{suffix}'
                 with self.subTest(path=path):
-                    self.assertEqual(assembly.trivial_pr_reason('Update test data', '',
+                    self.assertEqual(pr_checks.trivial_pr_reason('Update test data', '',
                         [(path, change(path))], {'substantive': 1}, file_bodies={path: 'v2.0.0\n'}),
                         'test_data_or_mock_only')
 
@@ -64,7 +65,7 @@ class PureTestDataTests(unittest.TestCase):
         for files in ({'test/mocks/index.tab': index_body()},
                       {'test/mocks/release.txt': 'v2.0.0\n', 'test/mocks/versions.tab': 'v2.0.0\n'}):
             data = native(files)
-            with self.subTest(paths=list(files)), self.assertRaisesRegex(assembly.AssemblyRejected,
+            with self.subTest(paths=list(files)), self.assertRaisesRegex(errors.AssemblyRejected,
                     'test_data_or_mock_only'):
                 assembly.build(row_for(data), json.dumps(data).encode())
 
@@ -80,7 +81,7 @@ class PureTestDataTests(unittest.TestCase):
         for path, body in cases:
             diff = change(path, 'v1.0.0', body)
             with self.subTest(path=path):
-                self.assertIsNone(assembly.trivial_pr_reason('Improve test support', '',
+                self.assertIsNone(pr_checks.trivial_pr_reason('Improve test support', '',
                     [(path, diff)], {'substantive': 1}, file_bodies={path: body}))
 
     def test_yaml_and_json_assertion_changes_remain_executable_tests(self):
@@ -90,27 +91,27 @@ class PureTestDataTests(unittest.TestCase):
                 ('fixtures/check.json', '{"assertions": {"status": 201}}')):
             diff = change(path, 'status: 200', 'status: 201')
             with self.subTest(path=path):
-                self.assertFalse(assembly._test_data_only([(path, diff)], {path: body}))
+                self.assertFalse(pr_checks._test_data_only([(path, diff)], {path: body}))
         path = 'fixtures/response.yaml'
-        self.assertTrue(assembly._test_data_only([(path, change(path, 'status: 200', 'status: 201'))],
+        self.assertTrue(pr_checks._test_data_only([(path, change(path, 'status: 200', 'status: 201'))],
                                                  {path: 'status: 201\n'}))
 
     def test_mixed_native_code_and_partial_or_unknown_data_are_not_pure(self):
         pairs = [('test/mocks/index.tab', change('test/mocks/index.tab')),
                  ('src/cache.py', change('src/cache.py', 'return 1', 'return 2'))]
-        self.assertFalse(assembly._test_data_only(pairs, {}))
+        self.assertFalse(pr_checks._test_data_only(pairs, {}))
         outside = ('src/cache.py', change('src/cache.py', 'a=2', 'a = 2'))
-        self.assertFalse(assembly._test_data_only([pairs[0], outside], {}))
+        self.assertFalse(pr_checks._test_data_only([pairs[0], outside], {}))
         for path, diff in [('test/mocks/index.tab', change('test/mocks/index.tab') + '+extra\n'),
                            ('test/mocks/custom.bintext', change('test/mocks/custom.bintext'))]:
-            self.assertFalse(assembly._test_data_only([(path, diff)], {path: 'v2.0.0'}))
+            self.assertFalse(pr_checks._test_data_only([(path, diff)], {path: 'v2.0.0'}))
 
     def test_finished_pure_data_is_recomputed_by_shared_contract(self):
         record = finished({'test/mocks/versions.tab': 'v2.0.0\n'})
-        self.assertTrue(assembly.pr_test_data_evidence(record)['rejected'])
+        self.assertTrue(pr_checks.pr_test_data_evidence(record)['rejected'])
         with self.assertRaisesRegex(ValueError, 'PR test_data_or_download_index'):
             sample.validate_assembly(record['meta'], record['text'])
-        self.assertFalse(assembly.pr_test_data_evidence(finished(
+        self.assertFalse(pr_checks.pr_test_data_evidence(finished(
             {'test/mocks/versions.tab': 'v2.0.0\n'}, partial=True))['rejected'])
 
     def test_standalone_verifier_reports_pure_data_from_actual_finished_text(self):
@@ -162,8 +163,8 @@ class DownloadIndexTests(unittest.TestCase):
         row = 'v1.2.3\t2022-12-22\thttps://example.org/汉\n'
         body = row * (500_000 // len(row.encode()))
         body += ' ' * (500_000 - len(body.encode()))
-        self.assertIsNone(assembly._download_index_reason('testdata/index.tab', body))
-        self.assertEqual(assembly._download_index_reason('testdata/index.tab', body + ' '),
+        self.assertIsNone(pr_checks._download_index_reason('testdata/index.tab', body))
+        self.assertEqual(pr_checks._download_index_reason('testdata/index.tab', body + ' '),
                          'data_table:download_index')
 
     def test_handwritten_large_source_and_executable_tests_are_kept(self):
@@ -175,7 +176,7 @@ class DownloadIndexTests(unittest.TestCase):
                 included, skipped, *_ = assembly._files(data)
                 self.assertIn(path, included)
                 self.assertEqual(skipped, {})
-        self.assertIsNone(assembly._download_index_reason('tests/fixtures/index.txt',
+        self.assertIsNone(pr_checks._download_index_reason('tests/fixtures/index.txt',
             ('assert release("v1.2.3") == "2022-12-22"\n') * 15000))
 
     def test_runtime_download_index_fields_preserve_real_artifact_formats(self):
@@ -186,9 +187,9 @@ class DownloadIndexTests(unittest.TestCase):
                'aix-ppc64,headers,linux-arm64,osx-x64-pkg,src,win-x64-exe\t'
                '9.2.0\t10.9.194.6\t1.44.2\t1.2.13\t1.1.1l+quic\t112\tBoron\ttrue\n')
         body = header + row * (500_001 // len(row) + 1)
-        self.assertEqual(assembly._download_index_reason('test/mocks/runtime-index.tab', body),
+        self.assertEqual(pr_checks._download_index_reason('test/mocks/runtime-index.tab', body),
                          'data_table:download_index')
-        self.assertIsNone(assembly._download_index_reason('test/mocks/runtime-index.tab',
+        self.assertIsNone(pr_checks._download_index_reason('test/mocks/runtime-index.tab',
                           body + 'v1.2.3\t2022-12-22\tunexpected prose and obligations\n'))
 
     def test_version_tagged_prose_and_unknown_table_values_keep_required_context(self):
@@ -198,7 +199,7 @@ class DownloadIndexTests(unittest.TestCase):
                 index_body() + 'v1.2.3\t2022-12-22\tAdditional restrictions apply\t0123456789abcdef\n'):
             path = 'fixtures/expected.txt'
             with self.subTest(prefix=body[:60]):
-                self.assertIsNone(assembly._download_index_reason(path, body))
+                self.assertIsNone(pr_checks._download_index_reason(path, body))
                 data = material('pr')
                 data['files'].append(dict(path=path, text=body, size=len(body.encode()),
                                           blob='b' * 40, required=True))
@@ -211,7 +212,7 @@ class DownloadIndexTests(unittest.TestCase):
                     included, skipped, *_ = assembly._files(data)
                     self.assertIn(path, included)
                     self.assertNotIn(path, skipped)
-                self.assertEqual(assembly.pr_test_data_evidence(finished(
+                self.assertEqual(pr_checks.pr_test_data_evidence(finished(
                     {'src/cache.py': 'return 2\n', path: body}))['download_index_paths'], [])
 
     def test_compact_json_commands_and_assertions_are_never_omitted_as_indexes(self):
@@ -221,8 +222,8 @@ class DownloadIndexTests(unittest.TestCase):
                                         for i in range(500_001 // len(row) + 1)) + '\n]\n'
             path = 'fixtures/check.json'
             with self.subTest(field=field):
-                self.assertIsNone(assembly._download_index_reason(path, body))
-                self.assertFalse(assembly._static_test_data(path, '', body))
+                self.assertIsNone(pr_checks._download_index_reason(path, body))
+                self.assertFalse(pr_checks._static_test_data(path, '', body))
                 data = material('pr')
                 data['files'].append(dict(path=path, text=body, size=len(body.encode()),
                                           blob='b' * 40, required=True))
@@ -231,13 +232,13 @@ class DownloadIndexTests(unittest.TestCase):
                 self.assertNotIn(path, skipped)
 
     def test_arbitrary_fixture_prose_and_nonfixture_indexes_are_not_download_tables(self):
-        self.assertIsNone(assembly._download_index_reason('src/index.tab', index_body()))
-        self.assertIsNone(assembly._download_index_reason('fixtures/novel.txt', 'ordinary words\n' * 40000))
-        self.assertIsNone(assembly._download_index_reason('fixtures/index.tab', 'v1.2.3\t' + 'x' * 600000))
+        self.assertIsNone(pr_checks._download_index_reason('src/index.tab', index_body()))
+        self.assertIsNone(pr_checks._download_index_reason('fixtures/novel.txt', 'ordinary words\n' * 40000))
+        self.assertIsNone(pr_checks._download_index_reason('fixtures/index.tab', 'v1.2.3\t' + 'x' * 600000))
 
     def test_retained_table_fails_finished_validation_even_with_real_code(self):
         record = finished({'src/cache.py': 'return 2\n', 'testdata/index.tab': index_body()})
-        evidence = assembly.pr_test_data_evidence(record)
+        evidence = pr_checks.pr_test_data_evidence(record)
         self.assertEqual(evidence['download_index_paths'], ['testdata/index.tab'])
         with self.assertRaisesRegex(ValueError, 'PR test_data_or_download_index'):
             sample.validate_assembly(record['meta'], record['text'])
@@ -248,5 +249,5 @@ class DownloadIndexTests(unittest.TestCase):
         path = 'src/main.py'
         data['files'].append(dict(path=path, size=1500001, text=None, why='oversize'))
         data['commits'][0]['patches'].append(dict(path=path, diff=change(path), status='modified'))
-        with self.assertRaisesRegex(assembly.AssemblyRejected, 'Missing key PR context'):
+        with self.assertRaisesRegex(errors.AssemblyRejected, 'Missing key PR context'):
             assembly.build(row_for(data), json.dumps(data).encode())

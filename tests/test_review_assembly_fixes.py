@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from datacollect import errors, repo_checks
 from datacollect import assembly, delivery, reference
 from datacollect.text import _utf8_size
 from tests.assembly_fixtures import material, row_for
@@ -65,11 +66,11 @@ class AssemblyReviewTests(unittest.TestCase):
                 else:
                     data['files'][0].update(text=f'open("{private}")\n', size=len(f'open("{private}")\n'))
                     # A referenced unknown source is not a benign asset omission.
-                    with self.assertRaises(assembly.AssemblyRejected) as raised:
+                    with self.assertRaises(errors.AssemblyRejected) as raised:
                         assembly.build_parsed(row_for(data), data)
                     self.assertEqual(raised.exception.reason_code, 'private_file_path')
                     continue
-                with self.assertRaises(assembly.AssemblyRejected) as raised:
+                with self.assertRaises(errors.AssemblyRejected) as raised:
                     assembly.build_parsed(row_for(data), data)
                 self.assertEqual(raised.exception.reason_code, 'private_file_path')
 
@@ -192,10 +193,10 @@ class ReferenceReservationMemoryTests(unittest.TestCase):
         gate.Q.record_reject.return_value = ''
         gate.LANGS.is_known.return_value = True
         record = dict(text=text, meta=dict(primary_language='Python', assembly=dict(method='repo-level')))
-        with patch.object(reference, 'collection_issues', return_value=[]), \
-                patch.object(reference, 'record_issues', return_value=[]) as corrected, \
+        with patch.object(repo_checks, 'collection_issues', return_value=[]), \
+                patch.object(repo_checks, 'record_issues', return_value=[]) as corrected, \
                 patch('datacollect.text._utf8_size', wraps=_utf8_size) as size:
-            self.assertEqual(reference.reservation_issues(gate, record), [])
+            self.assertEqual(repo_checks.reservation_issues(gate, record), [])
         self.assertEqual(corrected.call_args.args[4], len(str(text).encode('utf-8')))
         self.assertEqual(gate.Q.density_shape_reject.call_args.args[1],
                          [len(('\n' + '汉🙂' * (1 << 19) + '\n').encode()), len('\n乙\n'.encode())])

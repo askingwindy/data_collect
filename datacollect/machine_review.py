@@ -187,7 +187,7 @@ def review_one(store, item, history=None, counter=None, *, apply=False, recheck=
         if hits:
             return dict(result, status='blocked', reasons=['historical_match:' + hits[0]])
     if not finalize_only and source.get('content_status') == 'pending_review':
-        from . import machine_checks
+        from . import pr_checks, repo_checks
         from .objects import proof_key
         checked = selection.checked_source(store, source, None)
         from .objects import supports_file_io
@@ -198,13 +198,14 @@ def review_one(store, item, history=None, counter=None, *, apply=False, recheck=
             try:
                 if raw.sha256 != checked.boundary.get('raw_sha256') or len(raw) != source['expected_bytes']:
                     raise ValueError('Retained source changed during machine review')
-                proof = machine_checks.assess(source, checked.text, checked.rights, checked.note,
-                                              raw, parsed=raw.source)
+                proof = repo_checks.assess(source, checked.text, checked.rights, checked.note,
+                                           raw, parsed=raw.source)
             finally:
                 raw.close()
         else:
             raw = store.objects.read(source['raw_location'])
-            proof = machine_checks.assess(source, checked.text, checked.rights, checked.note, raw)
+            rules = repo_checks if source['kind'] == 'repo' else pr_checks
+            proof = rules.assess(source, checked.text, checked.rights, checked.note, raw)
         proof['rights_sha256'] = checked.boundary.get('rights_sha256')
         proof['text_sha256'] = source['text_sha256'].hex()
         proof['raw_sha256'] = checked.boundary.get('raw_sha256')

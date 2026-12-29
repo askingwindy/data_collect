@@ -15,8 +15,9 @@ import urllib3
 from . import github_auth, http_client, reference
 from .http_client import Opener, graphql_throttled, record_graphql, server_delay, stats
 from .search_plan import NON_ENGINEERING, PROHIBITED
-from .source_filter import (DOCUMENTS, PR_FILE_LIMIT, PR_COMMIT_LIMIT, PR_CHANGED_FILE_LIMIT,
-                            language_for, path_reason)
+from .source_filter import DOCUMENTS, language_for
+from .pr_checks import PR_FILE_LIMIT, PR_COMMIT_LIMIT, PR_CHANGED_FILE_LIMIT
+from . import pr_checks
 
 SHA = re.compile('[0-9a-f]{40}')
 FIELDS = ['channel', 'project', 'kind', 'native_key', 'url', 'rights_url', 'domain',
@@ -181,7 +182,7 @@ def _write_repo_meta(project, repo, cache_dir=None):
 
 def public_project(repo, *, require_default_branch=True):
     if repo and any(repo.get(flag) is True for flag in ('isPrivate', 'isFork', 'isMirror')):
-        from .engineering import SourceRejected
+        from .errors import SourceRejected
         raise SourceRejected('non_original_repository', 'Need original public GitHub repository; private, fork or mirror excluded')
     if not repo or repo['isPrivate'] or repo['isFork'] or repo['isMirror'] or (require_default_branch and not repo.get('defaultBranchRef')):
         raise ValueError('Need original public GitHub repository with a default branch')
@@ -323,8 +324,8 @@ def _signals(pr, sizes):
     paths, measured = [], {}
     for entry in files[:4]:
         path = entry.get('path') if isinstance(entry, dict) else None
-        if (not isinstance(path, str) or not path or path in paths or path_reason(path, pr=True)
-                or (gate and reference.file_issue(gate, path))
+        if (not isinstance(path, str) or not path or path in paths or pr_checks.path_reason(path)
+                or (gate and pr_checks.file_issue(gate, path))
                 or entry.get('changeType') not in ('ADDED', 'MODIFIED', 'RENAMED')):
             continue
         size = sizes.get(pr['headRefOid'] + ':' + path)
@@ -763,7 +764,8 @@ def cached_pr_eligible(pr):
 
 def cached_pr_rejections(work, pairs):
     """Use one current list response and a warm grouped cache, without fetching."""
-    from .assembly import BodyBelowTokenMinimum, build_parsed
+    from .errors import BodyBelowTokenMinimum
+    from .assembly import build_parsed
     from .git_material import GitObjects
     from .repo_policy import grouped
 
@@ -1202,7 +1204,7 @@ def _live_prescreen_row(row, repo, pr):
 
 def detail_rejection(row, repo, pr):
     """Reuse existing final decisions only with verified, complete live evidence."""
-    from .assembly import _is_housekeeping_file
+    from .pr_checks import _is_housekeeping_file
     try:
         if (row.get('kind') != 'pr' or row.get('raw_location') or row.get('rights_location')
                 or public_project(repo) != row['project'] or not repo.get('id')
@@ -1244,9 +1246,9 @@ def detail_rejection(row, repo, pr):
             return None
         verified, _ = changed_paths(nodes, pr['changedFiles'])
         paths = [f['path'] for f in verified]
-        from .engineering import documentation_path
+        from .pr_checks import documentation_path
         from .repo_policy import grouped
-        relevant = [p for p in paths if not path_reason(p, pr=True)]
+        relevant = [p for p in paths if not pr_checks.path_reason(p)]
         if grouped() and relevant and all(documentation_path(p) for p in relevant):
             return dict(reject=True, stage='details_metadata', reason_code='documentation_only_pr',
                         reason='Documentation-only PR', evidence='complete_single_commit_paths')
@@ -1650,7 +1652,7 @@ def collect(store, row):
             if grouped():
                 from .repository_licenses import license_hint
                 if license_hint(source['repository_spdx']) == 'block':
-                    from .engineering import SourceRejected
+                    from .errors import SourceRejected
                     raise SourceRejected('repository_license_review', 'Repository license hint is blocked; fixed root license remains required')
         if kind == 'pr':
             if not pr or type(pr.get('number')) is not int or pr['number'] != number:
@@ -1722,10 +1724,10 @@ def collect(store, row):
             else:
                 git.read(source, commits, files)
         if grouped() and kind == 'repo':
-            from .engineering import repository_evidence
+            from .repo_checks import repository_evidence
             source['engineering_evidence'] = repository_evidence(source['files'])
             if not source['engineering_evidence']['passed']:
-                from .engineering import SourceRejected
+                from .errors import SourceRejected
                 raise SourceRejected(source['engineering_evidence']['reason'], 'Repository engineering boundary: ' + source['engineering_evidence']['reason'])
         if row.get('source_id') and (identity or root_commit or (repo.get('id') and not expected)):
             store.set_source_identity(row['source_id'], github_repo_id=repo.get('id'),

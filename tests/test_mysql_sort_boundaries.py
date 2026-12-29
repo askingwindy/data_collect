@@ -261,9 +261,11 @@ class MySQLSortBoundaryTests(unittest.TestCase):
         peer = self.connection()
         rows = peer.query("SELECT item_id,native_key,status,schedule_page,JSON_STORAGE_SIZE(boundary_note) AS bytes, "
                           "JSON_STORAGE_SIZE(processing_note) AS processing_bytes "
-                          "FROM data_candidate WHERE source_id=%s AND kind='pr' ORDER BY item_id", (sid,))
-        self.assertEqual([(r['item_id'], r['native_key'], r['status'], r['schedule_page']) for r in rows],
-                         [(i, f'pull/{n}', 'queued', 1) for n, i in enumerate(original, 1)])
+                          "FROM data_candidate WHERE source_id=%s AND kind='pr'", (sid,))
+        # Check every committed card without asking the verifier to sort wide JSON.
+        self.assertCountEqual(
+            [(r['item_id'], r['native_key'], r['status'], r['schedule_page']) for r in rows],
+            [(i, f'pull/{n}', 'queued', 1) for n, i in enumerate(original, 1)])
         self.assertGreaterEqual(min(r['bytes'] for r in rows), 2 * 1024 * 1024)
         self.assertGreaterEqual(min(r['processing_bytes'] for r in rows), 600 * 1024)
         meta = json.loads(peer.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s',

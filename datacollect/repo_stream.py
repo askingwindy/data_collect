@@ -20,7 +20,7 @@ from urllib.request import Request
 
 from . import reference
 from .resources import ResourceLimitError, check_bytes
-from .source_filter import path_reason
+from . import repo_checks
 
 
 class ArchiveTreeMismatch(ValueError):
@@ -247,7 +247,7 @@ def _inventory(git, sha):
             record.update(why='submodule', size=0)
         elif mode == '120000':
             record['why'] = 'symlink'
-        elif not license and (why := path_reason(path, pr=False) or (gate and reference.file_issue(gate, path))):
+        elif not license and (why := repo_checks.path_reason(path) or (gate and repo_checks.file_issue(gate, path))):
             record['why'] = why
         files.append(record)
     files.sort(key=lambda record: record['path'].encode('utf-8'))
@@ -352,8 +352,8 @@ def _prepare(git, sha, *, archive=False):
     files = _inventory(git, sha)
     from .repo_policy import grouped
     if grouped():
-        from .engineering import repository_evidence, SourceRejected
-        evidence = repository_evidence(files)
+        from .errors import SourceRejected
+        evidence = repo_checks.repository_evidence(files)
         if not evidence['passed']:
             raise SourceRejected(evidence['reason'], 'Repository engineering boundary: ' + evidence['reason'])
     from .git_material import LICENSE
@@ -361,7 +361,7 @@ def _prepare(git, sha, *, archive=False):
              record['path'].lower().startswith(('license', 'licence', 'copying')) and
              LICENSE.fullmatch(record['path']) and record['mode'] != '160000']
     git.fetch_blobs([record['blob'] for record in roots])
-    git._prescreen_root_training(roots)
+    git._prescreen_root_training(roots, repo_checks)
     return files
 
 

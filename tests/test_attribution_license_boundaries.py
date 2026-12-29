@@ -6,7 +6,8 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from datacollect.machine_checks import _blob, _scope, _residual_mentions, _text_contact, _restricted_content, _sphinx_renamed_license_patch
+from datacollect.pr_checks import _scope, _sphinx_renamed_license_patch, _residual_mentions
+from datacollect.repo_checks import _blob, _text_contact, _restricted_content
 from datacollect.repository_licenses import evaluate_spdx, canonical_spdx, Grant
 from datacollect.source_filter import Mentions, _is_person_name, social_url_safe, find_residual_author_names
 from datacollect.text import anonymize, find_pii_candidates
@@ -193,7 +194,7 @@ class RightsBoundaries(unittest.TestCase):
         extra = dict(path='docs/license.rst', text=body, mode='100644', blob=_blob(body.encode()))
         self.assertEqual(self.scope([dict(patches=self.rename() + [dict(patch, status='modified')])], [extra])[0], 'root')
 
-    @patch('datacollect.machine_checks.scan_component', return_value=dict(status='defer', reason='unknown'))
+    @patch('datacollect.repo_checks.scan_component', return_value=dict(status='defer', reason='unknown'))
     def test_nested_readme_and_fixture_operative_restrictions(self, scanner):
         body = 'Introduction.\n' + 'Normal engineering details.\n' * 100 + '\nNo AI training.\n'
         self.assertIn('no_training_clause', evaluate(extra_files=[dict(path='docs/sub/README.md', text=body)])['reasons'])

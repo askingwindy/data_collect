@@ -4,7 +4,6 @@ This module deliberately does not require the optional reference pack. Source-fi
 content remains byte-faithful except for format normalization; platform/prose
 entities are decoded only by clean_prose() in the discussion path.
 """
-import html
 import json
 import os
 from pathlib import Path
@@ -49,23 +48,6 @@ def normalize_chars(text):
     return text
 
 
-# conservative set for discussion prose; keep &amp;/&lt;/&gt; examples as they
-# are overwhelmingly code literals in comments and issue bodies.
-_HTML_ENTITY = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|quot|apos|nbsp|mdash|ndash|hellip|"
-                          r"rsquo|lsquo|ldquo|rdquo|middot|bull|copy|reg|times);")
-_MAIL_FOOTER = re.compile(r"(?i)you are receiving this because|reply to this email directly|"
-                          r"view it on github\b|(?:or )?mute the thread|notifications/unsubscribe-auth|"
-                          r"email_source=notifications|email_token=")
-_MAIL_REPLY = re.compile(r"(?m)^\s*(?:On .{1,500} wrote[:：]|在.{1,500}写道[:：]|"
-                         r"-{2,}\s*Original Message\s*-{2,}|From:\s*.+)$", re.I)
-_BOT = re.compile(r"(?im)^\*\*(?:gopherbot|dependabot(?:\[bot\])?|codecov(?:-commenter|\[bot\])?|"
-                  r"k8s-ci-robot|github-actions(?:\[bot\])?|renovate(?:\[bot\])?|"
-                  r"stale(?:\[bot\])?|coveralls|[A-Za-z0-9_.-]+\[bot\])\*\* \(")
-_IMG = re.compile(r"\[?!\[[^\]\n]*\](?:\([^)\n]*\)|\[\d+\])(?:\]?(?:\([^)\n]*\)|\[\d+\]))?")
-_TAG = re.compile(r"</?(?:html|head|body|div|span|p|article|main|section|br|nav|footer|header|"
-                  r"table|tr|td|th|ul|ol|li|pre|code)\b[^>]*>", re.I)
-
-
 def profile_for_meta(meta):
     source = (meta or {}).get('source') or ''
     if 'Stack Overflow' in source or 'GitHub Issue' in source or 'Stack Exchange' in source:
@@ -73,39 +55,6 @@ def profile_for_meta(meta):
     if ((meta or {}).get('primary_language') or '').lower() in ('markdown', 'text', 'rst'):
         return 'prose'
     return 'code'
-
-
-def image_placeholder_heavy(text, meta=None, profile=None, *, count=None):
-    """Measure repo image density; other producers retain their existing checks."""
-    profile = profile or profile_for_meta(meta)
-    assembly = (meta or {}).get('assembly')
-    repo = isinstance(assembly, dict) and assembly.get('method') == 'repo-level'
-    if not repo or profile not in ('code', 'prose'):
-        return 0
-    count = len(_IMG.findall(text)) if count is None else count
-    return count if count > max(1, len(text) // 4000) else 0
-
-
-def residual_noise(text, profile='code', *, meta=None):
-    hits = {
-        'control_char': len(CTRL.findall(text)),
-        'exotic_separator': len(EXOTIC.findall(text)),
-        'crlf': text.count('\r'),
-        'trailing_space': len(re.findall(r'(?m)[ \t]+$', text)),
-    }
-    if count := image_placeholder_heavy(text, meta, profile):
-        hits['image_placeholder_heavy'] = count
-    if profile == 'platform':
-        hits.update({
-            'html_entity': len(_HTML_ENTITY.findall(text)),
-            'mail_footer': len(_MAIL_FOOTER.findall(text)),
-            'mail_reply_header': len(_MAIL_REPLY.findall(text)),
-            'bot_notice': len(_BOT.findall(text)),
-            'image_placeholder': len(_IMG.findall(text)),
-            'html_tag': len(_TAG.findall(text)),
-            'nbsp': text.count('\xa0'),
-        })
-    return {k: v for k, v in hits.items() if v}
 
 
 def format_issues(text, profile='code'):
@@ -180,9 +129,3 @@ def neutralize_all(obj):
     if isinstance(obj, dict):
         return {k: neutralize_all(v) for k, v in obj.items()}
     return obj
-
-
-def measure_cleaning_status(meta, text, *, deduplicated):
-    profile = profile_for_meta(meta)
-    return dict(deduplicated=bool(deduplicated), denoised=not residual_noise(text, profile, meta=meta),
-                format_normalized=not format_issues(text, profile))

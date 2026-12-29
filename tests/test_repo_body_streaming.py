@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from datacollect import assembly, pipeline
-from datacollect.machine_checks import _RepoPayloads, _RepoSources
+from datacollect.repo_checks import _RepoPayloads, _RepoSources
 from datacollect.repo_stream import stage_source, stage_source_json
 from datacollect.text import count_encoded_tokens, qwen_chunk_safe, utf8_digest, _QWEN_CHUNK_REGEX
 from datacollect.resources import ResourceLimitError
@@ -67,7 +67,7 @@ class RepoBodyStreamingTests(unittest.TestCase):
         self.assertIn('a.py', sources)
         self.assertEqual(reads, [])
         approved = {}
-        payloads = _RepoPayloads(records, approved, [])
+        payloads = _RepoPayloads(records, approved)
         self.assertEqual(reads, [])
         approved['a.py'] = 'alpha'
         self.assertEqual(list(payloads), [('a.py', 'alpha'), ('b.py', 'beta')])
@@ -77,7 +77,7 @@ class RepoBodyStreamingTests(unittest.TestCase):
         self.assertEqual(list(sources), ['a.py', 'b.py'])
 
     def test_lazy_machine_assessment_matches_complete_original(self):
-        from datacollect.machine_checks import assess
+        from datacollect.repo_checks import assess
         from tests.test_machine_checks import CODE, MIT
         source = material(text=CODE)
         source['licenses'] = [dict(path='LICENSE', text=MIT.decode())]

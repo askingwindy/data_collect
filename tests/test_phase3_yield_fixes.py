@@ -6,8 +6,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from datacollect.git_material import GitObjects, _prescreen_timeout
-from datacollect.machine_checks import _copyright, _family, _residual_mentions, _text_contact
-from datacollect.source_filter import Mentions, content_reason
+from datacollect.repo_checks import _copyright, _family, _residual_mentions, _text_contact
+from datacollect.source_filter import Mentions
+from datacollect.repo_checks import content_reason
 from datacollect.store import Store
 
 

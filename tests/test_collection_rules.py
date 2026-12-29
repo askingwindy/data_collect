@@ -3,6 +3,7 @@ import json
 import unittest
 from unittest.mock import Mock
 
+from datacollect import pr_checks, repo_checks
 from datacollect import assembly, reference
 from datacollect.source_filter import LANGUAGES, language_for
 from datacollect.verify_package import KNOWN_LANGUAGES
@@ -12,8 +13,8 @@ from tests.assembly_fixtures import material, row_for
 class CollectionRulesTests(unittest.TestCase):
     def reason(self, before, after, *, path='src/main.py', title='Fix typo'):
         diff = '@@ -1 +1 @@\n-' + before + '\n+' + after + '\n'
-        return assembly.trivial_pr_reason(title, 'developer', [(path, diff)],
-                                          {assembly.change_kind('modified', diff): 1})
+        return pr_checks.trivial_pr_reason(title, 'developer', [(path, diff)],
+                                          {pr_checks.change_kind('modified', diff): 1})
 
     def test_typo_titles_do_not_prove_code_similarity_or_literal_equivalence(self):
         self.assertIsNone(self.reason('return expected_value', 'return unexpected_value'))
@@ -48,13 +49,13 @@ class CollectionRulesTests(unittest.TestCase):
         gate = Mock()
         gate.NZ.residual_noise.return_value = None
         record = dict(text='1 2 3', meta=dict(primary_language='Groovy', token_count=32000))
-        self.assertIsNone(reference.post_issue(gate, record))
+        self.assertIsNone(repo_checks.post_issue(gate, record))
         self.assertTrue(reference.density_signal(record['text'], 32000))
         record['meta']['primary_language'] = 'made-up-language'
-        self.assertIn('unknown_lang:', reference.post_issue(gate, record))
+        self.assertIn('unknown_lang:', repo_checks.post_issue(gate, record))
         record['meta']['primary_language'] = 'Groovy'
         record['meta']['token_count'] = 31999
-        self.assertEqual(reference.post_issue(gate, record), 'token<min')
+        self.assertEqual(repo_checks.post_issue(gate, record), 'token<min')
         record['meta']['token_count'] = 32000
         gate.NZ.residual_noise.return_value = 'real residue'
-        self.assertEqual(reference.post_issue(gate, record), 'noise')
+        self.assertEqual(repo_checks.post_issue(gate, record), 'noise')

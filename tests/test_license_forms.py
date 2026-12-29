@@ -2,7 +2,7 @@
 from pathlib import Path
 import unittest
 
-from datacollect.machine_checks import (_cargo_conflict, _copyright, _external_comment, _family,
+from datacollect.repo_checks import (_cargo_conflict, _copyright, _external_comment, _family,
                                          _license_findings)
 from tests.test_machine_checks import BSD, MIT
 

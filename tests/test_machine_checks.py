@@ -4,9 +4,11 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from datacollect.machine_checks import assess, _text_contact
+from datacollect import pr_checks, repo_checks
+from datacollect.repo_checks import _text_contact
 from hashlib import sha1, sha256
-from datacollect.assembly import AssemblyRejected, build
+from datacollect.errors import AssemblyRejected
+from datacollect.assembly import build
 from datacollect.repository_licenses import Grant, GRANTS
 from tests.assembly_fixtures import material, row_for
 from datacollect.source_filter import Mentions
@@ -103,7 +105,8 @@ def evaluate(text=CODE, rights=MIT, key='src/model.py', witness='LICENSE', kind=
     row.update(item_id=1, primary_language=note['primary_language'], expected_bytes=len(raw),
                rights_location='rights/example', rights_url=terms, boundary_note=json.dumps(proof), token_count=32000)
     row.update(updates)
-    return assess(row, cleaned, rights, note, raw)
+    rules = pr_checks if kind == 'pr' else repo_checks
+    return rules.assess(row, cleaned, rights, note, raw)
 
 
 class MachineChecks(unittest.TestCase):
@@ -359,7 +362,7 @@ class MachineChecks(unittest.TestCase):
         root = 'Example grant with fields enclosed by brackets "[]"\nCopyright [yyyy] [name of copyright owner]'
         alternate = root.translate(str.maketrans('[]', '{}'))
         digest = sha256(' '.join(root.lower().split()).encode()).hexdigest()
-        with patch.dict('datacollect.machine_checks._TERMS', {digest: 'Apache-2.0'}):
+        with patch.dict('datacollect.repo_checks._TERMS', {digest: 'Apache-2.0'}):
             params = dict(rights=root.encode(), text=APACHE_HEADER + CODE,
                           proof_updates={'license_paths': ['LICENSE', 'src/LICENSE']},
                           extra_licenses=[dict(path='src/LICENSE', text=alternate)])
@@ -386,7 +389,7 @@ class MachineChecks(unittest.TestCase):
                 'APPENDIX: How to apply the Apache License to your work.\n\n'
                 f'   {placeholder}\n\n   Licensed under the Apache License, Version 2.0 (the "License");\n')
         digest = sha256(' '.join(root.lower().split()).encode()).hexdigest()
-        with patch.dict('datacollect.machine_checks._TERMS', {digest: 'Apache-2.0'}):
+        with patch.dict('datacollect.repo_checks._TERMS', {digest: 'Apache-2.0'}):
             filled = root.replace(placeholder, holder)
             self.assertTrue(evaluate(rights=filled.encode(), text=APACHE_HEADER + CODE)['passed'])
             self.assertTrue(evaluate(rights=filled.encode())['passed'])
@@ -658,7 +661,7 @@ class MachineChecks(unittest.TestCase):
 
     def test_apache_attribution_is_observed_without_requiring_a_new_statement(self):
         rights = b'isolated Apache attribution fixture'
-        with patch('datacollect.machine_checks._family', return_value='Apache-2.0'):
+        with patch('datacollect.repo_checks._family', return_value='Apache-2.0'):
             result = evaluate(rights=rights)
             self.assertTrue(result['passed'], result)
             self.assertEqual(result['metrics']['apache_attribution'],

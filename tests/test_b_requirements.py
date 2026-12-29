@@ -4,7 +4,8 @@ import os
 import unittest
 from hashlib import sha256
 
-from datacollect.cleaning import clean_text, measure_cleaning_status, neutralize_all, neutralize_ctrl
+from datacollect.repo_checks import measure_cleaning_status
+from datacollect.cleaning import clean_text, neutralize_all, neutralize_ctrl
 from datacollect.source_filter import clean_prose, normalize
 from datacollect import dedup, delivery
 from datacollect.github_native import candidate

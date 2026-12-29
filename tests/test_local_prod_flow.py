@@ -50,7 +50,7 @@ class LocalProdFlowTests(unittest.TestCase):
         raw = json.dumps(data).encode()
         proof = dict(passed=True, disposition='pass', reasons=[], license_family='MIT',
                      license_scope='root', metrics={}, license_reference=None, license_attachments=[])
-        with patch('datacollect.machine_checks.assess', return_value=proof):
+        with patch(f"datacollect.{data['kind']}_checks.assess", return_value=proof):
             pipeline.process(self.s2, row, self.counter,
                              lambda store, source: (raw, b'MIT fixture license',
                                                     dict(sha=sha, license_path='LICENSE')))

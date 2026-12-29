@@ -4,7 +4,7 @@ import json
 import re
 from urllib.parse import quote
 
-from . import assembly, reference
+from . import assembly, reference, pr_checks, repo_checks
 from .source_filter import LANGUAGES
 from .text import find_pii_candidates, utf8_digest
 
@@ -175,9 +175,9 @@ def validate_assembly(meta, text):
         _repo(meta, a, text, omitted)
     elif a.get('method') == 'pull-request':
         _pr(meta, a, text, omitted)
-        history = assembly.pr_history_evidence(dict(text=text, meta=meta))
+        history = pr_checks.pr_history_evidence(dict(text=text, meta=meta))
         _require(not history or not history['rejected'], 'history_without_engineering_change')
-        test_data = assembly.pr_test_data_evidence(dict(text=text, meta=meta))
+        test_data = pr_checks.pr_test_data_evidence(dict(text=text, meta=meta))
         _require(not test_data or not test_data['rejected'], 'PR test_data_or_download_index')
     else:
         raise ValueError('Invalid assembly method')
@@ -218,8 +218,8 @@ def validate_sample(obj, formal=False, *, check_privacy=True, check_limits=True)
              and all(type(v) is bool for v in status.values()), 'cleaning status')
     validate_assembly(meta, obj['text'])
     if check_limits:
-        from .pipeline import limit_reason
-        reason = limit_reason('repo' if meta['assembly']['method'] == 'repo-level' else 'pr', size, meta['token_count'])
+        rules = repo_checks if meta['assembly']['method'] == 'repo-level' else pr_checks
+        reason = rules.limit_reason(size, meta['token_count'])
         if reason:
             raise ValueError(reason)
     if check_privacy:

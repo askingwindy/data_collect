@@ -3,7 +3,7 @@ import json
 import unittest
 
 from datacollect.source_filter import Mentions, anonymous_share, share_links, social_url_safe
-from datacollect.machine_checks import _residual_mentions, _text_contact
+from datacollect.pr_checks import _residual_mentions, _text_contact
 from datacollect.text import find_pii_candidates, residual_home_path
 from tests.assembly_fixtures import material
 from tests.test_assembly import render

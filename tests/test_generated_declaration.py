@@ -5,8 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from datacollect.assembly import build
-from datacollect.generated import generated_header
-from datacollect.source_filter import content_reason
+from datacollect.repo_checks import generated_header
+from datacollect.pr_checks import content_reason
 from tests.assembly_fixtures import material, row_for
 
 

@@ -17,7 +17,7 @@ from .sample import FILE_CATEGORIES, decode, file_counts, sample, validate_sampl
 from .source_filter import language_category
 from .pair_review import open_pair
 from .selection import binding, checked_source, rebuild, verify_original_input, verify_proof
-from .cleaning import measure_cleaning_status
+from . import repo_checks, pr_checks
 from .text import utf8_digest
 
 
@@ -161,10 +161,11 @@ def mappings(store, batch_id, part_no=None):
 
 def formal_sample(row, text):
     obj = sample(row, text)
+    rules = repo_checks if row['kind'] == 'repo' else pr_checks
     if reference.checks():
-        obj['meta']['cleaning_status'] = reference.measured(obj['meta'], text, deduplicated=True)
+        obj['meta']['cleaning_status'] = rules.measured(obj['meta'], text, deduplicated=True)
     else:
-        obj['meta']['cleaning_status'] = measure_cleaning_status(obj['meta'], text, deduplicated=True)
+        obj['meta']['cleaning_status'] = rules.measure_cleaning_status(obj['meta'], text, deduplicated=True)
     return obj
 
 
@@ -305,7 +306,8 @@ def _auto_mix_batch(store, name, limit, directory_key, rows_per_part, *, enforce
                 obj = formal_sample(row, source.text)
                 validate_sample(obj, formal=True)
                 if not existing and (gate := reference.checks()) is not None:
-                    issues = reference.reservation_issues(gate, obj)
+                    rules = repo_checks if obj['meta']['assembly']['method'] == 'repo-level' else pr_checks
+                    issues = rules.reservation_issues(gate, obj)
                     if issues:
                         blocked = any(issue.get('blocking', True) for issue in issues)
                         store.event(row['item_id'], 'reference_reservation',
@@ -928,11 +930,12 @@ def scan(store, batch, counter, part_totals=None, *, extra=None, output_part=Non
                     if copy is not None:
                         if not is_fast:
                             rebuild(store, row, text=text)
+                        rules = repo_checks if obj['meta']['assembly']['method'] == 'repo-level' else pr_checks
                         gate = reference.checks()
-                        if gate and (issue := reference.post_issue(gate, obj, min_tok=32000)):
+                        if gate and (issue := rules.post_issue(gate, obj, min_tok=32000)):
                             raise ValueError('Reference quality: ' + issue)
                         if gate:
-                            blocking = [f for f in reference.reservation_issues(gate, obj)
+                            blocking = [f for f in rules.reservation_issues(gate, obj)
                                         if f.get('blocking', True)]
                             if blocking:
                                 raise ValueError('Reference content: ' + json.dumps(blocking, ensure_ascii=False))

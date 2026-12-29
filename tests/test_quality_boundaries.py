@@ -5,9 +5,11 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from datacollect import errors, repo_checks
 from datacollect import assembly, reference
-from datacollect.engineering import repository_evidence
-from datacollect.source_filter import content_reason, language_for
+from datacollect.repo_checks import repository_evidence
+from datacollect.source_filter import language_for
+from datacollect.repo_checks import content_reason
 from datacollect.text import unexplained_replacement
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,7 +42,7 @@ class EngineeringBoundaries(unittest.TestCase):
     def test_learning_collection_is_rechecked_at_build_and_machine_review_without_grouped_mode(self):
         from tests import test_machine_checks as checks
         from tests.assembly_fixtures import material, row_for
-        from datacollect.machine_checks import assess
+        from datacollect.repo_checks import assess
         readme = ('This is a collection of known design patterns and some sample codes on how to implement them. '
                   'Every pattern has a small list of examples.\n')
         extra = [dict(path='README.md', text=readme),
@@ -51,12 +53,12 @@ class EngineeringBoundaries(unittest.TestCase):
             data['files'][0]['path'] = 'Structural/Adapter.php'
             data['files'].extend(extra)
             data['engineering_evidence'] = dict(passed=True, reason='historic_evidence')
-            with self.assertRaisesRegex(assembly.AssemblyRejected, 'non_engineering_learning_collection'):
+            with self.assertRaisesRegex(errors.AssemblyRejected, 'non_engineering_learning_collection'):
                 assembly.build_parsed(row_for(data), data)
             # Simulate a historical cleaned body; machine review must not trust
             # its earlier pass or depend on the grouped command wrapper.
-            with patch('datacollect.engineering.repository_evidence', return_value=dict(
-                    passed=True, reason='engineering_source_tree')), patch.object(checks, 'assess') as delegated:
+            with patch('datacollect.repo_checks.repository_evidence', return_value=dict(
+                    passed=True, reason='engineering_source_tree')), patch('datacollect.repo_checks.assess') as delegated:
                 checks.evaluate(key='Structural/Adapter.php', extra_files=extra)
                 args, kwargs = delegated.call_args
             proof = assess(*args, **kwargs)
@@ -75,19 +77,19 @@ class EngineeringBoundaries(unittest.TestCase):
         skipped = {'lib/child.js': 'placeholder', 'docs/guide.md': 'dotdir:.hidden',
                    'vendor/copy.js': 'dependency'}
         data = dict(files=[dict(path=p) for p in skipped])
-        missing = assembly._repo_key_omissions(data, files, skipped, dict.fromkeys(skipped, 100))
+        missing = repo_checks.key_omissions(data, files, skipped, dict.fromkeys(skipped, 100))
         self.assertEqual([item['path'] for item in missing], ['lib/child.js'])
         self.assertEqual(missing[0]['referenced_by'], ['lib/runtime.js'])
         files['.github/workflows/release.yml'] = ('prompt: Please see .claude/skills/release.md\n', {})
         skipped['.claude/skills/release.md'] = 'dotdir:.claude'
         data['files'].append(dict(path='.claude/skills/release.md'))
-        self.assertEqual([item['path'] for item in assembly._repo_key_omissions(
+        self.assertEqual([item['path'] for item in repo_checks.key_omissions(
             data, files, skipped, dict.fromkeys(skipped, 100))], ['lib/child.js'])
         files['lib/runtime.js'] = ("const text = readFileSync('../.claude/skills/release.md');", {})
-        self.assertEqual([item['path'] for item in assembly._repo_key_omissions(
+        self.assertEqual([item['path'] for item in repo_checks.key_omissions(
             data, files, skipped, dict.fromkeys(skipped, 100))], ['.claude/skills/release.md'])
         files['lib/child.js'] = ('module.exports = 1;', {})
-        self.assertEqual(assembly._repo_key_omissions(data, files, {}, {}), [])
+        self.assertEqual(repo_checks.key_omissions(data, files, {}, {}), [])
 
     def test_go_utf8_fixtures_are_verified_against_input(self):
         source = ('if !utf8.ValidString(string(str)) {\n'
@@ -108,28 +110,28 @@ class NativeQualityBoundaries(unittest.TestCase):
         gate = reference.checks()
         source = '\n'.join('expect(selected).toBe(true);\n' * 8 + f'test_name_{i} = "case_{i}_different_implementation_branch";' for i in range(100))
         self.assertIn('low_density', gate.Q.density_reject(source))
-        self.assertIsNone(reference.file_issue(gate, 'tabs.test.tsx', source))
+        self.assertIsNone(repo_checks.file_issue(gate, 'tabs.test.tsx', source))
         one_line = 'result = run_with_context(argument); ' * 2000
         meta = dict(primary_language='JavaScript', assembly=dict(method='repo-level'))
-        self.assertNotIn('fragmented:lines<30', reference.record_issues(gate, one_line, meta, [], len(one_line)))
-        self.assertIn('fragmented:lines<30', reference.review_signals(gate, one_line, meta, []))
+        self.assertNotIn('fragmented:lines<30', repo_checks.record_issues(gate, one_line, meta, [], len(one_line)))
+        self.assertIn('fragmented:lines<30', repo_checks.review_signals(gate, one_line, meta, []))
         wall = '\n'.join(f'// TODO implement case {i}' for i in range(20))
-        self.assertIn('placeholder', reference.file_issue(gate, 'source.ts', wall))
+        self.assertIn('placeholder', repo_checks.file_issue(gate, 'source.ts', wall))
         for skeleton in ('class Empty {}\n', 'function empty() { return 1; }\n'):
-            self.assertIn('placeholder', reference.file_issue(gate, 'source.ts', skeleton + wall))
+            self.assertIn('placeholder', repo_checks.file_issue(gate, 'source.ts', skeleton + wall))
         self.assertEqual(content_reason('filler.js', ('copy repeated meaningless material here\n' * 1000)), 'repetition')
 
     def test_implementation_comments_methods_and_bindings_are_native(self):
         gate = reference.checks()
         source = 'class Logger {\n' + '\n'.join(f'/**\n * TODO support case {i}\n */\nstep{i}() {{ return this.emit({i}); }}' for i in range(20)) + '\n}'
-        self.assertIsNone(reference.file_issue(gate, 'logger.js', source))
+        self.assertIsNone(repo_checks.file_issue(gate, 'logger.js', source))
         calls = '\n'.join(f'Selector.hack(Selector{i});' for i in range(20))
-        self.assertIsNone(reference.file_issue(gate, 'prefixes.js', calls))
+        self.assertIsNone(repo_checks.file_issue(gate, 'prefixes.js', calls))
         bindings = '\n'.join(f'<span data-case="{i}">{{{{ value }}}}</span>' for i in range(20))
-        self.assertIsNone(reference.file_issue(gate, 'view.html', bindings))
-        self.assertIn('placeholder', reference.file_issue(gate, 'view.html', '{{ value }}\n' * 30))
+        self.assertIsNone(repo_checks.file_issue(gate, 'view.html', bindings))
+        self.assertIn('placeholder', repo_checks.file_issue(gate, 'view.html', '{{ value }}\n' * 30))
         generated_import = 'import { item } from "@generated/components";\nexport const result = item();\n'
-        self.assertIsNone(reference.file_issue(gate, 'source.ts', generated_import))
+        self.assertIsNone(repo_checks.file_issue(gate, 'source.ts', generated_import))
         generated = '// Code generated by Tool. DO NOT EDIT.\nlet result = 1;\n'
         self.assertEqual(content_reason('generated.ts', generated), 'generated')
 
@@ -137,40 +139,40 @@ class NativeQualityBoundaries(unittest.TestCase):
         gate = reference.checks()
         for path in ('.template.config/template.json', 'src/.template.config/ide.host.json',
                      'build/Build.cs', 'build/index.cjs', 'build/install.sh'):
-            self.assertIsNone(reference.file_issue(gate, path), path)
+            self.assertIsNone(repo_checks.file_issue(gate, path), path)
         for path in ('.template.config/token.pem', 'build/dependency.min.js', 'build/cache.bin', 'dist/index.js'):
-            self.assertTrue(reference.file_issue(gate, path), path)
+            self.assertTrue(repo_checks.file_issue(gate, path), path)
 
     def test_ci_shell_source_is_fetched_without_allowing_github_templates_or_assets(self):
         gate = reference.checks()
         path = '.github/scripts/install-deps.sh'
         source = '#!/bin/sh\nset -eu\nfor item in "$@"; do\n  install_dependency "$item"\ndone\n'
-        self.assertIsNone(reference.file_issue(gate, path))
-        self.assertIsNone(reference.file_issue(gate, path, source))
-        self.assertEqual(reference.file_issue(gate, path, '#!/bin/sh\n# Instructions only\n'), 'empty')
+        self.assertIsNone(repo_checks.file_issue(gate, path))
+        self.assertIsNone(repo_checks.file_issue(gate, path, source))
+        self.assertEqual(repo_checks.file_issue(gate, path, '#!/bin/sh\n# Instructions only\n'), 'empty')
         for other in ('.github/scripts/template.md', '.github/scripts/icon.png', '.github/scripts/token.pem',
                       '.github/ISSUE_TEMPLATE/bug.yml', '.github/scripts/vendor/extra.sh'):
-            self.assertTrue(reference.file_issue(gate, other), other)
+            self.assertTrue(repo_checks.file_issue(gate, other), other)
         missing = dict(path=path, text=None, size=100, why='dotdir:.github')
         workflow = dict(path='.github/workflows/ci.yml', text='steps:\n  - run: bash .github/scripts/install-deps.sh\n')
         data = dict(kind='repo', sha='a' * 40, files=[missing, workflow])
         files, skipped, sizes, _, _ = assembly._files(data)
         self.assertNotIn(path, files)
         self.assertEqual(skipped[path], 'dotdir:.github')
-        self.assertEqual([item['path'] for item in assembly._repo_key_omissions(data, files, skipped, sizes)], [path])
+        self.assertEqual([item['path'] for item in repo_checks.key_omissions(data, files, skipped, sizes)], [path])
         for path, source in (('.ci/install.sh', '#!/bin/sh\nset -eu\nrun_install "$@"\n'),
                              ('.ci/test.js', 'const suite = require("./helpers");\nsuite.run();\n'),
                              ('.ci/helpers.js', 'module.exports = { run() { return 1; } };\n')):
-            self.assertIsNone(reference.file_issue(gate, path))
-            self.assertIsNone(reference.file_issue(gate, path, source))
+            self.assertIsNone(repo_checks.file_issue(gate, path))
+            self.assertIsNone(repo_checks.file_issue(gate, path, source))
         for path in ('.ci/README.md', '.ci/template.yml', '.ci/icon.png', '.ci/token.pem', '.ci/vendor/tool.js'):
-            self.assertTrue(reference.file_issue(gate, path), path)
+            self.assertTrue(repo_checks.file_issue(gate, path), path)
         data = dict(kind='repo', sha='a' * 40, files=[
             dict(path='runtime.js', text='require("./.ci/helpers.js").run();\n'),
             dict(path='.ci/helpers.js', text=None, size=120, why='dotdir:.ci')])
         files, skipped, sizes, _, _ = assembly._files(data)
         self.assertNotIn('.ci/helpers.js', files)
-        self.assertEqual([item['path'] for item in assembly._repo_key_omissions(data, files, skipped, sizes)],
+        self.assertEqual([item['path'] for item in repo_checks.key_omissions(data, files, skipped, sizes)],
                          ['.ci/helpers.js'])
 
     def test_at_comparisons_and_calls_survive_but_contacts_still_mask(self):
@@ -195,16 +197,16 @@ class NativeQualityBoundaries(unittest.TestCase):
         separate_export = locale.replace('export const english', 'const english') + 'export { english };\n'
         for source in (locale, separate_export, bench, tests):
             self.assertIn('placeholder:', gate.Q.placeholder_reject(source))
-            self.assertIsNone(reference.file_issue(gate, 'runtime.js', source))
+            self.assertIsNone(repo_checks.file_issue(gate, 'runtime.js', source))
             body = '## 文件: runtime.js\n```js\n' + source + '\n```\n'
-            self.assertIsNone(reference._placeholder_issue(gate, body))
+            self.assertIsNone(repo_checks._placeholder_issue(gate, body))
         for source in ('{{value}}\n' * 30,
                        'export const live = { value: 1 };\n' + "'{{value}}';\n" * 30,
                        'export const live = { value: 1 };\n' + '// {{value}}\n' * 30,
                        'export const live = { value: 1 };\n' + '// TODO implement\n' * 30):
-            self.assertIn('placeholder:', reference.file_issue(gate, 'runtime.js', source))
-        from datacollect.source_filter import path_reason
-        self.assertEqual(path_reason('locales/fr.json', pr=True), 'translation_data')
+            self.assertIn('placeholder:', repo_checks.file_issue(gate, 'runtime.js', source))
+        from datacollect.pr_checks import path_reason
+        self.assertEqual(path_reason('locales/fr.json'), 'translation_data')
 
     def test_js_template_evidence_cannot_cross_files_or_prose(self):
         gate = reference.checks()
@@ -212,10 +214,10 @@ class NativeQualityBoundaries(unittest.TestCase):
         wall = '\n'.join(f'  missing_{i}: "{{{{value}}}}",' for i in range(30))
         body = ('## 文件: implemented.js\n```js\n' + proof + '```\n\n'
                 '## 文件: incomplete.js\n```js\n' + wall + '\n```\n')
-        self.assertIn('placeholder:', reference._placeholder_issue(gate, body))
+        self.assertIn('placeholder:', repo_checks._placeholder_issue(gate, body))
         prose = '```js\n' + proof + '```\n\n' + wall
-        self.assertIn('placeholder:', reference.file_issue(gate, 'guide.md', prose))
-        self.assertIn('placeholder:', reference.file_issue(gate, 'guide.md', proof + wall))
+        self.assertIn('placeholder:', repo_checks.file_issue(gate, 'guide.md', prose))
+        self.assertIn('placeholder:', repo_checks.file_issue(gate, 'guide.md', proof + wall))
 
     def test_redaction_events_and_numeric_fixture_risk_are_separate_from_mentions(self):
         source = 'if (at) this.data.lastAssistantResponseAt = Date.now();\n'
@@ -233,9 +235,9 @@ class NativeQualityBoundaries(unittest.TestCase):
     def test_record_checks_do_not_stop_at_first_failure(self):
         gate = reference.checks()
         body = ('{{ value }}\n' * 20) + ('--8<-- "missing.py"\n' * 10)
-        issues = reference.record_issues(gate, body, dict(primary_language='Python'), [], len(body))
+        issues = repo_checks.record_issues(gate, body, dict(primary_language='Python'), [], len(body))
         self.assertIn('bytes<token_min', issues)
         # placeholder:* and unresolved_include:* are now non-blocking observations.
-        signals = reference.review_signals(gate, body, dict(primary_language='Python', assembly=dict(method='repo-level')), [])
+        signals = repo_checks.review_signals(gate, body, dict(primary_language='Python', assembly=dict(method='repo-level')), [])
         self.assertTrue(any(s.startswith('placeholder:') for s in signals))
         self.assertTrue(any(s.startswith('unresolved_include:') for s in signals))

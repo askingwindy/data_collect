@@ -1,7 +1,7 @@
 """An explanation for one signal must not suppress independent evidence."""
 import unittest
 
-from datacollect.machine_checks import (_external_comment, _generated_file, _restricted_content,
+from datacollect.repo_checks import (_external_comment, _generated_file, _restricted_content,
                                          _text_contact)
 
 

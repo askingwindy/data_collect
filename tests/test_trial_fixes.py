@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pymysql
 
+from datacollect import errors
 from datacollect import pair_review
 from datacollect import repository_licenses as rl
 from datacollect import text as dc_text
@@ -412,7 +413,7 @@ for line in sys.stdin:
                 proc.wait(timeout=5)
 
     def test_machine_checks_prewarm_matches_sequential(self):
-        from datacollect import machine_checks as mc
+        from datacollect import repo_checks as mc
         from datacollect import assembly
         from datacollect.selection import checked_boundary
 
@@ -544,7 +545,7 @@ class CounterAndContextScanTests(unittest.TestCase):
 
     def test_build_parsed_and_assess_parsed_match_raw(self):
         from hashlib import sha1 as _sha1
-        from datacollect import assembly, machine_checks as mc
+        from datacollect import assembly, repo_checks as mc
 
         def blob(b):
             return _sha1(f'blob {len(b)}\0'.encode() + b).hexdigest()

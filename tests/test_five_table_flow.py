@@ -44,7 +44,7 @@ class FiveTableFlowTests(unittest.TestCase):
         raw = json.dumps(data).encode()
         proof = dict(passed=True, disposition='pass', reasons=[], license_family='MIT',
                      license_scope='root', metrics={}, license_reference=None, license_attachments=[])
-        with patch('datacollect.machine_checks.assess', return_value=dict(proof)):
+        with patch('datacollect.pr_checks.assess', return_value=dict(proof)):
             pipeline.process(self.db, self.db.claim([item], 'collector'), self.counter,
                              lambda store, row: (raw, b'MIT fixture license',
                                                  dict(sha=data['sha'], license_path='LICENSE')))

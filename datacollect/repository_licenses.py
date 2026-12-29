@@ -24,6 +24,16 @@ import time
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
+LICENSE = re.compile(r'(?:licen[cs]es?|copying|copyright|notice)(?:[-._].*)?$', re.I)
+
+
+def license_catalog(path):
+    return path.lower().startswith(('licenses/', 'licences/'))
+
+
+def license_file(path):
+    return license_catalog(path) or bool(LICENSE.fullmatch(path.rsplit('/', 1)[-1]))
+
 
 class Grant(NamedTuple):
     commit: str

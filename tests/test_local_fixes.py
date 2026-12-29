@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from datacollect import dedup
 from datacollect.assembly import build
-from datacollect.machine_checks import _dual_license, _conflicting_terms, _family
+from datacollect.repo_checks import _dual_license, _conflicting_terms, _family
 from datacollect.objects import Objects, content_md5
 from datacollect.pipeline import _process, fetch
 from datacollect.github_native import candidate

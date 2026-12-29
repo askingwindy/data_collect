@@ -15,22 +15,16 @@ from pathlib import PurePosixPath
 
 from . import reference
 from .github_native import SHA, project_name
-from .source_filter import (PR_FILE_LIMIT, PR_COMMIT_LIMIT, PR_CHANGED_FILE_LIMIT,
-                            PR_FETCH_DEPTH_LIMIT, path_reason)
+from . import repo_checks, pr_checks
+from .pr_checks import (PR_FILE_LIMIT, PR_COMMIT_LIMIT, PR_CHANGED_FILE_LIMIT,
+                            PR_FETCH_DEPTH_LIMIT)
 from .resources import check_bytes
-from .engineering import SourceRejected
+from .errors import SourceRejected
 
 
-LICENSE = re.compile(r'(?:licen[cs]es?|copying|copyright|notice)(?:[-._].*)?$', re.I)
+from .repository_licenses import LICENSE, license_catalog, license_file
+
 LOCAL_GIT_SHORT_BYTE_LIMIT = 56_000
-
-
-def license_catalog(path):
-    return path.lower().startswith(('licenses/', 'licences/'))
-
-
-def license_file(path):
-    return license_catalog(path) or bool(LICENSE.fullmatch(path.rsplit('/', 1)[-1]))
 
 
 class MissingRootLicense(ValueError):
@@ -229,7 +223,7 @@ class GitObjects:
         self.selective = True
         self.root = self.work / 'git-repo-selective' / (self.project + '.git')
 
-    def _prescreen_root_training(self, roots):
+    def _prescreen_root_training(self, roots, rules):
         """Reuse the existing root-grant prohibition before source body I/O.
 
         Unknown/dual grants and symlinks retain the complete normal review;
@@ -239,9 +233,8 @@ class GitObjects:
                                               f['path'].lower() != 'license', f['path']))
         if not ordered or ordered[0].get('mode') == '120000':
             return
-        from .machine_checks import _training_clause
         raw, = self._contents([ordered[0]['blob']], 'blob')
-        if _training_clause(raw.decode('utf-8-sig', errors='ignore')):
+        if rules._training_clause(raw.decode('utf-8-sig', errors='ignore')):
             raise SourceRejected('no_training_clause', 'Root license prohibits training (no_training_clause)')
 
     def _object_bytes(self):
@@ -471,13 +464,13 @@ class GitObjects:
                 paths.add(name.decode())
                 # Path-filtered assets have no textual context to inspect. Keep
                 # their Git IDs and explicit unknown byte sizes, without bodies.
-                if grouped() and path_reason(name.decode(), pr=True) and not license_file(name.decode()):
+                if grouped() and pr_checks.path_reason(name.decode()) and not license_file(name.decode()):
                     continue
                 ids.update(oid for file_mode, oid in ((old_mode, old), (mode, new))
                            if file_mode != '160000' and oid != '0' * 40)
         if grouped():
-            from .engineering import documentation_path
-            relevant = [path for path in paths if not path_reason(path, pr=True)]
+            from .pr_checks import documentation_path
+            relevant = [path for path in paths if not pr_checks.path_reason(path)]
             if relevant and all(documentation_path(path) for path in relevant):
                 raise SourceRejected('documentation_only_pr', 'Documentation-only PR')
         paths.update(c['path'] for c in source.get('review_comments', []) if c.get('diff_hunk'))
@@ -490,7 +483,7 @@ class GitObjects:
             mode, kind, oid = meta.decode().split()
             path = name.decode()
             is_license = license_file(path)
-            if kind == 'blob' and ((path in paths and (not grouped() or not path_reason(path, pr=True))) or is_license or PurePosixPath(path).name == 'Cargo.toml'):
+            if kind == 'blob' and ((path in paths and (not grouped() or not pr_checks.path_reason(path))) or is_license or PurePosixPath(path).name == 'Cargo.toml'):
                 ids.add(oid)
                 if is_license and mode == '120000':
                     licenses.append((path, oid))
@@ -541,7 +534,7 @@ class GitObjects:
         plan = self._plan_pr_blobs(source, commits, parents, changed)
         if grouped():
             self.fetch_blobs([f['blob'] for f in plan['roots']])
-            self._prescreen_root_training(plan['roots'])
+            self._prescreen_root_training(plan['roots'], pr_checks)
         self.fetch_blobs(plan['ids'])
         destinations = self._pr_license_targets(plan)
         self.fetch_blobs(destinations)
@@ -681,7 +674,7 @@ class GitObjects:
         permitted = []
         for plan in warm(plans, 'root_ids'):
             try:
-                self._prescreen_root_training(plan['roots'])
+                self._prescreen_root_training(plan['roots'], pr_checks)
                 permitted.append(plan)
             except failures:
                 continue
@@ -749,7 +742,7 @@ class GitObjects:
             for meta, name in zip(fields[::2], fields[1::2], strict=True):
                 old_mode, mode, old, new, status = meta.decode().lstrip(':').split()
                 path = name.decode()
-                why = path_reason(path, pr=True)
+                why = pr_checks.path_reason(path)
                 if not why or license_file(path):
                     retained.append(path)
                 else:
@@ -785,9 +778,9 @@ class GitObjects:
             path = name.decode()
             change = dict(path=path, status={'A': 'added', 'D': 'removed'}.get(status, 'modified'),
                           before=old, after=new)
-            why = path_reason(path, pr=True)
+            why = pr_checks.path_reason(path)
             if not why and not license_file(path) and (gate := reference.checks()):
-                why = reference.file_issue(gate, path)
+                why = pr_checks.file_issue(gate, path)
             if '160000' in (old_mode, mode):
                 why = 'submodule'
             else:
@@ -950,7 +943,7 @@ class GitObjects:
 
     def restore_evidence(self, data):
         """Prove an upstream-equivalent final path using only the cached Git trees."""
-        from .assembly import patch_inventory
+        from .pr_checks import patch_inventory
 
         self.select_pr_cache(offline_sha=data['sha'])
         commits, head = data['commits'], data['sha']
@@ -1230,6 +1223,7 @@ class GitObjects:
         ancestors = {str(p) for path in paths for p in PurePosixPath(path).parents}
 
         gate = reference.checks()
+        rules = pr_checks if targets is not None else repo_checks
         files, licenses, load, manifest_entries = {}, [], [], []
         for entry in self.tree_entries(head, ancestors):
             if not entry:
@@ -1252,7 +1246,7 @@ class GitObjects:
                 record.update(why='submodule', size=0)
             elif mode == '120000':
                 record['why'] = 'symlink'
-            elif not is_license and (why := path_reason(path, pr=targets is not None) or (gate and reference.file_issue(gate, path))):
+            elif not is_license and (why := rules.path_reason(path) or (gate and rules.file_issue(gate, path))):
                 record['why'] = why
             if kind == 'blob':
                 load.append(record)
@@ -1351,8 +1345,8 @@ class GitObjects:
         sizes = self.sizes(sorted({entry['blob'] for entry in files}))
         gate = reference.checks()
         if (sum(sizes[entry['blob']] for entry in files) > LOCAL_GIT_SHORT_BYTE_LIMIT
-                or any(sizes[entry['blob']] > PR_FILE_LIMIT or path_reason(entry['path'], pr=True)
-                       or (gate and reference.file_issue(gate, entry['path'])) for entry in files)):
+                or any(sizes[entry['blob']] > PR_FILE_LIMIT or pr_checks.path_reason(entry['path'])
+                       or (gate and pr_checks.file_issue(gate, entry['path'])) for entry in files)):
             return None
         for entry in files:
             entry.update(size=sizes[entry['blob']], status=dict(zip(paths, fields[::2]))[entry['path']])
@@ -1370,7 +1364,7 @@ class GitObjects:
     def prescreen_pr_batch(self, rows, *, byte_limit=LOCAL_GIT_SHORT_BYTE_LIMIT, fetch_depth=5,
                            housekeeping_only=False):
         """Screen clearly short or housekeeping-only PRs using local Git before GraphQL."""
-        from .assembly import _is_housekeeping_file
+        from .pr_checks import _is_housekeeping_file
 
         self.select_pr_cache()
         entries = []
@@ -1540,8 +1534,8 @@ class GitObjects:
             eligible = [
                 path for code, path in changed
                 if not code.startswith('D')
-                and not path_reason(path, pr=True)
-                and not (gate and reference.file_issue(gate, path))
+                and not pr_checks.path_reason(path)
+                and not (gate and pr_checks.file_issue(gate, path))
             ]
             seen_paths = {}
             failed = False

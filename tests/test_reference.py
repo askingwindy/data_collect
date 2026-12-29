@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from datacollect import pr_checks, repo_checks
 from datacollect import assembly, reference
 from datacollect.repository_licenses import OPEN_SPDX, license_hint
 from datacollect.text import CounterTokens, anonymize, find_pii_candidates
@@ -80,14 +81,14 @@ class CustomerExamples(unittest.TestCase):
         gate = reference.checks()
         source = '\n'.join(f'  value_{i}: "${{{{ env.KEY_{i} }}}}"' for i in range(20))
         self.assertIn('placeholder', gate.file_reject('build.yml', source))
-        self.assertIsNone(reference.file_issue(gate, '.github/workflows/build.yml', source))
-        self.assertIn('placeholder', reference.file_issue(gate, 'docs/build.yml', source))
+        self.assertIsNone(pr_checks.file_issue(gate, '.github/workflows/build.yml', source))
+        self.assertIn('placeholder', pr_checks.file_issue(gate, 'docs/build.yml', source))
         for value in ('{{ env.KEY }}', '${{ unknown.KEY }}', '${{ env..KEY }}', '${{ env.KEY }}}',
                       '# ${{ env.KEY }}', '+# ${{ env.KEY }}', 'key: value # ${{ env.KEY }}', '${{{ env.KEY }}}', '${{ NAME }}'):
             body = '\n'.join(value + f' # row {i}' for i in range(20))
-            self.assertIn('placeholder', reference.file_issue(gate, '.github/workflows/build.yml', body), value)
-        self.assertEqual(reference._workflow_expression_scan('${{ env.KEY }'), '${{ env.KEY }')
-        self.assertEqual(reference._workflow_expression_scan('key: "# ${{ vars.KEY }}"'), 'key: "# $[[ vars.KEY ]]"')
+            self.assertIn('placeholder', pr_checks.file_issue(gate, '.github/workflows/build.yml', body), value)
+        self.assertEqual(pr_checks._workflow_expression_scan('${{ env.KEY }'), '${{ env.KEY }')
+        self.assertEqual(pr_checks._workflow_expression_scan('key: "# ${{ vars.KEY }}"'), 'key: "# $[[ vars.KEY ]]"')
 
     def test_record_workflow_expressions_do_not_exempt_discussion_or_other_source(self):
         gate = reference.checks()
@@ -95,52 +96,52 @@ class CustomerExamples(unittest.TestCase):
         rest = '\n'.join(f'answer_{i} = calculate({i*i})' for i in range(1200))
         text = native + '\n' + rest
         meta = dict(primary_language='Python')
-        self.assertIsNone(reference.record_issue(gate, text, meta, [], len(text)))
-        self.assertTrue(any('placeholder' in s for s in reference.review_signals(gate, text, meta, [])))
-        self.assertFalse(any('placeholder' in s for s in reference.review_signals(
+        self.assertIsNone(pr_checks.record_issue(gate, text, meta, [], len(text)))
+        self.assertTrue(any('placeholder' in s for s in pr_checks.review_signals(gate, text, meta, [])))
+        self.assertFalse(any('placeholder' in s for s in pr_checks.review_signals(
             gate, text, meta, [], workflow_spans=[(0, len(native))])))
         text = native + '\n' + native + '\n' + rest
-        self.assertTrue(any('placeholder' in s for s in reference.review_signals(
+        self.assertTrue(any('placeholder' in s for s in pr_checks.review_signals(
             gate, text, meta, [], workflow_spans=[(0, len(native))])))
 
     def test_source_syntax_is_not_a_placeholder_wall(self):
         gate = reference.checks()
         xml = '<project>\n' + ''.join(f'<name>component_{i}</name>\n' for i in range(20)) + '</project>'
         self.assertIn('placeholder', gate.file_reject('pom.xml', xml))
-        self.assertIsNone(reference.file_issue(gate, 'pom.xml', xml))
+        self.assertIsNone(pr_checks.file_issue(gate, 'pom.xml', xml))
         code = '\n'.join(f'const state_{i} = {{ todo: ["item_{i}"] }};' for i in range(20))
         self.assertIn('placeholder', gate.file_reject('board.test.ts', code))
-        self.assertIsNone(reference.file_issue(gate, 'board.test.ts', code))
+        self.assertIsNone(pr_checks.file_issue(gate, 'board.test.ts', code))
         for text in ('\n'.join(f'// todo: implement case {i}' for i in range(20)),
                      '\n'.join(f'const value_{i} = "TODO";' for i in range(20)),
                      '\n'.join(f'<name><NAME></name><!-- {i} -->' for i in range(20))):
-            self.assertIn('placeholder', reference.file_issue(gate, 'source.ts', text))
+            self.assertIn('placeholder', pr_checks.file_issue(gate, 'source.ts', text))
 
     def test_only_workflow_yaml_escapes_dotdir_and_other_filters_remain(self):
         gate = reference.checks()
-        self.assertIsNone(reference.file_issue(gate, '.github/workflows/build.yml'))
+        self.assertIsNone(pr_checks.file_issue(gate, '.github/workflows/build.yml'))
         for path in ('.github/CODEOWNERS', '.github/workflows/key.pem',
                      '.github/workflows/dist/build.yml', '.github/workflows/result.csv'):
-            self.assertTrue(reference.file_issue(gate, path), path)
-        self.assertIn('encoded_blob', reference.file_issue(gate, '.github/workflows/build.yml', 'A' * 2048))
+            self.assertTrue(pr_checks.file_issue(gate, path), path)
+        self.assertIn('encoded_blob', pr_checks.file_issue(gate, '.github/workflows/build.yml', 'A' * 2048))
 
     def test_template_targets_need_retained_content_but_source_is_not_expanded(self):
         gate = reference.checks()
         docs = ''.join('{% include feature.html text="Native template ' + str(i) + '" %}\n' for i in range(12))
         self.assertIn('unresolved_include', gate.Q.unresolved_include_reject(docs))
         files = {'docs/index.md': (docs, {})}
-        self.assertEqual(len(reference.template_include_context(files)), 12)
-        self.assertEqual(reference.template_include_context({'docs/index.md': ('{% include missing.html %}\n' * 4, {})}), [])
-        self.assertEqual(len(reference.template_include_context({'docs/index.md': ('{% include   %}\n' * 5, {})})), 5)
+        self.assertEqual(len(repo_checks.template_include_context(files)), 12)
+        self.assertEqual(repo_checks.template_include_context({'docs/index.md': ('{% include missing.html %}\n' * 4, {})}), [])
+        self.assertEqual(len(repo_checks.template_include_context({'docs/index.md': ('{% include   %}\n' * 5, {})})), 5)
         files['docs/_includes/feature.html'] = ('<section>{{ include.text }}</section>', {})
-        self.assertEqual(reference.template_include_context(files), [])
+        self.assertEqual(repo_checks.template_include_context(files), [])
         body = docs + '\n'.join(f'answer_{i} = calculate({i*i})' for i in range(3000))
         meta = dict(primary_language='Python', assembly=dict(method='repo-level'))
-        self.assertIsNone(reference.record_issue(gate, body, meta, [], len(body)))
+        self.assertIsNone(repo_checks.record_issue(gate, body, meta, [], len(body)))
         missing_snippets = ('--8<-- "missing.py"\n' * 5) + body
-        self.assertIsNone(reference.record_issue(gate, missing_snippets, meta, [], len(missing_snippets)))
+        self.assertIsNone(repo_checks.record_issue(gate, missing_snippets, meta, [], len(missing_snippets)))
         self.assertTrue(any(s.startswith('unresolved_include') for s in
-                            reference.review_signals(gate, missing_snippets, meta, [])))
+                            repo_checks.review_signals(gate, missing_snippets, meta, [])))
 
     def test_assembly_keeps_missing_template_evidence_pending(self):
         docs = ''.join('{% include feature.html text="Feature ' + str(i) + '" %}\n' for i in range(12))
@@ -148,7 +149,7 @@ class CustomerExamples(unittest.TestCase):
         data['files'].append(dict(path='docs/index.md', text=docs, blob='c' * 40))
         data['commits'][0]['patches'].append(dict(path='docs/index.md', diff='@@ -0,0 +1,12 @@\n' +
                                                '\n'.join('+' + line for line in docs.splitlines())))
-        with patch.object(reference, 'record_issue', return_value=None):
+        with patch.object(pr_checks, 'record_issue', return_value=None):
             text, note = assembly.build(row_for(data), json.dumps(data).encode())
         self.assertIn('{% include feature.html', text)
         self.assertTrue(note['context_review_required'])
@@ -157,7 +158,7 @@ class CustomerExamples(unittest.TestCase):
                                   text='<section>{{ include.text }}</section>', blob='d' * 40))
         data['commits'][0]['patches'].append(dict(path='docs/_includes/feature.html',
                                                diff='@@ -0,0 +1 @@\n+<section>{{ include.text }}</section>'))
-        with patch.object(reference, 'record_issue', return_value=None):
+        with patch.object(pr_checks, 'record_issue', return_value=None):
             _, note = assembly.build(row_for(data), json.dumps(data).encode())
         self.assertNotIn('template_include_context', note)
         self.assertFalse(note.get('context_review_required'))
@@ -197,7 +198,7 @@ class CustomerExamples(unittest.TestCase):
         guide = 'Ask @\u200creviewer.\n```py\n@staticmethod\n```\n'
         data['files'].append(dict(path='guide.md', text=guide, blob='c'*40))
         commit['patches'].append(dict(path='guide.md', diff='@@ -1 +1 @@\n+Ask @\ufeffreviewer.\n'))
-        with patch.object(reference, 'record_issue', return_value=None):
+        with patch.object(pr_checks, 'record_issue', return_value=None):
             text, note = assembly.build(row_for(data), json.dumps(data).encode())
         self.assertEqual(text.count('@ANON_USER_1'), 5)
         self.assertEqual(note['anonymized_users'], 1)
@@ -208,7 +209,7 @@ class CustomerExamples(unittest.TestCase):
         self.assertIn('@staticmethod\ndef run():\n    return 1', text)
 
     def test_review_hunks_respect_filtered_paths_and_retained_rounds(self):
-        from datacollect.machine_checks import _review_hunks
+        from datacollect.pr_checks import _review_hunks
 
         data = material('pr')
         data['files'].append(dict(path='removed.key', status='removed'))
@@ -227,7 +228,7 @@ class CustomerExamples(unittest.TestCase):
             data['review_comments'].append(dict(
                 path=path, originalCommit={'oid': oid} if oid else None, created_at='2020-01-02',
                 body='Review ' + label, diff_hunk='@@ -1 +1 @@\n+context_' + label))
-        with patch.object(reference, 'record_issue', return_value=None):
+        with patch.object(pr_checks, 'record_issue', return_value=None):
             text, note = assembly.build(row_for(data), json.dumps(data).encode())
         for comment in data['review_comments']:
             self.assertEqual(text.count(comment['body']), 1)
@@ -242,7 +243,7 @@ class CustomerExamples(unittest.TestCase):
         data['commits'][0]['message'] = 'Fix <|im_start|> now'
         data['files'].append(dict(path='.github/x.yml', text='jobs: test'))
         data['commits'][0]['patches'].append(dict(path='.github/x.yml', diff='ignored'))
-        with patch.object(reference, 'record_issue', return_value=None):
+        with patch.object(pr_checks, 'record_issue', return_value=None):
             text, note = assembly.build(row_for(data), json.dumps(data).encode())
         self.assertIn('  val = 1\nprint(val)', text)
         self.assertNotIn('<|im_start|>', json.dumps(note))
@@ -257,21 +258,21 @@ class CustomerExamples(unittest.TestCase):
         value = 'https://example.org/tile/0/1/2@2x.png'
         self.assertEqual(reference.mask(value, gate), value)
         self.assertNotIn('example.com', reference.mask('dev [at] example.com', gate))
-        self.assertFalse(reference.measured(dict(), 'bad  \n', deduplicated=True)['format_normalized'])
+        self.assertFalse(pr_checks.measured(dict(), 'bad  \n', deduplicated=True)['format_normalized'])
 
     def test_file_count_ignores_commit_messages_and_discussion(self):
         gate = reference.checks()
         pr = dict(assembly=dict(method='pull-request', parts=[{}, {}, {}]), primary_language='Python')
         body = '\n'.join(f'answer_{i} = calculate({i*i})' for i in range(3000))
         # After key-omission checks run in assembly, a single/zero post-file PR is not hard-rejected for files<2.
-        self.assertIsNone(reference.record_issue(gate, body, pr, [len(body)], len(body)))
+        self.assertIsNone(pr_checks.record_issue(gate, body, pr, [len(body)], len(body)))
         sizes = [len(body)-1, 1]
         repo = dict(pr, assembly=dict(method='repo-level'))
-        self.assertIsNone(reference.record_issue(gate, body, repo, [len(body)], len(body)))
-        self.assertIn('few_repo_files', reference.review_signals(gate, body, repo, [len(body)]))
-        self.assertIsNone(reference.record_issue(gate, body, repo, sizes, len(body)))
-        self.assertTrue(any('part_dominant' in x for x in reference.review_signals(gate, body, repo, sizes)))
-        self.assertIsNone(reference.record_issue(gate, body, pr, sizes, len(body)))
+        self.assertIsNone(repo_checks.record_issue(gate, body, repo, [len(body)], len(body)))
+        self.assertIn('few_repo_files', repo_checks.review_signals(gate, body, repo, [len(body)]))
+        self.assertIsNone(repo_checks.record_issue(gate, body, repo, sizes, len(body)))
+        self.assertTrue(any('part_dominant' in x for x in repo_checks.review_signals(gate, body, repo, sizes)))
+        self.assertIsNone(pr_checks.record_issue(gate, body, pr, sizes, len(body)))
         self.assertIn('part_dominant', gate.observe_shape(body, sizes))
 
     def test_counter_must_use_the_control_token_dictionary(self):
@@ -294,8 +295,8 @@ class CustomerExamples(unittest.TestCase):
         for path in ('.github/w.yml', 'LICENSE', 'demo.csv', 'sample.key', 'test.snap'):
             self.assertTrue(gate.file_reject(path))
         self.assertIn('placeholder', gate.file_reject('a.md', '{{ var }}\n' * 100))
-        self.assertEqual(reference.record_issue(gate, '', {}, [], 16 * 1024**2 + 1), 'record_too_big')
+        self.assertEqual(pr_checks.record_issue(gate, '', {}, [], 16 * 1024**2 + 1), 'record_too_big')
         repo = dict(primary_language='Python', assembly=dict(method='repo-level'))
         body = '\n'.join(f'answer_{i} = calculate({i*i})' for i in range(3000))
-        self.assertIsNone(reference.record_issue(gate, body, repo, [len(body)], 16 * 1024**2 + 1))
-        self.assertEqual(reference.record_issue(gate, '', repo, [], 1), 'bytes<token_min')
+        self.assertIsNone(repo_checks.record_issue(gate, body, repo, [len(body)], 16 * 1024**2 + 1))
+        self.assertEqual(repo_checks.record_issue(gate, '', repo, [], 1), 'bytes<token_min')

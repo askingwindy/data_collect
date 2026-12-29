@@ -5,9 +5,10 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
+from datacollect import errors
 from datacollect import assembly
-from datacollect.engineering import repository_evidence
-from datacollect.machine_checks import _residual_mentions, _scope
+from datacollect.repo_checks import repository_evidence
+from datacollect.pr_checks import _residual_mentions, _scope
 from datacollect.source_filter import Mentions
 from tests.assembly_fixtures import material, row_for
 from tests.test_machine_checks import MIT, PIN, evaluate
@@ -45,7 +46,7 @@ class QualityDiagnostics(unittest.TestCase):
         # A repo whose ONLY file has a private path ends up with no eligible files (AssemblyRejected).
         data = material('repo')
         data['files'][0]['path'] = 'src/alice@example.org.py'
-        with self.assertRaises(assembly.AssemblyRejected):
+        with self.assertRaises(errors.AssemblyRejected):
             assembly.build_parsed(row_for(data), data)
         # When other valid files exist, the single private-path file is skipped & anonymized.
         multi = material('repo')
@@ -57,23 +58,23 @@ class QualityDiagnostics(unittest.TestCase):
         path = 'vendor/alice@example.org/LICENSE'
         data['files'].append(dict(path=path, text='License material.', size=17))
         data['licenses'] = [dict(path=path, text='License material.')]
-        with self.assertRaises(assembly.AssemblyRejected) as raised:
+        with self.assertRaises(errors.AssemblyRejected) as raised:
             assembly.build_parsed(row_for(data), data)
         self.assertEqual(raised.exception.reason_code, 'private_file_path')
         self.assertNotIn('alice', json.dumps(raised.exception.diagnostics))
 
     def test_residual_privacy_and_noise_preserve_safe_categories(self, _gate):
         data = material()
-        with patch('datacollect.assembly.find_pii_candidates', side_effect=lambda text:
+        with patch('datacollect.repo_checks.find_pii_candidates', side_effect=lambda text:
                    {'email'} if text.startswith('# 仓库:') else set()):
-            with self.assertRaises(assembly.AssemblyRejected) as raised:
+            with self.assertRaises(errors.AssemblyRejected) as raised:
                 assembly.build_parsed(row_for(data), data)
         self.assertEqual(raised.exception.reason_code, 'privacy_signal')
         self.assertEqual(raised.exception.diagnostics['privacy_signal']['pii_categories'], ['email'])
-        with patch('datacollect.assembly.measure_cleaning_status', return_value=dict(
+        with patch('datacollect.repo_checks.measure_cleaning_status', return_value=dict(
                 denoised=False, format_normalized=True)), patch(
-                'datacollect.assembly.residual_noise', return_value={'image_placeholder_heavy': 3}):
-            with self.assertRaises(assembly.AssemblyRejected) as raised:
+                'datacollect.repo_checks.residual_noise', return_value={'image_placeholder_heavy': 3}):
+            with self.assertRaises(errors.AssemblyRejected) as raised:
                 assembly.build_parsed(row_for(data), data)
         self.assertEqual(raised.exception.diagnostics['residual_noise'], {'image_placeholder_heavy': 3})
 
@@ -153,12 +154,12 @@ class QualityDiagnostics(unittest.TestCase):
     def test_root_scancode_unavailability_is_visible_in_summary(self, _gate):
         unavailable = dict(status='unavailable', reason='scancode_socket_unavailable',
                            expression=None, evaluation=None)
-        with patch('datacollect.machine_checks.scan_license', return_value=unavailable):
+        with patch('datacollect.repo_checks.scan_license', return_value=unavailable):
             result = evaluate(rights=b'Unrecognized but unrestricted license material.\n')
         diagnostic = result['diagnostics']['scancode_unavailable']
         self.assertEqual(diagnostic['count'], 1)
         self.assertEqual(diagnostic['items'][0]['scope'], 'root')
-        with patch('datacollect.machine_checks.scan_component', return_value=unavailable):
+        with patch('datacollect.repo_checks.scan_component', return_value=unavailable):
             result = evaluate(extra_licenses=[dict(path='src/COPYING', text='Unrecognized grant material.')])
         diagnostic = result['diagnostics']['scancode_unavailable']
         self.assertEqual(diagnostic['count'], 1)

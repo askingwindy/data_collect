@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from datacollect.git_material import GitObjects
-from datacollect.machine_checks import _blob, _dual_license, _family, _scope
+from datacollect.repo_checks import _blob, _dual_license, _family, _scope
 from datacollect.repository_licenses import Grant, GRANTS, LICENSE_SOURCE, evaluate_spdx
 from tests.assembly_fixtures import material, row_for
 from datacollect.assembly import build
@@ -17,7 +17,7 @@ from tests.test_machine_checks import CODE, MIT, PIN, evaluate
 
 
 class LicenseEvidenceTests(unittest.TestCase):
-    @patch('datacollect.machine_checks.scan_license')
+    @patch('datacollect.repo_checks.scan_license')
     def test_selected_or_grant_must_be_rooted_and_identical_in_subtrees(self, scanner):
         root = dict(path='LICENSE.txt', mode='100644', blob=_blob(MIT), text=MIT.decode())
         child = dict(root, path='src/COPYING')
@@ -52,7 +52,7 @@ class LicenseEvidenceTests(unittest.TestCase):
         self.assertIn('license_conflict', evaluate(rights=terms, witness='COPYING', extra_licenses=[root, child],
                       extra_files=[dict(path='src/Cargo.toml', text='[package]\nlicense="LicenseRef-Unknown"\n')])['reasons'])
 
-    @patch('datacollect.machine_checks.scan_component', return_value=dict(status='defer', reason='unknown'))
+    @patch('datacollect.repo_checks.scan_component', return_value=dict(status='defer', reason='unknown'))
     def test_apache_without_extra_attribution_keeps_notice_and_license_boundaries(self, scan):
         apache = (Path(__file__).parent / 'fixtures/licenses/Apache-2.0.txt').read_bytes()
         self.assertEqual(_family(apache), 'Apache-2.0')
@@ -91,7 +91,7 @@ class LicenseEvidenceTests(unittest.TestCase):
         self.assertNotIn('unconfirmed_origin_or_third_party', res['reasons'])
         self.assertTrue(evaluate(key='src/output.rs', text=code.replace('widget::', 'crate::'))['passed'])
 
-    @patch('datacollect.machine_checks.scan_component', return_value=dict(status='defer', reason='unknown'))
+    @patch('datacollect.repo_checks.scan_component', return_value=dict(status='defer', reason='unknown'))
     def test_complete_apache_source_notice_allows_folding_but_not_extra_terms(self, scan):
         apache = (Path(__file__).parent / 'fixtures/licenses/Apache-2.0.txt').read_bytes()
         start = 'Licensed under the Apache License, Version 2.0 (the "License");'
@@ -145,7 +145,7 @@ class LicenseEvidenceTests(unittest.TestCase):
             for other in ('SSPL-1.0 AND MIT', 'MIT OR SSPL-1.0\nNo AI training'):
                 self.assertEqual(evaluate(rights=(prefix + other).encode())['disposition'], 'reject')
 
-    @patch('datacollect.machine_checks.scan_license')
+    @patch('datacollect.repo_checks.scan_license')
     def test_missing_authorization_is_distinct_from_unknown_and_scan_failure(self, scan):
         denied = evaluate(rights=b'No permission is granted.')
         self.assertEqual(denied['disposition'], 'reject')
@@ -162,7 +162,7 @@ class LicenseEvidenceTests(unittest.TestCase):
         self.assertEqual(repeated['disposition'], 'review')
         self.assertIn('additional_license_review', repeated['reasons'])
 
-    @patch('datacollect.machine_checks.scan_component')
+    @patch('datacollect.repo_checks.scan_component')
     def test_only_relevant_children_scanned_and_no_blanket_approval(self, scan):
         # ScanCode allow on a relevant child auto-approves whitelisted grants;
         # defer/block still holds/rejects, and unused sibling trees are not scanned.
@@ -182,7 +182,7 @@ class LicenseEvidenceTests(unittest.TestCase):
         extra[0]['text'] = 'No AI training'
         self.assertEqual(evaluate(extra_licenses=extra)['disposition'], 'reject')
 
-    @patch('datacollect.machine_checks.scan_component')
+    @patch('datacollect.repo_checks.scan_component')
     def test_complete_component_requires_retained_notice_and_other_terms_still_apply(self, scan):
         grant = '\n'.join('# ' + line for line in MIT.decode().splitlines())
         body = CODE + '\n' + grant + '\n'
@@ -198,8 +198,8 @@ class LicenseEvidenceTests(unittest.TestCase):
         scan.return_value = dict(status='defer', reason='incomplete')
         self.assertIn('license_conflict', evaluate(text=body)['reasons'])
 
-    @patch('datacollect.machine_checks.scan_component')
-    @patch('datacollect.machine_checks.scan_license')
+    @patch('datacollect.repo_checks.scan_component')
+    @patch('datacollect.repo_checks.scan_license')
     def test_exact_mit_with_parenthesized_holder_avoids_scan_and_keeps_subtree_review(self, root_scan, component_scan):
         owner = b'Yuxi (Evan) You and Vue contributors'
         rights = MIT.replace(b'Example Project', owner)
@@ -214,7 +214,7 @@ class LicenseEvidenceTests(unittest.TestCase):
         root_scan.assert_not_called()
         component_scan.assert_not_called()
 
-    @patch('datacollect.machine_checks.scan_license', return_value=dict(status='defer', reason='unknown'))
+    @patch('datacollect.repo_checks.scan_license', return_value=dict(status='defer', reason='unknown'))
     def test_mit_institutional_parentheses_are_names_not_additional_terms(self, scan):
         for holder in (b'Crown Copyright (Ministry of Justice)',
                        b'Example Project (Example Research Foundation)',
@@ -255,7 +255,7 @@ class LicenseEvidenceTests(unittest.TestCase):
             self.assertIsNone(_family(rights))
             self.assertFalse(evaluate(rights=rights)['passed'])
 
-    @patch('datacollect.machine_checks.scan_license', return_value=dict(status='defer', reason='unknown'))
+    @patch('datacollect.repo_checks.scan_license', return_value=dict(status='defer', reason='unknown'))
     def test_attribution_changes_cannot_hide_extra_or_modified_terms(self, scan):
         for owner in (b'Yuxi (Evan) You (internal use only)', b'Yuxi (Evan You'):
             rights = MIT.replace(b'Example Project', owner)
@@ -267,8 +267,8 @@ class LicenseEvidenceTests(unittest.TestCase):
         self.assertEqual(scan.call_count, 3)
         self.assertEqual(evaluate(rights=MIT.replace(b'Example Project', b'Yuxi (Evan) You') + b'\nNo AI training')['disposition'], 'reject')
 
-    @patch('datacollect.machine_checks.scan_component', return_value=dict(status='defer', reason='unknown'))
-    @patch('datacollect.machine_checks.scan_license', return_value=dict(status='defer', reason='unknown'))
+    @patch('datacollect.repo_checks.scan_component', return_value=dict(status='defer', reason='unknown'))
+    @patch('datacollect.repo_checks.scan_license', return_value=dict(status='defer', reason='unknown'))
     def test_known_reference_without_grant_stays_unresolved_without_whole_code_scan(self, root_scan, component_scan):
         body = ('// Copyright(c) 2015-present, Example contributors.\n'
                 '// Distributed under the MIT License (http://opensource.org/licenses/MIT)\n'

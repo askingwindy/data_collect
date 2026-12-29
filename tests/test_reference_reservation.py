@@ -3,6 +3,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
+from datacollect import pr_checks
 from datacollect import delivery, reference
 
 
@@ -25,15 +26,15 @@ class ReferenceReservationTests(unittest.TestCase):
         gate.LANGS.is_known.return_value = False
         record = dict(text='## 变更后的文件\n### a.ini\ncode\n',
                       meta=dict(primary_language='Groovy', assembly=dict(method='pull-request', parts=[{}, {}, {}])))
-        with patch.object(reference, 'record_issues', return_value=[]):
-            issues = reference.reservation_issues(gate, record)
+        with patch.object(pr_checks, 'record_issues', return_value=[]):
+            issues = pr_checks.reservation_issues(gate, record)
         self.assertEqual([i['reason_code'] for i in issues],
                          ['reference_low_entropy', 'reference_low_density', 'reference_unknown_language'])
         gate.Q.density_shape_reject.assert_called_once_with(record['text'], [])
         gate.Q.record_reject.assert_called_once_with(record['text'], 'repo', n_files=3, lang='Groovy')
         record['text'] = '## 文件: a.py\n甲\n## 文件: b.py\n乙\n'
-        with patch.object(reference, 'record_issues', return_value=[]):
-            reference.reservation_issues(gate, record)
+        with patch.object(pr_checks, 'record_issues', return_value=[]):
+            pr_checks.reservation_issues(gate, record)
         self.assertEqual(gate.Q.density_shape_reject.call_args.args[1], [5,5])
 
     def run_auto_mix(self, enabled=True, existing=None, *, blocking=True):
@@ -58,11 +59,11 @@ class ReferenceReservationTests(unittest.TestCase):
             return [dict(reason_code='reference_low_entropy',detail='low_entropy:0.051', blocking=blocking)] if obj['id']=='hash1' else []
         with patch.object(delivery, 'select_balanced_ids', side_effect=select), \
                 patch.object(delivery, 'checked_source', return_value=Mock(text='body')), \
-                patch.object(delivery, 'formal_sample', side_effect=lambda row,text: dict(id='hash'+str(row['item_id']))), \
+                patch.object(delivery, 'formal_sample', side_effect=lambda row,text: dict(id='hash'+str(row['item_id']), meta=dict(assembly=dict(method='pull-request')))), \
                 patch.object(delivery, 'validate_sample'), \
                 patch.object(delivery, '_reservation_binding', side_effect=lambda row: row['item_id']), \
                 patch.object(reference, 'checks', return_value=gate), \
-                patch.object(reference, 'reservation_issues', side_effect=issues) as check:
+                patch.object(pr_checks, 'reservation_issues', side_effect=issues) as check:
             if existing and existing['status'] != 'planning':
                 result = delivery._auto_mix_batch(store,'batch',2,'delivery/batch',10,enforce_language_share=True)
                 self.assertEqual(result,[1,2])

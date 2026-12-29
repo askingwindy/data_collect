@@ -8,10 +8,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from datacollect import errors, repo_checks
 from datacollect import assembly, delivery, reference, supply_report
 from datacollect.git_material import MissingRootLicense
-from datacollect.machine_checks import _copyright, assess
-from datacollect.pipeline import limit_reason
+from datacollect.repo_checks import _copyright, assess
 from datacollect.repository_licenses import evaluate_spdx, license_hint, scan_license
 from datacollect.source_filter import DOCUMENTS, find_residual_author_names, language_category
 from datacollect.source_filter import language_for
@@ -77,10 +77,10 @@ class LicenseSupplementTests(unittest.TestCase):
         self.assertIsNone(language_for('rtl/top.v'))
 
     def test_package_patch_filename_is_not_a_private_email_path(self):
-        self.assertEqual(assembly._path('patches/@vscode__test-cli@0.0.15.patch'),
+        self.assertEqual(repo_checks._path('patches/@vscode__test-cli@0.0.15.patch'),
                          'patches/@vscode__test-cli@0.0.15.patch')
         with self.assertRaisesRegex(ValueError, 'Private file path'):
-            assembly._path('tests/fixtures/gpg/user1@gitsecret.io/public.key')
+            repo_checks._path('tests/fixtures/gpg/user1@gitsecret.io/public.key')
 
     def test_no_training_clause_is_not_dropped_because_it_mentions_an_example(self):
         for line in (
@@ -208,7 +208,7 @@ class ContextAndDistributionTests(unittest.TestCase):
         data['title'] = 'Refactor core.py scheduler'
         data['files'].append(dict(path='core.py', text='x' * 1_500_001, blob='b' * 40))
         data['commits'][0]['patches'].append(dict(path='core.py', diff='diff core'))
-        with self.assertRaisesRegex(assembly.AssemblyRejected, 'Missing key PR context'):
+        with self.assertRaisesRegex(errors.AssemblyRejected, 'Missing key PR context'):
             assembly.build(row_for(data), json.dumps(data).encode())
         # Ambiguous large omission (not in title) sets context_review_required.
         data['title'] = 'General refactor'

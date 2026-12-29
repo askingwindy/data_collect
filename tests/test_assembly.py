@@ -3,7 +3,9 @@ import json
 import math
 import unittest
 
-from datacollect.assembly import AssemblyRejected, _domain, build, change_kind, trivial_pr_reason
+from datacollect.errors import AssemblyRejected
+from datacollect.assembly import _domain, build
+from datacollect.pr_checks import change_kind, trivial_pr_reason
 from datacollect.sample import sample, validate_sample
 from datacollect.selection import _same_assembly
 from tests.assembly_fixtures import material, row_for

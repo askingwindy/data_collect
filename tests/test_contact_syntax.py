@@ -1,7 +1,7 @@
 """Check the exact text preserved or masked and rescan the final body."""
 import unittest
 
-from datacollect.machine_checks import _residual_mentions, _text_contact
+from datacollect.repo_checks import _residual_mentions, _text_contact
 from datacollect.source_filter import Mentions
 from datacollect.text import anonymize, find_pii_candidates, has_email
 

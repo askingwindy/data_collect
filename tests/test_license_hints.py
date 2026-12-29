@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from datacollect import github_native as gh
-from datacollect.engineering import SourceRejected
+from datacollect.errors import SourceRejected
 from datacollect.repository_licenses import evaluate_spdx, license_hint
 from scripts import mining_daemon as daemon
 from tests.assembly_fixtures import material
@@ -98,7 +98,7 @@ class LicenseHintTests(unittest.TestCase):
                     self.assertIn(reason, rejected['reasons'])
                 component = evaluate(text=CODE + '# SPDX-License-Identifier: SSPL-1.0\n')
                 self.assertIn('prohibited_license', component['reasons'])
-                with patch('datacollect.machine_checks.scan_license', return_value={'status': 'defer'}):
+                with patch('datacollect.repo_checks.scan_license', return_value={'status': 'defer'}):
                     unresolved = evaluate(rights=b'Unrecognized custom terms require review.')
                 self.assertFalse(unresolved['passed'])
                 self.assertIn('license_unconfirmed', unresolved['reasons'])

@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from datacollect.engineering import documentation_only_pr, repository_evidence
+from datacollect.pr_checks import documentation_only_pr
+from datacollect.repo_checks import repository_evidence
 from datacollect.git_material import GitObjects, MissingRootLicense, ConfirmedMissingRootLicense
 from datacollect import github_native
 
@@ -48,7 +49,7 @@ class EngineeringBoundaryTests(unittest.TestCase):
 
     def test_confirmed_early_rejections_are_terminal_business_results(self):
         from unittest.mock import Mock
-        from datacollect.engineering import SourceRejected
+        from datacollect.errors import SourceRejected
         from datacollect.pipeline import process
         for reason in ('non_engineering_documentation_only', 'documentation_only_pr', 'no_training_clause', 'non_original_repository', 'no_root_license'):
             store = Mock()
@@ -91,8 +92,8 @@ class EngineeringBoundaryTests(unittest.TestCase):
 
     def test_direct_machine_review_enforces_same_source_boundary(self):
         from tests import test_machine_checks as checks
-        from datacollect.machine_checks import assess
-        with patch.object(checks, 'assess') as delegated:
+        from datacollect.repo_checks import assess
+        with patch('datacollect.repo_checks.assess') as delegated:
             checks.evaluate(text=checks.DOC, key='README.md')
             args, kwargs = delegated.call_args
         with patch.dict(os.environ, DATACOLLECT_GROUPED='1'):
@@ -123,7 +124,7 @@ class EngineeringBoundaryTests(unittest.TestCase):
                 self.assertEqual(repo_fetch_byte_limit(), 2048)
 
     def test_known_forks_and_mirrors_are_business_rejections(self):
-        from datacollect.engineering import SourceRejected
+        from datacollect.errors import SourceRejected
         for flag in ('isPrivate', 'isFork', 'isMirror'):
             repo = dict(isPrivate=False, isFork=False, isMirror=False,
                         nameWithOwner='org/runtime', defaultBranchRef={'target': {'oid': 'a' * 40}})
@@ -239,7 +240,7 @@ class GroupedGitEvidenceTests(unittest.TestCase):
             self.assertIn(b'missing', obj.git('cat-file', '--batch-check', data=(body + '\n').encode()))
 
     def test_unreadable_root_and_transport_failures_are_not_confirmed_absence(self):
-        from datacollect.engineering import SourceRejected
+        from datacollect.errors import SourceRejected
         (self.src / 'LICENSE').write_bytes(b'\0unreadable grant')
         self.run_git('add', 'LICENSE')
         self.run_git('commit', '-qm', 'unreadable license fixture')

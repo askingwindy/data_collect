@@ -4,14 +4,14 @@ import unittest
 from unittest.mock import patch
 
 from datacollect import repository_licenses as licenses
-from datacollect.machine_checks import _cargo_conflict, _license_findings
+from datacollect.repo_checks import _cargo_conflict, _license_findings
 from tests.test_machine_checks import BSD, CODE, MIT, evaluate
 from tests.test_scancode_fallback import detection
 
 
 class LicenseWhitelistTests(unittest.TestCase):
     def test_rust_implementation_requires_evidence_beyond_a_source_suffix(self):
-        from datacollect.machine_checks import _is_non_license_code_file
+        from datacollect.repo_checks import _is_non_license_code_file
         path = 'src/gc/copying.rs'
         body = 'pub fn copy_cell(value: u32) -> u32 { value }\n'
         self.assertTrue(_is_non_license_code_file(path, body, {path}, 'MIT'))
@@ -31,7 +31,7 @@ class LicenseWhitelistTests(unittest.TestCase):
             result = evaluate(kind=kind, rights=BSD, extra_licenses=[dict(path=path, text=MIT.decode())])
             self.assertTrue(result['passed'], result)
             self.assertIn('MIT', result['metrics']['selected_license_options'])
-            with patch('datacollect.machine_checks.scan_component', return_value=dict(status='defer')):
+            with patch('datacollect.repo_checks.scan_component', return_value=dict(status='defer')):
                 for text in ('No AI training.', 'Custom unknown terms', 'SSPL-1.0', 'For non-commercial use only'):
                     result = evaluate(kind=kind, extra_licenses=[dict(path=path, text=text)])
                     self.assertFalse(result['passed'], result)
@@ -40,13 +40,13 @@ class LicenseWhitelistTests(unittest.TestCase):
                         self.assertIn('no_training_clause', result['reasons'])
 
     def test_catalog_in_pinned_tree_requires_full_blob_and_grant(self):
-        from datacollect.machine_checks import _blob
+        from datacollect.repo_checks import _blob
         extra = dict(path='LICENSES/Component.txt', mode='100644', text=MIT.decode(),
                      size=len(MIT), blob=_blob(MIT))
         result = evaluate(rights=BSD, extra_files=[extra])
         self.assertTrue(result['passed'], result)
         self.assertIn('MIT', result['metrics']['selected_license_options'])
-        with patch('datacollect.machine_checks.scan_component', return_value=dict(status='defer')):
+        with patch('datacollect.repo_checks.scan_component', return_value=dict(status='defer')):
             for content in (b'Custom license', b'Only for non-commercial use', b'No AI training.'):
                 entry = dict(extra, text=content.decode(), size=len(content), blob=_blob(content))
                 result = evaluate(rights=BSD, extra_files=[entry])
@@ -108,7 +108,7 @@ class LicenseWhitelistTests(unittest.TestCase):
         def scan(raw, **kwargs):
             return licenses.scan_component(raw, runner=lambda body: detection('PSF-2.0', body))
         for kind in ('repo', 'pr'):
-            with self.subTest(kind=kind), patch('datacollect.machine_checks.scan_component', side_effect=scan):
+            with self.subTest(kind=kind), patch(f'datacollect.{kind}_checks.scan_component', side_effect=scan):
                 result = evaluate(kind=kind, rights=BSD, extra_licenses=extra)
             self.assertTrue(result['passed'], result)
             self.assertEqual(set(result['metrics']['selected_license_options']),
@@ -121,7 +121,7 @@ class LicenseWhitelistTests(unittest.TestCase):
         terms = 'Permission to use this software is granted without restriction.\n'
         extra = [dict(path='src/LICENSE', text=terms)]
         for status in ('unavailable', 'error', 'defer'):
-            with self.subTest(status=status), patch('datacollect.machine_checks.scan_component',
+            with self.subTest(status=status), patch('datacollect.repo_checks.scan_component',
                     return_value=dict(status=status, expression='LGPL-2.1', evaluation=licenses.evaluate_spdx('LGPL-2.1'))):
                 result = evaluate(extra_licenses=extra)
                 self.assertFalse(result['passed'])
@@ -129,14 +129,14 @@ class LicenseWhitelistTests(unittest.TestCase):
         for info in (dict(status='allow', expression='MIT'),
                      dict(status='allow', evaluation=licenses.evaluate_spdx('LicenseRef-Unknown')),
                      dict(status='allow', evaluation=licenses.evaluate_spdx('MIT AND SSPL-1.0'))):
-            with self.subTest(info=info), patch('datacollect.machine_checks.scan_component', return_value=info):
+            with self.subTest(info=info), patch('datacollect.repo_checks.scan_component', return_value=info):
                 self.assertIn('additional_license_review', evaluate(extra_licenses=extra)['reasons'])
         def incomplete(raw, **kwargs):
             payload = detection('LGPL-2.1', terms)
             payload['files'][0]['license_detections'][0]['matches'][0]['match_coverage'] = 20
             return licenses.scan_component(raw, runner=lambda body: payload)
         for suffix in ('', 'Additional restrictions apply.\n'):
-            with self.subTest(suffix=suffix), patch('datacollect.machine_checks.scan_component', side_effect=incomplete):
+            with self.subTest(suffix=suffix), patch('datacollect.repo_checks.scan_component', side_effect=incomplete):
                 result = evaluate(extra_licenses=[dict(extra[0], text=terms + suffix)])
                 self.assertFalse(result['passed'])
                 self.assertIn('additional_license_review', result['reasons'])
@@ -147,7 +147,7 @@ class LicenseWhitelistTests(unittest.TestCase):
                                ('Academic use only.', 'restricted_or_prohibited'),
                                ('No permission is granted.', 'no_license_grant')):
             body = MIT.decode() + '\n' + suffix
-            with self.subTest(suffix=suffix), patch('datacollect.machine_checks.scan_component',
+            with self.subTest(suffix=suffix), patch('datacollect.repo_checks.scan_component',
                     return_value=dict(status='allow', expression='MIT', evaluation=licenses.evaluate_spdx('MIT'))):
                 result = evaluate(extra_licenses=[dict(path='LICENSES/extra.txt', text=body)])
                 self.assertFalse(result['passed'], result)

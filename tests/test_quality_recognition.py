@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from datacollect.machine_checks import _copyright, _family, _license_findings, _restricted_content
+from datacollect.repo_checks import _copyright, _family, _license_findings, _restricted_content
 from datacollect.repository_licenses import _attribution_holder, _license_words
 from datacollect.source_filter import Mentions
 from tests.test_machine_checks import MIT, CODE, evaluate
@@ -146,7 +146,7 @@ class QualityRecognition(unittest.TestCase):
         extra = [{'path':'NOTICE','text':'A component notice needing review'},
                  {'path':'licenses-report.txt','text':'A separate dependency report needing review'}]
         with patch.dict(os.environ, DATACOLLECT_SCANCODE_SOCKET='/unused', DATACOLLECT_SCANCODE_CONCURRENCY='2'), \
-             patch('datacollect.machine_checks.scan_component', side_effect=scanner):
+             patch('datacollect.repo_checks.scan_component', side_effect=scanner):
             for expected in (1, 2):
                 result = evaluate(extra_licenses=extra)
                 self.assertIn('additional_license_review', result['reasons'])
@@ -158,7 +158,7 @@ class QualityRecognition(unittest.TestCase):
         for tail, reason in (('# No AI training', 'no_training_clause'),
                              ('# Contact person@example.org', None),
                              ('# License: LicenseRef-Unknown', 'license_conflict')):
-            with patch('datacollect.machine_checks.scan_component', return_value={'status':'error'}):
+            with patch('datacollect.repo_checks.scan_component', return_value={'status':'error'}):
                 result = evaluate(rights=holder, text=CODE + tail + '\n')
             if reason:
                 self.assertIn(reason, result['reasons'])

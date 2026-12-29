@@ -327,11 +327,13 @@ def _refresh_selection_source(store, row):
 
 def reference_collection_issues(row, checked, *, record=None):
     """Recompute the active export target's limits from the finished body."""
-    from .reference import checks, collection_issues
+    from . import pr_checks, repo_checks
+    from .reference import checks
     gate = checks()
     if gate is None or row['kind'] not in ('repo', 'pr'):
         return []
-    return collection_issues(record if record is not None else sample(row, checked.text), gate)
+    rules = repo_checks if row['kind'] == 'repo' else pr_checks
+    return rules.collection_issues(record if record is not None else sample(row, checked.text), gate)
 
 
 def finalize_text(store, text_id):

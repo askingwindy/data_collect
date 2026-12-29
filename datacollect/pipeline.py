@@ -15,15 +15,15 @@ from pymysql.constants import ER
 
 from . import reference, repo_policy
 from .git_material import RepoCostDeferred, git_selective_enabled
-from .engineering import SourceRejected
+from .errors import SourceRejected
 from .github_native import (FIELDS, PullLimit, LocalGitRejected, collect, normalize, license_url,
                             prefetch_details, prescreen_metadata, prescreen_details, pr_batch_size)
-from .generated import generated_header
+from . import pr_checks, repo_checks
 from .http_client import MAX_WAIT, HostDeferred, github_wait, retry_delay
 from .objects import text_key
 from .resources import ResourceLimitError, check_bytes, repo_body_byte_limit
 from .signatures import signature
-from .source_filter import PR_COMMIT_LIMIT, PR_CHANGED_FILE_LIMIT
+from .pr_checks import PR_COMMIT_LIMIT, PR_CHANGED_FILE_LIMIT
 from .store import Store, TaskOwnershipError, SourceUnavailable, collection_kind
 from .text import length_status, same_text, utf8_digest
 from .worker import raise_schema_error
@@ -204,62 +204,23 @@ def fetch(store, row):
     return raw, rights, note
 
 
-def screen(row, text, rights, *, check_generated=True):
-    if not rights.strip() or b'\0' in rights:
-        return 'Missing licence material'
-    if re.search(rb'(?im)^\s*(?:proprietary and confidential|no redistribution permitted|'
-                 rb'redistribution (?:is )?(?:strictly )?prohibited|for internal use only)[.!\s]*$', rights):
-        return 'Explicitly restricted source licence'
-    header = text[:4096]
-    if re.search(r'(?im)^[\s/*#-]*(?:proprietary and confidential|confidential [–-] internal use only)\b', header):
-        return 'Explicit confidential source header'
-    if check_generated and (generated := generated_header(row['native_key'], text)):
-        return generated
-    if re.search(r'(?im)^[ \t]*(?:#|//|/\*)[ \t]*(?:malware payload|ransomware payload|credential stealer)'
-                 r'[ \t]*[:=-][ \t]*(?:deploy|infect|exfiltrate)\b', header):
-        return 'Explicit malicious payload declaration'
-    if len(text) > 32000 and (len(set(text)) < 4 or re.fullmatch(r'[\s\d,.;\[\]{}+-]+', text)):
-        return 'Constant padding or numeric data without logic'
-    return None
-
-
-def limit_reason(kind, text_bytes, token_count=None):
-    """Compare complete final bodies; the Repo byte budget is a worker resource policy."""
-    if kind not in ('repo', 'pr'):
-        raise ValueError('Expected repo or pr for whole-sample limits')
-    if kind == 'repo':
-        limit = repo_body_byte_limit()
-        if limit and text_bytes > limit:
-            return ('Repo body resource limit: complete final UTF-8 body exceeds '
-                    f'DATACOLLECT_REPO_BODY_MAX_BYTES: {text_bytes} > {limit}; '
-                    'skip the whole original ID without truncation')
-        return None
-    for metric, actual in (('BYTES', text_bytes), ('TOKENS', token_count)):
-        name = f'DATACOLLECT_{kind.upper()}_MAX_{metric}'
-        value = os.getenv(name)
-        if value is None:
-            continue
-        if not value.isdecimal() or int(value) < 1:
-            raise ValueError(f'{name} must be a positive integer')
-        if actual is not None and actual > int(value):
-            return f'Complete {kind} body exceeds {name}: {actual} > {int(value)}'
-    return None
-
-
 def prepare(store, row, text, rights, counter, *, compute_signature=True, recount=False):
+    if row['kind'] not in ('repo', 'pr'):
+        raise ValueError('Expected repo or pr for whole-sample limits')
+    rules = repo_checks if row['kind'] == 'repo' else pr_checks
     if repo_policy.grouped() and row['kind'] == 'pr':
         compute_signature = False
     start = time.perf_counter()
     # Stream the encoding into one digest, avoiding a second full body during tokenization.
     digest, size = utf8_digest(text)
     hashed = time.perf_counter()
-    ceiling = limit_reason(row['kind'], size)
+    ceiling = rules.limit_reason(size)
     match = None if ceiling else store.find_text(digest)
     found = time.perf_counter()
     count = None
     if not ceiling:
         count = match['token_count'] if match and not recount else counter.count(text)
-        ceiling = limit_reason(row['kind'], size, count)
+        ceiling = rules.limit_reason(size, count)
     timing = dict(hash_s=hashed-start, exact_lookup_s=found-hashed, tokenize_s=time.perf_counter()-found,
                   tokenization_calls=int(count is not None and (not match or recount)),
                   same_body_count_reused=bool(match and not recount),
@@ -269,11 +230,11 @@ def prepare(store, row, text, rights, counter, *, compute_signature=True, recoun
     reason = ceiling or {'rejected': 'Final body below 32000 tokens',
                          'pending_review': 'Source and content reviews pending'}[status]
     if status == 'pending_review':
-        reject = screen(row, text, rights, check_generated=False)
+        reject = rules.quick_screen(row, text, rights, check_generated=False)
         if not reject and (gate := reference.checks()):
             meta = dict(primary_language=row['primary_language'], token_count=count,
                         assembly=dict(method='repo-level' if row['kind'] == 'repo' else 'pull-request'))
-            issue = reference.post_issue(gate, dict(meta=meta, text=text), min_tok=32000)
+            issue = rules.post_issue(gate, dict(meta=meta, text=text), min_tok=32000)
             if issue:
                 reject = 'Reference quality: ' + issue
         if reject:
@@ -497,7 +458,8 @@ def _process(store, row, counter, fetcher, batch_tail, *, recheck=False, preview
 
 def _process_item(store, row, counter, fetcher, batch_tail, *, recheck=False, preview=False,
                   fetch_source=None, on_built=None):
-    from .assembly import AssemblyRejected, MissingPRFile, build, build_parsed
+    from .errors import AssemblyRejected, MissingPRFile
+    from .assembly import build, build_parsed
     start = time.perf_counter()
     if fetch_source is None:
         _load_repo_label(store, row)
@@ -615,25 +577,24 @@ def _process_item(store, row, counter, fetcher, batch_tail, *, recheck=False, pr
     cleaned = time.perf_counter()
     metadata = {key: note[key] for key in ('domain', 'primary_language', 'type', 'author', 'public_date')}
     row.update(metadata)
-    compatibility = (reference.collection_issues(dict(text=text, meta=note))
+    rules = repo_checks if row['kind'] == 'repo' else pr_checks
+    compatibility = (rules.collection_issues(dict(text=text, meta=note))
                      if not pre_screen_enabled and row['kind'] in ('repo', 'pr') else [])
     status, reason, plan, stats = prepare(store, row, text, rights, counter,
                                         compute_signature=not pre_screen_enabled and not compatibility, recount=recheck)
     pre_review = None
     retain_objects = not pre_screen_enabled or had_retained or bool(stats.get('resource_skip'))
     if status == 'pending_review' and pre_screen_enabled:
-        from .machine_checks import assess
         pre_started = time.perf_counter()
         assess_row = dict(row, token_count=plan['token_count'], **metadata,
                           boundary_note=row['_retained']['boundary_note'])
-        if getattr(assess, '__module__', None) == 'datacollect.machine_checks':
-            scan_context = getattr(store, '_license_scan_window', None)
-            scan_window = (scan_context[1] if row['kind'] == 'pr' and not recheck
-                           and isinstance(scan_context, tuple) else None)
-            proof = assess(assess_row, text, rights, note, raw, parsed=parsed_raw,
-                           scan_window=scan_window)
+        if row['kind'] == 'repo':
+            proof = repo_checks.assess(assess_row, text, rights, note, raw, parsed=parsed_raw)
         else:
-            proof = assess(assess_row, text, rights, note, raw)
+            scan_context = getattr(store, '_license_scan_window', None)
+            scan_window = scan_context[1] if not recheck and isinstance(scan_context, tuple) else None
+            proof = pr_checks.assess(assess_row, text, rights, note, raw, parsed=parsed_raw,
+                                     scan_window=scan_window)
         del parsed_raw
         stats['stage_metrics']['pre_screen_s'] = time.perf_counter() - pre_started
         proof['rights_sha256'] = boundary.get('rights_sha256')

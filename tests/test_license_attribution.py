@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from datacollect.machine_checks import _apache_attribution_relation
+from datacollect.repo_checks import _apache_attribution_relation
 from tests.test_machine_checks import CODE, evaluate
 
 
@@ -37,7 +37,7 @@ class ApacheAttributionEvidenceTests(unittest.TestCase):
                 '[name of copyright owner]', '{name of copyright owner}')):
             self.assertEqual(_apache_attribution_relation(self.root, template), 'template_or_missing')
 
-    @patch('datacollect.machine_checks.scan_component')
+    @patch('datacollect.repo_checks.scan_component')
     def test_complete_same_grant_with_different_attribution_is_approved(self, scan):
         # Complete whitelisted same-family grants with different holders are now
         # auto-approved while preserving actual component attribution metrics.
@@ -53,7 +53,7 @@ class ApacheAttributionEvidenceTests(unittest.TestCase):
                 self.assertIn('src/LICENSE.txt', result['metrics'].get('auto_approved_additional_licenses', []))
         scan.assert_not_called()
 
-    @patch('datacollect.machine_checks.scan_component')
+    @patch('datacollect.repo_checks.scan_component')
     def test_unfilled_appendix_is_distinct_and_other_reasons_remain(self, scan):
         scan.return_value = dict(status='defer', reason='unconfirmed')
         result = evaluate(rights=self.root.encode(), extra_licenses=[self.child(self.template)],
@@ -64,7 +64,7 @@ class ApacheAttributionEvidenceTests(unittest.TestCase):
         self.assertEqual(result['diagnostics']['additional_license_review']['standard_apache_attribution'],
                          {'template_or_missing': 1})
 
-    @patch('datacollect.machine_checks.scan_component')
+    @patch('datacollect.repo_checks.scan_component')
     def test_modified_terms_and_notice_still_need_component_review(self, scan):
         scan.return_value = dict(status='defer', reason='unconfirmed')
         for extra in (self.child(self.root.replace('Copyright 2016', 'Copyright: 2016 only for research by')),
@@ -81,7 +81,7 @@ class ApacheAttributionEvidenceTests(unittest.TestCase):
                 if 'No AI training.' in extra['text']:
                     self.assertIn('no_training_clause', result['reasons'])
 
-    @patch('datacollect.machine_checks.scan_component')
+    @patch('datacollect.repo_checks.scan_component')
     def test_identical_complete_copies_keep_existing_scope_result(self, scan):
         result = evaluate(rights=self.root.encode(), extra_licenses=[self.child(self.root)])
         self.assertTrue(result['passed'], result)

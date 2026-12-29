@@ -42,7 +42,7 @@ class PreScreenTests(unittest.TestCase):
         item = self.db.register(candidate(project, data['sha'], number))
         raw = json.dumps(data).encode()
         claimed = self.db.claim([item], 'collector-a')
-        with patch('datacollect.machine_checks.assess', return_value=dict(proof)) as assess_mock:
+        with patch(f"datacollect.{data['kind']}_checks.assess", return_value=dict(proof)) as assess_mock:
             pipeline.process(
                 self.db, claimed, self.counter,
                 lambda store, row: (raw, b'MIT fixture license', dict(sha=data['sha'], license_path='LICENSE')),
@@ -167,7 +167,7 @@ class PreScreenTests(unittest.TestCase):
             return orig_read(key)
 
         with patch.object(self.db.objects, 'read', side_effect=spy_read), \
-                patch('datacollect.machine_checks.assess', side_effect=AssertionError('assess must not run')):
+                patch('datacollect.pr_checks.assess', side_effect=AssertionError('assess must not run')):
             result = machine_review.run_batch(
                 self.db, history, self.counter, threading.Event(),
                 apply=True, finalize_only=True, limit=10,
@@ -188,7 +188,7 @@ class PreScreenTests(unittest.TestCase):
                 lambda store, row: (raw, b'MIT fixture license', dict(sha=data['sha'], license_path='LICENSE')),
             )
         dedup.merge_pending(self.db, workers=1)
-        with patch('datacollect.machine_checks.assess', side_effect=AssertionError('assess must not run')):
+        with patch('datacollect.pr_checks.assess', side_effect=AssertionError('assess must not run')):
             blocked = machine_review.review_one(self.db, i_un, history, self.counter, apply=True, finalize_only=True)
         self.assertEqual(blocked['status'], 'blocked')
         self.assertEqual(blocked['reasons'], ['pre_screen_required'])
@@ -209,7 +209,7 @@ class PreScreenTests(unittest.TestCase):
         raw = json.dumps(data).encode()
         passed_proof = dict(passed=True, disposition='pass', reasons=[], license_family='MIT',
                             license_scope='root', metrics={}, license_reference=None, license_attachments=[])
-        with patch('datacollect.machine_checks.assess', return_value=passed_proof), \
+        with patch('datacollect.pr_checks.assess', return_value=passed_proof), \
                 patch.object(self.db.objects, 'put', side_effect=TimeoutError('transient upload timeout')):
             results = pipeline.run(
                 self.db, [item], 'collector-retry', self.counter,

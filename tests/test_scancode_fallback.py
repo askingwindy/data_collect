@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from datacollect import pr_checks, repo_checks
 from datacollect import repository_licenses as licenses
 
 
@@ -338,11 +339,11 @@ class ScanWindowTests(unittest.TestCase):
         self.assertEqual(window.capture('key', lambda: {'raw': 'evidence'}), ({'raw': 'evidence'}, None))
 
     def test_assessments_repeat_scope_and_other_checks_while_reusing_failure(self):
-        from datacollect.machine_checks import assess
+        from datacollect.pr_checks import assess
         from tests.test_machine_checks import CODE, evaluate
         runner = Mock(side_effect=subprocess.TimeoutExpired('scan', 60))
         assess_with_window = partial(assess, scan_window=licenses.ScanWindow(), scancode_runner=runner)
-        with patch('tests.test_machine_checks.assess', side_effect=assess_with_window):
+        with patch('datacollect.pr_checks.assess', side_effect=assess_with_window):
             for native_key in ('pull/1', 'pull/2', 'pull/3', 'pull/4'):
                 result = evaluate(kind='pr', rights=b'Unrecognized grant.', native_key=native_key)
                 self.assertEqual(result['disposition'], 'review')
@@ -373,7 +374,7 @@ class ScanWindowTests(unittest.TestCase):
         self.assertTrue(all(set(row) == {'item_id', 'project'} for row in rows))
 
     def test_pipeline_passes_window_only_for_collection_prs(self):
-        from datacollect import machine_checks, pipeline
+        from datacollect import pr_checks, pipeline
         store = Mock()
         window = licenses.ScanWindow()
         store._license_scan_window = ('worker', window)
@@ -382,15 +383,17 @@ class ScanWindowTests(unittest.TestCase):
         class ReachedAssessment(Exception):
             pass
         def assess(*args, **kwargs):
-            seen.append(kwargs['scan_window'])
+            self.assertIs(kwargs['parsed'], built.call_args.args[1])
+            self.assertEqual(kwargs['parsed'], {})
+            self.assertEqual('scan_window' in kwargs, args[0]['kind'] == 'pr')
+            seen.append(kwargs.get('scan_window'))
             raise ReachedAssessment()
-        assess.__module__ = 'datacollect.machine_checks'
         with patch.dict(os.environ, DATACOLLECT_PRE_SCREEN='1'), \
-             patch('datacollect.assembly.build', return_value=('body', note)), \
+             patch('datacollect.assembly.build_parsed', return_value=('body', note)) as built, \
              patch.object(pipeline, 'build_boundary', return_value=dict(rights_url='test', boundary_note='{}')), \
              patch.object(pipeline, 'prepare', return_value=(
                  'pending_review', '', {'token_count': 32000}, {'stage_metrics': {}})), \
-             patch.object(machine_checks, 'assess', assess):
+             patch.object(pr_checks, 'assess', assess), patch.object(repo_checks, 'assess', assess):
             for kind, recheck in (('pr', False), ('repo', False), ('pr', True)):
                 with self.assertRaises(ReachedAssessment):
                     pipeline.process(store, dict(kind=kind, project='example/repo'), None,

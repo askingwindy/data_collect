@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from datacollect import pr_checks, repo_checks
 from datacollect import assembly, pipeline
 from datacollect.resources import repo_body_byte_limit
 from datacollect.repo_stream import stage_source
@@ -25,10 +26,10 @@ class RepoBodyResourceLimitTests(unittest.TestCase):
         self.assertEqual(repo_body_byte_limit(), 32 * 1024 * 1024)
         for limit in (32 * 1024 * 1024, 64 * 1024 * 1024):
             with patch.dict(os.environ, DATACOLLECT_REPO_BODY_MAX_BYTES=str(limit)):
-                self.assertIsNone(pipeline.limit_reason('repo', limit, 10**12))
-                self.assertIn('Repo body resource limit', pipeline.limit_reason('repo', limit + 1))
+                self.assertIsNone(repo_checks.limit_reason(limit, 10**12))
+                self.assertIn('Repo body resource limit', repo_checks.limit_reason(limit + 1))
         with patch.dict(os.environ, DATACOLLECT_REPO_BODY_MAX_BYTES='0'):
-            self.assertIsNone(pipeline.limit_reason('repo', 10**12, 10**12))
+            self.assertIsNone(repo_checks.limit_reason(10**12, 10**12))
         for value in ('-1', 'invalid', '1.5', ''):
             with self.subTest(value=value), patch.dict(os.environ, DATACOLLECT_REPO_BODY_MAX_BYTES=value):
                 with self.assertRaisesRegex(ValueError, 'DATACOLLECT_REPO_BODY_MAX_BYTES'):
@@ -92,7 +93,7 @@ class RepoBodyResourceLimitTests(unittest.TestCase):
                 original = stage_source(data, work) if streaming else raw
                 staged_path = original.path if streaming else None
                 fetcher = lambda *_: (original, b'license', dict(sha=data['sha'], license_path='LICENSE'))
-                with patch('datacollect.machine_checks.assess') as assess:
+                with patch('datacollect.repo_checks.assess') as assess:
                     result = pipeline.process(store, row, counter, fetcher=fetcher,
                                               recheck=recheck, preview=preview)
                 assess.assert_not_called()
@@ -118,7 +119,7 @@ class RepoBodyResourceLimitTests(unittest.TestCase):
 
     def test_pr_does_not_read_repo_budget(self):
         with patch.dict(os.environ, DATACOLLECT_REPO_BODY_MAX_BYTES='invalid'):
-            self.assertIsNone(pipeline.limit_reason('pr', 64 * 1024 * 1024))
+            self.assertIsNone(pr_checks.limit_reason(64 * 1024 * 1024))
 
 
 @unittest.skipUnless(os.getenv('DATACOLLECT_MYSQL_TESTS') == '1' and

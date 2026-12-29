@@ -3,11 +3,11 @@ from collections import Counter, defaultdict
 import gzip
 import json
 
-from .assembly import _BOT_BUMP_TITLE, _is_bot_author
+from .pr_checks import _BOT_BUMP_TITLE, _is_bot_author
 from .github_native import SHA, candidate, project_name
 from .http_client import get_stream
 from .search_plan import NON_ENGINEERING, PROHIBITED
-from .source_filter import PR_COMMIT_LIMIT, PR_CHANGED_FILE_LIMIT
+from .pr_checks import PR_COMMIT_LIMIT, PR_CHANGED_FILE_LIMIT
 
 _DEP_CI_BOTS = frozenset({
     'dependabot[bot]', 'dependabot-preview[bot]', 'renovate[bot]', 'renovate-bot',

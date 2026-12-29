@@ -6,12 +6,12 @@ from unittest.mock import patch
 
 import urllib3
 
+from datacollect import errors
 from datacollect import (
     assembly,
     delivery,
-    engineering,
     http_client,
-    machine_checks,
+    repo_checks, pr_checks,
     reference,
     source_filter,
     text as text_mod,
@@ -91,7 +91,7 @@ class LicenseDenoisingAndOriginTests(unittest.TestCase):
 
         # Negative: bundled/vendor/third_party files are skipped per-file in assembly
         # (so a repo containing only bundled files has no eligible files).
-        with self.assertRaises(assembly.AssemblyRejected):
+        with self.assertRaises(errors.AssemblyRejected):
             evaluate(key='lib/pkg-1.2.3/core.py')
 
 
@@ -109,7 +109,7 @@ class PrivateKeyAndHomePathTests(unittest.TestCase):
         for sample in (escaped, indented):
             masked, _ = text_mod.anonymize(sample, equal_length=True)
             self.assertNotIn(fake_b64[:20], masked)
-            self.assertFalse(machine_checks._private_key_block(masked))
+            self.assertFalse(repo_checks._private_key_block(masked))
 
     def test_private_key_block_allows_short_placeholders_blocks_real_keys(self):
         for placeholder in (
@@ -118,14 +118,14 @@ class PrivateKeyAndHomePathTests(unittest.TestCase):
             '-----BEGIN PRIVATE KEY-----\nREDACTED\n-----END PRIVATE KEY-----',
             '-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----',
         ):
-            self.assertFalse(machine_checks._private_key_block(placeholder), placeholder)
+            self.assertFalse(repo_checks._private_key_block(placeholder), placeholder)
 
         real_unmasked = (
             '-----BEGIN RSA PRIVATE KEY-----\n'
             'MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHcTz6sE2I2yQ\n'
             '-----END RSA PRIVATE KEY-----'
         )
-        self.assertTrue(machine_checks._private_key_block(real_unmasked))
+        self.assertTrue(repo_checks._private_key_block(real_unmasked))
 
     def test_traceback_home_path_anonymized_in_place(self):
         tb = (
@@ -173,14 +173,14 @@ class RepoVsPrAndEngineeringTests(unittest.TestCase):
     def test_pure_config_data_repo_rejected_real_code_repo_passes(self):
         data_files = [dict(path=f'channels/stable-{i}.yaml', text='name: stable\n') for i in range(40)]
         data_files.append(dict(path='hack/validate.sh', text='#!/bin/sh\necho ok\n'))
-        ev = engineering.repository_evidence(data_files)
+        ev = repo_checks.repository_evidence(data_files)
         self.assertFalse(ev['passed'])
         self.assertEqual(ev['reason'], 'non_engineering_data_or_config_only')
 
         # Real Go repo with many YAML fixtures still passes.
         go_files = [dict(path=f'config/crd-{i}.yaml', text='kind: CRD\n') for i in range(40)]
         go_files.extend(dict(path=f'pkg/controller/ctrl_{i}.go', text='package controller\n') for i in range(5))
-        ev_go = engineering.repository_evidence(go_files)
+        ev_go = repo_checks.repository_evidence(go_files)
         self.assertTrue(ev_go['passed'])
 
 
@@ -193,12 +193,12 @@ class AssemblyAndCleaningTests(unittest.TestCase):
         self.assertEqual(assembly._strip_encoded_blobs(long_b64), '[encoded data omitted]')
 
     def test_is_benign_omission_dotfiles_and_prefixes(self):
-        self.assertTrue(assembly._is_benign_omission('.babelrc', 'unknown', pr=True))
-        self.assertTrue(assembly._is_benign_omission('foo.py', 'boilerplate:mit', pr=True))
-        self.assertTrue(assembly._is_benign_omission('data.csv', 'data_table:csv', pr=True))
-        self.assertTrue(assembly._is_benign_omission('gen.go', 'generated_header', pr=True))
-        self.assertTrue(assembly._is_benign_omission('lib.js', 'bundled_dep', pr=True))
-        self.assertFalse(assembly._is_benign_omission('src/core.py', 'oversize', pr=True))
+        self.assertTrue(pr_checks._is_benign_omission('.babelrc', 'unknown'))
+        self.assertTrue(pr_checks._is_benign_omission('foo.py', 'boilerplate:mit'))
+        self.assertTrue(pr_checks._is_benign_omission('data.csv', 'data_table:csv'))
+        self.assertTrue(pr_checks._is_benign_omission('gen.go', 'generated_header'))
+        self.assertTrue(pr_checks._is_benign_omission('lib.js', 'bundled_dep'))
+        self.assertFalse(pr_checks._is_benign_omission('src/core.py', 'oversize'))
 
     def test_clean_prose_strips_html_tables_in_discussion(self):
         comment = 'Summary:\n<table><tr><td>metric</td><td>100</td></tr></table>\n<details><summary>log</summary>ok</details>'
@@ -254,13 +254,13 @@ class DeliveryAndHttpTests(unittest.TestCase):
 
 class ReferenceDiagnosticsTests(unittest.TestCase):
     def test_diagnostic_issue_recognizes_demoted_heuristics(self):
-        self.assertTrue(reference.diagnostic_issue('unresolved_include:10'))
-        self.assertTrue(reference.diagnostic_issue('placeholder:20个/73.14每KB'))
-        self.assertFalse(reference.diagnostic_issue('placeholder:template_braces'))
-        self.assertFalse(reference.diagnostic_issue('placeholder:new_failure'))
-        self.assertFalse(reference.diagnostic_issue('bytes<token_min'))
-        self.assertFalse(reference.diagnostic_issue('garbled:replacement_char'))
-        self.assertFalse(reference.diagnostic_issue('encoded_blob:base64'))
+        self.assertTrue(repo_checks.diagnostic_issue('unresolved_include:10'))
+        self.assertTrue(repo_checks.diagnostic_issue('placeholder:20个/73.14每KB'))
+        self.assertFalse(repo_checks.diagnostic_issue('placeholder:template_braces'))
+        self.assertFalse(repo_checks.diagnostic_issue('placeholder:new_failure'))
+        self.assertFalse(repo_checks.diagnostic_issue('bytes<token_min'))
+        self.assertFalse(repo_checks.diagnostic_issue('garbled:replacement_char'))
+        self.assertFalse(repo_checks.diagnostic_issue('encoded_blob:base64'))
 
     def test_pem_parser_constants_across_functions_are_not_swallowed(self):
         code = (
@@ -274,7 +274,7 @@ class ReferenceDiagnosticsTests(unittest.TestCase):
         )
         masked, _ = text_mod.anonymize(code, 'Python', equal_length=True)
         self.assertEqual(masked, code)
-        self.assertFalse(machine_checks._private_key_block(code))
+        self.assertFalse(repo_checks._private_key_block(code))
 
 
 class Round6ComplianceFixesTests(unittest.TestCase):
@@ -288,7 +288,7 @@ class Round6ComplianceFixesTests(unittest.TestCase):
             '[Tidelift security contact]: https://tidelift.com/security',
             'This library is created by the team behind [Next.js](https://nextjs.org), with contributions.',
         ):
-            self.assertFalse(machine_checks._text_contact(safe, 'org/demo', owner_type='Organization'), safe)
+            self.assertFalse(repo_checks._text_contact(safe, 'org/demo', owner_type='Organization'), safe)
 
         # Negative: obfuscated emails, bare personal "someone at", social accounts, personal websites stay blocked.
         for bad in (
@@ -299,14 +299,14 @@ class Round6ComplianceFixesTests(unittest.TestCase):
             'Author: Jane Doe <https://janedoe.org/>',
             'https://twitter.com/real_user',
         ):
-            self.assertTrue(machine_checks._text_contact(bad, 'org/demo', owner_type='Organization'), bad)
+            self.assertTrue(repo_checks._text_contact(bad, 'org/demo', owner_type='Organization'), bad)
 
     def test_attributed_ignores_shell_template_var_but_catches_real_handles(self):
-        self.assertIsNone(machine_checks._ATTRIBUTED.search(
+        self.assertIsNone(repo_checks._ATTRIBUTED.search(
             'git config --global author.email "${GITHUB_ACTOR}@users.noreply.github.com"'
         ))
-        self.assertIsNotNone(machine_checks._ATTRIBUTED.search('Author: @alice_dev'))
-        self.assertIsNotNone(machine_checks._ATTRIBUTED.search('Thanks, @someone'))
+        self.assertIsNotNone(repo_checks._ATTRIBUTED.search('Author: @alice_dev'))
+        self.assertIsNotNone(repo_checks._ATTRIBUTED.search('Thanks, @someone'))
 
     def test_mentions_literal_tag_email_bug_and_changelog_owner_credits(self):
         # Angle-bracket email starting with <code@...> must NOT open HTML <code> literal mode.
@@ -376,10 +376,10 @@ class Round6ComplianceFixesTests(unittest.TestCase):
 
     def test_license_conflict_fixes_and_config_data_ratio_rejection(self):
         # Apache v2.0, MIT License (MIT), proto struct `license: {`, permissive URL suffix, cosign quote typo.
-        self.assertFalse(machine_checks._conflicting_terms('/* Licensed under the Apache License v2.0 */\n', 'Apache-2.0'))
-        self.assertFalse(machine_checks._conflicting_terms('/* Licensed under MIT License (MIT) */\n', 'Apache-2.0'))
-        self.assertFalse(machine_checks._conflicting_terms('// license: {\n// name: "BSD 3-Clause License";\n', 'BSD-3-Clause'))
-        self.assertFalse(machine_checks._conflicting_terms(
+        self.assertFalse(repo_checks._conflicting_terms('/* Licensed under the Apache License v2.0 */\n', 'Apache-2.0'))
+        self.assertFalse(repo_checks._conflicting_terms('/* Licensed under MIT License (MIT) */\n', 'Apache-2.0'))
+        self.assertFalse(repo_checks._conflicting_terms('// license: {\n// name: "BSD 3-Clause License";\n', 'BSD-3-Clause'))
+        self.assertFalse(repo_checks._conflicting_terms(
             '/* License: MIT (https://raw.githubusercontent.com/pinojs/pino-http/master/LICENSE) */\n', 'MIT'
         ))
         cosign_hdr = (
@@ -393,15 +393,15 @@ class Round6ComplianceFixesTests(unittest.TestCase):
             '# See the License for the specific language governing permissions and\n'
             '# limitations under the License.\n'
         )
-        self.assertFalse(machine_checks._conflicting_terms(cosign_hdr, 'Apache-2.0'))
+        self.assertFalse(repo_checks._conflicting_terms(cosign_hdr, 'Apache-2.0'))
         # Whitelisted GPL is compatible; unknown declarations stay flagged.
-        self.assertFalse(machine_checks._conflicting_terms('/* License: GPL-3.0-only (https://example.org/LICENSE) */\n', 'MIT'))
-        self.assertTrue(machine_checks._conflicting_terms('/* License: LicenseRef-Custom */\n', 'MIT'))
+        self.assertFalse(repo_checks._conflicting_terms('/* License: GPL-3.0-only (https://example.org/LICENSE) */\n', 'MIT'))
+        self.assertTrue(repo_checks._conflicting_terms('/* License: LicenseRef-Custom */\n', 'MIT'))
 
         # Configuration volume does not negate a substantive source inventory.
         files = [dict(path=f'graph/ch-{i}.yaml', text='name: ch\n') for i in range(1000)]
         files.extend(dict(path=f'hack/tool_{i}.py', text='print(1)\n') for i in range(17))
-        ev = engineering.repository_evidence(files)
+        ev = repo_checks.repository_evidence(files)
         self.assertTrue(ev['passed'])
         self.assertEqual(ev['reason'], 'engineering_source_tree')
 
@@ -549,7 +549,7 @@ class Round6ComplianceFixesTests(unittest.TestCase):
 
     def test_grants_historical_fallback_cargo_slash_and_non_license_code_files(self):
         from hashlib import sha1
-        from datacollect.machine_checks import _grant_comment, _cargo_conflict, _copyright
+        from datacollect.repo_checks import _grant_comment, _cargo_conflict, _copyright
         from datacollect.repository_licenses import Grant, GRANTS
         from tests.test_machine_checks import MIT, evaluate
 

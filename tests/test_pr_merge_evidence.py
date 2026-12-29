@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from datacollect.assembly import MissingPRFile, build
+from datacollect.errors import MissingPRFile
+from datacollect.assembly import build
 from datacollect.git_material import GitObjects
 from tests.assembly_fixtures import material, row_for
 

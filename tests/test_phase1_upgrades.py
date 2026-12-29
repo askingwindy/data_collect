@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from datacollect import delivery, git_material, machine_checks, pipeline, selection
+from datacollect import delivery, git_material, repo_checks, pipeline, selection
 from datacollect.store import TaskOwnershipError
 
 
@@ -116,7 +116,7 @@ def _make_sample(files, *, extra_licenses=None, author='octocat', project='org/d
 class MachineDiagnosticsTests(unittest.TestCase):
     def test_passing_proof_omits_diagnostics(self):
         row, text, rights, note, raw, data = _make_sample({'src/app.py': 'def ok():\n    return 1\n'})
-        proof = machine_checks.assess(row, text, rights, note, raw, parsed=data)
+        proof = repo_checks.assess(row, text, rights, note, raw, parsed=data)
         self.assertTrue(proof['passed'])
         self.assertNotIn('diagnostics', proof)
 
@@ -130,7 +130,7 @@ class MachineDiagnosticsTests(unittest.TestCase):
         row, text, rights, note, raw, data = _make_sample({
             'src/app.py': f'# contact {secret_email}\nKEY = """\n{fake_key}"""\n',
         })
-        proof = machine_checks.assess(row, text, rights, note, raw, parsed=data)
+        proof = repo_checks.assess(row, text, rights, note, raw, parsed=data)
         self.assertFalse(proof['passed'])
         diag = proof['diagnostics']
         self.assertTrue(diag['private_key_block'])
@@ -148,7 +148,7 @@ class MachineDiagnosticsTests(unittest.TestCase):
         }
         extra = {f'third_party/pkg{i}/LICENSE': 'Custom terms' for i in range(7)}
         row, text, rights, note, raw, data = _make_sample(files, extra_licenses=extra)
-        proof = machine_checks.assess(
+        proof = repo_checks.assess(
             row, text, rights, note, raw, parsed=data,
             scancode_runner=lambda _: {'status': 'review', 'expression': 'LicenseRef-Custom', 'reason': 'custom'},
         )

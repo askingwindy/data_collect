@@ -15,11 +15,12 @@ import re
 import sys
 import time
 
-from .assembly import DOMAINS, TYPES, pr_history_evidence, pr_test_data_evidence
+from .assembly import DOMAINS, TYPES
+from .pr_checks import pr_history_evidence, pr_test_data_evidence
 from .text import residual_home_path
 from .sample import META_FIELDS as META_ORDER, validate_assembly
 from .source_filter import CONFIG_FORMATS, DOCUMENTS, LANGUAGES, find_residual_author_names
-from .cleaning import image_placeholder_heavy
+from .repo_checks import image_placeholder_heavy
 
 # The supplied reference format also names types and languages outside our two producers.
 ALLOWED_TYPES = TYPES | {"官方标准协议文档+配套工程实现", "社区深度技术长文"}

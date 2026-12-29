@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from datacollect import errors, repo_checks
 from datacollect import assembly, cleaning, delivery, pipeline, reference
 from datacollect.sample import validate_sample
 from datacollect.verify_package import verify_directory
@@ -31,19 +32,19 @@ class RepoImageNoiseTests(unittest.TestCase):
                 with self.subTest(fill=fill, chars=chars):
                     text = image_body(chars=chars, fill=fill)
                     self.assertEqual(len(text), chars)
-                    self.assertEqual(cleaning.image_placeholder_heavy(text, meta), expected)
-                    self.assertEqual(cleaning.measure_cleaning_status(meta, text, deduplicated=True)['denoised'],
+                    self.assertEqual(repo_checks.image_placeholder_heavy(text, meta), expected)
+                    self.assertEqual(repo_checks.measure_cleaning_status(meta, text, deduplicated=True)['denoised'],
                                      not expected)
-        self.assertEqual(cleaning.image_placeholder_heavy(image_body(1, 100), meta), 0)
-        self.assertEqual(cleaning.image_placeholder_heavy(image_body(2, 100), meta), 2)
-        self.assertIn('trailing_space', cleaning.residual_noise('bad  \n', meta=meta))
+        self.assertEqual(repo_checks.image_placeholder_heavy(image_body(1, 100), meta), 0)
+        self.assertEqual(repo_checks.image_placeholder_heavy(image_body(2, 100), meta), 2)
+        self.assertIn('trailing_space', repo_checks.residual_noise('bad  \n', meta=meta))
 
     def test_missing_method_and_default_pr_preserve_existing_behavior(self):
         text = image_body(chars=1000)
         for meta in ({}, dict(assembly={}), dict(assembly=None),
                      dict(assembly=dict(method='pull-request'))):
-            self.assertEqual(cleaning.image_placeholder_heavy(text, meta), 0)
-            self.assertTrue(cleaning.measure_cleaning_status(meta, text, deduplicated=True)['denoised'])
+            self.assertEqual(repo_checks.image_placeholder_heavy(text, meta), 0)
+            self.assertTrue(repo_checks.measure_cleaning_status(meta, text, deduplicated=True)['denoised'])
 
     def test_independent_package_recounts_images_instead_of_trusting_status(self):
         for chars, rejected in ((84000, False), (83999, True)):
@@ -74,25 +75,25 @@ class RepoImageNoiseTests(unittest.TestCase):
 class ReferenceRepoImageTests(unittest.TestCase):
     def test_only_repo_absolute_count_is_corrected_without_editing_text(self):
         gate = reference.checks()
-        self.assertEqual(cleaning._IMG.pattern, gate.NZ.IMAGE_MD.pattern)
+        self.assertEqual(repo_checks._IMG.pattern, gate.NZ.IMAGE_MD.pattern)
         for language in ('Python', 'Markdown'):
             meta = dict(primary_language=language, token_count=32000, assembly=dict(method='repo-level'))
             text = image_body(fill='甲')
             raw_hits = gate.NZ.residual_noise(text, gate.NZ.profile_for_meta(meta))
             self.assertEqual(raw_hits, {'image_placeholder_heavy': 21})
-            self.assertIsNone(reference.post_issue(gate, dict(text=text, meta=meta)))
-            self.assertTrue(reference.measured(meta, text, deduplicated=True)['denoised'])
+            self.assertIsNone(repo_checks.post_issue(gate, dict(text=text, meta=meta)))
+            self.assertTrue(repo_checks.measured(meta, text, deduplicated=True)['denoised'])
             self.assertEqual(gate.NZ.residual_noise(text, gate.NZ.profile_for_meta(meta)), raw_hits)
             for bad in (image_body(chars=83999, fill='甲'), text[:-1] + '  \n', text + '\r'):
-                self.assertEqual(reference.post_issue(gate, dict(text=bad, meta=meta)), 'noise')
-                self.assertFalse(reference.measured(meta, bad, deduplicated=True)['denoised'])
-            self.assertFalse(reference.measured(meta, text[:-1], deduplicated=True)['format_normalized'])
+                self.assertEqual(repo_checks.post_issue(gate, dict(text=bad, meta=meta)), 'noise')
+                self.assertFalse(repo_checks.measured(meta, bad, deduplicated=True)['denoised'])
+            self.assertFalse(repo_checks.measured(meta, text[:-1], deduplicated=True)['format_normalized'])
         for meta in ({}, dict(assembly={}), dict(assembly=None),
                      dict(assembly=dict(method='pull-request'))):
             meta.update(primary_language='Python', token_count=32000)
-            self.assertEqual(reference.post_issue(gate, dict(text=text, meta=meta)), 'noise')
+            self.assertEqual(repo_checks.post_issue(gate, dict(text=text, meta=meta)), 'noise')
         platform = dict(meta, source='GitHub Issue: org/demo#1', assembly=dict(method='repo-level'))
-        self.assertEqual(reference.post_issue(gate, dict(text=text, meta=platform)), 'noise')
+        self.assertEqual(repo_checks.post_issue(gate, dict(text=text, meta=platform)), 'noise')
 
     def test_reference_compatibility_is_separate_from_machine_result(self):
         gate = reference.checks()
@@ -100,16 +101,16 @@ class ReferenceRepoImageTests(unittest.TestCase):
         text += '# ![diagram](diagram.svg)\n' * 21
         meta = dict(primary_language='Python', token_count=32000, assembly=dict(method='repo-level'))
         record = dict(text=text, meta=meta)
-        self.assertIsNone(reference.post_issue(gate, record))
+        self.assertIsNone(repo_checks.post_issue(gate, record))
         small = dict(record, text=text.replace('# ![diagram](diagram.svg)\n', '', 1))
         self.assertNotIn('reference_image_placeholder_heavy',
-                         [i['reason_code'] for i in reference.reservation_issues(gate, small)])
-        issues = reference.reservation_issues(gate, record)
+                         [i['reason_code'] for i in repo_checks.reservation_issues(gate, small)])
+        issues = repo_checks.reservation_issues(gate, record)
         self.assertIn('reference_image_placeholder_heavy', [i['reason_code'] for i in issues])
         self.assertIn('characters:', issues[0]['detail'])
         # The original lt_qc/lt_verify still call this unchanged detector.
         self.assertTrue(gate.NZ.residual_noise(text, gate.NZ.profile_for_meta(meta)))
-        self.assertIsNone(reference.post_issue(gate, record))
+        self.assertIsNone(repo_checks.post_issue(gate, record))
 
     def test_image_compatibility_uses_existing_skip_and_replacement_without_rejecting_source(self):
         gate = reference.checks()
@@ -183,5 +184,5 @@ class ReferenceRepoImageTests(unittest.TestCase):
                                                     compute_signature=False)
                 self.assertEqual(status, 'rejected' if enabled else 'pending_review')
                 dense = material(text=body + '# ![diagram](diagram.svg)\n' * 100)
-                with self.assertRaises(assembly.AssemblyRejected):
+                with self.assertRaises(errors.AssemblyRejected):
                     assembly.build(row_for(dense), json.dumps(dense).encode())

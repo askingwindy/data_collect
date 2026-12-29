@@ -6,6 +6,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from datacollect import errors
 from datacollect import assembly, dedup, machine_review, pipeline, selection
 from datacollect.objects import proof_key
 from datacollect.github_native import candidate
@@ -27,7 +28,7 @@ class MachineRecheckTests(unittest.TestCase):
         return self.db.query('SELECT sig_blob FROM data_text WHERE text_id=%s', (row['text_id'],))[0]['sig_blob']
 
     def recheck(self, item, *, apply=True):
-        with patch('datacollect.machine_checks.assess', return_value=dict(PASS)):
+        with patch('datacollect.pr_checks.assess', return_value=dict(PASS)):
             return machine_review.review_one(self.db, item, counter=self.counter, apply=apply, recheck=True)
 
     def test_same_body_recheck_preserves_original_and_enters_merge(self):
@@ -100,7 +101,7 @@ class MachineRecheckTests(unittest.TestCase):
 
     def test_failed_recheck_keeps_deferral_and_original_basis(self):
         item, old, _ = self._collect('org/failure', 4, DEFER)
-        with patch('datacollect.machine_checks.assess', side_effect=TimeoutError('tool unavailable')):
+        with patch('datacollect.pr_checks.assess', side_effect=TimeoutError('tool unavailable')):
             with self.assertRaises(TimeoutError):
                 machine_review.review_one(self.db, item, counter=self.counter, apply=True, recheck=True)
         row = self.db.items([item])[0]
@@ -151,7 +152,7 @@ class MachineRecheckTests(unittest.TestCase):
 
     def test_recheck_that_still_defers_has_no_signature(self):
         item, old, _ = self._collect('org/still-held', 8, DEFER)
-        with patch('datacollect.machine_checks.assess', return_value=dict(DEFER)):
+        with patch('datacollect.pr_checks.assess', return_value=dict(DEFER)):
             result = machine_review.review_one(self.db, item, counter=self.counter, apply=True, recheck=True)
         row = self.db.items([item])[0]
         self.assertEqual((result['status'], row['content_status'], self.sig(row)), ('needs_review', 'held', None))
@@ -182,7 +183,7 @@ class MachineRecheckTests(unittest.TestCase):
 
     def test_rejected_recheck_preview_does_not_write(self):
         item, old, _ = self._collect('org/rejected-preview', 30, DEFER)
-        with patch('datacollect.assembly.build', side_effect=assembly.AssemblyRejected('Missing native context')), \
+        with patch('datacollect.assembly.build', side_effect=errors.AssemblyRejected('Missing native context')), \
                 patch.object(self.db, 'finish', side_effect=AssertionError('Preview changed queue')):
             self.assertEqual(self.recheck(item, apply=False)['status'], 'rejected')
         row = self.db.items([item])[0]

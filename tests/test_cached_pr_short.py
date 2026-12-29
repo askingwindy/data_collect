@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from datacollect import errors
 from datacollect import assembly, github_native as gh, http_client
 from datacollect.git_material import GitObjects
 
@@ -76,8 +77,8 @@ class CachedPRShortTests(unittest.TestCase):
         self.assertEqual(self.cache.fetches, 0)
 
     def test_reference_short_exception_preserves_real_bytes_and_old_message(self):
-        exc = assembly.BodyBelowTokenMinimum(1234)
-        self.assertIsInstance(exc, assembly.AssemblyRejected)
+        exc = errors.BodyBelowTokenMinimum(1234)
+        self.assertIsInstance(exc, errors.AssemblyRejected)
         self.assertEqual(str(exc), 'Reference quality: bytes<token_min')
         self.assertEqual(exc.body_bytes, 1234)
         with patch.object(assembly, 'build_parsed', side_effect=exc):
@@ -108,7 +109,7 @@ class CachedPRShortTests(unittest.TestCase):
         self.assertIn(7, good)
 
     def test_any_non_short_assembly_failure_is_unknown(self):
-        with patch.object(assembly, 'build_parsed', side_effect=assembly.AssemblyRejected('Missing context')):
+        with patch.object(assembly, 'build_parsed', side_effect=errors.AssemblyRejected('Missing context')):
             self.assertEqual(gh.cached_pr_rejections(self.work, [(self.row, self.pr)]), {})
 
     def refresh_cache(self):

@@ -2,8 +2,8 @@
 import json
 import unittest
 
-from datacollect.generated import generated_header
-from datacollect.source_filter import content_reason
+from datacollect.repo_checks import generated_header
+from datacollect.repo_checks import content_reason
 
 
 class TranslationCacheTests(unittest.TestCase):

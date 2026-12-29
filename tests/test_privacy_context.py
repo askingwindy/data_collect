@@ -7,7 +7,7 @@ from datacollect.text import clean, find_pii_candidates, context_scan
 class PrivacyContextTests(unittest.TestCase):
     def test_technical_paths_require_both_structure_and_filename_and_preserve_other_contacts(self):
         from urllib.parse import quote
-        from datacollect.source_filter import content_reason
+        from datacollect.repo_checks import content_reason
         for path in ['patches/my-lib@3.2.1.patch', 'src/snapshots/db__run@check_3.yaml.snap',
                      'backlog/tasks/id-42 - Replace-@org-foo-bar-with-other-tool.md',
                      'asset/AppIcon.appiconset/icon-60@2x.png', 'images/icon-20@2x.png', 'notes/a@2x.png']:

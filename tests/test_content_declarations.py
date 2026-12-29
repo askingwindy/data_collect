@@ -4,8 +4,9 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from datacollect.assembly import AssemblyRejected, _check_omitted_context
-from datacollect.machine_checks import _no_train_hit, _restricted_content
+from datacollect.errors import AssemblyRejected
+from datacollect.pr_checks import check_omitted_context
+from datacollect.repo_checks import _no_train_hit, _restricted_content
 from datacollect.source_filter import Mentions, find_residual_author_names
 from tests.test_machine_checks import CODE, evaluate
 
@@ -72,16 +73,16 @@ class ContentDeclarations(unittest.TestCase):
     def test_removed_and_reverted_omitted_patch_is_part_of_context_inventory(self):
         omitted = [dict(role='patch', path='old/engine.py', why='oversize', size=600001)]
         data = dict(title='Replace engine', body='Remove old/engine.py')
-        candidates = _check_omitted_context(data, {'new.py': ('x', {})}, {},
+        candidates = check_omitted_context(data, {'new.py': ('x', {})}, {},
                                              {'new.py': 10, 'old/engine.py': 0}, omitted,
                                              {'a': {'new.py': '+x'}})
         self.assertEqual([c['path'] for c in candidates], ['old/engine.py'])
         self.assertEqual(candidates[0]['size'], 600001)
         with self.assertRaises(AssemblyRejected):
-            _check_omitted_context(dict(data, title='Remove old/engine.py'), {'new.py': ('x', {})},
+            check_omitted_context(dict(data, title='Remove old/engine.py'), {'new.py': ('x', {})},
                                    {}, {'new.py': 10}, omitted, {'a': {'new.py': '+x'}})
         omitted[0]['why'] = 'asset'
-        self.assertEqual(_check_omitted_context(data, {}, {}, {}, omitted, {'a': {'new.py': '+x'}}), [])
+        self.assertEqual(check_omitted_context(data, {}, {}, {}, omitted, {'a': {'new.py': '+x'}}), [])
 
     def test_capnp_ordinals_and_kotlin_annotation_keep_personal_comments_separate(self):
         for path, body in (('schema/log.capnp', 'field @94 :Bool;'),
@@ -142,7 +143,7 @@ class ContentDeclarations(unittest.TestCase):
         m.document('A note about `@someone` in ordinary prose.')
         self.assertTrue(m.review_required)
 
-    @patch('datacollect.machine_checks.scan_component')
+    @patch('datacollect.repo_checks.scan_component')
     def test_complete_same_family_module_grants_retain_actual_attribution(self, scan):
         template = (Path(__file__).parent / 'fixtures/licenses/Apache-2.0.txt').read_text()
         root = template.replace('Copyright [yyyy] [name of copyright owner]',

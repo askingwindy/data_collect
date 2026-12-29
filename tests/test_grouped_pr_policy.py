@@ -36,7 +36,7 @@ class GroupedPRDatabaseTests(unittest.TestCase):
             item = self.db.register(candidate(project, 'a'*40, number if kind == 'pr' else None))
             row = self.db.claim([item], 'policy-test')
         row.update(primary_language='Python', domain='General Library')
-        with patch.dict(os.environ, DATACOLLECT_GROUPED='1'), patch.object(pipeline, 'screen', return_value=None):
+        with patch.dict(os.environ, DATACOLLECT_GROUPED='1'), patch(f'datacollect.{kind}_checks.quick_screen', return_value=None):
             status, reason, plan, note = pipeline.prepare(self.db, row, text, 'MIT', self.counter)
             self.db.finish(row, status, reason, plan=plan, processing_note=json.dumps(note),
                            primary_language='Python', domain='General Library')

@@ -1,7 +1,7 @@
 """Identity targets are washed together; terminal scans use the actual body."""
 import unittest
 from datacollect.source_filter import Mentions, social_url_safe, language_for
-from datacollect.machine_checks import _residual_mentions, _text_contact
+from datacollect.repo_checks import _residual_mentions, _text_contact
 from datacollect.text import anonymize, find_pii_candidates
 from tests.test_machine_checks import evaluate
 

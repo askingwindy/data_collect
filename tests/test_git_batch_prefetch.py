@@ -11,7 +11,7 @@ from unittest.mock import ANY, Mock, patch
 from datacollect.git_material import GitObjects
 from datacollect.pipeline import prefetch_single_commit_git
 from datacollect.store import TaskOwnershipError
-from datacollect.engineering import SourceRejected
+from datacollect.errors import SourceRejected
 
 
 class GitBatchPrefetchTests(unittest.TestCase):

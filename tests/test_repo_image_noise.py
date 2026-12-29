@@ -112,7 +112,7 @@ class ReferenceRepoImageTests(unittest.TestCase):
         self.assertTrue(gate.NZ.residual_noise(text, gate.NZ.profile_for_meta(meta)))
         self.assertIsNone(repo_checks.post_issue(gate, record))
 
-    def test_image_compatibility_uses_existing_skip_and_replacement_without_rejecting_source(self):
+    def test_reference_image_count_is_observed_without_replacing_source(self):
         gate = reference.checks()
         store = Mock(database='db', simulation=True)
         body = '\n'.join(f'answer_{i} = calculate({i*i})' for i in range(3000)) + '\n'
@@ -148,10 +148,10 @@ class ReferenceRepoImageTests(unittest.TestCase):
                 patch.object(gate.Q, 'record_reject', return_value=''), \
                 self.assertRaises(ReachedReservationLock):
             delivery._auto_mix_batch(store, 'fixture', 2, 'delivery/fixture', 10, enforce_language_share=True)
-        self.assertEqual(exclusions, [set(), {1}])
+        self.assertEqual(exclusions, [set()])
         evidence = json.loads(store.event.call_args.args[3])
         self.assertEqual(evidence['issues'][0]['reason_code'], 'reference_image_placeholder_heavy')
-        self.assertEqual(store.event.call_args.args[:3], (1, 'reference_reservation', 'skipped'))
+        self.assertEqual(store.event.call_args.args[:3], (1, 'reference_reservation', 'observed'))
         self.assertTrue(all(row['status'] == 'selected' for row in rows.values()))
         store.execute.assert_not_called()
 

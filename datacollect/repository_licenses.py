@@ -875,6 +875,8 @@ def _scancode_result(payload, digest, rights_bytes):
             if not expression:
                 return result('defer', expr, ev, 'scancode_grant_expression_unconfirmed')
             ids = evaluate_spdx(expression)['all_ids']
+            if not ids:
+                return result('defer', expr, ev, 'scancode_grant_expression_unconfirmed')
             if rule.get('is_license_text') and (
                     match['match_coverage'] < 100
                     or not re.search(r'[.!?][\"\')\]]*\s*$', lines[end - 1])):
@@ -904,6 +906,10 @@ def _scancode_result(payload, digest, rights_bytes):
     needed = ev['selected'] if ev['status'] == 'allow' else ev['all_ids']
     if not set(needed) <= evidenced:
         return result('defer', expr, ev, 'scancode_incomplete_grant_expression')
+    # Compare against all declared branches, not only the selected OR arm.
+    # An extra grant omitted from the file-level result is unresolved evidence.
+    if len(grants) > 1 and ev['status'] == 'allow' and evidenced.difference(ev['all_ids']):
+        return result('defer', expr, ev, 'scancode_unlisted_grant')
     holders = {holder.casefold() for line in lines if (holder := _attribution_holder(line))}
     uncovered_blocks = []
     current_block = []

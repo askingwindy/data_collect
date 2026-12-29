@@ -48,6 +48,12 @@ def audit(folder, pack, tokenizer, report):
                         # short-circuits at a density or placeholder observation.
                         explained = (((name == '信息密度（低熵）' or name.startswith('单块占比/碎片化'))
                                       and rules.diagnostic_issue(detail))
+                                     or (name == '语言/格式可归档' and detail == record['meta']['primary_language']
+                                         and rules.post_issue(gate, record) is None)
+                                     or (name == '残留噪声' and any(
+                                         f['reason_code'] == 'reference_image_placeholder_heavy'
+                                         and not f['blocking'] for f in findings)
+                                         and not rules.noise_issues(gate, record['text'], record['meta']))
                                      or (name == '内容判据' and rules.explained_issue(
                                          gate, record['text'], detail, workflow_spans=workflow_spans,
                                          language=record['meta'].get('primary_language')))

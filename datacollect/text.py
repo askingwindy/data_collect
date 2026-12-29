@@ -416,13 +416,37 @@ _PII_CONTEXT = re.compile(
     r'账号|卡号|银行卡|信用卡|储蓄卡|手机|电话|联系方式|号码)')
 _CN_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
 _CN_ID_CHECK = '10X98765432'
+_PEM_BEGIN = re.compile(r'-----BEGIN (?:[A-Z0-9]+ ){0,5}PRIVATE KEY-----')
+_PEM_TOKEN = re.compile(
+    r'''(?:[ \t\r\n]+|\\[rn]|["'`,#|>*:]|\+(?=\s*(?:[+-][ \t]*)?["'`])|//(?=[ \t])'''
+    r'|(?:Proc-Type|DEK-Info):[^\n\\]{0,80}|(?P<data>[A-Za-z0-9+/=]+))')
+
+
+def pem_fragments(value, start):
+    """Yield only payload spans, leaving PEM delimiters, diff signs and string joins intact."""
+    line = value[value.rfind('\n', 0, start) + 1:start]
+    diff = line.partition('-----BEGIN')[0].startswith(('+', '-'))
+    pos = start
+    while pos < len(value):
+        if diff and value[pos - 1] == '\n' and value[pos] in '+-':
+            pos += 1
+        token = _PEM_TOKEN.match(value, pos)
+        if not token:
+            return
+        if token['data']:
+            yield token
+        pos = token.end()
+
+
+def _pem_secrets(value):
+    for marker in _PEM_BEGIN.finditer(value):
+        pieces = list(pem_fragments(value, marker.end()))
+        if sum(len(m[0]) for m in pieces) >= 40 and any(m[0].strip('x') for m in pieces):
+            yield from pieces
+
+
 _SECRET_PATTERNS = (
-    ('-----BEGIN', re.compile(
-        r'-----BEGIN (?:[A-Z0-9]+ ){0,5}PRIVATE KEY-----'
-        r'(?:(?:\s|\\r|\\n|["\'`+#|>,:]|Proc-Type:[^\n\\]{0,80}|DEK-Info:[^\n\\]{0,80})*'
-        r'[A-Za-z0-9+/=]{40,}'
-        r'(?:(?:\s|\\r|\\n|["\'`+#|>,:])+[A-Za-z0-9+/=]{2,})*'
-        r'(?:(?:\s|\\r|\\n|["\'`+#|>,:])*-----END (?:[A-Z0-9]+ ){0,5}PRIVATE KEY-----)?)')),
+    ('-----BEGIN', _PEM_BEGIN),
     ('AKIA', re.compile(r'\bAKIA[0-9A-Z]{16}\b')),
     ('ASIA', re.compile(r'\bASIA[0-9A-Z]{16}\b')),
     (re.compile(r'gh[pousr]_'), re.compile(r'\bgh[pousr]_[A-Za-z0-9]{36,255}\b')),
@@ -558,7 +582,10 @@ def _iter_literal_line_matches(rx, text, literal):
 
 
 def _iter_secret_matches(index, rx, decoded, use_lines):
-    if not use_lines or index == 0:
+    if index == 0:
+        yield from _pem_secrets(decoded)
+        return
+    if not use_lines:
         yield from rx.finditer(decoded)
         return
     if index == 1:
@@ -589,7 +616,7 @@ _ROFF_EMAIL = re.compile(
     r'\\f[IB](?P<address>[A-Za-z0-9._%+\\-]+@[A-Za-z0-9\\.-]+\\\.[A-Za-z]{2,})\\f[RP]')
 
 
-def _pii_spans(value):
+def _pii_spans(value, *, pem_spans=None):
     decoded, original = _decoded_view(value)
     found = []
     # Roff font runs escape punctuation inside addresses. Decode only this
@@ -710,6 +737,8 @@ def _pii_spans(value):
             a, b = match.span()
             left, right = _original_offset(a, original), _original_offset(b, original)
             if not any(left < y and right > x for x, y, *_ in found):
+                if index == 0 and pem_spans is not None:
+                    pem_spans.add((left, right))
                 found.append((left, right, 'secret', match.group(), '%' in value[left:right]))
     if _HAS_DIGIT.search(decoded):
         if _has_any_pii_context_word(decoded, lowered):
@@ -876,7 +905,8 @@ def anonymize(text, language=None, *, aliases=None, plain_prose=False, equal_len
     replacements = {} if aliases is None else aliases
     events = []
     counts = Counter(category for category, _ in replacements)
-    matches = _pii_spans(text)
+    pem_spans = set()
+    matches = _pii_spans(text, pem_spans=pem_spans)
     for span in _traceback_home_path_spans(text):
         a, b = span[0], span[1]
         if not any(a < y and b > x for x, y, *_ in matches):
@@ -915,9 +945,9 @@ def anonymize(text, language=None, *, aliases=None, plain_prose=False, equal_len
         social = category == 'labelled_identifier' and (encoded or (a, b) in social_values)
         if category == 'user':
             replacement = replacements[key]
+        elif (a, b) in pem_spans:
+            replacement = 'x' * (b - a)
         elif equal_length and category == 'secret':
-            # Only mask base64/key-body material; keep PEM headers readable only if placeholder,
-            # otherwise mask all alphanumeric/+=/ characters so no secret remains.
             replacement = re.sub(r'[A-Za-z0-9+/=]', 'x', text[a:b])
         elif equal_length and not social:
             replacement = 'x' * (b - a)

@@ -246,7 +246,7 @@ class MachineChecks(unittest.TestCase):
             self.hold('license_unconfirmed', rights=rights)
 
     def test_file_specific_conflict_even_at_end(self):
-        for message in ('SPDX-License-Identifier: MIT AND LicenseRef-Unknown', 'GPLv3', 'See LICENSES/QL-LICENSE',
+        for message in ('SPDX-License-Identifier: MIT AND LicenseRef-Unknown', 'GPLv9', 'See LICENSES/QL-LICENSE',
                         'Keep this notice in all copies.', 'Released under the BSD-style license',
                         'Licensed under MIT and LicenseRef-Unknown'):
             self.hold('license_conflict', text=CODE + '# ' + message + '\n')

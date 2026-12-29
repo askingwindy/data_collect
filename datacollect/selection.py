@@ -333,7 +333,8 @@ def reference_collection_issues(row, checked, *, record=None):
     if gate is None or row['kind'] not in ('repo', 'pr'):
         return []
     rules = repo_checks if row['kind'] == 'repo' else pr_checks
-    return rules.collection_issues(record if record is not None else sample(row, checked.text), gate)
+    issues = rules.collection_issues(record if record is not None else sample(row, checked.text), gate)
+    return [issue for issue in issues if issue['blocking']]
 
 
 def finalize_text(store, text_id):

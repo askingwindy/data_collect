@@ -21,7 +21,7 @@ from .repository_licenses import (GRANTS, LICENSE_SOURCE, PROHIBITED_LICENSE_NAM
 from .source_filter import (DOCUMENTS, Mentions, _is_person_name, clean_prose,
                             find_residual_author_names, language_category, language_for, language_needs_text,
                             normalize, social_url_safe, _URL_TOKEN)
-from .text import _utf8_size
+from .text import _utf8_size, pem_fragments, _pem_secrets
 from .text import EMAIL, anonymize, context_scan, find_pii_candidates, length_status, unexplained_replacement
 from .resources import repo_body_byte_limit
 
@@ -174,7 +174,8 @@ def content_reason(path, text):
     if text.lstrip().startswith('version https://git-lfs.github.com/spec/'):
         return 'lfs'
     if _RESTRICTED.search(text[:4096]):
-        return 'restricted'
+        if not _readme(path) or _RESTRICTED.search(_readme_declarations(text[:4096])):
+            return 'restricted'
     # Generated Rust test snapshots carry a source file and expression.
     # Keep hand-authored fixtures without that generator metadata.
     if (path.endswith('.snap') and 'snapshots' in path.split('/')[:-1]
@@ -895,11 +896,8 @@ def explained_issue(gate, text, detail, *, workflow_spans=(), language=None):
 
 
 def collection_issues(record, gate=None):
-    """Reference-only export incompatibility, separate from procurement quality.
-
-    Keep the original language and image syntax. In reference mode these two
-    known late export failures defer an item before grouped selection.
-    """
+    """Report supplier vocabulary differences without changing source metadata."""
+    from .source_filter import CONFIG_FORMATS, LANGUAGES
     meta, text = record['meta'], record['text']
     method = (meta.get('assembly') or {}).get('method')
     if method != 'repo-level':
@@ -911,12 +909,15 @@ def collection_issues(record, gate=None):
     original = gate.NZ.residual_noise(text, gate.NZ.profile_for_meta(meta))
     if (isinstance(original, dict) and 'image_placeholder_heavy' in original
             and not noise_issues(gate, text, meta, hits=original).get('image_placeholder_heavy')):
-        issues.append(dict(reason_code='reference_image_placeholder_heavy', blocking=True,
+        issues.append(dict(reason_code='reference_image_placeholder_heavy', blocking=False,
                            detail=f"image_placeholder_heavy:{original['image_placeholder_heavy']};"
                            f"characters:{len(text)};density_limit:{max(1, len(text) // 4000)}"))
-    if not gate.LANGS.is_known(meta.get('primary_language') or ''):
-        issues.append(dict(reason_code='reference_unknown_language', blocking=True,
-                           detail=meta.get('primary_language') or '?'))
+    language = meta.get('primary_language') or ''
+    if not gate.LANGS.is_known(language):
+        alias = {'Assembly': 'Assembly (x86-64)', 'Protocol Buffer': 'Protocol Buffers'}.get(language)
+        if not alias or not gate.LANGS.is_known(alias):
+            issues.append(dict(reason_code='reference_unknown_language',
+                               blocking=language not in LANGUAGES | CONFIG_FORMATS, detail=language or '?'))
     return issues
 
 
@@ -1180,9 +1181,11 @@ def _is_legal_or_readme_path(path):
     name = p.name.lower()
     if license_file(path) or re.fullmatch(r'(?:notice|copying|rights|terms|licen[cs]e)(?:[._-].*)?', name):
         return True
-    if p.stem.lower() == 'readme':
-        return True
-    return False
+    return _readme(path)
+
+
+def _readme(path):
+    return bool(path and re.match(r'(?i)^readme(?:[._-]|$)', path.rsplit('/', 1)[-1]))
 
 
 def _header_zone(body, limit=2048):
@@ -1676,14 +1679,33 @@ def _declared_families(family):
                               if part.strip(' ()')))
 
 
-def _cargo_conflict(text, family, selected=None):
+def _verified_license_paths(data, approved, rights_text, family):
+    """Only regular, blob-verified grants qualify as targets of in-tree references."""
+    if not family:
+        return set()
+    verified = set()
+    for entry in chain(data.get('licenses', ()), (f for f in data['files'] if license_catalog(f['path']))):
+        path = entry['path']
+        body = entry.get('text')
+        if (body and entry.get('mode') in ('100644', '100755') and entry.get('status') != 'removed'
+                and entry.get('sha', data['sha']) == data['sha'] and entry.get('blob') == _blob(body.encode())
+                and (body == rights_text or (approved.get(path) == body
+                     and (_GRANT_NAME.fullmatch(PurePosixPath(path).name) or license_catalog(path))))):
+            verified.add(path)
+    return verified
+
+
+def _cargo_conflict(text, family, selected=None, *, path='Cargo.toml', verified_paths=()):
     """Check explicit package terms in retained manifests, never fragments of a diff."""
     repo_families = _declared_families(family)
     try:
         manifest = tomllib.loads(text)
         for package in (manifest.get('package', {}), manifest.get('workspace', {}).get('package', {})):
             if 'license-file' in package:
-                return 'conflict'
+                target = package['license-file']
+                if (not isinstance(target, str) or not target or target.startswith('/') or 'license' in package
+                        or posixpath.normpath(posixpath.join(posixpath.dirname(path), target)) not in verified_paths):
+                    return 'conflict'
             terms = package.get('license')
             if terms is None or terms == {'workspace': True}:
                 continue
@@ -1730,11 +1752,53 @@ def _active_lines(text, *, prose=False, path=None):
         yield cleaned.strip().lstrip('#/*- ').rstrip(' */')
 
 
+# Remove only an identified algorithmic condition from the scan, never its
+# surrounding sentence or another declaration on the same line.
+_TRAINING_CONDITION = re.compile(
+    r'(?i)\b(?:if|when|because) (?:there is |we have )?no training data,? '
+    r'(?:(?:we|you|it) )?(?:cannot|can not) train (?:the |a )?models?(?=\s*(?:[.!?]|$))|'
+    r'\b(?:cannot|can not|do not) train (?:the |a )?models? '
+    r'(?:without (?:labels|features|training data)|(?:if|when) (?:the )?'
+    r'(?:training data|dataset|labels|features) (?:is|are) (?:empty|missing|unavailable))(?=\s*(?:[.!?]|$))|'
+    r'\bno training data(?: (?:is )?(?:available|found|provided))?(?=\s*(?:[.!?]|$))')
+_COMPATIBILITY = re.compile(
+    r'(?i)\b(?:supports?|compatible with|interoperates? with|alternative to|not) (?:an? |the )?'
+    r'(?:proprietary|confidential|non[- ]?(?:free|commercial)) '
+    r'(?:formats?|tools?|software|services?|platforms?|products?|SDKs?|systems?|protocols?|SaaS)\b')
+_LEGAL_SECTION = re.compile(
+    r'(?i)\b(?:licen[cs](?:es?|ing)|terms|legal|copyright|usage restrictions|permissions)\b|'
+    r'授权|许可|版权|法律|使用条款')
+
+
+def _readme_declarations(body):
+    # Keep legal sections strict, including subheadings. Prose outside them
+    # still goes through all restrictions except the exact technical phrases.
+    level = None
+    output = []
+    for line in body.splitlines(keepends=True):
+        heading = re.match(r'^\s*(#{1,6})\s+', line)
+        if heading and level and len(heading[1]) <= level:
+            level = None
+        if _LEGAL_SECTION.search(line):
+            if heading or re.fullmatch(r'[\w \t*:_&-]+', line.strip()):
+                level = level or (len(heading[1]) if heading else 1)
+        elif not level:
+            line = _COMPATIBILITY.sub('', _TRAINING_CONDITION.sub('', line))
+        output.append(line)
+    return ''.join(output)
+
+
 def _no_train_hit(path, body):
-    if not _training_clause(' '.join(body.split())):
+    if not _training_clause(body):
         return False
-    prose = bool(path) and (language_for(path) in DOCUMENTS or bool(LICENSE.fullmatch(PurePosixPath(path).name)))
-    lines = list(_active_lines(body, prose=prose, path=path))
+    readme = _readme(path)
+    if not readme and _is_legal_or_readme_path(path):
+        return True
+    prose = readme or (bool(path) and language_for(path) in DOCUMENTS)
+    lines = list(_active_lines(_readme_declarations(body) if readme else body, prose=prose, path=path))
+    if not readme:
+        lines = [_TRAINING_CONDITION.sub('', line) if not _LEGAL_SECTION.search(line) else line
+                 for line in lines]
     # Comment/prose wrapping must not split an operative declaration. Do not
     # bridge paragraph boundaries, examples or complete sentence terminators.
     return any(_training_clause(' '.join(lines[i:i + 3])) for i in range(len(lines)))
@@ -1765,6 +1829,9 @@ _CONFLICT_LINE = re.compile(
     r'see licen[cs]es?/[^\s]+|gnu (?:lesser |affero )?general public license|'
     r'mozilla public license)\b')
 _BARE_GPL_LINE = re.compile(r'(?i)[al]?gpl(?:v?\d(?:\.\d)?)?')
+_EXTRA_LICENSE_TERMS = re.compile(
+    r'(?i)^(?:(?:additional|extra) (?:licen[cs]e )?(?:fees?|payments?|obligations?|restrictions?|terms?)\b|'
+    r'LicenseRef-[\w.-]+)')
 _FAMILY_LINE_PATTERNS = (
     ('MIT', re.compile(r'mit licen[cs]e', re.I)),
     ('BSD-3-Clause', re.compile(r'bsd[- ](?:3-clause|style|licen[cs]e)', re.I)),
@@ -1792,7 +1859,8 @@ def _github_root_license_reference(target, root_license, root_link):
                 and match[2] in ('master', 'main', sha))
 
 
-def _license_findings(path, text, family, *, prose=False, root_license=None, root_link=None):
+def _license_findings(path, text, family, *, prose=False, root_license=None, root_link=None,
+                      verified_paths=()):
     lowered = text.lower()
     if not (any(h in lowered for h in _LICENSE_FINDING_HINTS)
             or ('under' in lowered and ('released' in lowered or 'distributed' in lowered))):
@@ -1852,9 +1920,14 @@ def _license_findings(path, text, family, *, prose=False, root_license=None, roo
                 lines[i:i + 5] = [''] * 5
             else:
                 conflict = True
-    for line in lines:
+    for index, line in enumerate(lines):
         if not line:
             continue
+        # An accepted short title cannot cover a separate rider on either
+        # side of the declaration. Never split an explicit SPDX OR expression.
+        if (_BARE_GPL_LINE.fullmatch(line) or _CONFLICT_LINE.match(line) or _LICENSE_DECL.match(line)):
+            if any(_EXTRA_LICENSE_TERMS.match(other) for other in lines[max(0, index - 1):index + 2]):
+                conflict = True
         if 'Apache-2.0' in families and line in (
                 'Licensed under the Apache License, Version 2.0 (the "License");',
                 'distributed under the License is distributed on an "AS IS" BASIS,'):
@@ -1894,13 +1967,36 @@ def _license_findings(path, text, family, *, prose=False, root_license=None, roo
                 )
                 if url_suffix and allowed_spdx_options([canonical_spdx(url_suffix[1])]):
                     label = url_suffix[1]
+            if re.fullmatch(r'(?i)new bsd licen[cs]e', label):
+                label = 'BSD-3-Clause'
             if label or not is_ordinary_colon:
                 declaration_result(label)
             continue
-        if _CONFLICT_LINE.match(line):
+        if PROHIBITED_LICENSE_NAME.fullmatch(line.rstrip('.')):
+            prohibited.append(canonical_spdx(line))
             conflict = True
+            continue
         if not prose and _BARE_GPL_LINE.fullmatch(line):
-            conflict = True
+            # A family name alone is a reference, never evidence for a version.
+            if line.lower() in ('gpl', 'lgpl', 'agpl'):
+                if not compatible_root:
+                    conflict = True
+            else:
+                declaration_result(line)
+            continue
+        if _CONFLICT_LINE.match(line):
+            ref = re.fullmatch(r'(?i)see (licen[cs]es?/[\w./-]+?)\.?', line)
+            if ref and ref[1] in verified_paths:
+                continue
+            gnu = re.fullmatch(r'(?i)GNU (?:(Lesser|Affero) )?General Public License,? '
+                               r'(?:Version |v)?(\d(?:\.\d)?)\.?', line)
+            if gnu:
+                label = (gnu[1] or '')[:1].upper() + 'GPL-' + gnu[2]
+                declaration_result(label if '.' in label else label + '.0')
+            elif allowed_spdx_options([canonical_spdx(line)]):
+                declaration_result(line)
+            else:
+                conflict = True
     if any(name not in families and not allowed_spdx_options([name])
            and any(pattern.fullmatch(line) for line in lines)
            for name, pattern in _FAMILY_LINE_PATTERNS):
@@ -1944,6 +2040,15 @@ _CONTACT = re.compile(
     r'(?:[^\n<>]|<(?:ANON_EMAIL_[1-9]\d*|x{6,}|[^<>\s]+@[^<>\s]+)>){0,80}?(?:<a\b[^>\n]*href=[\"\']|<)?https?://(?!(?:www\.)?(?:github|gitlab)\.com/[\w.-]+/[\w.-]+)[\w.-]+\.[a-z]{2,}')
 _ATTRIBUTED = re.compile(r'(?i)\b(?:author|contact|thanks|credit|maintainer|written by|copyright)\b'
                          r'[^\n]{0,100}(?<![\w}$])@(?!ANON_USER_[1-9]\d*\b)[\w-]+')
+# Explicit account fields can also occur inside strings, where rewriting the
+# value as prose would corrupt the source. A scoped package is not a login.
+_SOURCE_CREDIT = r'\b(?:authors?|contact|thanks(?: to)?|credits?|maintainers?|written by|copyright)\b'
+_SOURCE_BYLINE = re.compile(
+    rf'''(?i)(?:{_SOURCE_CREDIT}(?:["']?[ \t]*[:=][ \t]*["'][^"'@\n]{{0,100}}|[ \t:：=,'"(`<\[\d-]+)'''
+    # An explicit field can list a team or another signer before a login.
+    rf'''|(?<!@){_SOURCE_CREDIT}[ \t]*[:：][^\n]{{0,100}}'''
+    rf'''|["'`][^"'`\n]*{_SOURCE_CREDIT}[^"'`\n]{{0,100}})'''
+    r'''(?<![\w}$])@(?!ANON_USER_[1-9]\d*\b)[\w-]+(?![\w/-])''')
 _BARE_AT_PROSE_WORDS = frozenset("""
 found available hosted located contacted documented records published running served
 deployed listed stored defined maintained built created seen read view shown described
@@ -2043,6 +2148,42 @@ def _generated_file(path, content):
                 continue
         return True
     return False
+
+
+_LABEL_PATH = re.compile(r'(?i)(?:^|/)(?:tests?|fixtures?|testdata|detection|signatures|rules)(?:/|$)')
+_LABEL_ROW = re.compile(
+    r'(?i)(?:(?:const\s+)?(?:labels?|keywords?|terms?|patterns?|categories|blocklist)\s*=\s*)?'
+    r'''(?:\[\s*)?(?:"@"|'@')(?:\s*,\s*(?:"@"|'@'))*(?:\s*,)?(?:\s*\])?(?:\s*;)?''')
+
+
+def _prohibited_content(text, note):
+    # A quoted test label is data only when the whole line is a label/list
+    # inside a known source span. Check every other occurrence independently.
+    spans = note.get('code_spans', ())
+    paths = note.get('code_source_paths', ())
+    checked = 0
+    for hit in _PROHIBITED.finditer(text):
+        if hit.start() < checked:
+            continue
+        path = next((path for (start, end, _), path in zip(spans, paths)
+                     if start <= hit.start() < end), None)
+        if not path or not _LABEL_PATH.search(path):
+            return True
+        start = text.rfind('\n', 0, hit.start()) + 1
+        end = text.find('\n', hit.end())
+        checked = len(text) if end == -1 else end
+        line = text[start:checked].strip()
+        if not _LABEL_ROW.fullmatch(_PROHIBITED.sub('@', line)):
+            return True
+    return False
+
+
+def _restricted_declaration(path, body):
+    if not _is_legal_or_readme_path(path):
+        return _restricted_content(_header_zone(body))
+    if _readme(path) and _RESTRICTION.search(body):
+        body = _readme_declarations(body)
+    return _restricted_content(body)
 
 
 def _restricted_content(text):
@@ -2380,17 +2521,24 @@ _NON_PEM_CODE_RE = re.compile(r'(?:\b(?:def|func|function|class|return|import|co
 
 
 def _private_key_block(text):
+    if '-----BEGIN' not in text:
+        return False
+    if any(_pem_secrets(text)):  # includes unterminated or partially masked payloads
+        return True
     labels = {}
     for marker in _KEY_MARKER.finditer(text):
         if marker[1] == 'BEGIN':
             labels[marker[2]] = marker.end()
         elif marker[2] in labels:
-            body = text[labels[marker[2]]:marker.start()]
-            labels.pop(marker[2], None)
-            # A key body already masked to equal-length x's has no secret material left.
-            stripped = re.sub(r'[\s\\n]+', '', body)
-            if not stripped or re.fullmatch(r'x{8,}', stripped):
-                continue
+            start = labels.pop(marker[2])
+            body = text[start:marker.start()]
+            # Ignore syntax around fully masked fragments only. Unrecognised
+            # bodies still go through the conservative check below.
+            pieces = list(pem_fragments(text, start))
+            if pieces and all(not m[0].strip('x') for m in pieces):
+                tail = text[pieces[-1].end():marker.start()]
+                if not re.search(r'[A-Za-z0-9=]', re.sub(r'\\[nr]', '', tail)):
+                    continue
             if _PLACEHOLDER_KEY_BODY.fullmatch(body):
                 continue
             # Two separate parser string constants spanning regular code are not a key block.
@@ -2525,31 +2673,38 @@ def _residual_mentions(text, note, project, documents, data=None):
             continue
         if mentions.document(line) != line or mentions.review_required:
             return True
-    for (begin, end), language in zip(spans, documents):
+    # Only the gaps are unstructured prose. Scan each typed region below
+    # with its own syntax, rejecting overlapping or invalid boundaries.
+    for begin, end, *_ in sorted(chain(spans, code_spans), key=lambda span: span[0]):
         if not cursor <= begin < end <= len(text) or _ATTRIBUTED.search(text, cursor, begin):
+            return True
+        cursor = end
+    if _ATTRIBUTED.search(text, cursor):
+        return True
+    cursor = 0
+    for (begin, end), language in zip(spans, documents):
+        if begin < cursor:
             return True
         body = text[begin:end]
         if (_credited_profile(body) or mentions.document(body, language=language) != body
                 or mentions.review_required or find_residual_author_names(body)):
             return True
         cursor = end
-    if _ATTRIBUTED.search(text, cursor):
-        return True
     for part in (note.get('assembly') or {}).get('parts') or []:
         if part.get('desc') and find_residual_author_names(part['desc']):
             return True
     for (begin, end, language), path in zip(code_spans, code_paths):
-        if not 0 <= begin < end <= len(text):
-            return True
         body = text[begin:end]
-        if (mentions.code(body, language, path=path) != body or mentions.review_required
+        if (('@' in body and _SOURCE_BYLINE.search(body))
+                or mentions.code(body, language, path=path) != body or mentions.review_required
                 or find_residual_author_names(body, code_language=language)):
             return True
     return False
 
 
 _GRANT_PHRASE_RE = re.compile(
-    r'(?i)\b(?:permission is hereby granted|permission to use, copy|redistribution and use in source)\b'
+    r'(?i)\b(?:permission is hereby granted|permission to use, copy|redistribution and use in source|'
+    r'gnu (?:lesser |affero )?general public license|mozilla public license)\b'
 )
 _SINGLE_STYLE_COMMENT_RE = re.compile(
     r'(?ms)^[ \t]*/\*.*?\*/|(?:^[ \t]*//[^\n]*(?:\n|$))+|(?:^[ \t]*#(?!!?\[)[^\n]*(?:\n|$))+'
@@ -2577,6 +2732,16 @@ def _grant_comment(body):
         header = header_match[0].strip('\n')
         if re.search(r'(?i)\bcopyright\b', header) and _GRANT_PHRASE_RE.search(header):
             return header
+
+
+def _header_grant(block):
+    # Strip only comment delimiters. The complete terms and attribution
+    # must still match an existing whole-license template.
+    if block.startswith('/*') and block.endswith('*/'):
+        body = re.sub(r'(?m)^[ \t]*\* ?', '', block[2:-2])
+    else:
+        body = re.sub(r'(?m)^[ \t]*(?://|#) ?', '', block)
+    return _family(body.encode())
 
 
 def _known_reference_without_grant(path, body, family):
@@ -2759,18 +2924,28 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         elif _no_train_hit(path, _header_zone(body)):
             reasons.append('no_training_clause')
             break
-    grant_blocks = len(re.findall(rb'(?im)^[ \t]*permission is hereby granted\b', rights))
+    grant_lines = [i for i, line in enumerate(rights_text.splitlines(), 1)
+                   if re.match(r'(?i)^[ \t]*permission is hereby granted\b', line)]
+    grant_blocks = len(grant_lines)
+    grants_confirmed = grant_blocks <= 1
     if not family and not {'prohibited_license', 'no_license_grant', 'no_training_clause'}.intersection(reasons):
         if rights.strip():
             scancode_info = scan_license(rights, **scan_options)
+        if grant_blocks > 1 and _confirmed_scan_options(scancode_info):
+            # Every repeated grant must be covered, even if an OR expression
+            # selected only one of several otherwise permissible options.
+            grants_confirmed = (allowed_spdx_options(scancode_info['evaluation'].get('all_ids'))
+                                and all(any(m['start_line'] <= line <= m['end_line']
+                                            for m in scancode_info.get('matched_grants', ()))
+                                        for line in grant_lines))
         if scancode_info and scancode_info['status'] == 'block':
             reasons.append('prohibited_license')
-        elif _confirmed_scan_options(scancode_info) and grant_blocks <= 1:
+        elif _confirmed_scan_options(scancode_info) and grants_confirmed:
             family = scancode_info['evaluation']['normalized']
             selected_options.extend(scancode_info['evaluation']['selected'])
         else:
             reasons.append('license_unconfirmed')
-        if grant_blocks > 1:
+        if not grants_confirmed:
             reasons.append('additional_license_review')
 
     if family:
@@ -2857,8 +3032,16 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         scan_target = None
         if findings['conflict'] and not findings['prohibited']:
             # Only the complete original can prove a grant.
-            block = _grant_comment(body) if sources.get(path) == body else None
-            if block or not _known_reference_without_grant(path, body, family):
+            original = sources.get(path)
+            block = _grant_comment(original) if original else None
+            if block and block not in body:
+                block = None
+            if block and original.lstrip().startswith(block):
+                known = _header_grant(block)
+                if known and allowed_spdx_options([known]) and _notice_retained(block, text, path):
+                    selected_options.append(known)
+                    findings = _license_findings(path, body.replace(block, '', 1), family, **options)
+            if findings['conflict'] and (block or not _known_reference_without_grant(path, body, family)):
                 needs_scan = True
                 scan_target = block or body
         payload_plan.append((path, payload_index, options, no_lic, findings, block,
@@ -2916,15 +3099,16 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
     if (all_additional_ok and auto_approved_additional and scope_only_additional
             and 'additional_license_review' in reasons
             and not {'prohibited_license', 'no_license_grant', 'no_training_clause'}.intersection(reasons)
-            and grant_blocks <= 1
+            and grants_confirmed
             and scope == 'multiple'):
         approved.update({p: additional[p] for p in auto_approved_additional})
         scope = 'root'
         reasons = [r for r in reasons if r != 'additional_license_review']
+    verified_paths = _verified_license_paths(data, approved, rights_text, family) if scope == 'root' else set()
     for path in sources:
         if PurePosixPath(path).name == 'Cargo.toml':
             body = sources[path]
-            cargo_issue = _cargo_conflict(body, family, selected_options)
+            cargo_issue = _cargo_conflict(body, family, selected_options, path=path, verified_paths=verified_paths)
             if cargo_issue == 'prohibited':
                 reasons.append('prohibited_license')
             if cargo_issue:
@@ -2939,7 +3123,10 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
             continue
         if no_lic:
             reasons.append('no_license_grant')
-        if needs_scan:
+        if findings['conflict'] and verified_paths and re.search(r'(?i)see licen[cs]es?/', body):
+            options['verified_paths'] = verified_paths
+            findings = _license_findings(path, body, family, **options)
+        if needs_scan and findings['conflict']:
             info = scan_extra(path, scan_target)
             if block and _confirmed_scan_options(info) and _notice_retained(block, text, path):
                 selected_options.extend(info['evaluation']['selected'])
@@ -2975,12 +3162,12 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         _license_restricted(rights_text)
         or any(_license_restricted(body) for body in additional.values())
         or any(
-            _restricted_content(body if _is_legal_or_readme_path(path) else _header_zone(body))
+            _restricted_declaration(path, body)
             for path, body in payloads
             if body.strip() != rights_text.strip() and approved.get(path) != body
         )
     )
-    if (legal_restricted or _PROHIBITED.search(text)
+    if (legal_restricted or _prohibited_content(text, note)
             or quick_screen(row, text, rights, check_generated=False)):
         reasons.append('restricted_or_prohibited')
     observed_missing_key_context = False
@@ -3062,7 +3249,7 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         metrics['scancode_components'] = supplemental
     if selected_options:
         metrics['selected_license_options'] = list(dict.fromkeys(selected_options))
-    if grant_blocks > 1:
+    if not grants_confirmed:
         metrics['permission_blocks_for_review'] = grant_blocks
     if 'repository_spdx' in data:
         metrics['repository_spdx'] = data['repository_spdx']
@@ -3156,8 +3343,7 @@ def assess(row, text, rights, note, raw, *, parsed=None, scancode_runner=None, s
         if diagnostics:
             result['diagnostics'] = diagnostics
     compatibility = collection_issues(dict(text=text, meta=dict(note, primary_language=row['primary_language'])))
-    if compatibility:
-        # Keep passed/reasons as the quality result; this is a separate
-        # export target limitation, never a new procurement rejection.
-        result['reference_delivery_issues'] = compatibility
+    for issue in compatibility:
+        key = 'reference_delivery_issues' if issue['blocking'] else 'reference_delivery_diagnostics'
+        result.setdefault(key, []).append(issue)
     return result

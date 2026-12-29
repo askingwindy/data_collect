@@ -111,6 +111,25 @@ class PrivateKeyAndHomePathTests(unittest.TestCase):
             self.assertNotIn(fake_b64[:20], masked)
             self.assertFalse(repo_checks._private_key_block(masked))
 
+    def test_fragmented_pem_masks_payload_only_and_still_detects_residue(self):
+        for prefix, join in (('', '\\n" +\n    "'), ('+', '\\n" +\n+    "'),
+                             ('// ', '\n// '), ('# ', '\n# '), ('', '\n')):
+            start = prefix + '"-----BEGIN EC PRIVATE KEY-----'
+            end = '-----END EC PRIVATE KEY-----"'
+            payload = ('A' * 23 + '/', 'B' * 23 + '=')
+            original = join.join((start, *payload, end))
+            expected = join.join((start, 'x' * 24, 'x' * 24, end))
+            for equal_length in (True, False):
+                masked, _ = text_mod.anonymize(original, 'Diff' if prefix == '+' else 'JavaScript',
+                                               equal_length=equal_length)
+                self.assertEqual(masked, expected)
+                self.assertFalse(text_mod.find_pii_candidates(masked))
+            for rules in (repo_checks, pr_checks):
+                self.assertTrue(rules._private_key_block(original))
+                self.assertFalse(rules._private_key_block(expected))
+                self.assertTrue(rules._private_key_block(expected.replace('x', 'A', 1)))
+                self.assertTrue(rules._private_key_block(original.removesuffix(end)))
+
     def test_private_key_block_allows_short_placeholders_blocks_real_keys(self):
         for placeholder in (
             '-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----',

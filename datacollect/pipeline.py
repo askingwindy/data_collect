@@ -578,7 +578,7 @@ def _process_item(store, row, counter, fetcher, batch_tail, *, recheck=False, pr
     metadata = {key: note[key] for key in ('domain', 'primary_language', 'type', 'author', 'public_date')}
     row.update(metadata)
     rules = repo_checks if row['kind'] == 'repo' else pr_checks
-    compatibility = (rules.collection_issues(dict(text=text, meta=note))
+    compatibility = ([issue for issue in rules.collection_issues(dict(text=text, meta=note)) if issue['blocking']]
                      if not pre_screen_enabled and row['kind'] in ('repo', 'pr') else [])
     status, reason, plan, stats = prepare(store, row, text, rights, counter,
                                         compute_signature=not pre_screen_enabled and not compatibility, recount=recheck)

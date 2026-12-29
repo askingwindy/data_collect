@@ -418,7 +418,7 @@ _IR_SYMBOL_LINE = re.compile(
 )
 _CODE_TOKEN_LANGUAGES = frozenset({
     'JavaScript', 'TypeScript', 'Python', 'Go', 'Rust', 'Java', 'Kotlin',
-    'C', 'C++', 'C#', 'Ruby', 'PHP', 'Shell', 'Groovy',
+    'C', 'C++', 'C#', 'Ruby', 'PHP', 'Shell', 'Groovy', 'Swift',
 })
 _CYPRESS_ALIAS = re.compile(
     r'''\bcy\.(?:get|wait)\([ \t]*(?P<quote>["'])(?P<handle>@[A-Za-z_][\w-]*)(?P=quote)[ \t]*(?:,|\))''')
@@ -436,6 +436,7 @@ _JAVA_PARAMETER_ANNOTATION = re.compile(
     r'\([ \t]*"[A-Za-z_][A-Za-z0-9_]*(?:[.-][A-Za-z0-9_]+)*"[ \t]*\)[ \t]+(?:final[ \t]+)?'
     r'(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:\[\])*[ \t]+[A-Za-z_]\w*'
     r'[ \t]*(?:,|\);?)[ \t]*')
+_DECORATOR_LINE = re.compile(r'[ \t]*@[A-Za-z_]\w*(?:\.\w+)*(?:\([^@\n]*\))?[ \t]*')
 _XML_ATTRIBUTE = re.compile(
     r'''[ \t]+(?P<name>[A-Za-z_:][\w:.-]*)[ \t]*=[ \t]*(?P<quote>["'])'''
     r'(?P<value>(?:(?!(?P=quote))[^<>\n])*)(?P=quote)')
@@ -513,17 +514,29 @@ def _code_line_handles_benign(line, language, participants, *, template_context=
     if language not in _CODE_TOKEN_LANGUAGES and not type_keys and not xml_templates:
         return False
     if language in _CODE_TOKEN_LANGUAGES:
-        _, regions, _ = context_scan(line, language, include_masked=False)
+        masked, regions, _ = context_scan(line, language)
         if any(r['kind'] == 'comment' and (_HANDLE.search(line[r['start_offset']:r['end_offset']])
                                           or _NAME_HINT.search(line[r['start_offset']:r['end_offset']]))
                for r in regions):
             return False
+        # A decorator must be in code, not inside a literal. Never exempt
+        # another account in its arguments, a trailing comment or a byline.
+        if (template_context and len(handles) == 1 and handles[0][1].lower() not in participants
+                and language in {'Java', 'Kotlin', 'Groovy', 'Python', 'TypeScript', 'JavaScript', 'Swift'}
+                and masked[handles[0].start()] == '@'):
+            if _DECORATOR_LINE.fullmatch(masked):
+                return True
+            if language in {'Java', 'Kotlin', 'Groovy'} and re.match(
+                    r'^\s*@[A-Z]\w*\s+(?:public|private|protected|override|fun)\s+\w+', masked):
+                return True
+            if language in {'TypeScript', 'JavaScript'} and re.match(
+                    r'^\s*@[A-Za-z_$][\w$]*\([^@\n]*\)\s+(?:export\s+)?(?:default\s+)?class\s+\w+', masked):
+                return True
     annotations = language == 'Java' and (
         _JAVA_QUALIFIED_ANNOTATIONS.fullmatch(line)
         or (template_context and _JAVA_PARAMETER_ANNOTATION.fullmatch(line)))
     typed_annotations = set()
     if language in {'Java', 'Kotlin', 'Groovy'} and template_context and (annotation_types or annotation_wildcards):
-        masked, _, _ = context_scan(line, language)
         typed_annotations = {m.start() for m in _HANDLE.finditer(masked)
                              if m[1][0].isupper() and (m[1] in annotation_types or
                                  (annotation_wildcards and re.search(r'(?:^|[(,<{])[ \t]*$', masked[:m.start()])))}
@@ -760,10 +773,17 @@ def social_url_safe(url):
 
 
 def _technical_comment_tag(line, handle, participants, *, comment=False, language=None):
-    """JSDoc/LuaDoc tag positions, never arbitrary prose containing a tag name."""
+    """Documentation tag positions, never arbitrary prose containing a tag name."""
     if handle[1].lower() in participants or _ADDRESS.search(line[:handle.start()]):
         return False
     before, after = line[:handle.start()], line[handle.end():]
+    if comment and handle[1] == 'code' and before.endswith('{'):
+        # JavaDoc bodies can span lines and generic types can split the
+        # current prose segment at "<T>". Preserve only the opening tag.
+        return not after or after[0].isspace()
+    if (handle[1] == 'copyright' and re.fullmatch(r'[ \t]*(?://|;[ \t]*\*)[ \t]*', before)
+            and re.match(r'(?i)[ \t]+copyright[ \t]+(?:\(c\)|©)', after)):
+        return True
     if handle[1].lower() in _TOOL_PRAGMAS:
         mdx = language == 'Markdown' and re.fullmatch(r'[ \t]*\{/\*[ \t]*', before)
         prefix = r'[ \t]*(?:///?|/\*\*?|\*|<!--' + (r'|#' if comment else '') + r')[ \t]*'
@@ -777,6 +797,9 @@ def _technical_comment_tag(line, handle, participants, *, comment=False, languag
     if not re.fullmatch(r'[ \t]*(?:///?|/\*\*?|\*|---?)[ \t]*', before):
         return False
     name = handle[1]
+    if name == 'copyright':
+        # Only the PHPDoc/JSDoc tag is syntax. Scan the attribution independently.
+        return before.strip() in {'*', '/**'} and bool(re.match(r'[ \t]+(?!\*/)[^\s]', after))
     if name in {'private', 'public', 'protected', 'internal', 'readonly', 'override', 'async', 'abstract'}:
         return bool(re.fullmatch(r'[ \t]*(?:\*/)?[ \t]*', after))
     if name == 'api':
@@ -1184,6 +1207,9 @@ class Mentions:
         """Only explicit technical descriptions resolve short literal tokens."""
         if name.lower() in self.participants or _ADDRESS.search(before) or _PERSON_ROLE.match(after):
             return False
+        if name.isidentifier() and re.search(
+                r'(?i)\b(?:JSDoc|TSDoc|JavaDoc|Doxygen)\s+(?:tag|command)\s*:?\s*$', before):
+            return True
         if name == 'file' and re.search(r'(?i)\b(?:response[- ]file|command|curl|argument|path|filename|syntax|option|flag|reference)\b', line):
             return True
         if name in self.template_names and re.search(r'(?i)\b(?:data|values?|reference|each|iteration|template|handlebars)\b', line):
@@ -1569,9 +1595,16 @@ class Mentions:
         )
         if marker:
             return line, marker[1]
+        # Indented source comments often contain literal code or documentation
+        # tags. Only rescan explicit attribution or a known participant as prose.
         if (line.startswith(('    ', '\t')) and language != 'Text'
                 and not (language == 'Markdown' and _BYLINE.search(line))):
-            return line, ''
+            if not comment_gutter or not (
+                    _NAME_HINT.search(line) or _COPYRIGHT_LINE.search(line)
+                    or re.search(r'(?i)\b(?:thanks|credits?|cc)\b', line)
+                    or any(m[1].lower() in self.participants or _ADDRESS.search(line[:m.start()])
+                           or _PERSON_ROLE.match(line[m.end():]) for m in _HANDLE.finditer(line))):
+                return line, ''
         literal = next((m for m in _LITERAL.finditer(line)
                         if not any(span.start() <= m.start() < span.end()
                                    for span in _LITERAL_SPAN.finditer(line))), None)
@@ -1893,9 +1926,13 @@ class Mentions:
                     call = _PY_SIMPLE_CALL.fullmatch(line)
                     following = lines[i+1] if i+1 < len(lines) else ''
                     decorator = _PY_TYPED_DECORATOR.fullmatch(line)
-                    if (decorator and following and following[0] in (' ', prefix)
-                            and re.match(re.escape(decorator[1]) + r'(?:(?:async +)?def|class) +[^\W\d]\w*\b',
-                                         following[1:])):
+                    if decorator:
+                        # A type directive can hide the end of a hunk. Do not
+                        # let the general annotation check discard that context.
+                        if not (following and following[0] in (' ', prefix)
+                                and re.match(re.escape(decorator[1]) + r'(?:(?:async +)?def|class) +[^\W\d]\w*\b',
+                                             following[1:])):
+                            self.review_required = True
                         continue
                     if (call and call[1].lower() not in self.participants
                             and following and following[0] in (' ', prefix)
@@ -1931,6 +1968,5 @@ class Mentions:
                                              xml_tokens=self.xml_tokens):
                     continue
                 # An isolated patch may lack the context to classify a source string.
-                if not re.match(r'^\s*@[\w.]+(?:\(.*\))?\s*$', line):
-                    self.review_required = True
+                self.review_required = True
         return '\n'.join(lines)

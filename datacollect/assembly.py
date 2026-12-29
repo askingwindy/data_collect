@@ -484,9 +484,7 @@ def _pr(data, url, files, skipped, sizes, mentions, restore):
     key_omissions = pr_checks.check_omitted_context(data, files, skipped, sizes, omitted, rounds)
     # A reviewer may appear in a bot's summary before their own review. Do not
     # preallocate aliases here: keep numbering in the original rendering order.
-    participants = mentions.participants = {item['author'].lower() for group in (
-        [data], data['comments'], data['reviews'], data['review_comments'], data['issues'],
-        *(issue['comments'] for issue in data['issues'])) for item in group if item.get('author')}
+    participants = mentions.participants = pr_checks.participant_logins(data)
 
     def prose(body):
         result = mentions.document(_strip_encoded_blobs(clean_prose(body, discussion=True)),

@@ -5,7 +5,7 @@ import re
 from urllib.parse import quote
 
 from . import assembly, reference, pr_checks, repo_checks
-from .source_filter import LANGUAGES
+from .source_filter import CONFIG_FORMATS, LANGUAGES
 from .text import find_pii_candidates, utf8_digest
 
 
@@ -202,7 +202,7 @@ def validate_sample(obj, formal=False, *, check_privacy=True, check_limits=True)
     _require(obj['id'] == digest.hex(), 'text hash')
     meta = obj['meta']
     _require(isinstance(meta, dict) and tuple(meta) == META_FIELDS, 'metadata keys or order')
-    for field, allowed in (('domain', assembly.DOMAINS), ('primary_language', LANGUAGES),
+    for field, allowed in (('domain', assembly.DOMAINS), ('primary_language', LANGUAGES | CONFIG_FORMATS),
                            ('type', assembly.TYPES)):
         valid = _string(meta[field]) and meta[field] in allowed
         if not valid and field == 'primary_language' and (gate := reference.checks()):

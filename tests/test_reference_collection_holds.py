@@ -30,10 +30,24 @@ class ReferenceCollectionHolds(unittest.TestCase):
             issues = repo_checks.collection_issues(record, gate)
         self.assertEqual([i['reason_code'] for i in issues],
                          ['reference_image_placeholder_heavy', 'reference_unknown_language'])
-        self.assertTrue(all(i['blocking'] for i in issues))
+        self.assertTrue(all(not i['blocking'] for i in issues))
         self.assertEqual(issues[1]['detail'], 'Vim Script')
         self.assertEqual(record, original)
         gate.LANGS.is_known.assert_called_once_with('Vim Script')
+
+    def test_supported_languages_are_diagnostics_and_unknowns_still_block(self):
+        for rules, method in ((repo_checks, 'repo-level'), (pr_checks, 'pull-request')):
+            record = self.record(method)
+            gate = self.gate()
+            gate.LANGS.is_known.side_effect = {'Assembly (x86-64)', 'Protocol Buffers'}.__contains__
+            for language in ('Assembly', 'Protocol Buffer', 'Zig', 'Solidity', 'XSLT', 'NOT-A-LANGUAGE'):
+                record['meta']['primary_language'] = language
+                issues = rules.collection_issues(record, gate)
+                if language in ('Assembly', 'Protocol Buffer'):
+                    self.assertEqual(issues, [])
+                else:
+                    self.assertEqual(issues[0]['blocking'], language == 'NOT-A-LANGUAGE')
+                self.assertEqual(record['meta']['primary_language'], language)
 
     def test_mts_cts_outer_fences_match_per_file_template_scan(self):
         body = 'export const fixture = { value: "{{ slot }}" };'
@@ -110,7 +124,7 @@ class ReferenceCollectionHolds(unittest.TestCase):
                    processing_note=json.dumps(dict(old_evidence=True)))
         store.query.return_value = [number]
         store.items.return_value = [row]
-        issue = dict(reason_code='reference_unknown_language', blocking=True, detail='Vim Script')
+        issue = dict(reason_code='reference_unknown_language', blocking=True, detail='NOT-A-LANGUAGE')
         with patch.object(selection, 'open_pair', return_value=False), \
                 patch.object(selection, 'checked_source', return_value=Mock(text='body')), \
                 patch.object(selection, 'sample', return_value={}), patch.object(selection, 'validate_sample'), \

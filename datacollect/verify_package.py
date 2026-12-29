@@ -15,6 +15,7 @@ import re
 import sys
 import time
 
+from . import pr_checks, repo_checks
 from .assembly import DOMAINS, TYPES
 from .pr_checks import pr_history_evidence, pr_test_data_evidence
 from .text import residual_home_path
@@ -85,7 +86,6 @@ _CN_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
 _CN_ID_CHECK = "10X98765432"
 
 _SECRET_CHECKS = (
-    ("私钥块", re.compile(r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[^A-Za-z0-9+/=]{0,8}[A-Za-z0-9+/=]{40,}")),
     ("AWS AccessKey", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b")),
     ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
@@ -879,6 +879,11 @@ def verify_directory(
             if _luhn(v) and not _is_degenerate_digits(v) and _CARD_IIN_RE.match(v) and _has_pii_context(blob, m.start(), m.end()):
                 pii["银行卡(Luhn)"] += 1
                 break
+        assembly_info = meta.get('assembly')
+        rules = (pr_checks if isinstance(assembly_info, dict) and assembly_info.get('method') == 'pull-request'
+                 else repo_checks)
+        if rules._private_key_block(blob):
+            pii["私钥块"] += 1
         for nm, pat in _SECRET_CHECKS:
             m = pat.search(blob)
             if m:

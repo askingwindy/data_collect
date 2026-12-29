@@ -449,6 +449,17 @@ class TestVerifyPackage(unittest.TestCase):
                 self.assertEqual(any("明文 PII/凭据" in r[1] for r in g.failed), location != "masked")
                 self.assertNotIn("sample-reviewer", g.render_markdown())
 
+    def test_private_key_fragments_are_reread_on_both_lines(self):
+        for build in (_make_repo_record, _make_pr_record):
+            for masked in (False, True):
+                body = '-----BEGIN RSA PRIVATE KEY-----\n' + ('x' * 24 + '\n') * 2 + '-----END RSA PRIVATE KEY-----'
+                if not masked:
+                    body = body.replace('x', 'A', 1)
+                with tempfile.TemporaryDirectory() as tmp:
+                    pkg = _write_customer_package(tmp, [build(body_extra=body)], with_manifest=False)
+                    checks, _ = verify_directory(pkg, recount_sample=0, max_lang_share=1.0)
+                    self.assertEqual(any("明文 PII/凭据" in r[1] for r in checks.failed), not masked)
+
     def test_pii_and_secrets_in_text_and_nested_meta(self):
         with tempfile.TemporaryDirectory() as tmp:
             rec = _make_repo_record(

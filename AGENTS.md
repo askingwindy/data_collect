@@ -40,6 +40,8 @@
 
 ## Agent 交接与持续维护
 
+- 2026-12-29 [补页宽行与存量索引](docs/运行手册.md#候选索引与小排序缓冲区核验)。本地基线 `8edb37f`。部署到 `datacollect_dev` 或既有生产库前，先核实索引定义，正确则跳过 DDL。缺失时另获授权，停写、备份并验证可恢复后，显式执行 `ALTER TABLE data_candidate ADD KEY by_source_item (source_id, item_id)`，复验 `Store.schema_report()['source_item_index_ready']` 为真并检查角色预检。同名异定义须先核实，不重复添加。本次只做隔离 MySQL 8.4.9 排序专项，8 项通过，未迁移存量库。双线拆分与 A 类调优均暂停，保留 `split.VblOCr` 未完成的基线，不按旧计划续跑。
+
 - 2026-12-28 [第四轮五仓混合深度试跑与版本冻结](docs/项目进度.md#第四轮五仓混合深度试跑与版本冻结)。隔离 MySQL 8.4.9 全量回归 1,672 项通过（0 失败、0 跳过）。隔离环境 5 仓混合真网深度试跑（`go-gorm/gorm`、`hexojs/hexo`、`treeverse/dvc`、`kyma-project/kyma`、`openshift/cincinnati-graph-data`）全部完整收口，筛查 244 仓（含 190 个 ≥1 万 PR 仓，通过率 1.05%）+ 处理 16,796 PR 全程 0 仓 `failed`、0 `scancode_unavailable`、0 OOM；入选 1,117 条（5 Repo + 1,112 PR）/ 86,153,864 Token，PR 线及补页仅耗 1,411 GraphQL 点（1.26 点/条）、197.22 MiB、215 次 Git fetch。非 `--fast` 6 步独立交付与验包（含 100% 原件重建 1,117/1,117、`reference_delivery` 与双格式 `--recount-all`）全部通过。临时隔离服务已关闭，未触碰 `datacollect_dev` 与 `work/mining`；人工抽检、对外提交与采购验收仍为 0，物理双机与真实 OSS 留待受控上云联调验证。版本已冻结并提交 Git。
 
 - 2026-12-27 [第二轮整仓同件复核](docs/项目进度.md#第二轮整仓同件复核)。隔离全量回归 1,531 项通过。235 个原号机审通过 13 → 24，新增 11 个中 3 个参考预检无冲突，2 个原版逐件通过，Hyperapp 未完成，成品净增 0。原包 10 个整仓有 7 个被原版逐件检查标记，保留原包及差异。项目方要求测试后结束，第四轮不开，不回写开发库、不操作现有挖掘或第三轮采集。不要依据旧计划自动恢复。

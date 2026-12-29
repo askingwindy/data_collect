@@ -114,8 +114,9 @@ class MySQLSortBoundaryTests(unittest.TestCase):
         """Capture the actual production calls, execute them, then explain them."""
         db = db or self.db
         original = db.query
+        plans = []
         with patch.object(db, 'query', wraps=original) as calls:
-            yield
+            yield plans
         explained = 0
         for recorded in calls.call_args_list:
             sql, *rest = recorded.args
@@ -128,6 +129,7 @@ class MySQLSortBoundaryTests(unittest.TestCase):
             tables = [(node.get('table_name'), node.get('key'), node.get('access_type'))
                       for node in nodes if 'table_name' in node]
             wide = _ordered_wide_projections(sql)
+            plans.append((sql, args, tables, filesort))
             print('sort-plan ' + json.dumps(dict(path=label, query=explained,
                   filesort=filesort, tables=tables, ordered_wide=wide), sort_keys=True), flush=True)
             self.assertFalse(filesort and wide,
@@ -230,6 +232,48 @@ class MySQLSortBoundaryTests(unittest.TestCase):
             ids = self.db.commit_refill_page(repo['source_id'], 'sort-refill', owner['cursor'],
                 [candidate('fixture/sort-claim', 'a' * 40, 1)], None, True, total=1)
             self.assertEqual(ids, [pr['item_id']])
+
+    @patch.dict(os.environ, DATACOLLECT_GROUPED='1', DATACOLLECT_PR_PREFETCH_THRESHOLD='300')
+    def test_commit_refill_page_locks_wide_pr_range_without_filesort(self):
+        project = 'fixture/refill-range'
+        sid = self.item(project, status='selected', wide=False, text=True)['source_id']
+        page = [candidate(project, number=n) for n in range(1, 21)]
+        original = self.db.register_group(page)
+        self.db.execute('UPDATE data_candidate SET boundary_note=%s,processing_note=%s '
+                        "WHERE source_id=%s AND kind='pr'",
+                        (_BOUNDARY, json.dumps(dict(padding=_PADDING)), sid))
+        owner = self.db.claim_refill_source(sid, 'refill-range', direction='DESC')
+        self.assertIsNotNone(owner)
+        try:
+            with self.plans('Store.commit_refill_page wide range') as plans:
+                ids = self.db.commit_refill_page(sid, 'refill-range', owner['cursor'],
+                                                 page[::-1], None, True, total=len(page))
+        finally:
+            self.db.release_refill_source(sid, 'refill-range')
+        locks = [(args, tables, sort) for sql, args, tables, sort in plans
+                 if 'boundary_note' in sql and 'ORDER BY item_id FOR UPDATE' in sql]
+        self.assertEqual(len(locks), 1)
+        args, tables, filesort = locks[0]
+        self.assertCountEqual(args[1], original)
+        self.assertIn(('data_candidate', 'PRIMARY', 'range'), tables)
+        self.assertFalse(filesort)
+        self.assertEqual(ids, original[::-1])
+        peer = self.connection()
+        rows = peer.query("SELECT item_id,native_key,status,schedule_page,JSON_STORAGE_SIZE(boundary_note) AS bytes, "
+                          "JSON_STORAGE_SIZE(processing_note) AS processing_bytes "
+                          "FROM data_candidate WHERE source_id=%s AND kind='pr' ORDER BY item_id", (sid,))
+        self.assertEqual([(r['item_id'], r['native_key'], r['status'], r['schedule_page']) for r in rows],
+                         [(i, f'pull/{n}', 'queued', 1) for n, i in enumerate(original, 1)])
+        self.assertGreaterEqual(min(r['bytes'] for r in rows), 2 * 1024 * 1024)
+        self.assertGreaterEqual(min(r['processing_bytes'] for r in rows), 600 * 1024)
+        meta = json.loads(peer.query('SELECT repo_meta FROM data_source_registry WHERE source_id=%s',
+                                     (sid,))[0]['repo_meta'])
+        inv = meta['pr_inventory']
+        self.assertTrue(inv['exhausted'] and inv['coverage_complete'])
+        self.assertEqual((inv['desc']['pages'], inv['listed_count'], inv['coverage_total'],
+                          meta['pr_schedule']['last_page_size']), (1, 20, 20, 20))
+        print('refill-range', dict(ids=ids, page=rows[0]['schedule_page'], listed=inv['listed_count'],
+                                   coverage_complete=inv['coverage_complete']), flush=True)
 
     def test_discover_github_top128_keeps_wide_json_outside_sort(self):
         signals = {1: dict(path_bytes={'keep.go': 64000, 'old.go': 64000, 'reject.go': 64000})}

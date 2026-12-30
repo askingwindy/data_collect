@@ -1,5 +1,6 @@
 import unittest
-from scripts.balance_repo_shards import plan, remaining, main
+from scripts.balance_repo_shards import plan, remaining, main, read_rows, SELECT
+from unittest.mock import Mock
 
 
 def row(sid, prs=100, stars=10000, shard=1, **extra):
@@ -8,6 +9,13 @@ def row(sid, prs=100, stars=10000, shard=1, **extra):
 
 
 class BalanceRepoShardsTests(unittest.TestCase):
+    def test_read_rows_sorts_source_ids_without_sorting_json_in_mysql(self):
+        store = Mock()
+        store.query.return_value = [row(20), row(3), row(11)]
+        self.assertNotIn('ORDER BY s.source_id', SELECT)
+        self.assertEqual([r['source_id'] for r in read_rows(store)], [3, 11, 20])
+        store.query.assert_called_once_with(SELECT)
+
     def test_balances_and_is_stable_after_apply(self):
         rows = [row(i, prs=1000-i*7) for i in range(1, 101)]
         assignments, loads, _ = plan(rows, (1, 2, 3, 4))

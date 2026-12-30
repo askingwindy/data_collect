@@ -86,6 +86,27 @@ def _ordered_wide_projections(sql):
                      os.getenv('DATACOLLECT_DB_NAME') == 'datacollect_engine_test',
                      'Isolated MySQL only')
 class MySQLSortBoundaryTests(unittest.TestCase):
+    def test_balance_shards_wide_metadata_at_default_sort_buffer(self):
+        from scripts.balance_repo_shards import SELECT, read_rows
+        items = [self.item(f'fixture/shard-{5-n}', wide=False) for n in range(6)]
+        for item in items:
+            self.db.execute('UPDATE data_source_registry SET repo_meta=%s WHERE source_id=%s',
+                            (json.dumps(dict(merged_prs=100, padding='x' * (2 * 1024 * 1024))), item['source_id']))
+        with self.plans('balance_repo_shards.read_rows') as plans:
+            rows = read_rows(self.db)
+        self.assertEqual([r['source_id'] for r in rows], sorted(r['source_id'] for r in rows))
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all(len(r['repo_meta']) > 2 * 1024 * 1024 for r in rows))
+        # Pin the observed origin-index plan to reproduce the historical wide
+        # filesort independently of cost estimates on this tiny fixture.
+        old = SELECT.replace('data_source_registry s LEFT', 'data_source_registry s FORCE INDEX (origin) LEFT') + ' ORDER BY s.source_id'
+        explain = self.db.query('EXPLAIN ' + old)
+        self.assertTrue(any('Using filesort' in (r.get('Extra') or '') for r in explain))
+        import pymysql
+        with self.assertRaises(pymysql.err.OperationalError) as failed:
+            self.db.query(old)
+        self.assertEqual(failed.exception.args[0], 1038)
+
     def setUp(self):
         admin = Store()
         self.addCleanup(admin.close)

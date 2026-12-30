@@ -320,7 +320,8 @@ class MachineChecks(unittest.TestCase):
                      statement.replace('/LICENSE)', '/LICENSE#terms)')):
             with self.subTest(text=text):
                 self.hold('license_conflict', **dict(params, text=DOC + text))
-        self.hold('license_conflict', **dict(params, key='docs/README.md'))
+        # A fixed, physically verified root grant also applies to child documentation.
+        self.assertTrue(evaluate(**dict(params, key='docs/README.md'))['passed'])
         self.hold('license_conflict', **dict(params, extra_files=[]))
         for changes in (dict(mode='120000'), dict(blob='b' * 40), dict(text=MIT.decode() + 'Extra.')):
             self.hold('license_conflict', **dict(params, extra_files=[dict(root, **changes)]))
@@ -537,7 +538,7 @@ class MachineChecks(unittest.TestCase):
                         metric.replace('/rules/', '/profiles/'),
                         metric.replace('Labels for metrics', 'Guide'),
                         field, field.replace('a task', 'A. Example,') + reference,
-                        valid + '# Author: https://example.org/contact\n'):
+                        valid + '# Author: https://person.dev/contact\n'):
             with self.subTest(suspect=suspect):
                 self.hold('privacy_signal', text=suspect + CODE)
         self.hold('privacy_signal', author=metric.strip())

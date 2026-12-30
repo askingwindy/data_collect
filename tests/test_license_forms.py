@@ -5,6 +5,7 @@ import unittest
 from datacollect.repo_checks import (_cargo_conflict, _copyright, _external_comment, _family,
                                          _license_findings)
 from tests.test_machine_checks import BSD, MIT
+from datacollect.pr_checks import _external_comment as pr_external_comment
 
 
 APACHE = (Path(__file__).parent / 'fixtures/licenses/Apache-2.0.txt').read_text()
@@ -159,19 +160,21 @@ class LicenseForms(unittest.TestCase):
         source = ('# URL test cases from...\n'
                   '# https://github.com/vendor/corpus/blob/main/url/cases.json\n'
                   'cases = load_cases()\n')
-        self.assertTrue(_external_comment('tests/url.py', source, project='own/app'))
-        self.assertTrue(_external_comment('tests/url.py', source.replace('from...\n# ', 'from '),
-                                          project='own/app'))
+        for body in (source, source.replace('from...\n# ', 'from ')):
+            self.assertFalse(_external_comment('tests/url.py', body, project='own/app'))
+            self.assertTrue(pr_external_comment('tests/url.py', body, project='own/app'))
         for body in (source.replace('vendor/corpus', 'own/app'),
                      source.replace('URL test cases from...', 'See the reference cases:'),
                      source.replace('github.com/vendor/corpus/blob/main/url/cases.json',
                                     'datatracker.ietf.org/doc/html/rfc3986'),
                      'value = """' + source + '"""\n'):
             self.assertFalse(_external_comment('tests/url.py', body, project='Own/App'))
+            self.assertFalse(pr_external_comment('tests/url.py', body, project='Own/App'))
         self.assertFalse(_external_comment('README.md', source, project='own/app'))
-        self.assertTrue(_external_comment('tests/url.py',
-                        source.replace('vendor/corpus', 'own/app')
-                        + '# Copied from https://external.example/library\n', project='own/app'))
+        body = source.replace('vendor/corpus', 'own/app') + '# Copied from https://external.example/library\n'
+        self.assertFalse(_external_comment('tests/url.py', body, project='own/app'))
+        self.assertTrue(pr_external_comment('tests/url.py', body, project='own/app'))
+        self.assertTrue(_external_comment('tests/url.py', source + '# Extracted from proprietary corpus without license.\n', project='own/app'))
 
 
 if __name__ == '__main__':

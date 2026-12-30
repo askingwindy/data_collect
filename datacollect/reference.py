@@ -8,6 +8,11 @@ from pathlib import Path
 import sys
 
 
+_SYSTEMD_TEMPLATE = re.compile(
+    r'(?<![\w.+@-])[\w.+-]+@\.(?:service|socket|target|timer|path|mount|automount|device|slice|scope|swap)'
+    r'(?:\.(?:in|j2|jinja2?|tmpl|go-template))?(?![\w.+-])', re.ASCII)
+
+
 def workflow_source(path):
     """Only workflow YAML is executable engineering logic within .github."""
     return path.lower().startswith('.github/workflows/') and path.lower().endswith(('.yml', '.yaml'))
@@ -98,7 +103,7 @@ def finished_workflow_spans(record):
 
 def mask(value, gate, *, language=None):
     """Preserve technical filenames such as icon@2x.png, including in blob URLs."""
-    from .text import EMAIL, _artifact_path, context_scan, technical_annotation_email
+    from .text import EMAIL, _artifact_path, context_scan, technical_annotation_email, find_pii_candidates
     masked = gate.C.mask_pii(value)
     if masked == value:
         return masked
@@ -118,6 +123,9 @@ def mask(value, gate, *, language=None):
     if '@' in value:
         protected.extend((match.start(), match.end()) for match in EMAIL.finditer(value)
                          if _artifact_path(value, match) or technical_annotation_email(value, match))
+    if '@.' in value:
+        protected.extend((match.start(), match.end()) for match in _SYSTEMD_TEMPLATE.finditer(value)
+                         if not (find_pii_candidates(match[0]) - {'email'}))
     parts, start = [], 0
     for begin, end in sorted(protected):
         if begin >= start:

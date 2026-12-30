@@ -6,6 +6,25 @@ from datacollect.source_filter import Mentions
 
 
 class TwoLineMentions(unittest.TestCase):
+    def test_nonhuman_syntax_keeps_attribution_and_known_participants_strict(self):
+        for line, language in (('# \t@echo ">> Running"', 'Text'),
+                               ('create under the `@scope` scope', 'Markdown'),
+                               ('@lru_cache', 'Markdown'), ('@asynccontextmanager', 'reStructuredText'),
+                               ('The decorator `@decorator` wraps a function.', 'Markdown'),
+                               ('\t@healthCheck `header_regexp(...)`', 'Text')):
+            m = Mentions('org/project')
+            self.assertEqual(m.document(line, language=language), line)
+            self.assertFalse(m.review_required, line)
+        for line in ('# @alice please check', 'Contact @scope for review', '@alice wrote this',
+                     'Thanks @lru_cache', 'Contact `@scope` scope', 'Contact `key` # @echo please check'):
+            m = Mentions('org/project')
+            m.participants.add('lru_cache')
+            out = m.document(line, language='Markdown')
+            self.assertTrue(out != line or m.review_required, line)
+        m = Mentions('org/project')
+        m.participants.add('echo')
+        self.assertNotEqual(m.document('# \t@echo please check', language='Text'), '# \t@echo please check')
+
     def test_docblock_copyright_tag_preserves_only_the_tag(self):
         source = '/**\n     * @copyright Example Foundation @realuser\n     * Contact @copyright\n     */'
         masked = Mentions('org/project').code(source, 'PHP')

@@ -257,6 +257,18 @@ class CustomerExamples(unittest.TestCase):
         gate = reference.checks()
         value = 'https://example.org/tile/0/1/2@2x.png'
         self.assertEqual(reference.mask(value, gate), value)
+        for unit in ('daemon@.service', 'worker@.socket', 'tools/daemon@.service.go-template',
+                     'units/job@.timer.in', 'worker@.service.jinja2'):
+            self.assertEqual(reference.mask(unit, gate), unit)
+            mixed = reference.mask(unit + ' dev@example.org', gate)
+            self.assertIn(unit, mixed)
+            self.assertNotIn('dev@example.org', mixed)
+        for contact in ('dev@service.example.org', 'dev@.service.example.org',
+                        'alice@example.org@.service.in'):
+            self.assertNotEqual(reference.mask(contact, gate), contact)
+        phone = reference.mask('phone: 13812345678 daemon@.service', gate)
+        self.assertNotIn('13812345678', phone)
+        self.assertIn('daemon@.service', phone)
         self.assertNotIn('example.com', reference.mask('dev [at] example.com', gate))
         self.assertFalse(pr_checks.measured(dict(), 'bad  \n', deduplicated=True)['format_normalized'])
 

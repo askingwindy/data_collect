@@ -7,6 +7,23 @@ from datacollect.text import anonymize, find_pii_candidates, has_email
 
 
 class ContactSyntaxTests(unittest.TestCase):
+    def test_repo_reserved_example_urls_do_not_hide_real_contacts(self):
+        from datacollect import pr_checks
+        for url in ('http://example.com/', 'https://example.org/demo', 'https://example.net', 'https://api.example/'):
+            self.assertFalse(_text_contact('Contact:<a href="' + url + '">My Website</a>', 'org/project'), url)
+        html = '\'<p>Name:John &quot;Johnny&quot; Smith Contact:<a href="http://example.com/">My Website</a></p>\''
+        self.assertFalse(_text_contact(html, 'org/project'))
+        for name in ('Jane Smith', 'Contact Jane Smith', 'Jane Smith Contact'):
+            self.assertTrue(_text_contact('Author: ' + name + ': https://example.org/', 'org/project'), name)
+        for name in ('Name Smith', 'Jane Contact', 'Contact Smith'):
+            self.assertTrue(_text_contact('Author: ' + name + ' https://example.org/', 'org/project'), name)
+        self.assertTrue(pr_checks._text_contact('Contact: https://example.org/demo', 'org/project'))
+        self.assertFalse(_text_contact('const endpoint = "http://user:password@localhost/test";', 'org/project'))
+        for line in ('Contact: https://realperson.dev/', 'Contact: https://alice@example.com/',
+                     'contact: bob at example.org', 'alice at example.com',
+                     'Contact: https://example.com.evil.dev/', 'Contact: https://realperson.example.org/'):
+            self.assertTrue(_text_contact(line, 'org/project'), line)
+
     def test_obfuscated_email_is_masked_with_one_shared_identity(self):
         for context in ('({})', '<{}>', 'E-mail: {}'):
             original = context.format('someone DOT user AT sample DOT org')

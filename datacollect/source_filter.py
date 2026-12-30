@@ -1,6 +1,7 @@
 """Shared per-path and per-text decisions for GitHub trees and PR diffs."""
 import ast
 import html
+from html.parser import HTMLParser
 import json
 import re
 import tomllib
@@ -255,7 +256,7 @@ _NAME_ANCHOR = re.compile(
     r'(?:thanks[ \t]+to|thank[ \t]+you[ \t]+to|ask|contact|ping)[ \t]+|'
     r'(?:感谢|请联系|咨询|请教)[ \t]*))'
     r"(?P<name>[A-Z][A-Za-z]*(?:['’-][A-Za-z]+)?\.?(?:[ \t]+[A-Z][A-Za-z]*(?:['’-][A-Za-z]+)?\.?){1,3}|[\u4e00-\u9fff]{2,4})"
-    r'(?=(?:[ \t]*(?:<|[(（,，。.;；!！:/]|$|\b(?:for|about|in|on|to|and|or)\b)))',
+    r'(?=(?:[ \t]*(?:<|[(（,，。.;；!！:/]|$|\b(?:for|about|in|on|to|and|or|as)\b)))',
     re.I,
 )
 _AUTHOR_BYLINE = re.compile(
@@ -728,7 +729,7 @@ _ANON_LOGIN = re.compile(r'(?i)ANON_USER_[1-9]\d*')
 
 def social_url_targets(url):
     """Exact raw URL offsets of account targets; functional routes carry no identity."""
-    raw = url.rstrip(').,;]')
+    raw = _social_url_token(url)
     try:
         parsed = urlsplit(raw)
     except ValueError:
@@ -781,7 +782,7 @@ def social_url_targets(url):
 def social_url_safe(url):
     """Final-body check: known functional route or explicitly anonymous target only."""
     try:
-        parsed = urlsplit(html.unescape(url.rstrip(').,;]')))
+        parsed = urlsplit(html.unescape(_social_url_token(url)))
     except ValueError:
         return False
     host = (parsed.hostname or '').lower().removeprefix('www.')
@@ -837,11 +838,27 @@ def social_url_safe(url):
     return True
 
 
+def _social_url_token(url):
+    # Markdown emphasis lives outside a link's closing parenthesis. Do not
+    # strip valid account underscores from a bare URL.
+    url = re.sub(r'\)[_*]+$', ')', url)
+    return url.rstrip(').,;]>')
+
+
+_PY_DOC_DECORATORS = frozenset({'lru_cache', 'asynccontextmanager', 'contextmanager', 'dataclass',
+    'staticmethod', 'classmethod', 'property', 'abstractmethod', 'override', 'wraps'})
+_MAKE_SILENT_COMMANDS = frozenset({'echo', 'printf', 'rm', 'mkdir', 'cp', 'mv', 'chmod', 'true', 'false', 'test', 'if', 'for'})
+
+
 def _technical_comment_tag(line, handle, participants, *, comment=False, language=None):
     """Documentation tag positions, never arbitrary prose containing a tag name."""
     if handle[1].lower() in participants or _ADDRESS.search(line[:handle.start()]):
         return False
     before, after = line[:handle.start()], line[handle.end():]
+    if (not _PERSON_ROLE.match(after) and re.fullmatch(r'[ \t]*#[ \t]+', before)
+            and handle[1] in _MAKE_SILENT_COMMANDS
+            and re.match(r'[ \t]+\S|[ \t]*$', after)):
+        return True
     if comment and handle[1] == 'code' and before.endswith('{'):
         # JavaDoc bodies can span lines and generic types can split the
         # current prose segment at "<T>". Preserve only the opening tag.
@@ -1131,7 +1148,13 @@ class Mentions:
             label = match['label']
             if _is_person_name(label.strip()):
                 self._alias_name(label.strip(), alias)
-                label = alias
+                # The destination still loses its personal account, while a
+                # required copyright-holder name remains in the notice.
+                begin = text.rfind('\n', 0, match.start()) + 1
+                end = text.find('\n', match.end())
+                notice = text[begin:end if end != -1 else len(text)].lstrip(' \t*_#>/-')
+                if not _COPYRIGHT_LINE.search(notice):
+                    label = alias
             else:
                 for login, by in self.users.items():
                     if by == alias:
@@ -1274,6 +1297,11 @@ class Mentions:
         """Only explicit technical descriptions resolve short literal tokens."""
         if name.lower() in self.participants or _ADDRESS.search(before) or _PERSON_ROLE.match(after):
             return False
+        if re.match(r'(?i)[ \t]+(?:scope|scoped\s+packages?)\b', after):
+            return True
+        if (name in _PY_DOC_DECORATORS or name == 'decorator') and re.search(
+                r'(?i)\b(?:decorators?|Dekorator)\b|装饰器', line):
+            return True
         if name.isidentifier() and re.search(
                 r'(?i)\b(?:JSDoc|TSDoc|JavaDoc|Doxygen)\s+(?:tag|command)\s*:?\s*$', before):
             return True
@@ -1316,6 +1344,88 @@ class Mentions:
             line = line[:match.start('name')] + self.author(match['name']) + line[match.end('name'):]
         return line
 
+    def _personal_author_links(self, line):
+        """Wash explicit personal bylines, preserving copyright and code values."""
+        if _COPYRIGHT_LINE.search(line):
+            return line
+
+        def personal(name, url):
+            name = name.strip()
+            if not (_is_person_name(name) or (re.fullmatch(r'[A-Za-z][\w.-]{1,38}', name)
+                                            and _personal_byline_login(name))):
+                return False
+            try:
+                parsed = urlsplit(url)
+            except ValueError:
+                return False
+            host = (parsed.hostname or '').lower().removeprefix('www.')
+            # Organization/project labels and their official sites are not
+            # personal bylines. Unknown attribution keeps the terminal review.
+            if (not host or parsed.username or parsed.password
+                    or re.search(r'(?i)\b(?:team|project|contributors|inc|corp|foundation|organization)\b', name)
+                    or name.lower() == self.owner):
+                return False
+            return parsed.path in ('', '/') or bool(re.match(r'/(?:about|~|users?/|people/)', parsed.path))
+
+        def jsdoc(match):
+            if personal(match['name'], match['url']):
+                return match['prefix'] + self.author(match['name'].strip())
+            return match[0]
+
+        line = re.sub(r'(?P<prefix>^[ \t]*(?:///?|/\*\*?|\*)[ \t]*@author[ \t]+)'
+                      r'(?P<name>[\w .-]+?)[ \t]+(?:/[ \t]+|\()(?P<url>https?://[^\s<>()]+)\)?', jsdoc, line)
+
+        def anchor(match):
+            if personal(match['name'], match['url']):
+                return match['prefix'] + self.author(match['name'].strip())
+            return match[0]
+
+        return re.sub(r'(?P<prefix>^[ \t]*(?:<[A-Za-z][^>]*>[ \t]*)*(?:Written|Authored) by[ \t]+)<a[ \t]+href=["\']'
+                      r'(?P<url>https?://[^"\'<>\s]+)["\'][ \t]*>(?P<name>[^<>\n]+)</a>', anchor, line, flags=re.I)
+
+    def _html_author_links(self, text):
+        """Wash visible HTML bylines, preserving literal script/style/pre/code text."""
+        candidate = re.compile(r'(?im)^[ \t]*(?:<[A-Za-z][^>\n]*>[ \t]*)*'
+                               r'(?:Written|Authored) by[ \t]+<a[ \t]+href=')
+        if not candidate.search(text):
+            return text
+
+        class LiteralBlocks(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=False)
+                self.stack, self.spans, self.start = [], [], None
+
+            def handle_starttag(self, tag, attrs):
+                if tag in {'script', 'style', 'pre', 'code'}:
+                    if not self.stack:
+                        self.start = self.getpos()[0]
+                    self.stack.append(tag)
+
+            def handle_endtag(self, tag):
+                if self.stack and tag == self.stack[-1]:
+                    self.stack.pop()
+                    if not self.stack:
+                        self.spans.append((self.start, self.getpos()[0]))
+
+        parser = LiteralBlocks()
+        try:
+            parser.feed(text)
+            parser.close()
+        except (AssertionError, ValueError):
+            return text
+        lines = text.split('\n')
+        if parser.stack:
+            parser.spans.append((parser.start, len(lines)))
+        current = 0
+        for number, line in enumerate(lines, 1):
+            while current < len(parser.spans) and parser.spans[current][1] < number:
+                current += 1
+            if current < len(parser.spans) and parser.spans[current][0] <= number:
+                continue
+            if candidate.match(line):
+                lines[number - 1] = self._personal_author_links(line)
+        return '\n'.join(lines)
+
     def _contact_attribution(self, text):
         """Mail links and explicit mail bylines are identities, even after mail masking."""
         def mail_link(match):
@@ -1354,6 +1464,7 @@ class Mentions:
         return '\n'.join(lines)
 
     def _prose(self, line, participants=None, language=None, *, comment=False):
+        line = self._personal_author_links(line)
         line = self.social_links(line)
         known_participants = self.participants | set(participants or ())
         if ('@' not in line and 'github.com/' not in line.lower() and participants is None
@@ -1414,12 +1525,20 @@ class Mentions:
             # Keep only the compiler directive itself, scanning its explanation.
             if m[1].startswith('ts-') and (directive := _TS_DIRECTIVE.match(m.string)) and directive.end() == m.end():
                 return m[0]
-            if _technical_comment_tag(m.string, m, known_participants, comment=comment, language=language):
+            if (_technical_comment_tag(m.string, m, known_participants, comment=comment, language=language)
+                    and (m[1] not in _MAKE_SILENT_COMMANDS or
+                         re.match(r'^[ \t]*#[ \t]+@' + re.escape(m[1]) + r'(?:\s|$)', line))):
                 return m[0]
             name = m[1].lower()
             before, after = m.string[:m.start()], m.string[m.end():]
             reloc_before = full_before if full_before is not None else before
             reloc_line = full_line if full_line is not None else m.string
+            if (name not in known_participants and not _ADDRESS.search(before)
+                    and not _PERSON_ROLE.match(after)
+                    and ((m[1] in _PY_DOC_DECORATORS and language in {'Markdown', 'reStructuredText'}
+                          and not before.strip() and not after.strip())
+                         or re.fullmatch(r'[ \t]+@' + re.escape(m[1]) + r'[ \t]+`[^`\n]+`[ \t]*', reloc_line))):
+                return m[0]
             if name in _TOOL_PRAGMAS and name not in known_participants and not _ADDRESS.search(before):
                 if any(part.start() <= m.start() and m.end() <= part.end()
                        for part in _PRAGMA_DESCRIPTION.finditer(m.string)):
@@ -1801,7 +1920,7 @@ class Mentions:
                 text = ''.join(chunks) + text[pos:]
         text = self.author_metadata(self.social_links(text))
         if '@' not in text and participants is None and 'github.com/' not in text.lower() and not _NAME_HINT.search(text):
-            return text
+            return self._html_author_links(text) if language == 'HTML' else text
         # Some projects store reStructuredText as .txt. A tilde underline
         # matching a section title is not an unclosed Markdown code fence.
         if (language == 'Text' and re.search(r'(?m)^\.\. [\w-]+::', text)
@@ -1887,7 +2006,8 @@ class Mentions:
         if directives or (block and any(not _ANON_LOGIN.fullmatch(m[1])
                                         for m in _HANDLE.finditer(unclosed_probe))):
             self.review_required = True
-        return '\n'.join(lines)
+        result = '\n'.join(lines)
+        return self._html_author_links(result) if language == 'HTML' else result
 
     def patch(self, path, diff):
         # A complete hunk can reconstruct a manifest on each diff side. Keep

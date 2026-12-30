@@ -3,6 +3,7 @@ import unittest
 
 from datacollect.repo_checks import (_external_comment, _generated_file, _restricted_content,
                                          _text_contact)
+from datacollect.pr_checks import _external_comment as pr_external_comment
 
 
 class ScreenContext(unittest.TestCase):
@@ -33,18 +34,25 @@ class ScreenContext(unittest.TestCase):
         header = '\n'.join('struct lib_' + name + ' : public base {};' for name in ('base', 'left', 'right'))
         sources = {'lib/base.cpp': note, 'lib/left.cpp': 'void read();', 'lib/types.hpp': header}
         self.assertFalse(_external_comment('lib/base.cpp', note, sources))
+        self.assertFalse(pr_external_comment('lib/base.cpp', note, sources))
         for key in sources:
             subset = {k: v for k, v in sources.items() if k != key}
-            self.assertTrue(_external_comment('lib/base.cpp', note, subset))
-        self.assertTrue(_external_comment('lib/base.cpp', note + ' from external/library', sources))
-        self.assertTrue(_external_comment('lib/base.cpp', note + '\n// copied from https://external.test', sources))
+            self.assertFalse(_external_comment('lib/base.cpp', note, subset))
+            self.assertTrue(pr_external_comment('lib/base.cpp', note, subset))
+        for body in (note + ' from external/library', note + '\n// copied from https://external.test'):
+            self.assertFalse(_external_comment('lib/base.cpp', body, sources))
+            self.assertTrue(pr_external_comment('lib/base.cpp', body, sources))
+        restricted = note + '\n// Copied from https://internal.test/closed-source proprietary SDK'
+        self.assertTrue(_external_comment('lib/base.cpp', restricted, sources))
 
     def test_sync_state_and_external_source_are_independent(self):
         doc = ('/// Derived from the repository after every sync; rebuilt when it\n'
                '/// disagrees.\n#[derive(Clone, Debug)]\npub struct State {}')
         self.assertFalse(_external_comment('run.rs', doc))
-        self.assertTrue(_external_comment('run.rs', doc.replace('every sync', 'external/repository')))
-        self.assertTrue(_external_comment('run.rs', doc + '\n// Adapted from https://other.test'))
+        self.assertFalse(pr_external_comment('run.rs', doc))
+        for body in (doc.replace('every sync', 'external/repository'), doc + '\n// Adapted from https://other.test'):
+            self.assertFalse(_external_comment('run.rs', body))
+            self.assertTrue(pr_external_comment('run.rs', body))
 
     def test_capture_use_case_does_not_erase_an_actual_restriction(self):
         doc = 'Prevent screen capture\n**Use cases:**\n\n- Medical records\n- Confidential documents\n'

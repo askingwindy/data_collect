@@ -7,6 +7,63 @@ from tests.test_machine_checks import evaluate
 
 
 class IdentityAnonymization(unittest.TestCase):
+    def test_emphasized_social_links_share_alias_and_reject_raw_personal_targets(self):
+        for wrap in ('_', '**'):
+            m = Mentions('org/project')
+            body = wrap + 'Author on X: [@alice](https://x.com/alice)' + wrap
+            cleaned = m.document(body, language='Markdown')
+            self.assertNotIn('alice', cleaned)
+            self.assertIn('[@ANON_USER_1](https://x.com/ANON_USER_1)' + wrap, cleaned)
+            self.assertFalse(_text_contact(cleaned, 'org/project'))
+            self.assertEqual(m.document(cleaned, language='Markdown'), cleaned)
+        for url in ('https://x.com/alice_', 'https://twitter.com/bob', 'https://t.me/charlie',
+                    'https://linkedin.com/in/dave'):
+            self.assertTrue(_text_contact('_[' + url + '](' + url + ')_', 'org/project'))
+        self.assertFalse(_text_contact('Project on X: https://x.com/org', 'org/project', owner_type='Organization'))
+        for line in ('Author: https://x.com/org', 'Project on X: https://x.com/alice',
+                     'Official https://x.com/org?via=alice'):
+            self.assertTrue(_text_contact(line, 'org/project', owner_type='Organization'))
+        self.assertTrue(_text_contact('Official https://x.com/org', 'org/project', owner_type='User'))
+        m = Mentions('org/project')
+        notice = '_Copyright 2026 [Alice Smith](https://x.com/alice)_'
+        cleaned = m.document(notice, language='Markdown')
+        self.assertIn('Copyright 2026 [Alice Smith]', cleaned)
+        self.assertIn('https://x.com/ANON_USER_1', cleaned)
+        self.assertNotIn('x.com/alice', cleaned)
+        self.assertEqual(m.document('Written by Alice Smith'), 'Written by ANON_USER_1')
+
+    def test_explicit_personal_author_links_are_washed_without_changing_code_or_copyright(self):
+        m = Mentions('org/project')
+        for body in ('* @author alice / http://alice.dev/', '* @author Alice Smith (https://alice.dev/)',
+                     '<p>Written by <a href="https://alice.dev">Alice Smith</a></p>',
+                     '<p>Authored by <a href="https://alice.dev">alice</a></p>'):
+            cleaned = m.document(body, language='HTML')
+            self.assertNotIn('alice', cleaned.lower())
+            self.assertFalse(_text_contact(cleaned, 'org/project'))
+            if body.startswith('<p>'):
+                indented = m.document('      ' + body, language='HTML')
+                self.assertNotIn('alice', indented.lower())
+                self.assertFalse(_text_contact(indented, 'org/project'))
+        for body in ('// Copyright (c) 2026 Alice Smith', 'const API = "https://service.dev";',
+                     'const HTML = \'Written by <a href="https://alice.dev">Alice Smith</a>\';',
+                     '* @author org / https://org.dev/',
+                     '<p>Written by <a href="https://org.dev">Project Team</a></p>'):
+            self.assertEqual(m._personal_author_links(body), body)
+        literal = ('      <script>\nconst HTML = `\n'
+                   '      <p>Written by <a href="https://alice.dev">Alice Smith</a></p>\n`;\n'
+                   '      </script>')
+        self.assertEqual(Mentions('org/project').document(literal, language='HTML'), literal)
+        self.assertEqual(Mentions('org/project')._html_author_links(literal.replace('\n', '\u2028', 1)),
+                         literal.replace('\n', '\u2028', 1))
+        copyright = '      <p>Copyright 2026 Alice Smith. Written by <a href="https://alice.dev">Alice Smith</a></p>'
+        self.assertEqual(m._html_author_links(copyright), copyright)
+        self.assertTrue(_text_contact('Contact: https://myblog.me', 'org/project'))
+        source = ('// The code was written by Alice Smith as part of an upstream implementation.\n'
+                  '// Copyright 2026 Alice Smith\n')
+        cleaned = m.code(source, 'JavaScript')
+        self.assertNotIn('written by Alice Smith', cleaned)
+        self.assertIn('Copyright 2026 Alice Smith', cleaned)
+
     def test_profiles_follow_badges_and_visible_account_share_one_alias(self):
         m = Mentions('alice/project')
         original = ('[Follow @Alice](https://twitter.com/intent/follow?screen_name=Alice) '
@@ -139,13 +196,13 @@ class IdentityAnonymization(unittest.TestCase):
         self.assertIn('identity_semantic_review_required', repo_res['metrics']['observed_redaction_semantic_risk'])
 
     def test_organization_roles_need_matching_root_and_fixed_org_evidence(self):
-        for line in ('Maintainer: Example Foundation <https://example.org/>',
-                     'contact details at https://example.org/contact/'):
+        for line in ('Maintainer: Example Foundation <https://example.dev/>',
+                     'contact details at https://example.dev/contact/'):
             self.assertFalse(_text_contact(line, 'example/demo', owner_type='Organization'))
-        self.assertTrue(_text_contact('Maintainer: Example Foundation <https://example.org/>', 'unrelated/ordinary', owner_type='User'))
+        self.assertTrue(_text_contact('Maintainer: Example Foundation <https://example.dev/>', 'unrelated/ordinary', owner_type='User'))
         self.assertTrue(_text_contact('Author: Jane Doe Team <https://janedoe.org/>', 'unrelated/ordinary', owner_type='Organization'))
-        self.assertTrue(_text_contact('Maintainer: Jane Doe <https://example.org/>', 'example/demo', owner_type='Organization'))
-        self.assertTrue(_text_contact('contact details at https://example.org/contact/', 'example/demo', owner_type='User'))
+        self.assertTrue(_text_contact('Maintainer: Jane Doe <https://example.dev/>', 'example/demo', owner_type='Organization'))
+        self.assertTrue(_text_contact('contact details at https://example.dev/contact/', 'example/demo', owner_type='User'))
 
 class JsonAuthorSemantics(unittest.TestCase):
     def test_nonmanifest_same_value_fixture_is_anonymous_and_requires_review(self):

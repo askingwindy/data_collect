@@ -90,11 +90,13 @@ SELECT = """SELECT s.source_id,s.shard_id,s.repo_star_band,s.repo_meta,
  SUM(kind='repo' AND status='queued') queued_repos,
  SUM(kind='repo' AND status IN ('rejected','quality_rejected','duplicate')) repo_rejected
  FROM data_candidate GROUP BY source_id) c ON c.source_id=s.source_id
- WHERE s.channel='GitHub' ORDER BY s.source_id"""
+ WHERE s.channel='GitHub'"""
 
 
 def read_rows(store):
-    return store.query(SELECT)
+    # Sorting wide JSON in MySQL can exceed the default 256 KiB sort buffer.
+    # Keep the original logical order without putting repo_meta in filesort.
+    return sorted(store.query(SELECT), key=lambda row: row['source_id'])
 
 
 def apply_plan(store, assignments):
